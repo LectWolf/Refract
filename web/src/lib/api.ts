@@ -1,0 +1,1847 @@
+import type {
+  AccountAdminRecord,
+  AccountTestResult,
+  AccountUsageStats,
+  AccountWithHealth,
+  AdminAffOverview,
+  AdminPaymentOrderItem,
+  AnnouncementRecord,
+  ApiEndpointConfig,
+  ApiKeyRecord,
+  AuthUser,
+  BalanceProbeConfig,
+  BalanceProbeResult,
+  ChannelMonitorItem,
+  ChargeLogItem,
+  ClashSubscriptionRecord,
+  CyberBlockedSession,
+  GroupConfig,
+  GroupStatusMonitorResponse,
+  LoginResponse,
+  ManagedProxyRecord,
+  ModelPriceRule,
+  OverviewData,
+  PanelRateLimitSettings,
+  PaymentOrderRecord,
+  PaymentSettings,
+  Protocol,
+  ProtocolProbeStatus,
+  ProxyPoolState,
+  PublicCatalog,
+  RectifierSettings,
+  RedeemCodeRecord,
+  RiskControlSettings,
+  SettingsData,
+  SiteSettings,
+  SmtpSettings,
+  StudioJobRecord,
+  StudioJobRefImage,
+  TenantRecord,
+  UpstreamProbeRuntimeStatus,
+  UpstreamRateProbeSettings,
+  UsageReportData,
+  UserAffData,
+  UserAnalyticsData,
+  UserApiKeyItem,
+  UserGroupOption,
+  UserProfileData,
+} from './types';
+
+const PENDING_AFF_KEY = 'refract_pending_aff';
+
+export function getPendingAffCode(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const ls = localStorage.getItem(PENDING_AFF_KEY) || '';
+    if (ls.trim()) return ls.trim().toUpperCase();
+    const match = document.cookie
+      .split(';')
+      .map((c) => c.trim())
+      .find((c) => c.startsWith(`${PENDING_AFF_KEY}=`));
+    if (match) return decodeURIComponent(match.slice(PENDING_AFF_KEY.length + 1)).trim().toUpperCase();
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
+export function setPendingAffCode(code: string): void {
+  const clean = code.trim().toUpperCase();
+  if (!clean || typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(PENDING_AFF_KEY, clean);
+    document.cookie = `${PENDING_AFF_KEY}=${encodeURIComponent(clean)}; Max-Age=${30 * 86400}; Path=/; SameSite=Lax`;
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearPendingAffCode(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(PENDING_AFF_KEY);
+    document.cookie = `${PENDING_AFF_KEY}=; Max-Age=0; Path=/; SameSite=Lax`;
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const SESSION_TOKEN_KEY = 'refract_session_token';
+const ADMIN_TOKEN_KEY = 'refract_admin_token';
+const USER_KEY_STORAGE = 'refract_user_key';
+const STUDIO_KEY_STORAGE = 'refract_studio_key';
+
+const SESSION_COOKIE_MAX_AGE = 180 * 86400; // 180 days persistent session
+
+function readSessionCookie(): string {
+  if (typeof document === 'undefined') return '';
+  const match = document.cookie
+    .split(';')
+    .map((c) => c.trim())
+    .find((c) => c.startsWith(`${SESSION_TOKEN_KEY}=`));
+  if (!match) return '';
+  try {
+    return decodeURIComponent(match.slice(SESSION_TOKEN_KEY.length + 1));
+  } catch {
+    return '';
+  }
+}
+
+export function getSessionToken(): string {
+  const stored = localStorage.getItem(SESSION_TOKEN_KEY) || '';
+  if (stored) return stored;
+  const fromCookie = readSessionCookie();
+  if (fromCookie) {
+    localStorage.setItem(SESSION_TOKEN_KEY, fromCookie);
+    return fromCookie;
+  }
+  return '';
+}
+
+export function setSessionToken(token: string): void {
+  if (token) {
+    localStorage.setItem(SESSION_TOKEN_KEY, token);
+    if (typeof document !== 'undefined') {
+      document.cookie = `${SESSION_TOKEN_KEY}=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE}; SameSite=Lax`;
+    }
+  } else {
+    localStorage.removeItem(SESSION_TOKEN_KEY);
+    if (typeof document !== 'undefined') {
+      document.cookie = `${SESSION_TOKEN_KEY}=; Path=/; Max-Age=0; SameSite=Lax`;
+    }
+  }
+}
+
+export function getAdminToken(): string {
+  return getSessionToken() || localStorage.getItem(ADMIN_TOKEN_KEY) || '';
+}
+
+export function setAdminToken(token: string): void {
+  localStorage.setItem(ADMIN_TOKEN_KEY, token.trim());
+}
+
+export function getUserApiKey(): string {
+  return localStorage.getItem(USER_KEY_STORAGE) || 'sk-refract-local-dev';
+}
+
+export function setUserApiKey(key: string): void {
+  localStorage.setItem(USER_KEY_STORAGE, key.trim() || 'sk-refract-local-dev');
+}
+
+export function getStudioApiKey(): string {
+  return localStorage.getItem(STUDIO_KEY_STORAGE) || '';
+}
+
+export function setStudioApiKey(key: string): void {
+  const clean = key.trim();
+  if (clean) {
+    localStorage.setItem(STUDIO_KEY_STORAGE, clean);
+  } else {
+    localStorage.removeItem(STUDIO_KEY_STORAGE);
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function normalizeErrorMessage(raw: string, status?: number): string {
+  const lower = raw.toLowerCase();
+  if (lower.includes('invalid admin token') || lower.includes('invalid or expired session')) {
+    return '登录状态已失效，请重新登录';
+  }
+  if (lower.includes('missing session token') || lower.includes('missing credentials')) {
+    return '请先登录账号';
+  }
+  if (lower.includes('missing api key')) {
+    return '缺少 API 密钥';
+  }
+  if (lower.includes('invalid api key')) {
+    return '无效的 API 密钥';
+  }
+  if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
+    return '无法连接本地网关，请确认服务运行正常';
+  }
+  if (lower.includes('tenant not found') || lower.includes('user not found')) {
+    return '未找到该用户账号';
+  }
+  if (lower.includes('account not found')) {
+    return '未找到该上游账户';
+  }
+  if (lower.includes('redeem code not found')) {
+    return '兑换码不存在，请核对后重试';
+  }
+  if (lower.includes('redeem code already used')) {
+    return '该兑换码已被核销使用';
+  }
+  if (status === 401 && /^http 401/i.test(raw)) {
+    return '身份认证失败，请重新登录';
+  }
+  return raw;
+}
+
+async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+  authMode: 'admin' | 'user' | 'none' = 'admin',
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (authMode === 'admin') {
+    const tok = getAdminToken();
+    if (tok) headers.set('Authorization', `Bearer ${tok}`);
+  } else if (authMode === 'user') {
+    const tok = getSessionToken() || getUserApiKey();
+    if (tok) headers.set('Authorization', `Bearer ${tok}`);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch (e) {
+    throw new ApiError(normalizeErrorMessage(e instanceof Error ? e.message : String(e)), 0);
+  }
+  const text = await res.text();
+  let json: Record<string, unknown> | null = null;
+  if (text) {
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+  }
+  if (!res.ok) {
+    const errObj = json?.error as { message?: string } | undefined;
+    const rawMsg = errObj?.message || `请求失败 (${res.status})`;
+    throw new ApiError(normalizeErrorMessage(rawMsg, res.status), res.status);
+  }
+  return (json ?? {}) as T;
+}
+
+export async function loginWithPassword(
+  identifier: string,
+  password: string,
+  rememberMe = true,
+): Promise<LoginResponse> {
+  const res = await apiFetch<LoginResponse>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ identifier, password, remember_me: rememberMe }),
+    },
+    'none',
+  );
+  setSessionToken(res.token);
+  if (res.default_api_key) {
+    setUserApiKey(res.default_api_key);
+  }
+  return res;
+}
+
+export async function registerUser(
+  username: string,
+  email: string,
+  password: string,
+  affCode?: string,
+  emailCode?: string,
+): Promise<LoginResponse> {
+  const res = await apiFetch<LoginResponse>(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        email: email.trim() || undefined,
+        password,
+        aff_code: affCode?.trim() || undefined,
+        email_code: emailCode?.trim() || undefined,
+      }),
+    },
+    'none',
+  );
+  setSessionToken(res.token);
+  if (res.default_api_key) {
+    setUserApiKey(res.default_api_key);
+  }
+  return res;
+}
+
+export async function sendEmailVerifyCode(
+  email: string,
+): Promise<{ ok: boolean; cooldown_seconds: number }> {
+  return apiFetch(
+    '/api/auth/send-verify-code',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email: email.trim() }),
+    },
+    'none',
+  );
+}
+
+export async function sendForgotPasswordCode(
+  email: string,
+): Promise<{ ok: boolean; cooldown_seconds: number }> {
+  return apiFetch(
+    '/api/auth/forgot-password/send-code',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email: email.trim() }),
+    },
+    'none',
+  );
+}
+
+export async function resetForgotPassword(payload: {
+  email: string;
+  email_code: string;
+  new_password: string;
+}): Promise<{ ok: boolean }> {
+  return apiFetch(
+    '/api/auth/forgot-password/reset',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        email: payload.email.trim(),
+        email_code: payload.email_code.trim(),
+        new_password: payload.new_password,
+      }),
+    },
+    'none',
+  );
+}
+
+export async function getPublicCatalog(): Promise<PublicCatalog> {
+  return apiFetch('/api/public/catalog', {}, 'none');
+}
+
+export async function listUserKeys(): Promise<{
+  items: UserApiKeyItem[];
+  groups: UserGroupOption[];
+  pricing_rules?: ModelPriceRule[];
+  allow_self_accounts?: boolean;
+  site?: {
+    primary_api_url?: string;
+    extra_endpoints?: ApiEndpointConfig[];
+  };
+}> {
+  return apiFetch('/api/user/keys', {}, 'user');
+}
+
+export async function createUserKey(payload: {
+  name: string;
+  group_slug?: string;
+  routing_mode?: 'fixed_group' | 'auto_best_value' | 'self_only' | 'self_first';
+  quota_nano_cny?: number | null;
+  rpm_limit?: number | null;
+  allowed_models?: string[];
+  expires_in_days?: number | null;
+  self_account_ids?: string[];
+}): Promise<{ raw_key: string; record: UserApiKeyItem }> {
+  return apiFetch(
+    '/api/user/keys',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'user',
+  );
+}
+
+export async function updateUserKey(
+  id: string,
+  payload: {
+    name?: string;
+    group_slug?: string;
+    routing_mode?: 'fixed_group' | 'auto_best_value' | 'self_only' | 'self_first';
+    quota_nano_cny?: number | null;
+    clear_quota?: boolean;
+    rpm_limit?: number | null;
+    clear_rpm?: boolean;
+    allowed_models?: string[];
+    expires_in_days?: number | null;
+    clear_expiry?: boolean;
+    active?: boolean;
+    self_account_ids?: string[];
+  },
+): Promise<UserApiKeyItem> {
+  return apiFetch(
+    `/api/user/keys/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+    'user',
+  );
+}
+
+export async function deleteUserKey(id: string): Promise<{ deleted: string }> {
+  return apiFetch(`/api/user/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }, 'user');
+}
+
+export async function restoreUserKey(id: string): Promise<UserApiKeyItem> {
+  return apiFetch(`/api/user/keys/${encodeURIComponent(id)}/restore`, { method: 'POST' }, 'user');
+}
+
+export async function toggleUserKey(id: string): Promise<{ id: string; active: boolean }> {
+  return apiFetch(`/api/user/keys/${encodeURIComponent(id)}/toggle`, { method: 'POST' }, 'user');
+}
+
+export async function getUserAnalytics(): Promise<UserAnalyticsData> {
+  return apiFetch('/api/user/analytics', {}, 'user');
+}
+
+export async function getUsageReport(params: {
+  start?: string;
+  end?: string;
+  granularity?: 'hour' | 'day';
+  scope?: 'self' | 'all';
+  limit?: number;
+  user_q?: string;
+  api_key_q?: string;
+  model?: string;
+  group_id?: string;
+  account_q?: string;
+  status?: 'all' | 'ok' | 'err';
+  request_type?: 'all' | 'chat' | 'image';
+  protocol?: string;
+  billing_type?: 'all' | 'token' | 'image';
+  execution_path?: 'all' | 'fast_path' | 'ir_path';
+}): Promise<UsageReportData> {
+  const sp = new URLSearchParams();
+  if (params.start) sp.set('start', params.start);
+  if (params.end) sp.set('end', params.end);
+  if (params.granularity) sp.set('granularity', params.granularity);
+  if (params.scope) sp.set('scope', params.scope);
+  if (params.limit) sp.set('limit', String(params.limit));
+  if (params.user_q) sp.set('user_q', params.user_q);
+  if (params.api_key_q) sp.set('api_key_q', params.api_key_q);
+  if (params.model && params.model !== 'all') sp.set('model', params.model);
+  if (params.group_id && params.group_id !== 'all') sp.set('group_id', params.group_id);
+  if (params.account_q) sp.set('account_q', params.account_q);
+  if (params.status && params.status !== 'all') sp.set('status', params.status);
+  if (params.request_type && params.request_type !== 'all') {
+    sp.set('request_type', params.request_type);
+  }
+  if (params.protocol && params.protocol !== 'all') sp.set('protocol', params.protocol);
+  if (params.billing_type && params.billing_type !== 'all') {
+    sp.set('billing_type', params.billing_type);
+  }
+  if (params.execution_path && params.execution_path !== 'all') {
+    sp.set('execution_path', params.execution_path);
+  }
+  const qs = sp.toString();
+  return apiFetch(`/api/user/usage${qs ? `?${qs}` : ''}`, {}, 'user');
+}
+
+export async function getV1Models(apiKey?: string): Promise<{
+  object: string;
+  data: { id: string; object: string; created: number; owned_by: string }[];
+}> {
+  const token = apiKey?.trim() || getUserApiKey();
+  const res = await fetch('/v1/models', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return JSON.parse(text);
+}
+
+export async function getAuthMe(): Promise<{ user: AuthUser; renewed_token?: string | null }> {
+  const res = await apiFetch<{ user: AuthUser; renewed_token?: string | null }>(
+    '/api/auth/me',
+    {},
+    'user',
+  );
+  if (res.renewed_token) {
+    setSessionToken(res.renewed_token);
+  }
+  return res;
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    await apiFetch('/api/auth/logout', { method: 'POST' }, 'user');
+  } finally {
+    setSessionToken('');
+  }
+}
+
+export async function getHealth(): Promise<{ status: string; service: string }> {
+  return apiFetch('/healthz', {}, 'none');
+}
+
+export async function getOverview(): Promise<OverviewData> {
+  return apiFetch('/admin/overview');
+}
+
+export async function listGroups(): Promise<GroupConfig[]> {
+  const res = await apiFetch<{ items: GroupConfig[] }>('/admin/groups');
+  return res.items;
+}
+
+export async function upsertGroup(payload: {
+  id?: string;
+  slug: string;
+  name: string;
+  description?: string;
+  category: GroupConfig['category'];
+  rate_multiplier_bps: number;
+  supported_models: string[];
+  fallback_protocols: Protocol[];
+  failback_intervals_secs?: number[];
+  visibility?: 'public' | 'exclusive';
+  min_profit_margin_bps?: number;
+  web_search_price_per_call_nano?: number | null;
+  model_mapping?: Record<string, string>;
+  system_prompt_enabled?: boolean;
+  system_prompt?: string;
+  enabled?: boolean;
+}): Promise<GroupConfig> {
+  return apiFetch('/admin/groups', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteGroup(id: string): Promise<{ deleted: string }> {
+  return apiFetch(`/admin/groups/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function restoreGroup(id: string): Promise<GroupConfig> {
+  return apiFetch(`/admin/groups/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+}
+
+export async function reorderGroups(ids: string[]): Promise<GroupConfig[]> {
+  const res = await apiFetch<{ items: GroupConfig[] }>('/admin/groups/reorder', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+  return res.items;
+}
+
+export async function listAccounts(): Promise<AccountWithHealth[]> {
+  const res = await apiFetch<{ items: AccountWithHealth[] }>('/admin/accounts');
+  return res.items;
+}
+
+export async function upsertAccount(payload: Record<string, unknown>): Promise<AccountAdminRecord> {
+  return apiFetch('/admin/accounts', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAccount(id: string): Promise<void> {
+  await apiFetch(`/admin/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function restoreAccount(id: string): Promise<AccountAdminRecord> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+}
+
+export async function duplicateAccount(id: string): Promise<AccountAdminRecord> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/duplicate`, { method: 'POST' });
+}
+
+export async function batchAccounts(payload: {
+  ids: string[];
+  enabled?: boolean;
+  role?: 'primary' | 'backup';
+  priority?: number;
+}): Promise<{ updated: number }> {
+  return apiFetch('/admin/accounts/batch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function exportAccounts(): Promise<{
+  exported_at: string;
+  count: number;
+  items: Record<string, unknown>[];
+}> {
+  return apiFetch('/admin/accounts/export');
+}
+
+export async function importAccounts(
+  items: Record<string, unknown>[],
+): Promise<{ imported: number }> {
+  return apiFetch('/admin/accounts/import', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
+  });
+}
+
+export async function listPublicChannelMonitor(): Promise<ChannelMonitorItem[]> {
+  const res = await apiFetch<{ items: ChannelMonitorItem[] }>('/api/channel-monitor', {}, 'user');
+  return res.items;
+}
+
+export async function getGroupStatusMonitor(
+  range: '90m' | '24h' | '7d' | '30d' = '24h',
+): Promise<GroupStatusMonitorResponse> {
+  return apiFetch(`/api/monitor/groups?range=${encodeURIComponent(range)}`, {}, 'user');
+}
+
+export async function testAccountConnection(
+  id: string,
+  payload: {
+    mode: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'image' | 'protocol';
+    model?: string;
+    prompt?: string;
+  },
+): Promise<AccountTestResult> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/test`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getAccountStats(id: string): Promise<AccountUsageStats> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/stats`);
+}
+
+export async function listChannelMonitor(): Promise<ChannelMonitorItem[]> {
+  const res = await apiFetch<{ items: ChannelMonitorItem[] }>('/admin/channel-monitor');
+  return res.items;
+}
+
+export async function checkChannelMonitorOne(id: string): Promise<{
+  id: string;
+  ok: boolean;
+  latency_ms: number;
+  error?: string | null;
+}> {
+  return apiFetch(`/admin/channel-monitor/${encodeURIComponent(id)}/check`, { method: 'POST' });
+}
+
+export async function checkChannelMonitorAll(): Promise<{
+  results: { id: string; ok: boolean; latency_ms?: number; error?: string | null }[];
+}> {
+  return apiFetch('/admin/channel-monitor/check-all', { method: 'POST' });
+}
+
+export async function toggleAccountProtocol(
+  id: string,
+  protocol: Protocol,
+  enabled: boolean,
+): Promise<{ account_id: string; enabled_protocols: Protocol[] }> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/toggle-protocol`, {
+    method: 'POST',
+    body: JSON.stringify({ protocol, enabled }),
+  });
+}
+
+export async function probeAccountProtocols(
+  id: string,
+  models: Partial<Record<Protocol, string>>,
+  autoEnableSupported: boolean,
+  model?: string,
+): Promise<{
+  account_id: string;
+  results: Partial<Record<Protocol, ProtocolProbeStatus>>;
+  used_models?: Partial<Record<Protocol, string>>;
+}> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/probe-protocols`, {
+    method: 'POST',
+    body: JSON.stringify({
+      models,
+      auto_enable_supported: autoEnableSupported,
+      ...(model?.trim() ? { model: model.trim() } : {}),
+    }),
+  });
+}
+
+export async function probeAccountBalance(
+  id: string,
+  overrideCfg?: BalanceProbeConfig,
+): Promise<BalanceProbeResult> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/probe-balance`, {
+    method: 'POST',
+    body: overrideCfg ? JSON.stringify(overrideCfg) : undefined,
+  });
+}
+
+export async function setAccountBalanceProbe(
+  id: string,
+  cfg: BalanceProbeConfig | null,
+): Promise<AccountAdminRecord> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/balance-probe`, {
+    method: 'PUT',
+    body: JSON.stringify(cfg),
+  });
+}
+
+export async function fetchAccountModels(payload: {
+  account_id?: string;
+  base_url?: string;
+  api_key?: string;
+  proxy_id?: string | null;
+}): Promise<{ models: string[]; count: number; declared_multiplier_bps?: number | null }> {
+  return apiFetch('/admin/accounts/fetch-models', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface OAuthTokenExchangeResult {
+  access_token: string;
+  refresh_token: string;
+  expires_at_epoch_secs: number;
+  token_url: string;
+  client_id: string;
+  account_id?: string | null;
+  email?: string | null;
+  plan_type?: string | null;
+  default_base_url?: string | null;
+}
+
+export async function generateOAuthUrl(payload: {
+  platform: string;
+  mode?: string;
+  redirect_uri?: string;
+  proxy_id?: string | null;
+}): Promise<{
+  session_id: string;
+  auth_url: string;
+  redirect_uri: string;
+  token_url: string;
+  client_id: string;
+  default_base_url?: string;
+}> {
+  return apiFetch('/admin/oauth/generate-url', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function exchangeOAuthCode(payload: {
+  session_id: string;
+  callback_input: string;
+}): Promise<OAuthTokenExchangeResult> {
+  return apiFetch('/admin/oauth/exchange', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function refreshOAuthToken(payload: {
+  platform: string;
+  refresh_token: string;
+  proxy_id?: string | null;
+}): Promise<OAuthTokenExchangeResult> {
+  return apiFetch('/admin/oauth/refresh-token', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function refreshAccountOAuth(id: string): Promise<{
+  ok: boolean;
+  expires_at_epoch_secs: number;
+  account_id?: string | null;
+  email?: string | null;
+  plan_type?: string | null;
+}> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/refresh-oauth`, {
+    method: 'POST',
+  });
+}
+
+export async function probeAccountUsage(id: string): Promise<{
+  ok: boolean;
+  oauth_quota: import('./types').OAuthQuotaSnapshot;
+}> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/probe-usage`, {
+    method: 'POST',
+  });
+}
+
+export async function listPrices(): Promise<ModelPriceRule[]> {
+  const res = await apiFetch<{ items: ModelPriceRule[] }>('/admin/prices');
+  return res.items;
+}
+
+export async function upsertPrice(rule: ModelPriceRule): Promise<ModelPriceRule> {
+  return apiFetch('/admin/prices', {
+    method: 'POST',
+    body: JSON.stringify(rule),
+  });
+}
+
+export async function deletePrice(modelId: string): Promise<void> {
+  await apiFetch(`/admin/prices/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
+}
+
+export async function restorePrice(modelId: string): Promise<ModelPriceRule> {
+  return apiFetch('/admin/prices/restore', {
+    method: 'POST',
+    body: JSON.stringify({ model_id: modelId }),
+  });
+}
+
+export async function listTenants(): Promise<TenantRecord[]> {
+  const res = await apiFetch<{ items: TenantRecord[] }>('/admin/tenants');
+  return res.items;
+}
+
+export async function createTenant(payload: {
+  username: string;
+  email?: string;
+  password?: string;
+  role?: 'admin' | 'user';
+  balance_nano_cny?: number;
+  rate_multiplier_bps?: number;
+  allowed_exclusive_groups?: string[];
+  group_multipliers_bps?: Record<string, number>;
+  note?: string;
+  concurrency_limit?: number | null;
+  allow_self_accounts?: boolean;
+}): Promise<TenantRecord> {
+  return apiFetch('/admin/tenants', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateTenant(
+  id: string,
+  payload: {
+    username?: string;
+    email?: string;
+    password?: string;
+    role?: 'admin' | 'user';
+    active?: boolean;
+    rate_multiplier_bps?: number;
+    allowed_exclusive_groups?: string[];
+    restrict_public_groups?: boolean;
+    allowed_public_groups?: string[];
+    group_multipliers_bps?: Record<string, number>;
+    note?: string;
+    concurrency_limit?: number | null;
+    allow_self_accounts?: boolean;
+  },
+): Promise<TenantRecord> {
+  return apiFetch(`/admin/tenants/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteTenant(id: string): Promise<{ deleted: string }> {
+  return apiFetch(`/admin/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function restoreTenant(id: string): Promise<TenantRecord> {
+  return apiFetch(`/admin/tenants/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+}
+
+export async function getTenantDetail(id: string): Promise<{
+  user: TenantRecord;
+  keys: {
+    id: string;
+    name: string;
+    key_prefix: string;
+    group_slug: string;
+    routing_mode?: string;
+    spent_nano_cny: number;
+    active: boolean;
+  }[];
+  recent_logs: ChargeLogItem[];
+  recharge_records?: import('./types').BalanceLedgerEntry[];
+}> {
+  return apiFetch(`/admin/tenants/${encodeURIComponent(id)}/detail`);
+}
+
+export async function adjustTenantBalance(
+  tenantId: string,
+  deltaNanoCny: number,
+  reason: string,
+): Promise<void> {
+  await apiFetch(`/admin/tenants/${encodeURIComponent(tenantId)}/adjust-balance`, {
+    method: 'POST',
+    body: JSON.stringify({ delta_nano_cny: deltaNanoCny, reason }),
+  });
+}
+
+export async function listApiKeys(): Promise<ApiKeyRecord[]> {
+  const res = await apiFetch<{ items: ApiKeyRecord[] }>('/admin/api-keys');
+  return res.items;
+}
+
+export async function createApiKey(payload: {
+  tenant_id: string;
+  group_id: string;
+  group_slug: string;
+  name: string;
+  quota_nano_cny?: number | null;
+  concurrency_limit?: number | null;
+}): Promise<{ raw_key: string; record: ApiKeyRecord }> {
+  return apiFetch('/admin/api-keys', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listRedeemCodes(): Promise<RedeemCodeRecord[]> {
+  const res = await apiFetch<{ items: RedeemCodeRecord[] }>('/admin/redeem-codes');
+  return res.items;
+}
+
+export async function generateRedeemCodes(payload: {
+  prefix: string;
+  count: number;
+  amount_nano_cny: number;
+  note?: string;
+}): Promise<{ codes: { code: string; amount_nano_cny: number }[] }> {
+  return apiFetch('/admin/redeem-codes', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listAdminLogs(limit = 100): Promise<ChargeLogItem[]> {
+  const res = await apiFetch<{ items: ChargeLogItem[] }>(`/admin/logs?limit=${limit}`);
+  return res.items;
+}
+
+export async function getSettings(): Promise<SettingsData> {
+  return apiFetch('/admin/settings');
+}
+
+export async function getPublicVersion(): Promise<{ version: string; repo_url: string }> {
+  return apiFetch('/api/public/version', {}, 'none');
+}
+
+export async function checkAdminVersion(
+  force = false,
+): Promise<import('./types').VersionCheckResult> {
+  return apiFetch(`/admin/system/version-check${force ? '?force=true' : ''}`);
+}
+
+export async function updateGeneralSettings(
+  payload: Partial<
+    Omit<SiteSettings, 'smtp' | 'payment'> & {
+      smtp?: Partial<SmtpSettings>;
+      payment?: Partial<PaymentSettings>;
+      panel_rate_limit?: PanelRateLimitSettings;
+      rectifier?: RectifierSettings;
+      risk_control?: RiskControlSettings;
+      upstream_rate_probe?: UpstreamRateProbeSettings;
+    }
+  >,
+): Promise<{ site: SiteSettings }> {
+  return apiFetch('/admin/settings/general', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function testSmtpEmail(payload: {
+  to_email: string;
+  smtp?: Partial<SmtpSettings>;
+  template_key?: string;
+  subject_override?: string;
+  html_override?: string;
+}): Promise<{ ok: boolean; message: string }> {
+  return apiFetch('/admin/settings/test-email', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listRiskControlBlocks(): Promise<CyberBlockedSession[]> {
+  const res = await apiFetch<{ items: CyberBlockedSession[] }>('/admin/risk-control/blocks');
+  return res.items || [];
+}
+
+export async function unblockRiskControlSession(sessionKey: string): Promise<void> {
+  await apiFetch(`/admin/risk-control/blocks/${encodeURIComponent(sessionKey)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function clearRiskControlBlocks(): Promise<void> {
+  await apiFetch('/admin/risk-control/blocks', { method: 'DELETE' });
+}
+
+export async function getUpstreamProbeStatus(): Promise<UpstreamProbeRuntimeStatus> {
+  return apiFetch('/admin/settings/upstream-probe-status');
+}
+
+export async function triggerUpstreamRateProbe(): Promise<UpstreamProbeRuntimeStatus> {
+  return apiFetch('/admin/settings/probe-upstream-rates', { method: 'POST' });
+}
+
+export async function listPublicAnnouncements(): Promise<AnnouncementRecord[]> {
+  const res = await apiFetch<{ items: AnnouncementRecord[] }>('/api/announcements', {}, 'none');
+  return res.items || [];
+}
+
+export async function listAdminAnnouncements(): Promise<AnnouncementRecord[]> {
+  const res = await apiFetch<{ items: AnnouncementRecord[] }>('/admin/announcements');
+  return res.items || [];
+}
+
+export async function upsertAnnouncement(payload: {
+  id?: string;
+  title: string;
+  content_markdown: string;
+  status: 'draft' | 'published' | 'archived' | string;
+  notify_mode: 'silent' | 'popup' | string;
+  starts_at?: string | null;
+  ends_at?: string | null;
+}): Promise<AnnouncementRecord> {
+  return apiFetch('/admin/announcements', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAnnouncement(id: string): Promise<void> {
+  await apiFetch(`/admin/announcements/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function validateAffCode(code: string): Promise<{ valid: boolean; code: string }> {
+  return apiFetch(`/api/aff/validate?code=${encodeURIComponent(code)}`, {}, 'none');
+}
+
+export async function getUserAff(): Promise<UserAffData> {
+  return apiFetch('/api/user/aff', {}, 'user');
+}
+
+export async function transferAffToBalance(): Promise<{
+  ok: boolean;
+  transferred_nano_cny: number;
+  balance_after_nano_cny: number;
+}> {
+  return apiFetch('/api/user/aff/transfer', { method: 'POST' }, 'user');
+}
+
+export async function getAdminAffOverview(): Promise<AdminAffOverview> {
+  return apiFetch('/admin/aff/overview');
+}
+
+export async function setLogRetention(
+  days: number,
+  purgeNow: boolean,
+): Promise<{
+  log_retention_days: number;
+  dropped_partitions: string[];
+  purged_logs?: number;
+  preserved_ledgers?: string[];
+}> {
+  return apiFetch('/admin/settings/log-retention', {
+    method: 'PUT',
+    body: JSON.stringify({ days, purge_now: purgeNow }),
+  });
+}
+
+export async function listProxies(): Promise<ProxyPoolState> {
+  return apiFetch('/admin/proxies');
+}
+
+export async function selectProxy(group: string, node: string): Promise<void> {
+  await apiFetch(`/admin/proxies/${encodeURIComponent(group)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ node }),
+  });
+}
+
+export async function addStaticProxy(payload: {
+  id?: string;
+  name?: string;
+  url?: string;
+  protocol?: string;
+  server?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  country?: string;
+}): Promise<ManagedProxyRecord> {
+  return apiFetch('/admin/proxies/static', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteProxyItem(id: string): Promise<void> {
+  await apiFetch(`/admin/proxies/static/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function toggleProxyItem(id: string): Promise<ManagedProxyRecord> {
+  return apiFetch(`/admin/proxies/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+}
+
+export async function testProxyItem(id: string): Promise<ManagedProxyRecord> {
+  return apiFetch(`/admin/proxies/${encodeURIComponent(id)}/test`, { method: 'POST' });
+}
+
+export async function addClashSubscription(payload: {
+  name: string;
+  url?: string;
+  raw_content?: string;
+  filter_info_nodes?: boolean;
+  include_keywords?: string[];
+  exclude_keywords?: string[];
+}): Promise<ClashSubscriptionRecord> {
+  return apiFetch('/admin/proxies/clash/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateClashSubscriptionFilters(
+  id: string,
+  payload: {
+    filter_info_nodes?: boolean;
+    include_keywords?: string[];
+    exclude_keywords?: string[];
+  },
+): Promise<ClashSubscriptionRecord> {
+  return apiFetch(`/admin/proxies/clash/subscriptions/${encodeURIComponent(id)}/filters`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteClashSubscription(id: string): Promise<void> {
+  await apiFetch(`/admin/proxies/clash/subscriptions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function refreshClashSubscription(id: string): Promise<ClashSubscriptionRecord> {
+  return apiFetch(`/admin/proxies/clash/subscriptions/${encodeURIComponent(id)}/refresh`, {
+    method: 'POST',
+  });
+}
+
+export async function getUserProfile(): Promise<UserProfileData> {
+  return apiFetch('/api/user/profile', {}, 'user');
+}
+
+export async function listUserLogs(limit = 50): Promise<ChargeLogItem[]> {
+  const res = await apiFetch<{ items: ChargeLogItem[] }>(`/api/user/logs?limit=${limit}`, {}, 'user');
+  return res.items;
+}
+
+export async function redeemUserCode(
+  code: string,
+): Promise<{ balance_cny?: string; delta_nano_cny: number }> {
+  return apiFetch(
+    '/api/user/redeem',
+    {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    },
+    'user',
+  );
+}
+
+function parseGatewayErrorText(text: string, status: number): string {
+  try {
+    const parsed = JSON.parse(text) as { error?: { message?: string } };
+    const msg = parsed?.error?.message || `请求失败 (${status})`;
+    return normalizeErrorMessage(msg, status);
+  } catch {
+    return normalizeErrorMessage(text || `请求失败 (${status})`, status);
+  }
+}
+
+export async function callStudioPromptAgent(
+  apiKey: string,
+  idea: string,
+  textModel = 'gpt-4o-mini',
+): Promise<{ prompt: string }> {
+  const res = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: textModel,
+      stream: false,
+      max_tokens: 320,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You are a creative visual prompt engineer for AI image generation. Expand the user concept into one vivid, detailed English image prompt with composition, lighting, materials, lens, color palette, and mood. Output ONLY the final prompt text with no quotes or explanation.',
+        },
+        {
+          role: 'user',
+          content: idea.trim(),
+        },
+      ],
+    }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ApiError(parseGatewayErrorText(text, res.status), res.status);
+  }
+  const data = JSON.parse(text) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const prompt = data.choices?.[0]?.message?.content?.trim() || '';
+  if (!prompt) {
+    throw new Error('提示词 Agent 未返回有效内容');
+  }
+  return { prompt };
+}
+
+export interface GatewayModelItem {
+  id: string;
+  object?: string;
+  created?: number;
+  owned_by?: string;
+}
+
+export async function listPlatformModels(apiKey: string): Promise<GatewayModelItem[]> {
+  const res = await fetch('/v1/models', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ApiError(parseGatewayErrorText(text, res.status), res.status);
+  }
+  const data = JSON.parse(text) as { data?: GatewayModelItem[] };
+  return Array.isArray(data.data) ? data.data : [];
+}
+
+export async function callStudioImageGenerate(
+  apiKey: string,
+  payload: {
+    model: string;
+    prompt: string;
+    size: string;
+    quality: string;
+    n: number;
+    complexity?: string;
+    output_format?: string;
+    background?: string;
+    moderation?: string;
+    aspect_ratio?: string;
+    resolution?: string;
+    thinking_level?: string;
+    referenceImageBase64?: string;
+    referenceImages?: string[];
+  },
+): Promise<{ images: string[]; revised_prompt?: string; latencyMs: number }> {
+  const started = performance.now();
+  const refs = payload.referenceImages?.length
+    ? payload.referenceImages
+    : payload.referenceImageBase64
+      ? [payload.referenceImageBase64]
+      : [];
+  const url = refs.length > 0 ? '/v1/images/edits' : '/v1/images/generations';
+  const body: Record<string, unknown> = {
+    model: payload.model,
+    prompt: payload.prompt,
+    size: payload.size,
+    quality: payload.quality,
+    n: payload.n,
+    response_format: 'b64_json',
+  };
+  if (payload.complexity && payload.complexity !== 'auto') {
+    body.complexity = payload.complexity;
+  }
+  if (payload.output_format) {
+    body.output_format = payload.output_format;
+  }
+  if (payload.background && payload.background !== 'auto') {
+    body.background = payload.background;
+  }
+  if (payload.moderation && payload.moderation !== 'auto') {
+    body.moderation = payload.moderation;
+  }
+  if (payload.aspect_ratio && payload.aspect_ratio !== 'auto') {
+    body.aspect_ratio = payload.aspect_ratio;
+  }
+  if (payload.resolution) {
+    body.resolution = payload.resolution;
+  }
+  if (payload.thinking_level && payload.thinking_level !== 'auto') {
+    body.thinking_level = payload.thinking_level;
+  }
+  if (refs.length === 1) {
+    body.image = refs[0];
+  } else if (refs.length > 1) {
+    body.image = refs;
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ApiError(parseGatewayErrorText(text, res.status), res.status);
+  }
+  const data = JSON.parse(text) as {
+    data?: { b64_json?: string; url?: string; revised_prompt?: string }[];
+  };
+  const items = Array.isArray(data.data) ? data.data : [];
+  const images = items
+    .map((item) => {
+      if (item.b64_json) {
+        return item.b64_json.startsWith('data:')
+          ? item.b64_json
+          : `data:image/png;base64,${item.b64_json}`;
+      }
+      return item.url || '';
+    })
+    .filter(Boolean);
+  if (images.length === 0) {
+    throw new Error('未收到可用图像结果');
+  }
+  return {
+    images,
+    revised_prompt: items.find((i) => i.revised_prompt)?.revised_prompt,
+    latencyMs: Math.round(performance.now() - started),
+  };
+}
+
+export interface StudioAgentQuestion {
+  id: string;
+  question: string;
+  type: 'single' | 'multiple';
+  allow_custom?: boolean;
+  options: string[];
+}
+
+export interface StudioAgentTaskSpec {
+  title?: string;
+  prompt: string;
+  model?: string;
+  size?: string;
+  aspect_ratio?: string;
+  quality?: string;
+  complexity?: string;
+  n?: number;
+  output_format?: string;
+  background?: string;
+  use_reference_images?: boolean;
+}
+
+export interface StudioAgentChatResult {
+  reply: string;
+  questionIntro?: string;
+  questions?: StudioAgentQuestion[];
+  tasks?: StudioAgentTaskSpec[];
+}
+
+function extractChatTextContent(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val)) {
+    return val
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part) {
+          return String((part as { text?: unknown }).text ?? '');
+        }
+        return '';
+      })
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
+export async function callStudioAgentChat(
+  apiKey: string,
+  messages: { role: 'user' | 'assistant'; content: string }[],
+  textModel = 'gpt-4o-mini',
+  context?: {
+    availableImageModels?: string[];
+    defaultImageModel?: string;
+    refImageCount?: number;
+  },
+): Promise<StudioAgentChatResult> {
+  const imageModelsList = context?.availableImageModels?.filter(Boolean) ?? [];
+  const defaultImg = context?.defaultImageModel || imageModelsList[0] || 'gpt-image-2.6-sunburst';
+  const refCount = context?.refImageCount ?? 0;
+
+  const systemPrompt = [
+    '你是 Refract 生图工作台的对话生图助手，支持多轮深度对话、结构化向用户提问，以及自主决策生图参数。',
+    '请遵循以下工作准则：',
+    '1. 如果用户的画面需求比较宽泛（例如「画一只猫」「设计一个Logo」「做张海报」），不要急于盲目出图，而是优先调用 `ask_user_questions` 工具向用户提出 2~4 个高质量选择题（支持 single 单选、multiple 多选、allow_custom 自定义补充），涵盖风格、构图/场景、色调/氛围、比例等维度。',
+    '2. 默认情况下，每次生图仅生成 1 张图片（调用 `generate_images` 时 `tasks` 长度设为 1 且 `n = 1`）；仅在用户明确要求「多张」「多风格对比」或指定数量时，才设置多个 `tasks` 或 `n > 1`。',
+    `3. 图像模型请从以下可用模型中选择（默认 ${defaultImg}）：${imageModelsList.join(', ') || defaultImg}。`,
+    '4. 请根据画面题材自主决策合理参数：size（如 1024x1024 / 1536x1024 / 1024x1536 / 2048x2048 / 2560x1440）、quality（low / medium / high / xhigh / max）、complexity（auto / low / medium / high）、output_format（png / jpeg / webp）、background（auto / transparent / opaque）。',
+    refCount > 0
+      ? `5. 当前工作台已挂载 ${refCount} 张用户参考图；若用户希望参考/重绘这些底图，请在 generate_images 任务中设 use_reference_images=true 并在英文 prompt 中清晰说明参考关系。`
+      : '5. 所有发往图像模型的 `prompt` 必须为地道详细的英文生图提示词；给用户展示的文字说明保持简明自然的中文。',
+  ].join('\n');
+
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'ask_user_questions',
+        description:
+          '向用户弹出多题结构化选择题（支持单选 single、多选 multiple 与自定义补充 allow_custom），收集清楚偏好后再进入生图。',
+        parameters: {
+          type: 'object',
+          properties: {
+            intro: { type: 'string', description: '简洁的提问引导语' },
+            questions: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 5,
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  question: { type: 'string' },
+                  type: { type: 'string', enum: ['single', 'multiple'] },
+                  allow_custom: { type: 'boolean' },
+                  options: { type: 'array', items: { type: 'string' }, minItems: 2 },
+                },
+                required: ['id', 'question', 'type', 'options'],
+              },
+            },
+          },
+          required: ['questions'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'generate_images',
+        description:
+          '根据沟通结果自主决策模型、尺寸、质量、复杂度与背景并立即下发后台生图任务。默认生成 1 张（tasks 仅 1 项且 n=1），仅当用户明确要求多张或对比方案时才生成多张。',
+        parameters: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string', description: '向用户说明本次创作方案与参数选择的简短中文总结' },
+            tasks: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 4,
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string', description: '该组出图的简短中文标题' },
+                  prompt: { type: 'string', description: '高质量英文生图提示词' },
+                  model: { type: 'string' },
+                  size: { type: 'string', description: '如 1024x1024, 1536x1024, 1024x1536, 2048x2048' },
+                  aspect_ratio: { type: 'string', description: '如 1:1, 3:2, 2:3, 16:9, 9:16, 4:3, 3:4' },
+                  quality: { type: 'string', enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] },
+                  complexity: { type: 'string', enum: ['auto', 'low', 'medium', 'high'] },
+                  n: { type: 'integer', minimum: 1, maximum: 4 },
+                  output_format: { type: 'string', enum: ['png', 'jpeg', 'webp'] },
+                  background: { type: 'string', enum: ['auto', 'transparent', 'opaque'] },
+                  use_reference_images: { type: 'boolean' },
+                },
+                required: ['prompt'],
+              },
+            },
+          },
+          required: ['tasks'],
+        },
+      },
+    },
+  ];
+
+  const res = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: textModel,
+      stream: false,
+      max_tokens: 2048,
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+      tools,
+      tool_choice: 'auto',
+    }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ApiError(parseGatewayErrorText(text, res.status), res.status);
+  }
+  const data = JSON.parse(text) as {
+    error?: unknown;
+    choices?: Array<{
+      message?: {
+        content?: unknown;
+        tool_calls?: Array<{
+          function?: { name?: string; arguments?: string };
+        }>;
+        function_call?: { name?: string; arguments?: string };
+      };
+    }>;
+    output?: Array<{
+      type?: string;
+      content?: unknown;
+      name?: string;
+      arguments?: string;
+    }>;
+  };
+  if (data.error) {
+    throw new Error(parseGatewayErrorText(text, res.status));
+  }
+
+  const textParts: string[] = [];
+  const toolCalls: Array<{ name: string; arguments: string }> = [];
+
+  for (const ch of data.choices ?? []) {
+    const content = extractChatTextContent(ch.message?.content);
+    if (content) textParts.push(content);
+    for (const tc of ch.message?.tool_calls ?? []) {
+      const name = tc.function?.name?.trim();
+      if (name) {
+        toolCalls.push({ name, arguments: tc.function?.arguments ?? '{}' });
+      }
+    }
+    if (ch.message?.function_call?.name) {
+      toolCalls.push({
+        name: ch.message.function_call.name.trim(),
+        arguments: ch.message.function_call.arguments ?? '{}',
+      });
+    }
+  }
+  for (const outItem of data.output ?? []) {
+    if (outItem.type === 'message') {
+      const content = extractChatTextContent(outItem.content);
+      if (content) textParts.push(content);
+    } else if (outItem.type === 'function_call' && outItem.name) {
+      toolCalls.push({ name: outItem.name.trim(), arguments: outItem.arguments ?? '{}' });
+    }
+  }
+
+  let reply = textParts.join('\n\n').trim();
+  let questionIntro: string | undefined;
+  let questions: StudioAgentQuestion[] | undefined;
+  let tasks: StudioAgentTaskSpec[] | undefined;
+
+  for (const tc of toolCalls) {
+    try {
+      const args = JSON.parse(tc.arguments) as Record<string, unknown>;
+      if (tc.name === 'ask_user_questions' && Array.isArray(args.questions)) {
+        const parsedQs: StudioAgentQuestion[] = [];
+        for (let idx = 0; idx < args.questions.length; idx += 1) {
+          const rawQ = args.questions[idx] as Record<string, unknown>;
+          const qText = String(rawQ.question ?? '').trim();
+          const opts = Array.isArray(rawQ.options)
+            ? rawQ.options.map((o) => String(o ?? '').trim()).filter(Boolean)
+            : [];
+          if (!qText || opts.length === 0) continue;
+          parsedQs.push({
+            id: String(rawQ.id ?? `q_${idx + 1}`),
+            question: qText,
+            type: rawQ.type === 'multiple' ? 'multiple' : 'single',
+            allow_custom: rawQ.allow_custom !== false,
+            options: opts,
+          });
+        }
+        if (parsedQs.length > 0) {
+          questions = parsedQs;
+          if (typeof args.intro === 'string' && args.intro.trim()) {
+            questionIntro = args.intro.trim();
+          }
+        }
+      } else if (tc.name === 'generate_images' && Array.isArray(args.tasks)) {
+        const parsedTasks: StudioAgentTaskSpec[] = [];
+        for (const rawT of args.tasks) {
+          const obj = rawT as Record<string, unknown>;
+          const p = String(obj.prompt ?? '').trim();
+          if (!p) continue;
+          parsedTasks.push({
+            title: typeof obj.title === 'string' ? obj.title.trim() : undefined,
+            prompt: p,
+            model: typeof obj.model === 'string' ? obj.model.trim() : undefined,
+            size: typeof obj.size === 'string' ? obj.size.trim() : undefined,
+            aspect_ratio: typeof obj.aspect_ratio === 'string' ? obj.aspect_ratio.trim() : undefined,
+            quality: typeof obj.quality === 'string' ? obj.quality.trim() : undefined,
+            complexity: typeof obj.complexity === 'string' ? obj.complexity.trim() : undefined,
+            n: typeof obj.n === 'number' && Number.isFinite(obj.n) ? obj.n : undefined,
+            output_format:
+              typeof obj.output_format === 'string' ? obj.output_format.trim() : undefined,
+            background: typeof obj.background === 'string' ? obj.background.trim() : undefined,
+            use_reference_images: Boolean(obj.use_reference_images),
+          });
+        }
+        if (parsedTasks.length > 0) {
+          tasks = parsedTasks;
+          if (!reply && typeof args.summary === 'string' && args.summary.trim()) {
+            reply = args.summary.trim();
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed tool JSON arguments
+    }
+  }
+
+  // Legacy text tag fallback
+  if (!tasks) {
+    const match = reply.match(/<IMAGE_PROMPT>([\s\S]*?)<\/IMAGE_PROMPT>/i);
+    if (match?.[1]?.trim()) {
+      tasks = [{ prompt: match[1].trim(), model: defaultImg }];
+      reply = reply.replace(/<IMAGE_PROMPT>[\s\S]*?<\/IMAGE_PROMPT>/gi, '').trim();
+    }
+  }
+
+  if (!reply && !questions && !tasks) {
+    throw new Error('对话 Agent 未返回有效内容，请重试');
+  }
+
+  return {
+    reply:
+      reply ||
+      (questions
+        ? questionIntro || '为了更精准地还原你的想法，请先确认下面几个细节：'
+        : tasks
+          ? '已根据你的需求规划好生成参数并立即开始出图：'
+          : ''),
+    questionIntro,
+    questions,
+    tasks,
+  };
+}
+
+export async function createStudioJob(payload: {
+  api_key?: string;
+  model: string;
+  prompt: string;
+  size: string;
+  quality: string;
+  n: number;
+  complexity?: string;
+  output_format?: string;
+  background?: string;
+  moderation?: string;
+  aspect_ratio?: string;
+  resolution?: string;
+  thinking_level?: string;
+  source?: 'studio' | 'agent';
+  reference_images?: StudioJobRefImage[];
+}): Promise<StudioJobRecord> {
+  return apiFetch<StudioJobRecord>(
+    '/api/studio/jobs',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'user',
+  );
+}
+
+export async function listStudioJobs(): Promise<StudioJobRecord[]> {
+  const res = await apiFetch<{ items: StudioJobRecord[] }>('/api/studio/jobs', {}, 'user');
+  return res.items || [];
+}
+
+export async function ackStudioJob(id: string): Promise<{ deleted: string; removed: boolean }> {
+  return apiFetch(`/api/studio/jobs/${encodeURIComponent(id)}/ack`, { method: 'POST' }, 'user');
+}
+
+export async function createPaymentOrder(payload: {
+  amount_cny: number;
+  provider_type?: string;
+}): Promise<{
+  order: PaymentOrderRecord;
+  qr_code?: string | null;
+  pay_url?: string | null;
+}> {
+  return apiFetch(
+    '/api/payments/orders',
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function getPaymentOrder(outTradeNo: string): Promise<{ order: PaymentOrderRecord }> {
+  return apiFetch(`/api/payments/orders/${encodeURIComponent(outTradeNo)}`, {}, 'user');
+}
+
+export async function cancelPaymentOrder(
+  outTradeNo: string,
+): Promise<{ order: PaymentOrderRecord }> {
+  return apiFetch(
+    `/api/payments/orders/${encodeURIComponent(outTradeNo)}/cancel`,
+    { method: 'POST' },
+    'user',
+  );
+}
+
+export async function listAdminPaymentOrders(): Promise<AdminPaymentOrderItem[]> {
+  const res = await apiFetch<{ items: AdminPaymentOrderItem[] }>('/admin/payments/orders');
+  return res.items || [];
+}
+
+export async function refundAdminPaymentOrder(
+  id: string,
+  payload: {
+    refund_amount_cny?: number;
+    reason?: string;
+    deduct_balance?: boolean;
+    force?: boolean;
+  },
+): Promise<{
+  success: boolean;
+  require_force?: boolean;
+  warning?: string;
+  current_balance_cny?: string;
+  refund_amount_cny?: string;
+  order?: PaymentOrderRecord;
+}> {
+  return apiFetch(`/admin/payments/orders/${encodeURIComponent(id)}/refund`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listUserSelfAccounts(): Promise<AccountWithHealth[]> {
+  const res = await apiFetch<{ items: AccountWithHealth[] }>('/api/user/accounts', {}, 'user');
+  return res.items || [];
+}
+
+export async function upsertUserSelfAccount(
+  payload: Record<string, unknown>,
+): Promise<AccountAdminRecord> {
+  return apiFetch(
+    '/api/user/accounts',
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function deleteUserSelfAccount(id: string): Promise<void> {
+  await apiFetch(`/api/user/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }, 'user');
+}
+
+export async function testUserSelfAccountConnection(
+  id: string,
+  payload: {
+    mode: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'image' | 'protocol';
+    model?: string;
+    prompt?: string;
+  },
+): Promise<AccountTestResult> {
+  return apiFetch(
+    `/api/user/accounts/${encodeURIComponent(id)}/test`,
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function fetchUserAccountModels(payload: {
+  account_id?: string;
+  base_url?: string;
+  api_key?: string;
+}): Promise<{ models: string[]; count: number }> {
+  return apiFetch(
+    '/api/user/accounts/fetch-models',
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function generateUserOAuthUrl(payload: {
+  platform: string;
+  mode?: string;
+  redirect_uri?: string;
+}): Promise<{
+  session_id: string;
+  auth_url: string;
+  redirect_uri: string;
+  token_url: string;
+  client_id: string;
+  default_base_url?: string;
+}> {
+  return apiFetch(
+    '/api/user/oauth/generate-url',
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function exchangeUserOAuthCode(payload: {
+  session_id: string;
+  callback_input: string;
+}): Promise<OAuthTokenExchangeResult> {
+  return apiFetch(
+    '/api/user/oauth/exchange',
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function refreshUserOAuthToken(payload: {
+  platform: string;
+  refresh_token: string;
+}): Promise<OAuthTokenExchangeResult> {
+  return apiFetch(
+    '/api/user/oauth/refresh-token',
+    { method: 'POST', body: JSON.stringify(payload) },
+    'user',
+  );
+}
+
+export async function refreshUserAccountOAuth(id: string): Promise<{
+  ok: boolean;
+  expires_at_epoch_secs: number;
+  account_id?: string | null;
+  email?: string | null;
+  plan_type?: string | null;
+}> {
+  return apiFetch(
+    `/api/user/accounts/${encodeURIComponent(id)}/refresh-oauth`,
+    { method: 'POST' },
+    'user',
+  );
+}
+
+export async function probeUserAccountUsage(id: string): Promise<{
+  ok: boolean;
+  oauth_quota: import('./types').OAuthQuotaSnapshot;
+}> {
+  return apiFetch(
+    `/api/user/accounts/${encodeURIComponent(id)}/probe-usage`,
+    { method: 'POST' },
+    'user',
+  );
+}

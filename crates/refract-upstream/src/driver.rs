@@ -1,0 +1,791 @@
+use std::{
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use refract_codec::{
+    DecodeContext,
+    registry::{image_codec, inbound_codec, outbound_codec, passthrough_tap},
+};
+use refract_ir::{
+    CanonicalError, CapabilityFlags, DegradeWarning, ErrorKind, ExecutionPath, FirstByteBarrier,
+    IrStreamEvent, NormalizedUsage, Protocol, ProtocolEndpointConfig, RequestMetrics, StopReason,
+    UsageUpdateMode,
+};
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+use crate::{
+    auth::{AccountCredential, CredentialManager},
+    profile::{ProfileKind, apply_profile_headers},
+    proxy::{AccountProxyConfig, HttpClientPool},
+};
+
+pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, CanonicalError>> + Send>>;
+
+/// Account runtime parameters needed by Layer 4 to execute one upstream request.
+#[derive(Debug, Clone)]
+pub struct UpstreamAccountRuntime {
+    pub account_id: String,
+    pub endpoint: ProtocolEndpointConfig,
+    pub capabilities: CapabilityFlags,
+    pub proxy: AccountProxyConfig,
+    pub profile: ProfileKind,
+}
+
+/// Passive 5h/7d rate-limit snapshot extracted from Anthropic / OpenAI Codex response headers.
+#[derive(Debug, Clone, Default)]
+pub struct UpstreamRateLimitSnapshot {
+    pub window_5h_used_pct: Option<f64>,
+    pub window_5h_reset_at_secs: Option<i64>,
+    pub window_7d_used_pct: Option<f64>,
+    pub window_7d_reset_at_secs: Option<i64>,
+}
+
+fn hdr_f64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<f64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+}
+
+fn hdr_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<UpstreamRateLimitSnapshot> {
+    let mut snap = UpstreamRateLimitSnapshot::default();
+    let mut any = false;
+
+    // 1. Anthropic unified headers (`anthropic-ratelimit-unified-5h/7d-utilization`, `-reset`)
+    if let Some(u5) = hdr_f64(headers, "anthropic-ratelimit-unified-5h-utilization") {
+        snap.window_5h_used_pct = Some(if u5 <= 1.0 { u5 * 100.0 } else { u5 });
+        any = true;
+    }
+    if let Some(r5) = hdr_i64(headers, "anthropic-ratelimit-unified-5h-reset") {
+        snap.window_5h_reset_at_secs = Some(r5);
+        any = true;
+    }
+    if let Some(u7) = hdr_f64(headers, "anthropic-ratelimit-unified-7d-utilization") {
+        snap.window_7d_used_pct = Some(if u7 <= 1.0 { u7 * 100.0 } else { u7 });
+        any = true;
+    }
+    if let Some(r7) = hdr_i64(headers, "anthropic-ratelimit-unified-7d-reset") {
+        snap.window_7d_reset_at_secs = Some(r7);
+        any = true;
+    }
+
+    // 2. OpenAI Codex headers (`x-codex-primary-*`, `x-codex-secondary-*`)
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for prefix in ["x-codex-primary", "x-codex-secondary"] {
+        let Some(pct) = hdr_f64(headers, &format!("{prefix}-used-percent")) else {
+            continue;
+        };
+        let reset_at = hdr_i64(headers, &format!("{prefix}-reset-after-seconds"))
+            .map(|sec| now_secs + sec.max(0));
+        let win_mins = hdr_i64(headers, &format!("{prefix}-window-minutes"));
+        let is_7d = win_mins.is_some_and(|m| m >= 1440)
+            || (win_mins.is_none() && prefix == "x-codex-secondary");
+        if is_7d {
+            snap.window_7d_used_pct = Some(pct);
+            snap.window_7d_reset_at_secs = reset_at.or(snap.window_7d_reset_at_secs);
+        } else {
+            snap.window_5h_used_pct = Some(pct);
+            snap.window_5h_reset_at_secs = reset_at.or(snap.window_5h_reset_at_secs);
+        }
+        any = true;
+    }
+
+    if any { Some(snap) } else { None }
+}
+
+#[derive(Debug, Clone)]
+pub struct NonStreamOutcome {
+    pub body: Bytes,
+    pub usage: NormalizedUsage,
+    pub metrics: RequestMetrics,
+    pub warnings: Vec<DegradeWarning>,
+    pub execution_path: ExecutionPath,
+    pub upstream_protocol: Protocol,
+    pub rate_limits: Option<UpstreamRateLimitSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamAuditReport {
+    pub usage: NormalizedUsage,
+    pub metrics: RequestMetrics,
+    pub stop_reason: Option<StopReason>,
+    pub warnings: Vec<DegradeWarning>,
+    pub terminal_error: Option<CanonicalError>,
+    pub barrier: FirstByteBarrier,
+    pub rate_limits: Option<UpstreamRateLimitSnapshot>,
+}
+
+pub struct UpstreamStreamOutcome {
+    pub stream: ByteChunkStream,
+    pub audit_rx: oneshot::Receiver<StreamAuditReport>,
+    pub warnings: Vec<DegradeWarning>,
+    pub execution_path: ExecutionPath,
+    pub upstream_protocol: Protocol,
+}
+
+/// Parameters for one upstream chat/image call executed by `UpstreamDriver`.
+#[derive(Debug, Clone)]
+pub struct UpstreamCall {
+    pub ingress: Protocol,
+    pub upstream: Protocol,
+    pub execution_path: ExecutionPath,
+    pub model: String,
+    pub raw_body: Bytes,
+    pub extra_headers: Vec<(String, String)>,
+    pub path_suffix: Option<String>,
+}
+
+fn append_url_suffix(url: String, suffix: Option<&str>) -> String {
+    let Some(suf) = suffix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return url;
+    };
+    if let Some((path_part, query_part)) = url.split_once('?') {
+        let clean_path = path_part.trim_end_matches('/');
+        let suf_norm = if suf.starts_with('/') {
+            suf.to_string()
+        } else {
+            format!("/{suf}")
+        };
+        if clean_path.ends_with(&suf_norm) {
+            url
+        } else {
+            format!("{clean_path}{suf_norm}?{query_part}")
+        }
+    } else {
+        let clean = url.trim_end_matches('/');
+        let suf_norm = if suf.starts_with('/') {
+            suf.to_string()
+        } else {
+            format!("/{suf}")
+        };
+        if clean.ends_with(&suf_norm) {
+            url
+        } else {
+            format!("{clean}{suf_norm}")
+        }
+    }
+}
+
+/// Layer 4 driver combining CredentialManager + HttpClientPool + Profile + Codec FastPath/IrPath.
+pub struct UpstreamDriver {
+    clients: Arc<HttpClientPool>,
+    creds: Arc<CredentialManager>,
+    request_timeout: Duration,
+}
+
+impl UpstreamDriver {
+    pub fn new(clients: Arc<HttpClientPool>, creds: Arc<CredentialManager>) -> Self {
+        Self {
+            clients,
+            creds,
+            request_timeout: Duration::from_secs(300),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub async fn send_chat_non_stream(
+        &self,
+        account: &UpstreamAccountRuntime,
+        call: UpstreamCall,
+        decode_ctx: &DecodeContext,
+    ) -> Result<NonStreamOutcome, CanonicalError> {
+        let started = Instant::now();
+        let (outbound_body, warnings) = match call.execution_path {
+            ExecutionPath::FastPath => (call.raw_body, Vec::new()),
+            ExecutionPath::IrPath => {
+                let in_codec = inbound_codec(call.ingress)?;
+                let out_codec = outbound_codec(call.upstream)?;
+                let ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
+                let enc = out_codec.encode_request(&ir, &account.capabilities)?;
+                (enc.body, enc.warnings)
+            }
+        };
+
+        let is_edit_op = serde_json::from_slice::<Value>(&outbound_body)
+            .ok()
+            .and_then(|v| v.get("image").cloned())
+            .is_some();
+        let mut url = account
+            .endpoint
+            .resolve_url(call.upstream, Some(&call.model), false);
+        if call.upstream == Protocol::OpenAiResponses {
+            url = append_url_suffix(url, call.path_suffix.as_deref());
+        }
+        if is_edit_op && call.upstream == Protocol::OpenAiImage && url.ends_with("/images/generations")
+        {
+            url = format!(
+                "{}/images/edits",
+                url.trim_end_matches("/images/generations")
+            );
+        }
+        let resp = self
+            .send_with_auth_retry_timeout(
+                account,
+                call.upstream,
+                &url,
+                outbound_body,
+                call.extra_headers,
+                Duration::from_secs(120),
+            )
+            .await?;
+
+        let rate_limits = parse_rate_limit_headers(resp.headers());
+        let raw_resp = resp.bytes().await.map_err(|e| {
+            CanonicalError::new(
+                ErrorKind::StreamInterrupted,
+                502,
+                format!("failed reading upstream response body: {e}"),
+            )
+        })?;
+        let total_ms = started.elapsed().as_millis() as u64;
+
+        let out_codec = outbound_codec(call.upstream)?;
+        let ir_resp = out_codec.decode_response(&raw_resp)?;
+        let usage = ir_resp.usage.clone();
+
+        let final_body = match call.execution_path {
+            ExecutionPath::FastPath => raw_resp,
+            ExecutionPath::IrPath => inbound_codec(call.ingress)?.encode_response(&ir_resp)?,
+        };
+
+        Ok(NonStreamOutcome {
+            body: final_body,
+            usage,
+            metrics: RequestMetrics {
+                ttft_ms: Some(total_ms),
+                total_duration_ms: total_ms,
+            },
+            warnings,
+            execution_path: call.execution_path,
+            upstream_protocol: call.upstream,
+            rate_limits,
+        })
+    }
+
+    pub async fn send_chat_stream(
+        &self,
+        account: &UpstreamAccountRuntime,
+        call: UpstreamCall,
+        decode_ctx: &DecodeContext,
+    ) -> Result<UpstreamStreamOutcome, CanonicalError> {
+        let started = Instant::now();
+        let (outbound_body, warnings, mut extra_headers) = match call.execution_path {
+            ExecutionPath::FastPath => (call.raw_body, Vec::new(), Vec::new()),
+            ExecutionPath::IrPath => {
+                let in_codec = inbound_codec(call.ingress)?;
+                let out_codec = outbound_codec(call.upstream)?;
+                let ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
+                let enc = out_codec.encode_request(&ir, &account.capabilities)?;
+                (enc.body, enc.warnings, enc.extra_headers)
+            }
+        };
+        for (k, v) in call.extra_headers {
+            if !extra_headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
+                extra_headers.push((k, v));
+            }
+        }
+
+        let mut url = account
+            .endpoint
+            .resolve_url(call.upstream, Some(&call.model), true);
+        if call.upstream == Protocol::OpenAiResponses {
+            url = append_url_suffix(url, call.path_suffix.as_deref());
+        }
+        let resp = self
+            .send_with_auth_retry(account, call.upstream, &url, outbound_body, extra_headers)
+            .await?;
+
+        let rate_limits = parse_rate_limit_headers(resp.headers());
+        let byte_stream = resp.bytes_stream();
+        let (audit_tx, audit_rx) = oneshot::channel();
+        let warnings_clone = warnings.clone();
+
+        let out_stream: ByteChunkStream = match call.execution_path {
+            ExecutionPath::FastPath => {
+                let tap = passthrough_tap(call.upstream)?;
+                Box::pin(async_stream_fast_path(
+                    started,
+                    byte_stream,
+                    tap,
+                    warnings_clone,
+                    rate_limits,
+                    audit_tx,
+                ))
+            }
+            ExecutionPath::IrPath => {
+                let decoder = outbound_codec(call.upstream)?.new_stream_decoder();
+                let encoder = inbound_codec(call.ingress)?.new_stream_encoder();
+                Box::pin(async_stream_ir_path(
+                    started,
+                    byte_stream,
+                    decoder,
+                    encoder,
+                    warnings_clone,
+                    rate_limits,
+                    audit_tx,
+                ))
+            }
+        };
+
+        Ok(UpstreamStreamOutcome {
+            stream: out_stream,
+            audit_rx,
+            warnings,
+            execution_path: call.execution_path,
+            upstream_protocol: call.upstream,
+        })
+    }
+
+    pub async fn send_image(
+        &self,
+        account: &UpstreamAccountRuntime,
+        call: UpstreamCall,
+    ) -> Result<NonStreamOutcome, CanonicalError> {
+        let started = Instant::now();
+        let (outbound_body, warnings) = match call.execution_path {
+            ExecutionPath::FastPath => (call.raw_body, Vec::new()),
+            ExecutionPath::IrPath => {
+                let ir_req = image_codec(call.ingress)?.decode_image_request(&call.raw_body)?;
+                let enc = image_codec(call.upstream)?.encode_image_request(&ir_req)?;
+                (enc.body, enc.warnings)
+            }
+        };
+
+        let is_edit_op = serde_json::from_slice::<Value>(&outbound_body)
+            .ok()
+            .and_then(|v| v.get("image").cloned())
+            .is_some();
+        let mut url = account
+            .endpoint
+            .resolve_url(call.upstream, Some(&call.model), false);
+        if call.upstream == Protocol::OpenAiResponses {
+            url = append_url_suffix(url, call.path_suffix.as_deref());
+        }
+        if is_edit_op && call.upstream == Protocol::OpenAiImage && url.ends_with("/images/generations")
+        {
+            url = format!(
+                "{}/images/edits",
+                url.trim_end_matches("/images/generations")
+            );
+        }
+        let resp = self
+            .send_with_auth_retry_timeout(
+                account,
+                call.upstream,
+                &url,
+                outbound_body,
+                call.extra_headers,
+                Duration::from_secs(120),
+            )
+            .await?;
+        let raw_resp = resp.bytes().await.map_err(|e| {
+            CanonicalError::new(
+                ErrorKind::StreamInterrupted,
+                502,
+                format!("failed reading image response: {e}"),
+            )
+        })?;
+        let total_ms = started.elapsed().as_millis() as u64;
+
+        let ir_resp = image_codec(call.upstream)?.decode_image_response(&raw_resp)?;
+        let usage = ir_resp.usage.clone();
+        let final_body = match call.execution_path {
+            ExecutionPath::FastPath => raw_resp,
+            ExecutionPath::IrPath => image_codec(call.ingress)?.encode_image_response(&ir_resp)?,
+        };
+
+        Ok(NonStreamOutcome {
+            body: final_body,
+            usage,
+            metrics: RequestMetrics {
+                ttft_ms: Some(total_ms),
+                total_duration_ms: total_ms,
+            },
+            warnings,
+            execution_path: call.execution_path,
+            upstream_protocol: call.upstream,
+            rate_limits: None,
+        })
+    }
+
+    async fn send_with_auth_retry(
+        &self,
+        account: &UpstreamAccountRuntime,
+        upstream_protocol: Protocol,
+        url: &str,
+        body: Bytes,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<reqwest::Response, CanonicalError> {
+        self.send_with_auth_retry_timeout(
+            account,
+            upstream_protocol,
+            url,
+            body,
+            extra_headers,
+            self.request_timeout,
+        )
+        .await
+    }
+
+    async fn send_with_auth_retry_timeout(
+        &self,
+        account: &UpstreamAccountRuntime,
+        upstream_protocol: Protocol,
+        url: &str,
+        body: Bytes,
+        extra_headers: Vec<(String, String)>,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, CanonicalError> {
+        let client = self.clients.client_for(&account.proxy).await?;
+
+        for attempt in 0..2 {
+            let force_refresh = attempt == 1;
+            let mut headers = self
+                .creds
+                .resolve_auth_headers(&account.account_id, upstream_protocol, force_refresh)
+                .await?;
+            for (k, v) in &extra_headers {
+                if !headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                    headers.push((k.clone(), v.clone()));
+                }
+            }
+            apply_profile_headers(account.profile, upstream_protocol, &mut headers);
+
+            let mut req = client
+                .post(url)
+                .timeout(timeout)
+                .header("Content-Type", "application/json")
+                .body(body.clone());
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+
+            let resp = req.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    CanonicalError::new(
+                        ErrorKind::UpstreamTimeout,
+                        504,
+                        format!("上游请求超时（超过 {} 秒），请稍后重试", timeout.as_secs()),
+                    )
+                } else {
+                    CanonicalError::new(
+                        ErrorKind::UpstreamUnavailable,
+                        502,
+                        format!("上游网络传输失败: {e}"),
+                    )
+                }
+            })?;
+
+            if resp.status().is_success() {
+                return Ok(resp);
+            }
+
+            let status = resp.status();
+            let retry_after_ms = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|s| s * 1000);
+            let err_body = resp.text().await.unwrap_or_default();
+
+            // For OAuth credentials, try one forced token refresh on HTTP 401 before failing over.
+            if status.as_u16() == 401
+                && attempt == 0
+                && matches!(
+                    self.creds.get(&account.account_id).await,
+                    Some(AccountCredential::OAuth { .. })
+                )
+            {
+                continue;
+            }
+
+            return Err(map_http_error(status.as_u16(), &err_body, retry_after_ms));
+        }
+
+        Err(CanonicalError::new(
+            ErrorKind::UpstreamAuthExpired,
+            401,
+            "upstream auth failed after OAuth refresh retry",
+        ))
+    }
+}
+
+fn async_stream_fast_path(
+    started: Instant,
+    mut upstream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+    mut tap: Box<dyn refract_codec::PassthroughTap>,
+    warnings: Vec<DegradeWarning>,
+    rate_limits: Option<UpstreamRateLimitSnapshot>,
+    audit_tx: oneshot::Sender<StreamAuditReport>,
+) -> impl Stream<Item = Result<Bytes, CanonicalError>> + Send + 'static {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, CanonicalError>>(32);
+    tokio::spawn(async move {
+        let mut barrier = FirstByteBarrier::PreFirstByte;
+        let mut ttft_ms = None;
+        let mut terminal_error = None;
+
+        while let Some(item) = upstream.next().await {
+            match item {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => {
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    barrier.commit();
+                    tap.on_chunk(&chunk);
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let err = CanonicalError::new(
+                        ErrorKind::StreamInterrupted,
+                        502,
+                        format!("upstream stream read error: {e}"),
+                    );
+                    terminal_error = Some(err.clone());
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+
+        let summary = tap.finish();
+        let total_ms = started.elapsed().as_millis() as u64;
+        let _ = audit_tx.send(StreamAuditReport {
+            usage: summary.usage,
+            metrics: RequestMetrics {
+                ttft_ms,
+                total_duration_ms: total_ms,
+            },
+            stop_reason: summary.stop_reason,
+            warnings,
+            terminal_error: terminal_error.or(summary.error),
+            barrier,
+            rate_limits,
+        });
+    });
+
+    tokio_stream_from_mpsc(rx)
+}
+
+fn async_stream_ir_path(
+    started: Instant,
+    mut upstream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+    mut decoder: Box<dyn refract_codec::StreamDecoder>,
+    mut encoder: Box<dyn refract_codec::StreamEncoder>,
+    warnings: Vec<DegradeWarning>,
+    rate_limits: Option<UpstreamRateLimitSnapshot>,
+    audit_tx: oneshot::Sender<StreamAuditReport>,
+) -> impl Stream<Item = Result<Bytes, CanonicalError>> + Send + 'static {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, CanonicalError>>(32);
+    tokio::spawn(async move {
+        let mut barrier = FirstByteBarrier::PreFirstByte;
+        let mut ttft_ms = None;
+        let mut usage = NormalizedUsage::default();
+        let mut stop_reason = None;
+        let mut terminal_error = None;
+
+        while let Some(item) = upstream.next().await {
+            match item {
+                Ok(chunk) => match decoder.feed(&chunk) {
+                    Ok(events) => {
+                        if !emit_ir_events(
+                            &events,
+                            &mut encoder,
+                            &tx,
+                            started,
+                            &mut ttft_ms,
+                            &mut barrier,
+                            &mut usage,
+                            &mut stop_reason,
+                            &mut terminal_error,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        terminal_error = Some(err.clone());
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                },
+                Err(e) => {
+                    let err = CanonicalError::new(
+                        ErrorKind::StreamInterrupted,
+                        502,
+                        format!("upstream stream read error: {e}"),
+                    );
+                    terminal_error = Some(err.clone());
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+
+        if terminal_error.is_none()
+            && let Ok(tail_events) = decoder.finish()
+        {
+            let _ = emit_ir_events(
+                &tail_events,
+                &mut encoder,
+                &tx,
+                started,
+                &mut ttft_ms,
+                &mut barrier,
+                &mut usage,
+                &mut stop_reason,
+                &mut terminal_error,
+            )
+            .await;
+            if let Ok(done_bytes) = encoder.finish()
+                && !done_bytes.is_empty()
+            {
+                let _ = tx.send(Ok(done_bytes)).await;
+            }
+        }
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        let _ = audit_tx.send(StreamAuditReport {
+            usage,
+            metrics: RequestMetrics {
+                ttft_ms,
+                total_duration_ms: total_ms,
+            },
+            stop_reason,
+            warnings,
+            terminal_error,
+            barrier,
+            rate_limits,
+        });
+    });
+
+    tokio_stream_from_mpsc(rx)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_ir_events(
+    events: &[IrStreamEvent],
+    encoder: &mut Box<dyn refract_codec::StreamEncoder>,
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, CanonicalError>>,
+    started: Instant,
+    ttft_ms: &mut Option<u64>,
+    barrier: &mut FirstByteBarrier,
+    usage: &mut NormalizedUsage,
+    stop_reason: &mut Option<StopReason>,
+    terminal_error: &mut Option<CanonicalError>,
+) -> bool {
+    for ev in events {
+        match ev {
+            IrStreamEvent::MessageStart {
+                initial_usage: Some(u),
+                ..
+            } => usage.merge(UsageUpdateMode::MergeDelta, u),
+            IrStreamEvent::UsageUpdate { mode, usage: u } => usage.merge(*mode, u),
+            IrStreamEvent::MessageStop { stop_reason: sr } => *stop_reason = Some(*sr),
+            IrStreamEvent::Error(err) => *terminal_error = Some(err.clone()),
+            _ => {}
+        }
+
+        match encoder.encode_event(ev) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let is_keepalive = matches!(ev, IrStreamEvent::KeepAlive);
+                if !is_keepalive {
+                    if ttft_ms.is_none() {
+                        *ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    barrier.commit();
+                }
+                if tx.send(Ok(bytes)).await.is_err() {
+                    return false;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                *terminal_error = Some(err.clone());
+                let _ = tx.send(Err(err)).await;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn tokio_stream_from_mpsc(
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, CanonicalError>>,
+) -> ByteChunkStream {
+    Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
+}
+
+pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> CanonicalError {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let err_obj = parsed.as_ref().and_then(|v| v.get("error"));
+    let msg = err_obj
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(if body.is_empty() {
+            "upstream HTTP error"
+        } else {
+            body
+        })
+        .to_string();
+    let upstream_code = err_obj
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let upstream_type = err_obj
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let msg_l = msg.to_ascii_lowercase();
+    let code_l = upstream_code.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_context_limit = code_l == "context_length_exceeded"
+        || msg_l.contains("input is too long")
+        || msg_l.contains("token context limit")
+        || msg_l.contains("exceeds the model's")
+        || msg_l.contains("context length")
+        || msg_l.contains("context window")
+        || msg_l.contains("maximum context");
+
+    let kind = match status {
+        400 => ErrorKind::BadRequest,
+        401 | 403 => ErrorKind::UpstreamAuthExpired,
+        404 => ErrorKind::ModelNotFound,
+        429 => ErrorKind::RateLimited,
+        504 => ErrorKind::UpstreamTimeout,
+        _ if is_context_limit => ErrorKind::BadRequest,
+        500..=599 => ErrorKind::UpstreamUnavailable,
+        _ => ErrorKind::UpstreamUnavailable,
+    };
+
+    CanonicalError::new(kind, status, msg).with_upstream_meta(
+        upstream_code,
+        upstream_type,
+        retry_after_ms,
+    )
+}

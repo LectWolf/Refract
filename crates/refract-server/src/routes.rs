@@ -1,0 +1,11744 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::SocketAddr,
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use bytes::Bytes;
+use chrono::{DateTime, Local, Utc};
+use refract_ir::{
+    CanonicalError, CapabilityFlags, ErrorKind, ExecutionPath, Protocol, ProtocolEndpointConfig,
+    ProtocolProbeStatus,
+};
+use refract_router::{
+    AccountHealth, AccountRole, AccountSlot, FailbackPolicy, GroupCategory, GroupConfig,
+    GroupVisibility,
+};
+use refract_store::{
+    ModelPriceRule, NANO_PER_CNY, PricingMode, RequestChargeEvent, generate_api_key_hex64,
+    generate_redeem_code, hash_secret, nano_to_cny_string,
+};
+use refract_upstream::{
+    AccountCredential, AccountProxyConfig, BalanceProbeConfig, OAuthProvider, ProfileKind,
+    UpstreamAccountRuntime, execute_balance_probe, extract_openai_jwt_claims,
+    probe_single_protocol,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+};
+use uuid::Uuid;
+
+use crate::{
+    payment,
+    pipeline::{
+        error_to_http_response, execute_chat_request_full, execute_image_internal,
+        execute_image_request_with_ip, extract_bearer_or_api_key, summarize_charge_event,
+    },
+    state::{
+        AccountAdminRecord, AccountRuntimeDto, AdminSiteSettingsView, AffTransferRecord,
+        AnnouncementRecord, ApiEndpointConfig, ApiKeyRecord, AppState, ClashSubscriptionRecord,
+        EmailTemplateConfig, EmailVerifyCodeEntry, ManagedProxyRecord, OAuthPkceSession,
+        OAuthQuotaSnapshot, PanelRateLimitSettings, PaymentOrderRecord, PaymentProviderInstance,
+        PublicSiteSettings, RectifierSettings, RedeemCodeRecord, RiskControlSettings,
+        StudioJobRecord, StudioJobRefImage, TenantRecord, UpstreamProbeAccountResult,
+        UpstreamProbeRuntimeStatus, UpstreamRateProbeSettings,
+        credit_aff_commission_if_applicable, generate_aff_code, hash_password,
+        is_email_domain_allowed, normalize_email_for_alias_dedup,
+        resolve_user_group_multiplier_bps, user_can_access_group,
+    },
+};
+
+pub fn build_app(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        // Public Catalog & Landing APIs (unauthenticated)
+        .route("/api/public/catalog", get(public_catalog))
+        .route("/api/public/version", get(public_version))
+        .route("/api/announcements", get(public_list_announcements))
+        .route("/api/aff/validate", get(public_validate_aff))
+        // Data-plane LLM, Models & Image endpoints
+        .route("/v1/models", get(handle_v1_models))
+        .route("/v1/models/{model_id}", get(handle_v1_model_detail))
+        .route("/v1/chat/completions", post(handle_openai_chat))
+        .route("/v1/responses", post(handle_openai_responses))
+        .route("/v1/responses/compact", post(handle_openai_responses_compact))
+        .route("/responses/compact", post(handle_openai_responses_compact))
+        .route(
+            "/openai/v1/responses/compact",
+            post(handle_openai_responses_compact),
+        )
+        .route(
+            "/backend-api/codex/responses/compact",
+            post(handle_openai_responses_compact),
+        )
+        .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/v1beta/models", get(handle_gemini_models))
+        .route("/v1beta/models/{model_action}", post(handle_gemini))
+        .route("/v1/images/generations", post(handle_openai_image))
+        .route("/v1/images/edits", post(handle_openai_image))
+        .route("/v1/alpha/search", post(handle_alpha_search))
+        .route("/alpha/search", post(handle_alpha_search))
+        // Auth & User Portal APIs
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/register", post(auth_register))
+        .route("/api/auth/send-verify-code", post(auth_send_verify_code))
+        .route(
+            "/api/auth/forgot-password/send-code",
+            post(auth_forgot_password_send_code),
+        )
+        .route(
+            "/api/auth/forgot-password/reset",
+            post(auth_forgot_password_reset),
+        )
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/user/profile", get(user_profile))
+        .route("/api/user/keys", get(user_list_keys).post(user_create_key))
+        .route(
+            "/api/user/keys/{id}",
+            put(user_update_key).delete(user_delete_key),
+        )
+        .route("/api/user/keys/{id}/toggle", post(user_toggle_key))
+        .route("/api/user/keys/{id}/restore", post(user_restore_key))
+        .route(
+            "/api/user/accounts",
+            get(user_list_accounts).post(user_upsert_account),
+        )
+        .route("/api/user/accounts/{id}", delete(user_delete_account))
+        .route(
+            "/api/user/accounts/{id}/test",
+            post(user_test_account_connection),
+        )
+        .route(
+            "/api/user/accounts/fetch-models",
+            post(user_fetch_account_models),
+        )
+        .route("/api/user/oauth/generate-url", post(user_oauth_generate_url))
+        .route("/api/user/oauth/exchange", post(user_oauth_exchange))
+        .route("/api/user/oauth/refresh-token", post(user_oauth_refresh_token))
+        .route(
+            "/api/user/accounts/{id}/refresh-oauth",
+            post(user_refresh_account_oauth),
+        )
+        .route(
+            "/api/user/accounts/{id}/probe-usage",
+            post(user_probe_account_usage),
+        )
+        .route("/api/user/logs", get(user_logs))
+        .route("/api/user/usage", get(user_usage))
+        .route("/api/user/analytics", get(user_analytics))
+        .route("/api/user/redeem", post(user_redeem))
+        .route("/api/user/aff", get(user_get_aff))
+        .route("/api/user/aff/transfer", post(user_transfer_aff))
+        .route("/api/studio/jobs", get(studio_list_jobs).post(studio_create_job))
+        .route("/api/studio/jobs/{id}/ack", post(studio_ack_job))
+        .route("/api/channel-monitor", get(user_channel_monitor))
+        .route("/api/monitor/groups", get(user_group_status_monitor))
+        .route("/api/payments/orders", post(user_create_payment_order))
+        .route(
+            "/api/payments/orders/{out_trade_no}",
+            get(user_get_payment_order),
+        )
+        .route(
+            "/api/payments/orders/{out_trade_no}/cancel",
+            post(user_cancel_payment_order),
+        )
+        .route("/api/payments/alipay/notify", post(alipay_notify))
+        .route(
+            "/api/payments/epay/notify",
+            get(epay_notify_get).post(epay_notify_post),
+        )
+        // Admin Console APIs
+        .route("/admin/overview", get(admin_overview))
+        .route("/admin/groups", get(admin_list_groups).post(admin_upsert_group))
+        .route("/admin/groups/reorder", post(admin_reorder_groups))
+        .route("/admin/groups/{id}", delete(admin_delete_group))
+        .route("/admin/groups/{id}/restore", post(admin_restore_group))
+        .route("/admin/accounts", get(admin_list_accounts).post(admin_upsert_account))
+        .route("/admin/accounts/fetch-models", post(admin_fetch_account_models))
+        .route("/admin/oauth/generate-url", post(admin_oauth_generate_url))
+        .route("/admin/oauth/exchange", post(admin_oauth_exchange))
+        .route("/admin/oauth/refresh-token", post(admin_oauth_refresh_token))
+        .route("/admin/accounts/export", get(admin_export_accounts))
+        .route("/admin/accounts/import", post(admin_import_accounts))
+        .route("/admin/accounts/batch", post(admin_batch_accounts))
+        .route("/admin/accounts/{id}", delete(admin_delete_account))
+        .route("/admin/accounts/{id}/restore", post(admin_restore_account))
+        .route("/admin/accounts/{id}/duplicate", post(admin_duplicate_account))
+        .route(
+            "/admin/accounts/{id}/balance-probe",
+            put(admin_set_account_balance_probe),
+        )
+        .route(
+            "/admin/accounts/{id}/toggle-protocol",
+            post(admin_toggle_account_protocol),
+        )
+        .route(
+            "/admin/accounts/{id}/probe-protocols",
+            post(admin_probe_account_protocols),
+        )
+        .route(
+            "/admin/accounts/{id}/probe-balance",
+            post(admin_probe_account_balance),
+        )
+        .route(
+            "/admin/accounts/{id}/refresh-oauth",
+            post(admin_refresh_account_oauth),
+        )
+        .route(
+            "/admin/accounts/{id}/probe-usage",
+            post(admin_probe_account_usage),
+        )
+        .route("/admin/accounts/{id}/test", post(admin_test_account_connection))
+        .route("/admin/accounts/{id}/stats", get(admin_account_stats))
+        .route("/admin/channel-monitor", get(admin_channel_monitor))
+        .route("/admin/channel-monitor/check-all", post(admin_channel_monitor_check_all))
+        .route("/admin/channel-monitor/{id}/check", post(admin_channel_monitor_check_one))
+        .route("/admin/prices", get(admin_list_prices).post(admin_upsert_price))
+        .route("/admin/prices/restore", post(admin_restore_price))
+        .route("/admin/prices/{model_id}", delete(admin_delete_price))
+        .route("/admin/tenants", get(admin_list_tenants).post(admin_create_tenant))
+        .route(
+            "/admin/tenants/{id}",
+            put(admin_update_tenant).delete(admin_delete_tenant),
+        )
+        .route("/admin/tenants/{id}/restore", post(admin_restore_tenant))
+        .route("/admin/tenants/{id}/detail", get(admin_tenant_detail))
+        .route(
+            "/admin/tenants/{id}/adjust-balance",
+            post(admin_adjust_tenant_balance),
+        )
+        .route("/admin/api-keys", get(admin_list_api_keys).post(admin_create_api_key))
+        .route(
+            "/admin/redeem-codes",
+            get(admin_list_redeem_codes).post(admin_generate_redeem_codes),
+        )
+        .route("/admin/logs", get(admin_list_logs))
+        .route(
+            "/admin/announcements",
+            get(admin_list_announcements).post(admin_upsert_announcement),
+        )
+        .route("/admin/announcements/{id}", delete(admin_delete_announcement))
+        .route("/admin/aff/overview", get(admin_aff_overview))
+        .route("/admin/payments/orders", get(admin_list_payment_orders))
+        .route(
+            "/admin/payments/orders/{id}/refund",
+            post(admin_refund_payment_order),
+        )
+        .route("/admin/settings", get(admin_get_settings))
+        .route("/admin/system/version-check", get(admin_check_version))
+        .route("/admin/settings/general", put(admin_set_general_settings))
+        .route("/admin/settings/test-email", post(admin_test_smtp_email))
+        .route(
+            "/admin/settings/upstream-probe-status",
+            get(admin_get_upstream_probe_status),
+        )
+        .route(
+            "/admin/settings/probe-upstream-rates",
+            post(admin_trigger_upstream_rate_probe),
+        )
+        .route(
+            "/admin/risk-control/blocks",
+            get(admin_list_risk_blocks).delete(admin_clear_risk_blocks),
+        )
+        .route(
+            "/admin/risk-control/blocks/{key}",
+            delete(admin_unblock_risk_session),
+        )
+        .route(
+            "/admin/settings/log-retention",
+            put(admin_set_log_retention),
+        )
+        .route("/admin/proxies", get(admin_list_proxies))
+        .route("/admin/proxies/static", post(admin_add_static_proxy))
+        .route("/admin/proxies/static/{id}", delete(admin_delete_proxy_item))
+        .route("/admin/proxies/{id}/toggle", post(admin_toggle_proxy_item))
+        .route("/admin/proxies/{id}/test", post(admin_test_proxy_item))
+        .route(
+            "/admin/proxies/clash/subscriptions",
+            post(admin_add_clash_subscription),
+        )
+        .route(
+            "/admin/proxies/clash/subscriptions/{id}",
+            delete(admin_delete_clash_subscription),
+        )
+        .route(
+            "/admin/proxies/clash/subscriptions/{id}/refresh",
+            post(admin_refresh_clash_subscription),
+        )
+        .route(
+            "/admin/proxies/clash/subscriptions/{id}/filters",
+            put(admin_update_clash_subscription_filters),
+        )
+        .route("/admin/proxies/{group}", put(admin_select_proxy))
+        .fallback(spa_or_api_fallback)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            panel_rate_limit_middleware,
+        ))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+struct OptionalPeerIp(Option<SocketAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for OptionalPeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+        ))
+    }
+}
+
+fn clean_forwarded_ip_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    // Strip brackets around IPv6 `[::1]:1234` or IPv4 `1.2.3.4:1234` port suffix
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some((ip6, _)) = after_open.split_once(']')
+        && ip6.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Some(ip6.to_string());
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Some(trimmed.to_string());
+    }
+    if let Some((host, _port)) = trimmed.rsplit_once(':')
+        && host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Some(host.to_string());
+    }
+    None
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    for hdr in ["cf-connecting-ip", "true-client-ip", "x-real-ip"] {
+        if let Some(raw) = headers.get(hdr).and_then(|v| v.to_str().ok())
+            && let Some(ip) = clean_forwarded_ip_token(raw)
+        {
+            return ip;
+        }
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.split(',') {
+            if let Some(ip) = clean_forwarded_ip_token(part) {
+                return ip;
+            }
+        }
+    }
+    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        for segment in fwd.split(&[',', ';'][..]) {
+            if let Some(val) = segment.trim().strip_prefix("for=")
+                && let Some(ip) = clean_forwarded_ip_token(val)
+            {
+                return ip;
+            }
+        }
+    }
+    peer.map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+fn extract_request_origin(headers: &HeaderMap, fallback_url: &str) -> String {
+    let fallback = fallback_url.trim().trim_end_matches('/');
+    if fallback.starts_with("http://") || fallback.starts_with("https://") {
+        return fallback.to_string();
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| *s == "http" || *s == "https")
+        .unwrap_or("http");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(h) = host {
+        format!("{proto}://{h}")
+    } else {
+        "http://127.0.0.1:5173".to_string()
+    }
+}
+
+fn rate_limited_response(retry_after: u64, message: &str) -> Response {
+    let err = CanonicalError::new(ErrorKind::RateLimited, 429, message);
+    let mut resp = error_to_http_response(&err, Protocol::OpenAiChat);
+    if let Ok(val) = retry_after.to_string().parse() {
+        resp.headers_mut().insert("retry-after", val);
+    }
+    resp
+}
+
+async fn panel_rate_limit_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    if !path.starts_with("/api/")
+        || path == "/api/payments/alipay/notify"
+        || path == "/api/payments/epay/notify"
+    {
+        return next.run(req).await;
+    }
+
+    let rl = {
+        let guard = state.records.read().await;
+        guard.site_settings.panel_rate_limit.clone()
+    };
+    if !rl.enabled {
+        return next.run(req).await;
+    }
+
+    let is_public = path.starts_with("/api/auth/")
+        || path.starts_with("/api/public/")
+        || path == "/api/announcements"
+        || path == "/api/aff/validate";
+
+    if is_public {
+        if rl.public_ip_rpm > 0 {
+            let peer = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0);
+            let ip = extract_client_ip(req.headers(), peer);
+            if let Err(retry) = state
+                .check_panel_rate_limit(&format!("pub:{ip}"), rl.public_ip_rpm)
+                .await
+            {
+                return rate_limited_response(retry, "公开接口请求过于频繁，请稍后再试");
+            }
+        }
+        return next.run(req).await;
+    }
+
+    // Authenticated panel / monitor / studio endpoints
+    if let Some(raw_token) = extract_bearer_or_api_key(req.headers()) {
+        let (tenant_id, is_admin) = if let Some(sess) = state.verify_session(&raw_token).await {
+            (Some(sess.tenant_id), sess.role == "admin")
+        } else {
+            let hash = hash_secret(&raw_token);
+            let guard = state.records.read().await;
+            if let Some(key) = guard.api_keys.get(&hash) {
+                let role_admin = guard
+                    .tenants
+                    .get(&key.tenant_id)
+                    .is_some_and(|t| t.role == "admin");
+                (Some(key.tenant_id), role_admin)
+            } else {
+                (None, false)
+            }
+        };
+
+        if is_admin && rl.exempt_admin {
+            return next.run(req).await;
+        }
+        if let Some(tid) = tenant_id {
+            if rl.user_rpm > 0
+                && let Err(retry) = state
+                    .check_panel_rate_limit(&format!("usr:{tid}"), rl.user_rpm)
+                    .await
+            {
+                return rate_limited_response(retry, "用户接口请求频率已达每分钟上限，请稍后再试");
+            }
+            let is_heavy = path == "/api/user/usage"
+                || path == "/api/user/analytics"
+                || path == "/api/user/logs"
+                || path == "/api/monitor/groups"
+                || path == "/api/channel-monitor";
+            if is_heavy
+                && rl.heavy_rpm > 0
+                && let Err(retry) = state
+                    .check_panel_rate_limit(&format!("hvy:{tid}"), rl.heavy_rpm)
+                    .await
+            {
+                return rate_limited_response(retry, "统计查询频率已达每分钟上限，请稍后再试");
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+fn is_api_path(path: &str) -> bool {
+    path == "/v1"
+        || path.starts_with("/v1/")
+        || path == "/v1beta"
+        || path.starts_with("/v1beta/")
+        || path == "/api"
+        || path.starts_with("/api/")
+        || path == "/admin"
+        || path.starts_with("/admin/")
+}
+
+async fn spa_or_api_fallback(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let path = req.uri().path();
+    if is_api_path(path) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": {
+                    "message": format!("未找到接口路径：{path}"),
+                    "type": "invalid_request_error",
+                    "code": "not_found"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    if *req.method() != Method::GET && *req.method() != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    if let Some(web_dir) = &state.web_dir {
+        let index_file = web_dir.join("index.html");
+        if index_file.is_file() {
+            let service = ServeDir::new(web_dir).fallback(ServeFile::new(index_file));
+            let Ok(resp) = service.oneshot(req).await;
+            return resp.into_response();
+        }
+    }
+
+    Html(
+        "<!doctype html><html><body style='font-family:sans-serif;padding:24px'>\
+         <h2>Refract Gateway</h2><p>API running. Build the frontend under <code>web/</code> (<code>pnpm --dir web build</code>) to serve the Web Console on this port.</p>\
+         </body></html>",
+    )
+    .into_response()
+}
+
+fn infer_vendor(model_id: &str) -> &'static str {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude") || lower.contains("anthropic") {
+        "anthropic"
+    } else if lower.contains("gemini") {
+        "google"
+    } else if lower.contains("deepseek") {
+        "deepseek"
+    } else if lower.contains("gpt")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("dall-e")
+    {
+        "openai"
+    } else {
+        "refract"
+    }
+}
+
+fn pricing_category(mode: &PricingMode) -> &'static str {
+    match mode {
+        PricingMode::PerToken(_) => "chat",
+        PricingMode::PerImage(_) => "image",
+        PricingMode::Hybrid { .. } => "hybrid",
+    }
+}
+
+fn compute_group_available_models(
+    grp: &GroupConfig,
+    accounts: &HashMap<String, AccountAdminRecord>,
+    catalog: &refract_store::PricingCatalog,
+) -> Vec<String> {
+    let mut priced_all = Vec::new();
+    for rule in catalog.list_rules() {
+        if rule.enabled {
+            for id in rule.all_model_ids() {
+                let s = id.to_string();
+                if !priced_all.contains(&s) {
+                    priced_all.push(s);
+                }
+            }
+        }
+    }
+
+    let mut candidate_set = std::collections::BTreeSet::new();
+    let mut has_wildcard_acc = false;
+    for acc in accounts.values() {
+        if !acc.enabled {
+            continue;
+        }
+        let in_group = acc.group_id == grp.id || acc.group_ids.iter().any(|g| g == &grp.id);
+        if !in_group {
+            continue;
+        }
+        let has_explicit_whitelist = !acc.allowed_models.is_empty()
+            && !acc.allowed_models.iter().any(|m| m.trim() == "*");
+        for k in acc.model_mapping.keys() {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() && trimmed != "*" {
+                candidate_set.insert(trimmed.to_string());
+            }
+        }
+        if has_explicit_whitelist {
+            for m in &acc.allowed_models {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && trimmed != "*" {
+                    candidate_set.insert(trimmed.to_string());
+                }
+            }
+        } else {
+            for m in &acc.upstream_models {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && trimmed != "*" {
+                    candidate_set.insert(trimmed.to_string());
+                }
+            }
+            if acc.upstream_models.is_empty() {
+                has_wildcard_acc = true;
+            }
+        }
+    }
+
+    for k in grp.model_mapping.keys() {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && trimmed != "*" {
+            candidate_set.insert(trimmed.to_string());
+        }
+    }
+
+    let grp_whitelist: Vec<&str> = grp
+        .supported_models
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let grp_all = grp_whitelist.is_empty() || grp_whitelist.contains(&"*");
+
+    if candidate_set.is_empty() && has_wildcard_acc {
+        for m in &priced_all {
+            candidate_set.insert(m.clone());
+        }
+    }
+
+    let mut result: Vec<String> = if candidate_set.is_empty() && !grp_all {
+        grp_whitelist.into_iter().map(str::to_string).collect()
+    } else {
+        candidate_set
+            .into_iter()
+            .filter(|m| grp_all || grp_whitelist.iter().any(|w| w == m))
+            .collect()
+    };
+    result.sort();
+    result.dedup();
+    result
+}
+
+async fn public_catalog(State(state): State<AppState>) -> Response {
+    let catalog = state.cache.pricing_snapshot().await;
+    let models: Vec<Value> = catalog
+        .list_rules()
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|rule| {
+            let vendor = infer_vendor(&rule.model_id);
+            let category = pricing_category(&rule.mode);
+            json!({
+                "model_id": rule.model_id,
+                "vendor": vendor,
+                "category": category,
+                "rule": rule,
+            })
+        })
+        .collect();
+
+    let guard = state.records.read().await;
+    let mut sorted_groups: Vec<&GroupConfig> = guard.groups.iter().filter(|g| g.enabled).collect();
+    sorted_groups.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+    let groups: Vec<Value> = sorted_groups
+        .into_iter()
+        .map(|g| {
+            let available_models = compute_group_available_models(g, &guard.accounts, &catalog);
+            json!({
+                "id": g.id,
+                "slug": g.slug,
+                "name": g.name,
+                "category": g.category,
+                "rate_multiplier_bps": g.rate_multiplier_bps,
+                "sort_order": g.sort_order,
+                "available_models": available_models,
+            })
+        })
+        .collect();
+
+    let site = PublicSiteSettings::from(&guard.site_settings);
+    let display_name = if site.site_name.trim().is_empty() {
+        "Refract".to_string()
+    } else {
+        site.site_name.clone()
+    };
+
+    Json(json!({
+        "service": display_name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": "operational",
+        "site": site,
+        "protocols": [
+            { "id": "open_ai_chat", "name": "OpenAI Chat", "endpoint": "/v1/chat/completions" },
+            { "id": "open_ai_responses", "name": "OpenAI Responses", "endpoint": "/v1/responses" },
+            { "id": "anthropic_messages", "name": "Anthropic Messages", "endpoint": "/v1/messages" },
+            { "id": "gemini_gen_ai", "name": "Gemini GenAI", "endpoint": "/v1beta/models/{model}:generateContent" },
+            { "id": "open_ai_image", "name": "OpenAI / GPT Image", "endpoint": "/v1/images/generations" },
+            { "id": "models_list", "name": "Models List", "endpoint": "/v1/models" }
+        ],
+        "groups": groups,
+        "models": models,
+    }))
+    .into_response()
+}
+
+async fn authenticate_v1_read(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(raw) = extract_bearer_or_api_key(headers) else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥");
+        return Err(error_to_http_response(&err, Protocol::OpenAiChat));
+    };
+    if state.verify_session(&raw).await.is_some() {
+        return Ok(());
+    }
+    state
+        .authenticate_api_key(&raw)
+        .await
+        .map(|_| ())
+        .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))
+}
+
+async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authenticate_v1_read(&state, &headers).await {
+        return resp;
+    }
+
+    let key_snap = match extract_bearer_or_api_key(&headers) {
+        Some(raw) => state.authenticate_api_key(&raw).await.ok(),
+        None => None,
+    };
+
+    // Determine models actually routable through accessible enabled accounts (fallback to all priced models only if no enabled accounts exist).
+    let (restrict_set, has_enabled_accounts) = {
+        let guard = state.records.read().await;
+        let accessible_group_ids: HashSet<String> = match &key_snap {
+            Some(snap) if snap.routing_mode != "auto_best_value" => {
+                HashSet::from([snap.group_id.to_string()])
+            }
+            Some(snap) => {
+                let tenant = guard.tenants.get(&snap.tenant_id);
+                guard
+                    .groups
+                    .iter()
+                    .filter(|g| g.enabled && tenant.is_none_or(|t| user_can_access_group(t, g)))
+                    .map(|g| g.id.clone())
+                    .collect()
+            }
+            None => guard
+                .groups
+                .iter()
+                .filter(|g| g.enabled)
+                .map(|g| g.id.clone())
+                .collect(),
+        };
+
+        let mut wildcard_routable = false;
+        let mut routable_ids: HashSet<String> = HashSet::new();
+        let mut enabled_acc_count = 0usize;
+
+        for acc in guard.accounts.values() {
+            if !acc.enabled {
+                continue;
+            }
+            let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
+                vec![acc.group_id.as_str()]
+            } else {
+                acc.group_ids.iter().map(String::as_str).collect()
+            };
+            let matches_group = acc_gids.iter().any(|gid| accessible_group_ids.contains(*gid));
+            if !matches_group {
+                continue;
+            }
+            enabled_acc_count += 1;
+
+            for k in acc.model_mapping.keys() {
+                routable_ids.insert(k.clone());
+            }
+            if !acc.allowed_models.is_empty() {
+                for m in &acc.allowed_models {
+                    if m == "*" {
+                        wildcard_routable = true;
+                    } else {
+                        routable_ids.insert(m.clone());
+                    }
+                }
+            } else if !acc.upstream_models.is_empty() {
+                for m in &acc.upstream_models {
+                    routable_ids.insert(m.clone());
+                }
+            } else {
+                wildcard_routable = true;
+            }
+        }
+
+        if let Some(snap) = &key_snap
+            && !snap.allowed_models.is_empty()
+            && !snap.allowed_models.iter().any(|m| m == "*")
+        {
+            let key_set: HashSet<String> = snap.allowed_models.iter().cloned().collect();
+            if wildcard_routable {
+                routable_ids = key_set;
+                wildcard_routable = false;
+            } else {
+                routable_ids.retain(|id| key_set.contains(id));
+            }
+        }
+
+        (
+            if enabled_acc_count == 0 || wildcard_routable {
+                None
+            } else {
+                Some(routable_ids)
+            },
+            enabled_acc_count > 0,
+        )
+    };
+
+    let catalog = state.cache.pricing_snapshot().await;
+    let mut data: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for r in catalog.list_rules() {
+        if !r.enabled {
+            continue;
+        }
+        for id in r.all_model_ids() {
+            if let Some(ref set) = restrict_set
+                && !set.contains(id)
+            {
+                continue;
+            }
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let vendor = infer_vendor(id);
+            data.push(json!({
+                "id": id,
+                "object": "model",
+                "created": 1735689600u64,
+                "owned_by": vendor,
+            }));
+        }
+    }
+
+    // If enabled accounts advertise specific upstream/mapped models that aren't in catalog only when restrict_set is active, ignore unpriced models unless admin didn't price any yet.
+    if has_enabled_accounts && data.is_empty() && let Some(ref set) = restrict_set {
+        let mut sorted: Vec<&String> = set.iter().collect();
+        sorted.sort();
+        for id in sorted {
+            if seen.insert(id.clone()) {
+                data.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 1735689600u64,
+                    "owned_by": infer_vendor(id),
+                }));
+            }
+        }
+    }
+
+    Json(json!({
+        "object": "list",
+        "data": data,
+    }))
+    .into_response()
+}
+
+async fn handle_v1_model_detail(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_v1_read(&state, &headers).await {
+        return resp;
+    }
+    let catalog = state.cache.pricing_snapshot().await;
+    match catalog.require_rule(&model_id) {
+        Ok(_) => Json(json!({
+            "id": model_id,
+            "object": "model",
+            "created": 1735689600u64,
+            "owned_by": infer_vendor(&model_id),
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": {
+                    "message": format!("模型「{model_id}」不存在或尚未配置定价"),
+                    "type": "invalid_request_error",
+                    "code": "model_not_found"
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_gemini_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authenticate_v1_read(&state, &headers).await {
+        return resp;
+    }
+    let catalog = state.cache.pricing_snapshot().await;
+    let mut seen: HashSet<String> = HashSet::new();
+    let models: Vec<Value> = catalog
+        .list_rules()
+        .into_iter()
+        .filter(|r| r.enabled)
+        .flat_map(|r| {
+            r.all_model_ids()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|id| seen.insert(id.clone()))
+        .map(|id| {
+            json!({
+                "name": format!("models/{id}"),
+                "displayName": id,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+            })
+        })
+        .collect();
+    Json(json!({ "models": models })).into_response()
+}
+
+async fn healthz(State(state): State<AppState>) -> Json<Value> {
+    let pg_connected = if let Some(ref pg) = state.pg {
+        pg.ping().await.is_ok()
+    } else {
+        false
+    };
+    let redis_connected = if let Some(ref redis) = state.redis {
+        redis.ping().await.is_ok()
+    } else {
+        false
+    };
+    Json(json!({
+        "status": "ok",
+        "service": "refract-server",
+        "version": crate::APP_VERSION,
+        "repo_url": crate::REPO_URL,
+        "storage_mode": if state.pg.is_some() { "postgres" } else { "memory" },
+        "pg_connected": pg_connected,
+        "redis_connected": redis_connected,
+    }))
+}
+
+async fn public_version() -> Json<Value> {
+    Json(json!({
+        "version": crate::APP_VERSION,
+        "repo_url": crate::REPO_URL,
+    }))
+}
+
+fn parse_quad_version(raw: &str) -> [u64; 4] {
+    let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut parts = [0u64; 4];
+    for (idx, seg) in clean.split(['.', '-', '+']).take(4).enumerate() {
+        parts[idx] = seg.parse::<u64>().unwrap_or(0);
+    }
+    parts
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    parse_quad_version(latest) > parse_quad_version(current)
+}
+
+static VERSION_CHECK_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<(std::time::Instant, Value)>>> =
+    std::sync::OnceLock::new();
+
+#[derive(Deserialize)]
+struct VersionCheckQuery {
+    force: Option<bool>,
+}
+
+async fn admin_check_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<VersionCheckQuery>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let cache = VERSION_CHECK_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    if !q.force.unwrap_or(false) {
+        let guard = cache.read().await;
+        if let Some((at, cached)) = guard.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(600)
+        {
+            return Json(cached.clone()).into_response();
+        }
+    }
+
+    let mut payload = json!({
+        "current_version": crate::APP_VERSION,
+        "latest_version": crate::APP_VERSION,
+        "has_update": false,
+        "repo_url": crate::REPO_URL,
+        "release_url": format!("{}/releases", crate::REPO_URL),
+        "release_notes": null,
+        "published_at": null,
+        "checked_at": Utc::now(),
+        "check_error": null,
+    });
+
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        match client
+            .get("https://api.github.com/repos/LectWolf/Refract/releases/latest")
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", format!("Refract/{}", crate::APP_VERSION))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let tag = val
+                        .get("tag_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(crate::APP_VERSION)
+                        .trim_start_matches(['v', 'V']);
+                    let has_upd = is_newer_version(tag, crate::APP_VERSION);
+                    payload["latest_version"] = json!(tag);
+                    payload["has_update"] = json!(has_upd);
+                    if let Some(url) = val.get("html_url").and_then(Value::as_str) {
+                        payload["release_url"] = json!(url);
+                    }
+                    if let Some(body) = val.get("body").and_then(Value::as_str) {
+                        payload["release_notes"] = json!(body);
+                    }
+                    if let Some(pub_at) = val.get("published_at").and_then(Value::as_str) {
+                        payload["published_at"] = json!(pub_at);
+                    }
+                }
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                payload["check_error"] = json!("仓库尚未发布正式 Release 标签");
+            }
+            Ok(resp) => {
+                payload["check_error"] = json!(format!("GitHub API 返回 HTTP {}", resp.status()));
+            }
+            Err(e) => {
+                payload["check_error"] = json!(format!("检查更新请求失败: {e}"));
+            }
+        }
+    }
+
+    *cache.write().await = Some((std::time::Instant::now(), payload.clone()));
+    Json(payload).into_response()
+}
+
+async fn authenticate_ingress(
+    state: &AppState,
+    headers: &HeaderMap,
+    ingress: Protocol,
+) -> Result<refract_store::ApiKeySnapshot, Response> {
+    let Some(raw_key) = extract_bearer_or_api_key(headers) else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥");
+        return Err(error_to_http_response(&err, ingress));
+    };
+    state
+        .authenticate_api_key(&raw_key)
+        .await
+        .map_err(|e| error_to_http_response(&e, ingress))
+}
+
+fn extract_sticky_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-session-id")
+        .or_else(|| headers.get("x-refract-session"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+async fn handle_openai_chat(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiChat).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state,
+        key_snap,
+        Protocol::OpenAiChat,
+        body,
+        None,
+        None,
+        extract_sticky_key(&headers),
+        Some(client_ip),
+        Some(&headers),
+        None,
+    )
+    .await
+}
+
+async fn handle_openai_responses(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiResponses).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state,
+        key_snap,
+        Protocol::OpenAiResponses,
+        body,
+        None,
+        None,
+        extract_sticky_key(&headers),
+        Some(client_ip),
+        Some(&headers),
+        None,
+    )
+    .await
+}
+
+async fn handle_openai_responses_compact(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiResponses).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state,
+        key_snap,
+        Protocol::OpenAiResponses,
+        body,
+        None,
+        None,
+        extract_sticky_key(&headers),
+        Some(client_ip),
+        Some(&headers),
+        Some("/compact".to_string()),
+    )
+    .await
+}
+
+async fn handle_anthropic_messages(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::AnthropicMessages).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state,
+        key_snap,
+        Protocol::AnthropicMessages,
+        body,
+        None,
+        None,
+        extract_sticky_key(&headers),
+        Some(client_ip),
+        Some(&headers),
+        None,
+    )
+    .await
+}
+
+async fn handle_gemini(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    Path(model_action): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::GeminiGenAi).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let (model, action) = model_action
+        .split_once(':')
+        .unwrap_or((model_action.as_str(), "generateContent"));
+    let stream = action.starts_with("streamGenerateContent");
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state,
+        key_snap,
+        Protocol::GeminiGenAi,
+        body,
+        Some(model.to_string()),
+        Some(stream),
+        extract_sticky_key(&headers),
+        Some(client_ip),
+        Some(&headers),
+        None,
+    )
+    .await
+}
+
+async fn handle_openai_image(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_image_request_with_ip(state, key_snap, Protocol::OpenAiImage, body, Some(client_ip))
+        .await
+}
+
+async fn handle_alpha_search(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiResponses).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let normalized_body = if let Ok(mut val) = serde_json::from_slice::<Value>(&body)
+        && let Some(obj) = val.as_object_mut()
+    {
+        if !obj.contains_key("model") {
+            obj.insert(
+                "model".to_string(),
+                Value::String("gpt-4o-mini".to_string()),
+            );
+        }
+        if !obj.contains_key("input") && let Some(q) = obj.get("query").cloned() {
+            obj.insert("input".to_string(), q);
+        }
+        if !obj.contains_key("tools") {
+            obj.insert(
+                "tools".to_string(),
+                json!([{ "type": "web_search" }]),
+            );
+        }
+        obj.insert("stream".to_string(), Value::Bool(false));
+        obj.insert("store".to_string(), Value::Bool(false));
+        serde_json::to_vec(&val).map(Bytes::from).unwrap_or(body)
+    } else {
+        body
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state,
+        key_snap,
+        Protocol::OpenAiResponses,
+        normalized_body,
+        None,
+        Some(false),
+        extract_sticky_key(&headers),
+        Some(client_ip),
+        Some(&headers),
+        None,
+    )
+    .await
+}
+
+// ---------- Auth & User Portal Handlers ----------
+
+fn default_remember_me() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    identifier: String,
+    password: String,
+    #[serde(default = "default_remember_me")]
+    remember_me: bool,
+}
+
+async fn auth_login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Response {
+    match state
+        .login_with_password(&req.identifier, &req.password, req.remember_me)
+        .await
+    {
+        Ok((token, user, default_api_key)) => Json(json!({
+            "token": token,
+            "user": user,
+            "default_api_key": default_api_key,
+        }))
+        .into_response(),
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    username: String,
+    email: Option<String>,
+    password: String,
+    #[serde(default)]
+    aff_code: Option<String>,
+    #[serde(default)]
+    email_code: Option<String>,
+}
+
+async fn auth_register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
+    match state
+        .register_user(
+            &req.username,
+            req.email,
+            &req.password,
+            req.aff_code.as_deref(),
+            req.email_code.as_deref(),
+        )
+        .await
+    {
+        Ok((token, user, default_api_key)) => Json(json!({
+            "token": token,
+            "user": user,
+            "default_api_key": default_api_key,
+        }))
+        .into_response(),
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendVerifyCodeReq {
+    email: String,
+}
+
+fn generate_six_digit_code() -> String {
+    let nanos = Utc::now().timestamp_subsec_nanos();
+    let uuid_part = Uuid::now_v7().as_u128() as u32;
+    let num = (nanos ^ uuid_part) % 900_000 + 100_000;
+    format!("{num:06}")
+}
+
+async fn auth_send_verify_code(
+    State(state): State<AppState>,
+    Json(req): Json<SendVerifyCodeReq>,
+) -> Response {
+    let email = req.email.trim().to_string();
+    if email.is_empty() || !email.contains('@') {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请输入有效的邮箱地址"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let site = {
+        let guard = state.records.read().await;
+        if !guard.site_settings.registration_enabled {
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::Forbidden, 403, "当前站点暂未开放新用户注册"),
+                Protocol::OpenAiChat,
+            );
+        }
+        if !guard.site_settings.email_verify_enabled {
+            return error_to_http_response(
+                &CanonicalError::bad_request("当前站点未开启邮箱验证码校验"),
+                Protocol::OpenAiChat,
+            );
+        }
+        if guard.site_settings.email_whitelist_enabled
+            && !is_email_domain_allowed(&email, &guard.site_settings.email_allowed_domains)
+        {
+            return error_to_http_response(
+                &CanonicalError::bad_request("该邮箱域名不在允许注册的白名单内"),
+                Protocol::OpenAiChat,
+            );
+        }
+        let canon = normalize_email_for_alias_dedup(&email);
+        for t in guard.tenants.values() {
+            if let Some(cur) = t.email.as_deref()
+                && (cur.eq_ignore_ascii_case(&email)
+                    || (guard.site_settings.email_alias_dedup_enabled
+                        && normalize_email_for_alias_dedup(cur) == canon))
+            {
+                return error_to_http_response(
+                    &CanonicalError::bad_request("该邮箱或同一邮箱别名已被注册"),
+                    Protocol::OpenAiChat,
+                );
+            }
+        }
+        guard.site_settings.clone()
+    };
+
+    let canon_key = normalize_email_for_alias_dedup(&email);
+    let now = Utc::now();
+    {
+        let codes = state.email_verify_codes.read().await;
+        if let Some(existing) = codes.get(&canon_key)
+            && (now - existing.sent_at).num_seconds() < 60
+        {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::RateLimited,
+                    429,
+                    "发送验证码过于频繁，请 60 秒后再试",
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+    }
+
+    let code = generate_six_digit_code();
+    let reg_tpl = site.smtp.email_templates.get("register_verify");
+    let raw_subject = reg_tpl
+        .map(|t| t.subject.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            (!site.smtp.verify_email_subject.trim().is_empty())
+                .then_some(site.smtp.verify_email_subject.as_str())
+        })
+        .unwrap_or("您的 {{site_name}} 注册验证码");
+    let raw_html = reg_tpl
+        .map(|t| t.html.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&site.smtp.verify_email_html_template);
+    let subject = crate::smtp::render_email_template(
+        raw_subject,
+        &site.site_name,
+        &code,
+        15,
+        &site.contact_text,
+    );
+    let html_body = crate::smtp::render_email_template(
+        raw_html,
+        &site.site_name,
+        &code,
+        15,
+        &site.contact_text,
+    );
+
+    if let Err(err) = crate::smtp::send_smtp_html_email(&site.smtp, &email, &subject, &html_body).await {
+        return error_to_http_response(
+            &CanonicalError::bad_request(format!("验证码邮件发送失败：{err}")),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    state.email_verify_codes.write().await.insert(
+        canon_key,
+        EmailVerifyCodeEntry {
+            code,
+            sent_at: now,
+            expires_at: now + chrono::Duration::minutes(15),
+            attempts: 0,
+        },
+    );
+
+    Json(json!({ "ok": true, "cooldown_seconds": 60 })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ForgotPasswordResetReq {
+    email: String,
+    email_code: String,
+    new_password: String,
+}
+
+async fn auth_forgot_password_send_code(
+    State(state): State<AppState>,
+    Json(req): Json<SendVerifyCodeReq>,
+) -> Response {
+    let email = req.email.trim().to_string();
+    if email.is_empty() || !email.contains('@') {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请输入有效的邮箱地址"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let canon_key = normalize_email_for_alias_dedup(&email);
+    let (matched_email, matched_username, site) = {
+        let guard = state.records.read().await;
+        let found = guard.tenants.values().find(|t| {
+            t.active
+                && t.email.as_deref().is_some_and(|cur| {
+                    cur.eq_ignore_ascii_case(&email)
+                        || (guard.site_settings.email_alias_dedup_enabled
+                            && normalize_email_for_alias_dedup(cur) == canon_key)
+                })
+        });
+        let Some(t) = found else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到绑定该邮箱的活跃账号"),
+                Protocol::OpenAiChat,
+            );
+        };
+        (
+            t.email.clone().unwrap_or_else(|| email.clone()),
+            t.username.clone(),
+            guard.site_settings.clone(),
+        )
+    };
+
+    if site.smtp.host.trim().is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("站长尚未配置 SMTP 邮件服务，请联系管理员协助重置密码"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let now = Utc::now();
+    {
+        let codes = state.password_reset_codes.read().await;
+        if let Some(existing) = codes.get(&canon_key)
+            && (now - existing.sent_at).num_seconds() < 60
+        {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::RateLimited,
+                    429,
+                    "发送重置验证码过于频繁，请 60 秒后再试",
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+    }
+
+    let code = generate_six_digit_code();
+    let tpl = site
+        .smtp
+        .email_templates
+        .get("password_reset")
+        .cloned()
+        .unwrap_or_else(|| EmailTemplateConfig {
+            subject: "{{site_name}} 密码重置验证码".to_string(),
+            html: crate::smtp::default_password_reset_html_template(),
+        });
+    let vars = [
+        ("site_name", site.site_name.as_str()),
+        ("username", matched_username.as_str()),
+        ("code", code.as_str()),
+        ("expires_minutes", "15"),
+        ("contact_text", site.contact_text.as_str()),
+    ];
+    let subject = crate::smtp::render_template_vars(
+        &tpl.subject,
+        &vars,
+        Some("{{site_name}} 密码重置验证码"),
+    );
+    let html_body = crate::smtp::render_template_vars(
+        &tpl.html,
+        &vars,
+        Some(&crate::smtp::default_password_reset_html_template()),
+    );
+
+    if let Err(err) =
+        crate::smtp::send_smtp_html_email(&site.smtp, &matched_email, &subject, &html_body).await
+    {
+        return error_to_http_response(
+            &CanonicalError::bad_request(format!("密码重置邮件发送失败：{err}")),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    state.password_reset_codes.write().await.insert(
+        canon_key,
+        EmailVerifyCodeEntry {
+            code,
+            sent_at: now,
+            expires_at: now + chrono::Duration::minutes(15),
+            attempts: 0,
+        },
+    );
+
+    Json(json!({ "ok": true, "cooldown_seconds": 60 })).into_response()
+}
+
+async fn auth_forgot_password_reset(
+    State(state): State<AppState>,
+    Json(req): Json<ForgotPasswordResetReq>,
+) -> Response {
+    let email = req.email.trim().to_string();
+    let code_in = req.email_code.trim();
+    let new_pw = req.new_password.trim();
+    if email.is_empty() || !email.contains('@') {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请输入有效的邮箱地址"),
+            Protocol::OpenAiChat,
+        );
+    }
+    if new_pw.len() < 6 {
+        return error_to_http_response(
+            &CanonicalError::bad_request("新密码长度至少为 6 位"),
+            Protocol::OpenAiChat,
+        );
+    }
+    if code_in.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请输入邮箱验证码"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let canon_key = normalize_email_for_alias_dedup(&email);
+    {
+        let mut codes = state.password_reset_codes.write().await;
+        let Some(entry) = codes.get_mut(&canon_key) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("验证码无效或已过期，请重新发送"),
+                Protocol::OpenAiChat,
+            );
+        };
+        if Utc::now() > entry.expires_at {
+            codes.remove(&canon_key);
+            return error_to_http_response(
+                &CanonicalError::bad_request("验证码已过期，请重新获取"),
+                Protocol::OpenAiChat,
+            );
+        }
+        if entry.attempts >= 5 {
+            codes.remove(&canon_key);
+            return error_to_http_response(
+                &CanonicalError::bad_request("验证码尝试次数过多，请重新获取"),
+                Protocol::OpenAiChat,
+            );
+        }
+        if entry.code != code_in {
+            entry.attempts += 1;
+            return error_to_http_response(
+                &CanonicalError::bad_request("验证码错误，请检查后重试"),
+                Protocol::OpenAiChat,
+            );
+        }
+        codes.remove(&canon_key);
+    }
+
+    let updated = {
+        let mut guard = state.records.write().await;
+        let alias_dedup = guard.site_settings.email_alias_dedup_enabled;
+        let mut target_id = None;
+        for (tid, t) in guard.tenants.iter() {
+            if t.active
+                && t.email.as_deref().is_some_and(|cur| {
+                    cur.eq_ignore_ascii_case(&email)
+                        || (alias_dedup && normalize_email_for_alias_dedup(cur) == canon_key)
+                })
+            {
+                target_id = Some(*tid);
+                break;
+            }
+        }
+        if let Some(tid) = target_id
+            && let Some(t) = guard.tenants.get_mut(&tid)
+        {
+            t.password_hash = hash_password(new_pw);
+            guard.sessions.retain(|_, s| s.tenant_id != tid);
+            true
+        } else {
+            false
+        }
+    };
+
+    if !updated {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到对应账号，无法重置密码"),
+            Protocol::OpenAiChat,
+        );
+    }
+    state.persist_site_state().await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = extract_bearer_or_api_key(&headers) else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "请先登录账号");
+        return error_to_http_response(&err, Protocol::OpenAiChat);
+    };
+    let Some(sess) = state.verify_session(&token).await else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "登录会话已过期，请重新登录");
+        return error_to_http_response(&err, Protocol::OpenAiChat);
+    };
+    let renewed_token = state.maybe_renew_session(&token, &sess);
+    let guard = state.records.read().await;
+    if let Some(user) = guard.tenants.get(&sess.tenant_id) {
+        Json(json!({
+            "user": user,
+            "renewed_token": renewed_token,
+        }))
+        .into_response()
+    } else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "未找到该用户账号");
+        error_to_http_response(&err, Protocol::OpenAiChat)
+    }
+}
+
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = extract_bearer_or_api_key(&headers) {
+        state.logout_session(&token).await;
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct StudioCreateJobReq {
+    api_key: Option<String>,
+    model: String,
+    prompt: String,
+    #[serde(default = "default_studio_size")]
+    size: String,
+    #[serde(default = "default_studio_quality")]
+    quality: String,
+    #[serde(default = "default_studio_n")]
+    n: u32,
+    complexity: Option<String>,
+    output_format: Option<String>,
+    background: Option<String>,
+    moderation: Option<String>,
+    aspect_ratio: Option<String>,
+    resolution: Option<String>,
+    thinking_level: Option<String>,
+    #[serde(default = "default_studio_source")]
+    source: String,
+    #[serde(default)]
+    reference_images: Vec<StudioJobRefImage>,
+}
+
+fn default_studio_size() -> String {
+    "1024x1024".to_string()
+}
+
+fn default_studio_quality() -> String {
+    "high".to_string()
+}
+
+fn default_studio_n() -> u32 {
+    1
+}
+
+fn default_studio_source() -> String {
+    "studio".to_string()
+}
+
+fn purge_expired_studio_jobs(jobs: &mut HashMap<String, StudioJobRecord>) {
+    let cutoff = Utc::now() - chrono::Duration::minutes(30);
+    jobs.retain(|_, j| j.status == "pending" || j.completed_at.is_none_or(|t| t > cutoff));
+}
+
+async fn resolve_studio_session_tenant(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Uuid, Response> {
+    let Some(token) = extract_bearer_or_api_key(headers) else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少身份凭据，请重新登录");
+        return Err(error_to_http_response(&err, Protocol::OpenAiChat));
+    };
+    if let Some(sess) = state.verify_session(&token).await {
+        return Ok(sess.tenant_id);
+    }
+    if let Ok(snap) = state.authenticate_api_key(&token).await {
+        return Ok(snap.tenant_id);
+    }
+    let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "登录状态已失效，请重新登录");
+    Err(error_to_http_response(&err, Protocol::OpenAiChat))
+}
+
+async fn studio_list_jobs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant_id = match resolve_studio_session_tenant(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let mut guard = state.records.write().await;
+    purge_expired_studio_jobs(&mut guard.studio_jobs);
+    let mut items: Vec<StudioJobRecord> = guard
+        .studio_jobs
+        .values()
+        .filter(|j| j.tenant_id == tenant_id)
+        .cloned()
+        .collect();
+    items.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn studio_ack_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let tenant_id = match resolve_studio_session_tenant(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let mut guard = state.records.write().await;
+    if let Some(job) = guard.studio_jobs.get(&id)
+        && job.tenant_id != tenant_id
+    {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权确认他人的生图任务"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let removed = guard.studio_jobs.remove(&id).is_some();
+    Json(json!({ "deleted": id, "removed": removed })).into_response()
+}
+
+async fn studio_create_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StudioCreateJobReq>,
+) -> Response {
+    let tenant_id = match resolve_studio_session_tenant(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let model = req.model.trim().to_string();
+    let prompt = req.prompt.trim().to_string();
+    if model.is_empty() || prompt.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请选择图像模型并输入提示词"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let explicit_raw_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let key_snap = if let Some(raw_k) = explicit_raw_key {
+        match state.authenticate_api_key(&raw_k).await {
+            Ok(s) if s.tenant_id == tenant_id => s,
+            Ok(_) => {
+                return error_to_http_response(
+                    &CanonicalError::new(ErrorKind::Forbidden, 403, "无权使用该 API 密钥"),
+                    Protocol::OpenAiChat,
+                );
+            }
+            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+        }
+    } else {
+        let fallback_raw = {
+            let guard = state.records.read().await;
+            guard
+                .api_keys
+                .values()
+                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active)
+                .max_by_key(|k| k.name == "创作工作台专用 Key")
+                .and_then(|k| k.raw_key.clone())
+        };
+        let Some(raw_k) = fallback_raw else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到可用的生图 API 密钥，请先授权创建"),
+                Protocol::OpenAiChat,
+            );
+        };
+        match state.authenticate_api_key(&raw_k).await {
+            Ok(s) => s,
+            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+        }
+    };
+
+    let job_id = Uuid::now_v7().to_string();
+    let job = StudioJobRecord {
+        id: job_id.clone(),
+        tenant_id,
+        status: "pending".to_string(),
+        model: model.clone(),
+        prompt: prompt.clone(),
+        revised_prompt: None,
+        size: req.size.clone(),
+        quality: req.quality.clone(),
+        n: req.n.clamp(1, 4),
+        complexity: req.complexity.clone(),
+        output_format: req.output_format.clone(),
+        background: req.background.clone(),
+        moderation: req.moderation.clone(),
+        aspect_ratio: req.aspect_ratio.clone(),
+        resolution: req.resolution.clone(),
+        thinking_level: req.thinking_level.clone(),
+        source: if req.source == "agent" {
+            "agent".to_string()
+        } else {
+            "studio".to_string()
+        },
+        key_name: key_snap.api_key_name.clone(),
+        reference_images: req.reference_images.clone(),
+        images: Vec::new(),
+        error: None,
+        latency_ms: 0,
+        created_at: Utc::now(),
+        completed_at: None,
+    };
+
+    {
+        let mut guard = state.records.write().await;
+        purge_expired_studio_jobs(&mut guard.studio_jobs);
+        guard.studio_jobs.insert(job_id.clone(), job.clone());
+    }
+
+    let mut payload_map = serde_json::Map::new();
+    payload_map.insert("model".into(), json!(model));
+    payload_map.insert("prompt".into(), json!(prompt));
+    payload_map.insert("size".into(), json!(req.size));
+    payload_map.insert("quality".into(), json!(req.quality));
+    payload_map.insert("n".into(), json!(req.n.clamp(1, 4)));
+    payload_map.insert("response_format".into(), json!("b64_json"));
+    if let Some(c) = req.complexity.as_deref().filter(|s| *s != "auto") {
+        payload_map.insert("complexity".into(), json!(c));
+    }
+    if let Some(f) = req.output_format.as_deref().filter(|s| !s.is_empty()) {
+        payload_map.insert("output_format".into(), json!(f));
+    }
+    if let Some(b) = req.background.as_deref().filter(|s| *s != "auto") {
+        payload_map.insert("background".into(), json!(b));
+    }
+    if let Some(m) = req.moderation.as_deref().filter(|s| *s != "auto") {
+        payload_map.insert("moderation".into(), json!(m));
+    }
+    if let Some(ar) = req.aspect_ratio.as_deref().filter(|s| *s != "auto") {
+        payload_map.insert("aspect_ratio".into(), json!(ar));
+    }
+    if let Some(res) = req.resolution.as_deref().filter(|s| !s.is_empty()) {
+        payload_map.insert("resolution".into(), json!(res));
+    }
+    if let Some(tl) = req.thinking_level.as_deref().filter(|s| *s != "auto") {
+        payload_map.insert("thinking_level".into(), json!(tl));
+    }
+    if req.reference_images.len() == 1 {
+        payload_map.insert("image".into(), json!(req.reference_images[0].src));
+    } else if req.reference_images.len() > 1 {
+        let srcs: Vec<&str> = req
+            .reference_images
+            .iter()
+            .map(|r| r.src.as_str())
+            .collect();
+        payload_map.insert("image".into(), json!(srcs));
+    }
+
+    let raw_body = Bytes::from(serde_json::to_vec(&Value::Object(payload_map)).unwrap_or_default());
+    let bg_state = state.clone();
+    let bg_job_id = job_id.clone();
+
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let outcome =
+            execute_image_internal(bg_state.clone(), key_snap, Protocol::OpenAiImage, raw_body)
+                .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        let mut guard = bg_state.records.write().await;
+        if let Some(entry) = guard.studio_jobs.get_mut(&bg_job_id) {
+            entry.latency_ms = latency_ms;
+            entry.completed_at = Some(Utc::now());
+            match outcome {
+                Ok((body_bytes, _)) => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    let arr = parsed
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut imgs = Vec::new();
+                    let mut rev_prompt = None;
+                    for item in &arr {
+                        if rev_prompt.is_none() {
+                            rev_prompt = item
+                                .get("revised_prompt")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                        }
+                        if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
+                            if b64.starts_with("data:") {
+                                imgs.push(b64.to_string());
+                            } else {
+                                imgs.push(format!("data:image/png;base64,{b64}"));
+                            }
+                        } else if let Some(u) = item.get("url").and_then(Value::as_str)
+                            && !u.is_empty()
+                        {
+                            imgs.push(u.to_string());
+                        }
+                    }
+                    if imgs.is_empty() {
+                        entry.status = "failed".to_string();
+                        entry.error = Some("上游生图返回空结果，请重试".to_string());
+                    } else {
+                        entry.status = "completed".to_string();
+                        entry.images = imgs;
+                        entry.revised_prompt = rev_prompt;
+                    }
+                }
+                Err(err) => {
+                    entry.status = "failed".to_string();
+                    entry.error = Some(err.message);
+                }
+            }
+        }
+    });
+
+    Json(job).into_response()
+}
+
+async fn resolve_user_snapshot(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<refract_store::ApiKeySnapshot, Response> {
+    let Some(raw) = extract_bearer_or_api_key(headers) else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少身份凭据，请重新登录");
+        return Err(error_to_http_response(&err, Protocol::OpenAiChat));
+    };
+
+    if let Some(sess) = state.verify_session(&raw).await {
+        let guard = state.records.read().await;
+        if let Some(t) = guard.tenants.get(&sess.tenant_id) {
+            let matching_key = guard.api_keys.values().find(|k| k.tenant_id == t.id && !k.deleted);
+            let (api_key_id, api_key_name, group_id, group_slug, spent_nano_cny, quota_nano_cny) =
+                match matching_key {
+                    Some(k) => (
+                        k.id,
+                        k.name.clone(),
+                        k.group_id,
+                        k.group_slug.clone(),
+                        k.spent_nano_cny,
+                        k.quota_nano_cny,
+                    ),
+                    None => (
+                        Uuid::nil(),
+                        "控制台会话".to_string(),
+                        Uuid::nil(),
+                        "default".to_string(),
+                        0,
+                        None,
+                    ),
+                };
+            return Ok(refract_store::ApiKeySnapshot {
+                api_key_id,
+                api_key_name,
+                tenant_id: t.id,
+                group_id,
+                group_slug,
+                group_multiplier_bps: 10000,
+                user_multiplier_bps: t.rate_multiplier_bps,
+                balance_nano_cny: t.balance_nano_cny,
+                quota_nano_cny,
+                spent_nano_cny,
+                concurrency_limit: None,
+                rpm_limit: None,
+                active: t.active,
+                routing_mode: "fixed_group".to_string(),
+                allowed_models: Vec::new(),
+                expires_at: None,
+                allow_self_accounts: t.allow_self_accounts,
+                self_account_ids: Vec::new(),
+            });
+        }
+    }
+
+    state
+        .authenticate_api_key(&raw)
+        .await
+        .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let guard = state.records.read().await;
+    let tenant = guard.tenants.get(&snap.tenant_id);
+    let concurrency_limit = tenant
+        .and_then(|t| t.concurrency_limit)
+        .unwrap_or(guard.site_settings.default_user_concurrency_limit);
+    let rpm_limit = guard.site_settings.default_user_rpm_limit;
+
+    let mut billing_records: Vec<Value> = guard
+        .balance_ledger
+        .iter()
+        .filter(|e| e.tenant_id == snap.tenant_id)
+        .rev()
+        .take(100)
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "delta_nano_cny": e.delta_nano_cny,
+                "delta_cny": nano_to_cny_string(e.delta_nano_cny),
+                "balance_after_nano_cny": e.balance_after_nano_cny,
+                "balance_after_cny": nano_to_cny_string(e.balance_after_nano_cny),
+                "kind": e.kind,
+                "reason": e.reason,
+                "ref_id": e.ref_id,
+                "created_at": e.created_at,
+            })
+        })
+        .collect();
+    billing_records.sort_by(|a, b| {
+        let ta = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let tb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+        tb.cmp(ta)
+    });
+
+    let pay = &guard.site_settings.payment;
+    let active_providers: Vec<Value> = pay
+        .providers
+        .iter()
+        .filter(|p| p.enabled && pay.enabled_provider_types.iter().any(|t| t == &p.provider_type))
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "provider_type": p.provider_type,
+                "sandbox": p.sandbox,
+            })
+        })
+        .collect();
+    let payment_enabled =
+        pay.enabled || pay.alipay_enabled || !active_providers.is_empty();
+
+    let mut payment_orders: Vec<&PaymentOrderRecord> = guard
+        .payment_orders
+        .iter()
+        .filter(|o| o.tenant_id == snap.tenant_id)
+        .collect();
+    payment_orders.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let payment_orders_json: Vec<Value> = payment_orders.into_iter().take(50).map(|o| json!(o)).collect();
+    let allow_self_accounts = tenant.is_some_and(|t| t.allow_self_accounts);
+
+    Json(json!({
+        "tenant_id": snap.tenant_id,
+        "group_id": snap.group_id,
+        "group_slug": snap.group_slug,
+        "allow_self_accounts": allow_self_accounts,
+        "balance_nano_cny": snap.balance_nano_cny,
+        "balance_cny": nano_to_cny_string(snap.balance_nano_cny),
+        "group_multiplier_bps": snap.group_multiplier_bps,
+        "user_multiplier_bps": snap.user_multiplier_bps,
+        "spent_nano_cny": snap.spent_nano_cny,
+        "spent_cny": nano_to_cny_string(snap.spent_nano_cny),
+        "concurrency_limit": concurrency_limit,
+        "rpm_limit": rpm_limit,
+        "billing_records": billing_records,
+        "payment_orders": payment_orders_json,
+        "payment_info": {
+            "enabled": payment_enabled,
+            "enabled_provider_types": pay.enabled_provider_types,
+            "min_amount_cny": pay.alipay_min_amount_cny,
+            "max_amount_cny": pay.alipay_max_amount_cny,
+            "alipay_force_qr": pay.alipay_force_qr,
+            "help_text": pay.help_text,
+            "help_image_data_url": pay.help_image_data_url,
+            "active_providers": active_providers,
+        },
+    }))
+    .into_response()
+}
+
+async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let guard = state.records.read().await;
+    let tenant = guard.tenants.get(&snap.tenant_id);
+    let mut items: Vec<Value> = guard
+        .api_keys
+        .values()
+        .filter(|k| k.tenant_id == snap.tenant_id && !k.deleted)
+        .map(|k| {
+            json!({
+                "id": k.id,
+                "name": k.name,
+                "key_prefix": k.key_prefix,
+                "raw_key": k.raw_key,
+                "group_id": k.group_id,
+                "group_slug": k.group_slug,
+                "routing_mode": k.routing_mode,
+                "allowed_models": k.allowed_models,
+                "expires_at": k.expires_at,
+                "quota_nano_cny": k.quota_nano_cny,
+                "spent_nano_cny": k.spent_nano_cny,
+                "spent_cny": nano_to_cny_string(k.spent_nano_cny),
+                "rpm_limit": k.rpm_limit,
+                "active": k.active,
+                "self_account_ids": k.self_account_ids,
+            })
+        })
+        .collect();
+    items.sort_by_key(|v| v["name"].as_str().unwrap_or_default().to_string());
+
+    // Compute 24h per-group cache hit rate and success rate for GroupPicker status badges.
+    #[derive(Default)]
+    struct KeyGroupAgg {
+        total: u64,
+        success: u64,
+        hit_sum: f64,
+    }
+    let cutoff_24h = Utc::now() - chrono::Duration::hours(24);
+    let mut grp_agg: HashMap<String, KeyGroupAgg> = HashMap::new();
+    {
+        let batches = state.mem_logs.batches.lock().await;
+        for ev in batches.iter().flatten().rev().take(4000) {
+            if event_timestamp(ev) < cutoff_24h {
+                continue;
+            }
+            let entry = grp_agg.entry(ev.group_id.to_string()).or_default();
+            entry.total += 1;
+            if ev.status_code < 400 && ev.error_kind.is_none() {
+                entry.success += 1;
+            }
+            entry.hit_sum += ev.usage.cache_hit_rate();
+        }
+    }
+
+    let catalog = state.cache.pricing_snapshot().await;
+    let mut accessible_groups: Vec<&GroupConfig> = guard
+        .groups
+        .iter()
+        .filter(|g| g.enabled && tenant.is_none_or(|t| user_can_access_group(t, g)))
+        .collect();
+    accessible_groups.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+
+    let groups: Vec<Value> = accessible_groups
+        .into_iter()
+        .map(|g| {
+            let eff_bps = tenant
+                .map(|t| resolve_user_group_multiplier_bps(t, g))
+                .unwrap_or(g.rate_multiplier_bps);
+            let agg = grp_agg.get(&g.id);
+            let recent_requests = agg.map(|a| a.total).unwrap_or(0);
+            let cache_hit_rate = agg
+                .filter(|a| a.total > 0)
+                .map(|a| a.hit_sum / a.total as f64);
+            let success_rate = agg
+                .filter(|a| a.total > 0)
+                .map(|a| (a.success as f64 / a.total as f64) * 100.0);
+
+            let mut acc_total = 0usize;
+            let mut acc_healthy = 0usize;
+            for acc in guard.accounts.values() {
+                let gids = if acc.group_ids.is_empty() {
+                    vec![acc.group_id.as_str()]
+                } else {
+                    acc.group_ids.iter().map(String::as_str).collect()
+                };
+                if gids.contains(&g.id.as_str()) {
+                    acc_total += 1;
+                    if acc.enabled
+                        && matches!(
+                            state.router.get_account(&acc.id).map(|s| s.health),
+                            None | Some(AccountHealth::Healthy)
+                        )
+                    {
+                        acc_healthy += 1;
+                    }
+                }
+            }
+            let available_models = compute_group_available_models(g, &guard.accounts, &catalog);
+
+            json!({
+                "id": g.id,
+                "slug": g.slug,
+                "name": g.name,
+                "description": g.description,
+                "category": g.category,
+                "visibility": g.visibility,
+                "rate_multiplier_bps": g.rate_multiplier_bps,
+                "user_multiplier_bps": eff_bps,
+                "effective_multiplier_bps": eff_bps,
+                "sort_order": g.sort_order,
+                "recent_requests_24h": recent_requests,
+                "cache_hit_rate_24h": cache_hit_rate,
+                "success_rate_24h": success_rate,
+                "account_count": acc_total,
+                "healthy_account_count": acc_healthy,
+                "available_models": available_models,
+            })
+        })
+        .collect();
+    let site_settings = guard.site_settings.clone();
+    let allow_self_accounts = tenant.is_some_and(|t| t.allow_self_accounts);
+    drop(guard);
+
+    let pricing_rules: Vec<Value> = catalog
+        .list_rules()
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| json!(r))
+        .collect();
+    Json(json!({
+        "items": items,
+        "groups": groups,
+        "pricing_rules": pricing_rules,
+        "allow_self_accounts": allow_self_accounts,
+        "site": {
+            "primary_api_url": site_settings.primary_api_url,
+            "extra_endpoints": site_settings.extra_endpoints,
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UserCreateKeyReq {
+    name: String,
+    group_slug: Option<String>,
+    routing_mode: Option<String>,
+    quota_nano_cny: Option<i64>,
+    concurrency_limit: Option<u32>,
+    rpm_limit: Option<u32>,
+    allowed_models: Option<Vec<String>>,
+    expires_in_days: Option<i64>,
+    self_account_ids: Option<Vec<String>>,
+}
+
+async fn user_create_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UserCreateKeyReq>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let clean_name = req.name.trim();
+    if clean_name.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("密钥名称不能为空"),
+            Protocol::OpenAiChat,
+        );
+    }
+    if clean_name.chars().count() > 20 {
+        return error_to_http_response(
+            &CanonicalError::bad_request("密钥名称最多 20 个字符"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let mut guard = state.records.write().await;
+    let tenant = guard.tenants.get(&snap.tenant_id).cloned();
+    let allow_self = tenant.as_ref().is_some_and(|t| t.allow_self_accounts);
+    let routing_mode = match req.routing_mode.as_deref() {
+        Some("auto_best_value") => "auto_best_value".to_string(),
+        Some("self_only") if allow_self => "self_only".to_string(),
+        Some("self_first") if allow_self => "self_first".to_string(),
+        Some("self_only") | Some("self_first") => {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::Forbidden,
+                    403,
+                    "管理员尚未为您开启「自建账号」使用权限",
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+        _ => "fixed_group".to_string(),
+    };
+    let self_account_ids: Vec<String> = req
+        .self_account_ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|id| {
+            !id.is_empty()
+                && guard
+                    .accounts
+                    .get(id)
+                    .is_some_and(|a| a.owner_tenant_id == Some(snap.tenant_id))
+        })
+        .collect();
+    let target_slug = req.group_slug.as_deref().unwrap_or("openai");
+    let matched_group = guard
+        .groups
+        .iter()
+        .filter(|g| tenant.as_ref().is_none_or(|t| user_can_access_group(t, g)))
+        .find(|g| g.slug == target_slug)
+        .or_else(|| {
+            guard
+                .groups
+                .iter()
+                .find(|g| tenant.as_ref().is_none_or(|t| user_can_access_group(t, g)))
+        })
+        .cloned();
+    let (group_id, group_slug) = match matched_group {
+        Some(g) => (
+            Uuid::parse_str(&g.id)
+                .unwrap_or_else(|_| Uuid::parse_str("01930000-0000-7000-8000-000000000001").unwrap()),
+            g.slug,
+        ),
+        None => (
+            Uuid::parse_str("01930000-0000-7000-8000-000000000001").unwrap(),
+            "openai".to_string(),
+        ),
+    };
+
+    let expires_at = req
+        .expires_in_days
+        .filter(|&d| d > 0)
+        .map(|d| Utc::now() + chrono::Duration::days(d));
+
+    let raw_key = generate_api_key_hex64();
+    let key_hash = hash_secret(&raw_key);
+    let key_prefix = format!("{}...{}", &raw_key[..6], &raw_key[raw_key.len() - 4..]);
+    let rec = ApiKeyRecord {
+        id: Uuid::now_v7(),
+        tenant_id: snap.tenant_id,
+        group_id,
+        group_slug,
+        name: clean_name.to_string(),
+        key_prefix,
+        key_hash: key_hash.clone(),
+        quota_nano_cny: req.quota_nano_cny,
+        spent_nano_cny: 0,
+        concurrency_limit: req.concurrency_limit,
+        rpm_limit: req.rpm_limit,
+        active: true,
+        routing_mode,
+        allowed_models: req
+            .allowed_models
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        expires_at,
+        deleted: false,
+        raw_key: Some(raw_key.clone()),
+        self_account_ids,
+    };
+    guard.api_keys.insert(key_hash, rec.clone());
+    drop(guard);
+    state.persist_site_state().await;
+
+    Json(json!({
+        "raw_key": raw_key,
+        "record": {
+            "id": rec.id,
+            "name": rec.name,
+            "key_prefix": rec.key_prefix,
+            "raw_key": rec.raw_key,
+            "group_id": rec.group_id,
+            "group_slug": rec.group_slug,
+            "routing_mode": rec.routing_mode,
+            "allowed_models": rec.allowed_models,
+            "expires_at": rec.expires_at,
+            "quota_nano_cny": rec.quota_nano_cny,
+            "spent_nano_cny": rec.spent_nano_cny,
+            "rpm_limit": rec.rpm_limit,
+            "active": rec.active,
+            "self_account_ids": rec.self_account_ids,
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UserUpdateKeyReq {
+    name: Option<String>,
+    group_slug: Option<String>,
+    routing_mode: Option<String>,
+    quota_nano_cny: Option<i64>,
+    #[serde(default)]
+    clear_quota: bool,
+    rpm_limit: Option<u32>,
+    #[serde(default)]
+    clear_rpm: bool,
+    allowed_models: Option<Vec<String>>,
+    expires_in_days: Option<i64>,
+    #[serde(default)]
+    clear_expiry: bool,
+    active: Option<bool>,
+    self_account_ids: Option<Vec<String>>,
+}
+
+async fn user_update_key(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<UserUpdateKeyReq>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let mut guard = state.records.write().await;
+    let tenant = guard.tenants.get(&snap.tenant_id).cloned();
+
+    let resolved_group = if let Some(slug) = req.group_slug.as_deref() {
+        guard
+            .groups
+            .iter()
+            .filter(|g| tenant.as_ref().is_none_or(|t| user_can_access_group(t, g)))
+            .find(|g| g.slug == slug)
+            .and_then(|g| Uuid::parse_str(&g.id).ok().map(|uid| (uid, g.slug.clone())))
+    } else {
+        None
+    };
+
+    let allow_self = tenant.as_ref().is_some_and(|t| t.allow_self_accounts);
+    let own_acc_ids: HashSet<String> = guard
+        .accounts
+        .values()
+        .filter(|a| a.owner_tenant_id == Some(snap.tenant_id))
+        .map(|a| a.id.clone())
+        .collect();
+    let mut updated_json: Option<Value> = None;
+    for rec in guard.api_keys.values_mut() {
+        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.deleted {
+            if let Some(n) = &req.name {
+                let clean = n.trim();
+                if clean.is_empty() {
+                    return error_to_http_response(
+                        &CanonicalError::bad_request("密钥名称不能为空"),
+                        Protocol::OpenAiChat,
+                    );
+                }
+                if clean.chars().count() > 20 {
+                    return error_to_http_response(
+                        &CanonicalError::bad_request("密钥名称最多 20 个字符"),
+                        Protocol::OpenAiChat,
+                    );
+                }
+                rec.name = clean.to_string();
+            }
+            if let Some(mode) = &req.routing_mode {
+                rec.routing_mode = match mode.as_str() {
+                    "auto_best_value" => "auto_best_value".to_string(),
+                    "self_only" if allow_self => "self_only".to_string(),
+                    "self_first" if allow_self => "self_first".to_string(),
+                    "self_only" | "self_first" => {
+                        return error_to_http_response(
+                            &CanonicalError::new(
+                                ErrorKind::Forbidden,
+                                403,
+                                "管理员尚未为您开启「自建账号」使用权限",
+                            ),
+                            Protocol::OpenAiChat,
+                        );
+                    }
+                    _ => "fixed_group".to_string(),
+                };
+            }
+            if let Some(ref sa_ids) = req.self_account_ids {
+                rec.self_account_ids = sa_ids
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| own_acc_ids.contains(s))
+                    .collect();
+            }
+            if let Some((gid, slug)) = &resolved_group {
+                rec.group_id = *gid;
+                rec.group_slug = slug.clone();
+            }
+            if req.clear_quota {
+                rec.quota_nano_cny = None;
+            } else if req.quota_nano_cny.is_some() {
+                rec.quota_nano_cny = req.quota_nano_cny;
+            }
+            if req.clear_rpm {
+                rec.rpm_limit = None;
+            } else if req.rpm_limit.is_some() {
+                rec.rpm_limit = req.rpm_limit;
+            }
+            if let Some(models) = &req.allowed_models {
+                rec.allowed_models = models
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if req.clear_expiry {
+                rec.expires_at = None;
+            } else if let Some(days) = req.expires_in_days {
+                rec.expires_at = if days > 0 {
+                    Some(Utc::now() + chrono::Duration::days(days))
+                } else {
+                    None
+                };
+            }
+            if let Some(act) = req.active {
+                rec.active = act;
+            }
+            updated_json = Some(json!({
+                "id": rec.id,
+                "name": rec.name,
+                "key_prefix": rec.key_prefix,
+                "raw_key": rec.raw_key,
+                "group_id": rec.group_id,
+                "group_slug": rec.group_slug,
+                "routing_mode": rec.routing_mode,
+                "allowed_models": rec.allowed_models,
+                "expires_at": rec.expires_at,
+                "quota_nano_cny": rec.quota_nano_cny,
+                "spent_nano_cny": rec.spent_nano_cny,
+                "rpm_limit": rec.rpm_limit,
+                "active": rec.active,
+                "self_account_ids": rec.self_account_ids,
+            }));
+            break;
+        }
+    }
+    drop(guard);
+    state.cache.invalidate_all().await;
+
+    match updated_json {
+        Some(v) => Json(v).into_response(),
+        None => error_to_http_response(
+            &CanonicalError::bad_request("未找到该 API 密钥"),
+            Protocol::OpenAiChat,
+        ),
+    }
+}
+
+async fn user_delete_key(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let mut guard = state.records.write().await;
+    let mut found = false;
+    for rec in guard.api_keys.values_mut() {
+        if rec.id == id && rec.tenant_id == snap.tenant_id {
+            rec.deleted = true;
+            found = true;
+            break;
+        }
+    }
+    drop(guard);
+    state.cache.invalidate_all().await;
+    if found {
+        Json(json!({ "deleted": id })).into_response()
+    } else {
+        error_to_http_response(
+            &CanonicalError::bad_request("未找到该 API 密钥"),
+            Protocol::OpenAiChat,
+        )
+    }
+}
+
+async fn user_restore_key(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let mut guard = state.records.write().await;
+    let mut found = false;
+    for rec in guard.api_keys.values_mut() {
+        if rec.id == id && rec.tenant_id == snap.tenant_id {
+            rec.deleted = false;
+            found = true;
+            break;
+        }
+    }
+    drop(guard);
+    state.cache.invalidate_all().await;
+    if found {
+        Json(json!({ "restored": id })).into_response()
+    } else {
+        error_to_http_response(
+            &CanonicalError::bad_request("未找到该 API 密钥"),
+            Protocol::OpenAiChat,
+        )
+    }
+}
+
+async fn user_toggle_key(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let mut guard = state.records.write().await;
+    let mut updated_active = None;
+    for rec in guard.api_keys.values_mut() {
+        if rec.id == id && rec.tenant_id == snap.tenant_id {
+            rec.active = !rec.active;
+            updated_active = Some(rec.active);
+            break;
+        }
+    }
+    drop(guard);
+    state.cache.invalidate_all().await;
+    match updated_active {
+        Some(active) => Json(json!({ "id": id, "active": active })).into_response(),
+        None => error_to_http_response(
+            &CanonicalError::bad_request("未找到该 API 密钥"),
+            Protocol::OpenAiChat,
+        ),
+    }
+}
+
+async fn user_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if let Some(pg) = &state.pg {
+        match pg
+            .list_tenant_request_logs(
+                snap.tenant_id,
+                q.limit.unwrap_or(50) as i64,
+                q.offset.unwrap_or(0) as i64,
+            )
+            .await
+        {
+            Ok(items) => return Json(json!({ "items": items })).into_response(),
+            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+        }
+    }
+    let batches = state.mem_logs.batches.lock().await;
+    let items: Vec<Value> = batches
+        .iter()
+        .flatten()
+        .rev()
+        .filter(|ev| ev.tenant_id == snap.tenant_id)
+        .skip(q.offset.unwrap_or(0))
+        .take(q.limit.unwrap_or(50))
+        .map(summarize_charge_event)
+        .collect();
+    Json(json!({ "items": items })).into_response()
+}
+
+fn event_time_label(ev: &RequestChargeEvent) -> String {
+    if let Some(ts) = ev.request_id.get_timestamp() {
+        let (secs, _nanos) = ts.to_unix();
+        if let Some(dt) = DateTime::from_timestamp(secs as i64, 0) {
+            let local: DateTime<Local> = dt.into();
+            return local.format("%H:%M").to_string();
+        }
+    }
+    "最近".to_string()
+}
+
+fn aggregate_events(events: &[&RequestChargeEvent]) -> (Value, Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut total_requests = 0u64;
+    let mut total_revenue_nano = 0i64;
+    let mut total_upstream_cost_nano = 0i64;
+    let mut total_profit_nano = 0i64;
+    let mut total_tokens = 0u64;
+    let mut ttft_sum = 0u64;
+    let mut ttft_cnt = 0u64;
+    let mut hit_sum = 0.0f64;
+    let mut fast_path_count = 0u64;
+    let mut ir_path_count = 0u64;
+    let mut error_count = 0u64;
+
+    struct BucketAgg {
+        requests: u64,
+        revenue_nano: i64,
+        upstream_cost_nano: i64,
+        profit_nano: i64,
+        tokens: u64,
+        ttft_sum: u64,
+        ttft_cnt: u64,
+        hit_sum: f64,
+    }
+    let mut bucket_order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, BucketAgg> = HashMap::new();
+
+    struct ModelAgg {
+        requests: u64,
+        revenue_nano: i64,
+        upstream_cost_nano: i64,
+        profit_nano: i64,
+        tokens: u64,
+        ttft_sum: u64,
+        ttft_cnt: u64,
+    }
+    let mut by_model: HashMap<String, ModelAgg> = HashMap::new();
+    let mut by_protocol: BTreeMap<String, u64> = BTreeMap::new();
+
+    for &ev in events {
+        total_requests += 1;
+        let rev = ev.cost.total_nano_cny;
+        let up_cost = ev.upstream_cost_nano_cny;
+        let prof = if ev.profit_nano_cny != 0 || up_cost != 0 {
+            ev.profit_nano_cny
+        } else {
+            rev - up_cost
+        };
+        total_revenue_nano += rev;
+        total_upstream_cost_nano += up_cost;
+        total_profit_nano += prof;
+
+        let ev_tokens = ev.usage.uncached_input_tokens
+            + ev.usage.cache_read_tokens
+            + ev.usage.cache_write_5m_tokens
+            + ev.usage.cache_write_1h_tokens
+            + ev.usage.output_tokens;
+        total_tokens += ev_tokens;
+        if let Some(t) = ev.metrics.ttft_ms {
+            ttft_sum += t;
+            ttft_cnt += 1;
+        }
+        let hit = ev.usage.cache_hit_rate();
+        hit_sum += hit;
+        match ev.execution_path {
+            ExecutionPath::FastPath => fast_path_count += 1,
+            ExecutionPath::IrPath => ir_path_count += 1,
+        }
+        if ev.error_kind.is_some() || ev.status_code >= 400 {
+            error_count += 1;
+        }
+
+        let label = event_time_label(ev);
+        if !buckets.contains_key(&label) {
+            bucket_order.push(label.clone());
+        }
+        let b = buckets.entry(label).or_insert(BucketAgg {
+            requests: 0,
+            revenue_nano: 0,
+            upstream_cost_nano: 0,
+            profit_nano: 0,
+            tokens: 0,
+            ttft_sum: 0,
+            ttft_cnt: 0,
+            hit_sum: 0.0,
+        });
+        b.requests += 1;
+        b.revenue_nano += rev;
+        b.upstream_cost_nano += up_cost;
+        b.profit_nano += prof;
+        b.tokens += ev_tokens;
+        if let Some(t) = ev.metrics.ttft_ms {
+            b.ttft_sum += t;
+            b.ttft_cnt += 1;
+        }
+        b.hit_sum += hit;
+
+        let m = by_model.entry(ev.model.clone()).or_insert(ModelAgg {
+            requests: 0,
+            revenue_nano: 0,
+            upstream_cost_nano: 0,
+            profit_nano: 0,
+            tokens: 0,
+            ttft_sum: 0,
+            ttft_cnt: 0,
+        });
+        m.requests += 1;
+        m.revenue_nano += rev;
+        m.upstream_cost_nano += up_cost;
+        m.profit_nano += prof;
+        m.tokens += ev_tokens;
+        if let Some(t) = ev.metrics.ttft_ms {
+            m.ttft_sum += t;
+            m.ttft_cnt += 1;
+        }
+
+        let p_key = serde_json::to_value(ev.ingress_protocol)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", ev.ingress_protocol));
+        *by_protocol.entry(p_key).or_insert(0) += 1;
+    }
+
+    let series: Vec<Value> = bucket_order
+        .into_iter()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .filter_map(|label| {
+            let b = buckets.remove(&label)?;
+            let rev_cny = (b.revenue_nano as f64) / (NANO_PER_CNY as f64);
+            let up_cny = (b.upstream_cost_nano as f64) / (NANO_PER_CNY as f64);
+            let prof_cny = (b.profit_nano as f64) / (NANO_PER_CNY as f64);
+            let avg_ttft_ms = b.ttft_sum.checked_div(b.ttft_cnt).unwrap_or(0);
+            let cache_hit_pct = if b.requests > 0 {
+                (b.hit_sum / b.requests as f64) * 100.0
+            } else {
+                0.0
+            };
+            Some(json!({
+                "label": label,
+                "requests": b.requests,
+                "revenue_cny": (rev_cny * 10000.0).round() / 10000.0,
+                "cost_cny": (rev_cny * 10000.0).round() / 10000.0,
+                "upstream_cost_cny": (up_cny * 10000.0).round() / 10000.0,
+                "profit_cny": (prof_cny * 10000.0).round() / 10000.0,
+                "tokens": b.tokens,
+                "avg_ttft_ms": avg_ttft_ms,
+                "cache_hit_pct": (cache_hit_pct * 10.0).round() / 10.0,
+            }))
+        })
+        .collect();
+
+    let mut model_rows: Vec<(i64, Value)> = by_model
+        .into_iter()
+        .map(|(model, m)| {
+            let rev_cny = (m.revenue_nano as f64) / (NANO_PER_CNY as f64);
+            let up_cny = (m.upstream_cost_nano as f64) / (NANO_PER_CNY as f64);
+            let prof_cny = (m.profit_nano as f64) / (NANO_PER_CNY as f64);
+            let margin_pct = if m.revenue_nano > 0 {
+                ((m.profit_nano as f64 / m.revenue_nano as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            (
+                m.revenue_nano,
+                json!({
+                    "model": model,
+                    "requests": m.requests,
+                    "cost_nano_cny": m.revenue_nano,
+                    "cost_cny": (rev_cny * 10000.0).round() / 10000.0,
+                    "revenue_cny": (rev_cny * 10000.0).round() / 10000.0,
+                    "upstream_cost_cny": (up_cny * 10000.0).round() / 10000.0,
+                    "profit_cny": (prof_cny * 10000.0).round() / 10000.0,
+                    "margin_pct": margin_pct,
+                    "tokens": m.tokens,
+                    "avg_ttft_ms": m.ttft_sum.checked_div(m.ttft_cnt),
+                }),
+            )
+        })
+        .collect();
+    model_rows.sort_by_key(|b| std::cmp::Reverse(b.0));
+    let model_list: Vec<Value> = model_rows.into_iter().take(8).map(|(_, v)| v).collect();
+
+    let protocol_list: Vec<Value> = by_protocol
+        .into_iter()
+        .map(|(protocol, count)| json!({ "protocol": protocol, "count": count }))
+        .collect();
+
+    let profit_margin_pct = if total_revenue_nano > 0 {
+        ((total_profit_nano as f64 / total_revenue_nano as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let summary = json!({
+        "total_requests": total_requests,
+        "total_cost_nano_cny": total_revenue_nano,
+        "total_cost_cny": nano_to_cny_string(total_revenue_nano),
+        "total_revenue_nano_cny": total_revenue_nano,
+        "total_revenue_cny": nano_to_cny_string(total_revenue_nano),
+        "total_upstream_cost_nano_cny": total_upstream_cost_nano,
+        "total_upstream_cost_cny": nano_to_cny_string(total_upstream_cost_nano),
+        "total_profit_nano_cny": total_profit_nano,
+        "total_profit_cny": nano_to_cny_string(total_profit_nano),
+        "profit_margin_pct": profit_margin_pct,
+        "total_tokens": total_tokens,
+        "avg_ttft_ms": ttft_sum.checked_div(ttft_cnt),
+        "avg_cache_hit_rate": if total_requests > 0 { hit_sum / total_requests as f64 } else { 0.0 },
+        "fast_path_count": fast_path_count,
+        "ir_path_count": ir_path_count,
+        "error_count": error_count,
+    });
+
+    (summary, series, model_list, protocol_list)
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    start: Option<String>,
+    end: Option<String>,
+    granularity: Option<String>,
+    scope: Option<String>,
+    limit: Option<usize>,
+    user_q: Option<String>,
+    api_key_q: Option<String>,
+    model: Option<String>,
+    group_id: Option<String>,
+    account_q: Option<String>,
+    status: Option<String>,
+    request_type: Option<String>,
+    protocol: Option<String>,
+    billing_type: Option<String>,
+    execution_path: Option<String>,
+}
+
+fn parse_query_datetime(raw: &str) -> Option<DateTime<Utc>> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(clean) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(ms) = clean.parse::<i64>() {
+        return DateTime::from_timestamp_millis(ms);
+    }
+    None
+}
+
+fn protocol_endpoint_and_type(p: Protocol) -> (&'static str, &'static str) {
+    match p {
+        Protocol::OpenAiChat => ("/v1/chat/completions", "对话"),
+        Protocol::OpenAiResponses => ("/v1/responses", "响应"),
+        Protocol::AnthropicMessages => ("/v1/messages", "消息"),
+        Protocol::GeminiGenAi => ("/v1beta/models", "Gemini"),
+        Protocol::OpenAiImage | Protocol::GeminiImage => ("/v1/images/generations", "生图"),
+    }
+}
+
+fn protocol_slug(p: Protocol) -> &'static str {
+    match p {
+        Protocol::OpenAiChat => "open_ai_chat",
+        Protocol::OpenAiResponses => "open_ai_responses",
+        Protocol::AnthropicMessages => "anthropic_messages",
+        Protocol::GeminiGenAi => "gemini_gen_ai",
+        Protocol::OpenAiImage => "open_ai_image",
+        Protocol::GeminiImage => "gemini_image",
+    }
+}
+
+fn execution_path_slug(path: ExecutionPath) -> &'static str {
+    match path {
+        ExecutionPath::FastPath => "fast_path",
+        ExecutionPath::IrPath => "ir_path",
+    }
+}
+
+fn event_timestamp(ev: &RequestChargeEvent) -> DateTime<Utc> {
+    ev.request_id
+        .get_timestamp()
+        .and_then(|ts| DateTime::from_timestamp(ts.to_unix().0 as i64, 0))
+        .unwrap_or_else(Utc::now)
+}
+
+async fn user_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UsageQuery>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let start_dt = q.start.as_deref().and_then(parse_query_datetime);
+    let end_dt = q.end.as_deref().and_then(parse_query_datetime);
+    let use_day = q.granularity.as_deref() == Some("day");
+
+    let is_caller_admin = {
+        let guard = state.records.read().await;
+        guard
+            .tenants
+            .get(&snap.tenant_id)
+            .is_some_and(|t| t.role == "admin")
+    };
+    let include_all = is_caller_admin && q.scope.as_deref() == Some("all");
+
+    let (group_names, tenant_meta, account_names) = {
+        let guard = state.records.read().await;
+        let g: HashMap<String, String> = guard
+            .groups
+            .iter()
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
+        let t: HashMap<String, (String, String)> = guard
+            .tenants
+            .iter()
+            .map(|(id, rec)| {
+                (
+                    id.to_string(),
+                    (rec.username.clone(), rec.email.clone().unwrap_or_default()),
+                )
+            })
+            .collect();
+        let a: HashMap<String, String> = guard
+            .accounts
+            .iter()
+            .map(|(id, acc)| (id.clone(), acc.name.clone()))
+            .collect();
+        (g, t, a)
+    };
+
+    let batches = state.mem_logs.batches.lock().await;
+    let range_scoped: Vec<&RequestChargeEvent> = batches
+        .iter()
+        .flatten()
+        .filter(|ev| include_all || ev.tenant_id == snap.tenant_id)
+        .filter(|ev| {
+            let ts = event_timestamp(ev);
+            if let Some(s) = start_dt
+                && ts < s
+            {
+                return false;
+            }
+            if let Some(e) = end_dt
+                && ts > e
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let mut avail_models = std::collections::BTreeSet::new();
+    let mut avail_group_ids = HashSet::new();
+    for &ev in &range_scoped {
+        avail_models.insert(ev.model.clone());
+        avail_group_ids.insert(ev.group_id.to_string());
+    }
+    let mut avail_groups: Vec<Value> = avail_group_ids
+        .into_iter()
+        .map(|gid| {
+            let name = group_names.get(&gid).cloned().unwrap_or_else(|| gid.clone());
+            json!({ "id": gid, "name": name })
+        })
+        .collect();
+    avail_groups.sort_by(|a, b| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .cmp(&b.get("name").and_then(Value::as_str))
+    });
+
+    let user_q = q
+        .user_q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let api_key_q = q
+        .api_key_q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let model_filter = q
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let group_filter = q
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let account_q = q
+        .account_q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let request_type_filter = q
+        .request_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let protocol_filter = q
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let billing_filter = q
+        .billing_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let exec_path_filter = q
+        .execution_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+
+    let filtered: Vec<&RequestChargeEvent> = range_scoped
+        .into_iter()
+        .filter(|ev| {
+            if include_all && let Some(ref uq) = user_q {
+                let tid = ev.tenant_id.to_string();
+                let (uname, email) = tenant_meta
+                    .get(&tid)
+                    .map(|(u, e)| (u.to_lowercase(), e.to_lowercase()))
+                    .unwrap_or_default();
+                if !uname.contains(uq) && !email.contains(uq) && !tid.to_lowercase().contains(uq) {
+                    return false;
+                }
+            }
+            if let Some(ref kq) = api_key_q
+                && !ev.api_key_name.to_lowercase().contains(kq)
+            {
+                return false;
+            }
+            if let Some(mf) = model_filter
+                && ev.model != mf
+            {
+                return false;
+            }
+            if let Some(gf) = group_filter {
+                let gid = ev.group_id.to_string();
+                let gname = group_names.get(&gid).map(String::as_str).unwrap_or("");
+                if gid != gf && gname != gf {
+                    return false;
+                }
+            }
+            if include_all && let Some(ref aq) = account_q {
+                let acc_name = ev
+                    .account_id
+                    .and_then(|aid| account_names.get(&aid.to_string()))
+                    .map(|n| n.to_lowercase())
+                    .unwrap_or_default();
+                if !acc_name.contains(aq) {
+                    return false;
+                }
+            }
+            if let Some(sf) = status_filter {
+                let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
+                if sf == "ok" && !is_ok {
+                    return false;
+                }
+                if sf == "err" && is_ok {
+                    return false;
+                }
+            }
+            if let Some(rf) = request_type_filter {
+                let is_img = matches!(
+                    ev.ingress_protocol,
+                    Protocol::OpenAiImage | Protocol::GeminiImage
+                ) || ev.usage.image_count > 0;
+                if rf == "image" && !is_img {
+                    return false;
+                }
+                if rf == "chat" && is_img {
+                    return false;
+                }
+            }
+            if let Some(pf) = protocol_filter
+                && protocol_slug(ev.ingress_protocol) != pf
+            {
+                return false;
+            }
+            if let Some(bf) = billing_filter {
+                let is_img_bill = ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0;
+                if bf == "image" && !is_img_bill {
+                    return false;
+                }
+                if bf == "token" && is_img_bill {
+                    return false;
+                }
+            }
+            if include_all
+                && let Some(ef) = exec_path_filter
+                && execution_path_slug(ev.execution_path) != ef
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    #[derive(Default)]
+    struct DimAgg {
+        requests: u64,
+        tokens: u64,
+        actual_nano: i64,
+        standard_nano: i64,
+    }
+    #[derive(Clone, Default)]
+    struct SeriesAgg {
+        requests: u64,
+        cache_read_tokens: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_write_tokens: u64,
+        total_tokens: u64,
+        actual_nano: i64,
+    }
+    #[derive(Default)]
+    struct UserAgg {
+        requests: u64,
+        ok_requests: u64,
+        tokens: u64,
+        actual_nano: i64,
+        standard_nano: i64,
+    }
+
+    let mut total_requests = 0u64;
+    let mut error_requests = 0u64;
+    let mut total_tokens = 0u64;
+    let mut sum_input = 0u64;
+    let mut sum_output = 0u64;
+    let mut sum_cache_read = 0u64;
+    let mut sum_cache_write = 0u64;
+    let mut actual_cost_nano = 0i64;
+    let mut standard_cost_nano = 0i64;
+    let mut dur_sum = 0u64;
+    let mut ttft_sum = 0u64;
+    let mut ttft_cnt = 0u64;
+    let mut hit_sum = 0.0f64;
+
+    let mut by_model_map: HashMap<String, DimAgg> = HashMap::new();
+    let mut by_group_map: HashMap<(String, String), DimAgg> = HashMap::new();
+    let mut by_endpoint_map: HashMap<String, DimAgg> = HashMap::new();
+    let mut by_user_map: HashMap<String, UserAgg> = HashMap::new();
+    let mut series_order: Vec<String> = Vec::new();
+    let mut series_map: HashMap<String, SeriesAgg> = HashMap::new();
+
+    let raw_end = end_dt.unwrap_or_else(Utc::now);
+    let raw_start = start_dt.unwrap_or_else(|| {
+        filtered
+            .iter()
+            .map(|ev| event_timestamp(ev))
+            .min()
+            .unwrap_or_else(|| raw_end - chrono::Duration::hours(24))
+    });
+    let eff_start = if raw_start >= raw_end || (raw_end - raw_start).num_minutes() < 60 {
+        raw_end - chrono::Duration::minutes(60)
+    } else {
+        raw_start
+    };
+    let eff_end = raw_end;
+    let total_span_secs = (eff_end - eff_start).num_seconds().max(364) as f64;
+    const HEATMAP_CELLS: usize = 364;
+    let cell_secs = total_span_secs / HEATMAP_CELLS as f64;
+    let mut heatmap_buckets = vec![SeriesAgg::default(); HEATMAP_CELLS];
+
+    for &ev in &filtered {
+        let in_t = ev.usage.uncached_input_tokens;
+        let cr_t = ev.usage.cache_read_tokens;
+        let cw_t = ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens;
+        let out_t = ev.usage.output_tokens;
+        let ev_tokens = in_t + cr_t + cw_t + out_t;
+        let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
+
+        if is_ok {
+            total_requests += 1;
+            total_tokens += ev_tokens;
+            sum_input += in_t;
+            sum_output += out_t;
+            sum_cache_read += cr_t;
+            sum_cache_write += cw_t;
+
+            actual_cost_nano += ev.cost.total_nano_cny;
+            standard_cost_nano += ev.cost.base_nano_cny;
+            dur_sum += ev.metrics.total_duration_ms;
+            if let Some(ttft) = ev.metrics.ttft_ms {
+                ttft_sum += ttft;
+                ttft_cnt += 1;
+            }
+            hit_sum += ev.usage.cache_hit_rate();
+        } else {
+            error_requests += 1;
+        }
+
+        if is_ok {
+            let m = by_model_map.entry(ev.model.clone()).or_default();
+            m.requests += 1;
+            m.tokens += ev_tokens;
+            m.actual_nano += ev.cost.total_nano_cny;
+            m.standard_nano += ev.cost.base_nano_cny;
+
+            let gid = ev.group_id.to_string();
+            let gname = group_names
+                .get(&gid)
+                .cloned()
+                .unwrap_or_else(|| gid.clone());
+            let g = by_group_map.entry((gid, gname)).or_default();
+            g.requests += 1;
+            g.tokens += ev_tokens;
+            g.actual_nano += ev.cost.total_nano_cny;
+            g.standard_nano += ev.cost.base_nano_cny;
+
+            let (ep, _) = protocol_endpoint_and_type(ev.ingress_protocol);
+            let e = by_endpoint_map.entry(ep.to_string()).or_default();
+            e.requests += 1;
+            e.tokens += ev_tokens;
+            e.actual_nano += ev.cost.total_nano_cny;
+            e.standard_nano += ev.cost.base_nano_cny;
+        }
+
+        if include_all {
+            let u = by_user_map.entry(ev.tenant_id.to_string()).or_default();
+            u.requests += 1;
+            if is_ok {
+                u.ok_requests += 1;
+            }
+            u.tokens += ev_tokens;
+            u.actual_nano += ev.cost.total_nano_cny;
+            u.standard_nano += ev.cost.base_nano_cny;
+        }
+
+        let local_dt: DateTime<Local> = event_timestamp(ev).into();
+        let label = if use_day {
+            local_dt.format("%m-%d").to_string()
+        } else {
+            local_dt.format("%m-%d %H:00").to_string()
+        };
+        if !series_map.contains_key(&label) {
+            series_order.push(label.clone());
+        }
+        let s = series_map.entry(label).or_default();
+        s.requests += 1;
+        s.cache_read_tokens += cr_t;
+        s.input_tokens += in_t;
+        s.output_tokens += out_t;
+        s.cache_write_tokens += cw_t;
+        s.total_tokens += ev_tokens;
+        s.actual_nano += ev.cost.total_nano_cny;
+
+        let offset_secs = (event_timestamp(ev) - eff_start).num_seconds().max(0) as f64;
+        let idx = ((offset_secs / cell_secs).floor() as usize).min(HEATMAP_CELLS - 1);
+        let hb = &mut heatmap_buckets[idx];
+        hb.requests += 1;
+        hb.total_tokens += ev_tokens;
+        hb.actual_nano += ev.cost.total_nano_cny;
+    }
+
+    let mut by_model: Vec<(u64, Value)> = by_model_map
+        .into_iter()
+        .map(|(model, agg)| {
+            (
+                agg.tokens.max(agg.requests),
+                json!({
+                    "model": model,
+                    "requests": agg.requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                }),
+            )
+        })
+        .collect();
+    by_model.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let mut by_group: Vec<(u64, Value)> = by_group_map
+        .into_iter()
+        .map(|((group_id, group_name), agg)| {
+            (
+                agg.tokens.max(agg.requests),
+                json!({
+                    "group_id": group_id,
+                    "group_name": group_name,
+                    "requests": agg.requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                }),
+            )
+        })
+        .collect();
+    by_group.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let mut by_endpoint: Vec<(u64, Value)> = by_endpoint_map
+        .into_iter()
+        .map(|(endpoint, agg)| {
+            (
+                agg.tokens.max(agg.requests),
+                json!({
+                    "endpoint": endpoint,
+                    "requests": agg.requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                }),
+            )
+        })
+        .collect();
+    by_endpoint.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let mut by_user_ranked: Vec<((i64, u64, u64), Value)> = by_user_map
+        .into_iter()
+        .map(|(tid, agg)| {
+            let (username, email) = tenant_meta
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| (tid.clone(), String::new()));
+            let success_rate = if agg.requests > 0 {
+                agg.ok_requests as f64 / agg.requests as f64
+            } else {
+                0.0
+            };
+            (
+                (agg.actual_nano, agg.tokens, agg.requests),
+                json!({
+                    "tenant_id": tid,
+                    "username": username,
+                    "email": email,
+                    "requests": agg.requests,
+                    "ok_requests": agg.ok_requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                    "success_rate": success_rate,
+                }),
+            )
+        })
+        .collect();
+    by_user_ranked.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let series: Vec<Value> = series_order
+        .into_iter()
+        .filter_map(|label| {
+            series_map.remove(&label).map(|s| {
+                json!({
+                    "label": label,
+                    "requests": s.requests,
+                    "cache_read_tokens": s.cache_read_tokens,
+                    "input_tokens": s.input_tokens,
+                    "output_tokens": s.output_tokens,
+                    "cache_write_tokens": s.cache_write_tokens,
+                    "total_tokens": s.total_tokens,
+                    "actual_cost_cny": (s.actual_nano as f64 / NANO_PER_CNY as f64 * 10000.0).round() / 10000.0,
+                })
+            })
+        })
+        .collect();
+
+    // Continuous 7x52 (364 equal-slice) tile matrix matching compact reference heatmap
+    let use_date_tick = total_span_secs > 48.0 * 3600.0;
+    let mut heatmap: Vec<Value> = Vec::with_capacity(HEATMAP_CELLS);
+    for (idx, cell) in heatmap_buckets.iter().enumerate() {
+        let b_start = eff_start + chrono::Duration::milliseconds((idx as f64 * cell_secs * 1000.0).round() as i64);
+        let b_end = eff_start + chrono::Duration::milliseconds(((idx + 1) as f64 * cell_secs * 1000.0).round() as i64);
+        let b_start_local: DateTime<Local> = b_start.into();
+        let b_end_local: DateTime<Local> = b_end.into();
+        let date = b_start_local.format("%Y-%m-%d").to_string();
+        let label = if use_date_tick {
+            format!(
+                "{} ~ {}",
+                b_start_local.format("%m-%d %H:%M"),
+                b_end_local.format("%m-%d %H:%M")
+            )
+        } else {
+            format!(
+                "{} ~ {}",
+                b_start_local.format("%H:%M"),
+                b_end_local.format("%H:%M")
+            )
+        };
+        heatmap.push(json!({
+            "key": format!("cell-{idx}"),
+            "date": date,
+            "start_at": b_start.to_rfc3339(),
+            "end_at": b_end.to_rfc3339(),
+            "label": label,
+            "requests": cell.requests,
+            "tokens": cell.total_tokens,
+            "actual_cost_nano_cny": cell.actual_nano,
+            "actual_cost_cny": (cell.actual_nano as f64 / NANO_PER_CNY as f64 * 10000.0).round() / 10000.0,
+        }));
+    }
+    let heatmap_ticks: Vec<String> = [0.0f64, 0.25, 0.5, 0.75, 1.0]
+        .iter()
+        .map(|frac| {
+            let t = eff_start + chrono::Duration::milliseconds((frac * total_span_secs * 1000.0).round() as i64);
+            let local_t: DateTime<Local> = t.into();
+            if use_date_tick {
+                local_t.format("%m-%d %H:%M").to_string()
+            } else {
+                local_t.format("%H:%M").to_string()
+            }
+        })
+        .collect();
+
+    let limit = q.limit.unwrap_or(500).min(2000);
+    let serialize_row = |ev: &RequestChargeEvent| -> Value {
+        let gid = ev.group_id.to_string();
+        let gname = group_names
+            .get(&gid)
+            .cloned()
+            .unwrap_or_else(|| gid.clone());
+        let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
+        let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
+            "image"
+        } else {
+            "token"
+        };
+        let request_mode = ev.request_mode.clone().unwrap_or_else(|| {
+            if billing_type == "image" {
+                "image".to_string()
+            } else {
+                "stream".to_string()
+            }
+        });
+        let is_err = ev.status_code >= 400 || ev.error_kind.is_some();
+        let (err_cat, user_err_msg) = if is_err {
+            let (cat, msg) = crate::pipeline::sanitize_user_error(
+                ev.status_code,
+                ev.error_kind.as_deref(),
+                ev.upstream_error_message.as_deref(),
+            );
+            (Some(cat), Some(msg))
+        } else {
+            (None, None)
+        };
+        let mut obj = json!({
+            "id": ev.request_id,
+            "created_at": event_timestamp(ev),
+            "model": ev.model,
+            "api_key_name": ev.api_key_name,
+            "group_id": ev.group_id,
+            "group_name": gname,
+            "endpoint": ep,
+            "request_type": req_type,
+            "request_mode": request_mode,
+            "reasoning_effort": ev.reasoning_effort,
+            "ingress_protocol": protocol_slug(ev.ingress_protocol),
+            "upstream_protocol": protocol_slug(ev.upstream_protocol),
+            "execution_path": execution_path_slug(ev.execution_path),
+            "billing_type": billing_type,
+            "status_code": ev.status_code,
+            "error_kind": ev.error_kind,
+            "error_category": err_cat,
+            "user_error_message": user_err_msg,
+            "uncached_input_tokens": ev.usage.uncached_input_tokens,
+            "cache_read_tokens": ev.usage.cache_read_tokens,
+            "cache_write_5m_tokens": ev.usage.cache_write_5m_tokens,
+            "cache_write_1h_tokens": ev.usage.cache_write_1h_tokens,
+            "output_tokens": ev.usage.output_tokens,
+            "reasoning_tokens": ev.usage.reasoning_tokens,
+            "image_count": ev.usage.image_count,
+            "cache_hit_rate": ev.usage.cache_hit_rate(),
+            "ttft_ms": ev.metrics.ttft_ms,
+            "total_duration_ms": ev.metrics.total_duration_ms,
+            "tps": ev.metrics.tps(&ev.usage),
+            "cost_nano_cny": ev.cost.total_nano_cny,
+            "base_cost_nano_cny": ev.cost.base_nano_cny,
+            "input_cost_nano_cny": ev.cost.input_nano_cny,
+            "cache_read_cost_nano_cny": ev.cost.cache_read_nano_cny,
+            "cache_write_cost_nano_cny": ev.cost.cache_write_nano_cny,
+            "output_cost_nano_cny": ev.cost.output_nano_cny,
+            "image_cost_nano_cny": ev.cost.image_nano_cny,
+            "group_multiplier_bps": ev.cost.group_multiplier_bps,
+            "user_multiplier_bps": ev.cost.user_multiplier_bps,
+        });
+        if include_all && let Some(map) = obj.as_object_mut() {
+            let tid = ev.tenant_id.to_string();
+            let (uname, email) = tenant_meta
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| (tid.clone(), String::new()));
+            let acc_id = ev.account_id.map(|id| id.to_string());
+            let acc_name = acc_id
+                .as_ref()
+                .and_then(|aid| account_names.get(aid))
+                .cloned();
+            map.insert("tenant_id".to_string(), json!(tid));
+            map.insert("username".to_string(), json!(uname));
+            map.insert("email".to_string(), json!(email));
+            map.insert("account_id".to_string(), json!(acc_id));
+            map.insert("account_name".to_string(), json!(acc_name));
+            map.insert(
+                "upstream_cost_nano_cny".to_string(),
+                json!(ev.upstream_cost_nano_cny),
+            );
+            map.insert("profit_nano_cny".to_string(), json!(ev.profit_nano_cny));
+            if is_err {
+                map.insert(
+                    "upstream_status_code".to_string(),
+                    json!(ev.upstream_status_code.unwrap_or(ev.status_code)),
+                );
+                map.insert(
+                    "upstream_error_message".to_string(),
+                    json!(
+                        ev.upstream_error_message
+                            .clone()
+                            .or_else(|| ev.error_kind.clone())
+                            .unwrap_or_else(|| format!("HTTP {}", ev.status_code))
+                    ),
+                );
+                map.insert(
+                    "upstream_error_detail".to_string(),
+                    json!(ev.upstream_error_detail.clone()),
+                );
+            }
+        }
+        obj
+    };
+
+    let items: Vec<Value> = filtered
+        .iter()
+        .rev()
+        .filter(|ev| ev.status_code < 400 && ev.error_kind.is_none())
+        .take(limit)
+        .map(|ev| serialize_row(ev))
+        .collect();
+    let error_items: Vec<Value> = filtered
+        .iter()
+        .rev()
+        .filter(|ev| ev.status_code >= 400 || ev.error_kind.is_some())
+        .take(limit)
+        .map(|ev| serialize_row(ev))
+        .collect();
+
+    Json(json!({
+        "summary": {
+            "total_requests": total_requests,
+            "error_requests": error_requests,
+            "total_tokens": total_tokens,
+            "input_tokens": sum_input,
+            "output_tokens": sum_output,
+            "cache_read_tokens": sum_cache_read,
+            "cache_write_tokens": sum_cache_write,
+            "actual_cost_nano_cny": actual_cost_nano,
+            "standard_cost_nano_cny": standard_cost_nano,
+            "avg_duration_ms": dur_sum.checked_div(total_requests),
+            "avg_ttft_ms": ttft_sum.checked_div(ttft_cnt),
+            "avg_cache_hit_rate": if total_requests > 0 { hit_sum / total_requests as f64 } else { 0.0 },
+        },
+        "by_model": by_model.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "by_group": by_group.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "by_endpoint": by_endpoint.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "by_user": by_user_ranked.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "heatmap": heatmap,
+        "heatmap_ticks": heatmap_ticks,
+        "heatmap_granularity": if use_date_tick { "day" } else { "hour" },
+        "filter_options": {
+            "models": avail_models.into_iter().collect::<Vec<_>>(),
+            "groups": avail_groups,
+        },
+        "series": series,
+        "items": items,
+        "error_items": error_items,
+    }))
+    .into_response()
+}
+
+async fn user_analytics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let batches = state.mem_logs.batches.lock().await;
+    let events: Vec<&RequestChargeEvent> = batches
+        .iter()
+        .flatten()
+        .filter(|ev| ev.tenant_id == snap.tenant_id)
+        .collect();
+    let (summary, series, by_model, by_protocol) = aggregate_events(&events);
+    Json(json!({
+        "summary": summary,
+        "series": series,
+        "by_model": by_model,
+        "by_protocol": by_protocol,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RedeemReq {
+    code: String,
+}
+
+async fn user_redeem(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemReq>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if let Some(pg) = &state.pg {
+        return match pg.redeem_code(snap.tenant_id, &req.code).await {
+            Ok(res) => {
+                state.cache.invalidate_all().await;
+                Json(res).into_response()
+            }
+            Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+        };
+    }
+
+    let code_hash = hash_secret(req.code.trim());
+    let mut guard = state.records.write().await;
+    let Some(code_rec) = guard.redeem_codes.get_mut(&code_hash) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("兑换码不存在，请核对后重试"),
+            Protocol::OpenAiChat,
+        );
+    };
+    if code_rec.used_by_tenant_id.is_some() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("该兑换码已被核销使用"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let amount = code_rec.amount_nano_cny;
+    code_rec.used_by_tenant_id = Some(snap.tenant_id);
+    code_rec.used_at = Some(chrono::Utc::now());
+
+    let new_bal = if let Some(t) = guard.tenants.get_mut(&snap.tenant_id) {
+        t.balance_nano_cny += amount;
+        t.balance_nano_cny
+    } else {
+        amount
+    };
+    let (tenant_email, tenant_username) = guard
+        .tenants
+        .get(&snap.tenant_id)
+        .map(|t| (t.email.clone(), t.username.clone()))
+        .unwrap_or_default();
+    let ref_id = format!("redeem:{}", Uuid::now_v7());
+    guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
+        id: Uuid::now_v7(),
+        tenant_id: snap.tenant_id,
+        delta_nano_cny: amount,
+        balance_after_nano_cny: new_bal,
+        kind: "redeem".to_string(),
+        reason: "卡密兑换充值".to_string(),
+        ref_id: ref_id.clone(),
+        created_at: chrono::Utc::now(),
+    });
+    credit_aff_commission_if_applicable(&mut guard, snap.tenant_id, amount, "redeem");
+    let site_for_mail = guard.site_settings.clone();
+    drop(guard);
+    state.persist_site_state().await;
+    state.cache.invalidate_all().await;
+    if let Some(email) = tenant_email {
+        spawn_recharge_email_notification(
+            site_for_mail,
+            email,
+            tenant_username,
+            amount,
+            new_bal,
+            "卡密兑换",
+            ref_id,
+        );
+    }
+    Json(json!({
+        "tenant_id": snap.tenant_id,
+        "delta_nano_cny": amount,
+        "balance_after_nano_cny": new_bal,
+        "balance_cny": nano_to_cny_string(new_bal),
+    }))
+    .into_response()
+}
+
+fn collect_payment_providers(
+    pay: &crate::state::PaymentSettings,
+    preferred_type: Option<&str>,
+) -> Vec<PaymentProviderInstance> {
+    let mut list: Vec<PaymentProviderInstance> = pay
+        .providers
+        .iter()
+        .filter(|p| p.enabled && pay.enabled_provider_types.iter().any(|t| t == &p.provider_type))
+        .filter(|p| preferred_type.is_none_or(|pt| p.provider_type == pt))
+        .cloned()
+        .collect();
+    if list.is_empty()
+        && pay.alipay_enabled
+        && !pay.alipay_app_id.trim().is_empty()
+        && preferred_type.is_none_or(|pt| pt == "alipay")
+    {
+        list.push(PaymentProviderInstance {
+            id: "legacy-alipay".to_string(),
+            name: "支付宝官方".to_string(),
+            provider_type: "alipay".to_string(),
+            enabled: true,
+            allow_refund: true,
+            app_id: pay.alipay_app_id.clone(),
+            private_key: pay.alipay_private_key.clone(),
+            public_key: pay.alipay_public_key.clone(),
+            sandbox: pay.alipay_sandbox,
+            weight: 100,
+            endpoint_url: String::new(),
+            merchant_id: String::new(),
+            merchant_key: String::new(),
+            private_key_set: !pay.alipay_private_key.is_empty(),
+            merchant_key_set: false,
+        });
+    }
+    list
+}
+
+fn select_payment_provider(
+    pay: &crate::state::PaymentSettings,
+    preferred_type: Option<&str>,
+    rr_counter: &std::sync::atomic::AtomicUsize,
+) -> Option<PaymentProviderInstance> {
+    let list = collect_payment_providers(pay, preferred_type);
+    if list.is_empty() {
+        return None;
+    }
+    let idx = rr_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if pay.load_balance_strategy == "weight" {
+        let total_w: usize = list.iter().map(|p| p.weight.max(1) as usize).sum();
+        if total_w > 0 {
+            let mut pick = idx % total_w;
+            for p in &list {
+                let w = p.weight.max(1) as usize;
+                if pick < w {
+                    return Some(p.clone());
+                }
+                pick -= w;
+            }
+        }
+    }
+    Some(list[idx % list.len()].clone())
+}
+
+fn find_payment_provider(
+    pay: &crate::state::PaymentSettings,
+    provider_id: &str,
+) -> Option<PaymentProviderInstance> {
+    collect_payment_providers(pay, None)
+        .into_iter()
+        .find(|p| p.id == provider_id)
+        .or_else(|| pay.providers.iter().find(|p| p.id == provider_id).cloned())
+}
+
+async fn settle_payment_order_paid(
+    state: &AppState,
+    out_trade_no: &str,
+    trade_no: Option<&str>,
+) -> Result<PaymentOrderRecord, CanonicalError> {
+    let mut mail_info: Option<(crate::state::SiteSettings, String, String, i64, i64, String, String)> =
+        None;
+    let settled = {
+        let mut guard = state.records.write().await;
+        let idx = guard
+            .payment_orders
+            .iter()
+            .position(|o| o.out_trade_no == out_trade_no)
+            .ok_or_else(|| CanonicalError::bad_request("未找到对应充值订单"))?;
+        let cur_status = guard.payment_orders[idx].status.clone();
+        if matches!(cur_status.as_str(), "paid" | "refunded" | "refunding") {
+            return Ok(guard.payment_orders[idx].clone());
+        }
+        if cur_status != "pending" {
+            return Err(CanonicalError::bad_request(format!(
+                "订单当前状态为 {cur_status}，无法完成入账"
+            )));
+        }
+
+        let tenant_id = guard.payment_orders[idx].tenant_id;
+        let amount_nano = guard.payment_orders[idx].amount_nano_cny;
+        let provider_name = guard.payment_orders[idx].provider_name.clone();
+        let now = Utc::now();
+        guard.payment_orders[idx].status = "paid".to_string();
+        if let Some(tn) = trade_no.filter(|s| !s.trim().is_empty()) {
+            guard.payment_orders[idx].trade_no = Some(tn.trim().to_string());
+        }
+        guard.payment_orders[idx].paid_at = Some(now);
+        let order_snapshot = guard.payment_orders[idx].clone();
+
+        if let Some(t) = guard.tenants.get_mut(&tenant_id) {
+            t.balance_nano_cny += amount_nano;
+            let bal_after = t.balance_nano_cny;
+            let t_email = t.email.clone();
+            let t_name = t.username.clone();
+            guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
+                id: Uuid::now_v7(),
+                tenant_id,
+                delta_nano_cny: amount_nano,
+                balance_after_nano_cny: bal_after,
+                kind: "recharge".to_string(),
+                reason: format!("在线充值 ({provider_name})"),
+                ref_id: format!("pay:{out_trade_no}"),
+                created_at: now,
+            });
+            credit_aff_commission_if_applicable(&mut guard, tenant_id, amount_nano, "online_recharge");
+            if let Some(em) = t_email {
+                mail_info = Some((
+                    guard.site_settings.clone(),
+                    em,
+                    t_name,
+                    amount_nano,
+                    bal_after,
+                    provider_name,
+                    out_trade_no.to_string(),
+                ));
+            }
+        }
+        order_snapshot
+    };
+
+    if let Some(pg) = &state.pg
+        && let Some(tn) = trade_no
+    {
+        let _ = pg.mark_alipay_order_paid(out_trade_no, tn).await;
+    }
+    if let Some((site, em, uname, delta, bal, method, order_no)) = mail_info {
+        spawn_recharge_email_notification(site, em, uname, delta, bal, &method, order_no);
+    }
+    state.cache.invalidate_all().await;
+    state.persist_site_state().await;
+    Ok(settled)
+}
+
+#[derive(Deserialize)]
+struct CreatePaymentOrderReq {
+    amount_cny: f64,
+    provider_type: Option<String>,
+}
+
+async fn user_create_payment_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePaymentOrderReq>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if !req.amount_cny.is_finite() || req.amount_cny <= 0.0 {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请输入大于 0 的充值金额"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let rounded_cny = (req.amount_cny * 100.0).round() / 100.0;
+    let amount_nano = (rounded_cny * NANO_PER_CNY as f64).round() as i64;
+    let amount_str = format!("{rounded_cny:.2}");
+
+    let (site, provider, username, email, pending_count) = {
+        let mut guard = state.records.write().await;
+        let now = Utc::now();
+        for o in guard.payment_orders.iter_mut() {
+            if o.status == "pending" && o.expires_at <= now {
+                o.status = "expired".to_string();
+            }
+        }
+        let pay = &guard.site_settings.payment;
+        let active_list = collect_payment_providers(pay, req.provider_type.as_deref());
+        if !(pay.enabled || pay.alipay_enabled || !active_list.is_empty()) || active_list.is_empty() {
+            return error_to_http_response(
+                &CanonicalError::bad_request("管理员尚未启用线上支付或未配置可用支付渠道"),
+                Protocol::OpenAiChat,
+            );
+        }
+        if rounded_cny < pay.alipay_min_amount_cny || rounded_cny > pay.alipay_max_amount_cny {
+            return error_to_http_response(
+                &CanonicalError::bad_request(format!(
+                    "单笔充值金额需在 ¥{:.2} ~ ¥{:.2} 之间",
+                    pay.alipay_min_amount_cny, pay.alipay_max_amount_cny
+                )),
+                Protocol::OpenAiChat,
+            );
+        }
+        let pending = guard
+            .payment_orders
+            .iter()
+            .filter(|o| o.tenant_id == snap.tenant_id && o.status == "pending")
+            .count() as u32;
+        if pending >= pay.max_pending_orders {
+            return error_to_http_response(
+                &CanonicalError::bad_request(format!(
+                    "最多同时存在 {} 笔待支付订单，请先支付或取消后再发起",
+                    pay.max_pending_orders
+                )),
+                Protocol::OpenAiChat,
+            );
+        }
+        let Some(provider) = select_payment_provider(
+            pay,
+            req.provider_type.as_deref(),
+            &state.payment_rr_counter,
+        ) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("暂无匹配的可用支付服务商实例"),
+                Protocol::OpenAiChat,
+            );
+        };
+        let t = guard.tenants.get(&snap.tenant_id);
+        let uname = t.map(|u| u.username.clone()).unwrap_or_else(|| "user".to_string());
+        let uemail = t.and_then(|u| u.email.clone());
+        (guard.site_settings.clone(), provider, uname, uemail, pending)
+    };
+    let _ = pending_count;
+
+    let origin = extract_request_origin(&headers, &site.primary_api_url);
+    let out_trade_no = format!("RF{}", Uuid::now_v7().simple());
+    let subject = format!("{} 账户余额充值 ¥{}", site.site_name, amount_str);
+    let notify_url = if provider.provider_type == "epay" {
+        format!("{origin}/api/payments/epay/notify")
+    } else if !site.payment.alipay_notify_url.trim().is_empty() {
+        site.payment.alipay_notify_url.trim().to_string()
+    } else {
+        format!("{origin}/api/payments/alipay/notify")
+    };
+    let return_url = format!("{origin}/portal/balance");
+
+    let client = reqwest::Client::new();
+    let precreate = if provider.provider_type == "alipay" {
+        payment::alipay_trade_precreate(
+            &client,
+            &provider,
+            &notify_url,
+            &out_trade_no,
+            &subject,
+            &amount_str,
+        )
+        .await
+    } else if provider.provider_type == "epay" {
+        payment::epay_create_order(
+            &client,
+            &provider,
+            &payment::EpayOrderRequest {
+                notify_url: &notify_url,
+                return_url: &return_url,
+                out_trade_no: &out_trade_no,
+                subject: &subject,
+                amount_cny: &amount_str,
+                pay_type: "alipay",
+            },
+        )
+        .await
+    } else {
+        Err(format!("暂不支持的支付类型：{}", provider.provider_type))
+    };
+
+    let res = match precreate {
+        Ok(r) => r,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, e),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+
+    let now = Utc::now();
+    let order = PaymentOrderRecord {
+        id: Uuid::now_v7(),
+        out_trade_no: out_trade_no.clone(),
+        trade_no: None,
+        tenant_id: snap.tenant_id,
+        username,
+        email,
+        provider_id: provider.id,
+        provider_name: provider.name,
+        provider_type: provider.provider_type,
+        amount_nano_cny: amount_nano,
+        amount_cny: amount_str,
+        status: "pending".to_string(),
+        qr_code: res.qr_code.clone(),
+        pay_url: res.pay_url.clone(),
+        notify_url,
+        refund_amount_nano_cny: 0,
+        refund_reason: None,
+        refunded_at: None,
+        force_refund: false,
+        refund_error: None,
+        created_at: now,
+        paid_at: None,
+        expires_at: now + chrono::Duration::minutes(15),
+    };
+    state.records.write().await.payment_orders.insert(0, order.clone());
+    state.persist_site_state().await;
+
+    Json(json!({
+        "order": order,
+        "qr_code": order.qr_code,
+        "pay_url": order.pay_url,
+    }))
+    .into_response()
+}
+
+async fn user_get_payment_order(
+    State(state): State<AppState>,
+    Path(out_trade_no): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let is_admin = check_admin(&state, &headers).await.is_ok();
+    let (mut order, provider_opt) = {
+        let guard = state.records.read().await;
+        let Some(o) = guard
+            .payment_orders
+            .iter()
+            .find(|o| o.out_trade_no == out_trade_no && (is_admin || o.tenant_id == snap.tenant_id))
+            .cloned()
+        else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到对应充值订单"),
+                Protocol::OpenAiChat,
+            );
+        };
+        let p = find_payment_provider(&guard.site_settings.payment, &o.provider_id);
+        (o, p)
+    };
+
+    if order.status == "pending" && Utc::now() > order.expires_at {
+        let mut guard = state.records.write().await;
+        if let Some(o) = guard.payment_orders.iter_mut().find(|o| o.out_trade_no == out_trade_no) {
+            o.status = "expired".to_string();
+            order = o.clone();
+        }
+        drop(guard);
+        state.persist_site_state().await;
+    } else if order.status == "pending"
+        && order.provider_type == "alipay"
+        && let Some(provider) = provider_opt
+    {
+        let client = reqwest::Client::new();
+        if let Ok(q) = payment::alipay_trade_query(&client, &provider, &out_trade_no).await
+            && (q.trade_status == "TRADE_SUCCESS" || q.trade_status == "TRADE_FINISHED")
+            && let Ok(updated) =
+                settle_payment_order_paid(&state, &out_trade_no, q.trade_no.as_deref()).await
+        {
+            order = updated;
+        }
+    }
+
+    Json(json!({ "order": order })).into_response()
+}
+
+async fn user_cancel_payment_order(
+    State(state): State<AppState>,
+    Path(out_trade_no): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    let pay_cfg = state.records.read().await.site_settings.payment.clone();
+    if pay_cfg.cancel_rate_limit_enabled {
+        let win_secs = match pay_cfg.cancel_rate_limit_window_unit.as_str() {
+            "minute" => i64::from(pay_cfg.cancel_rate_limit_window_value.max(1)) * 60,
+            "day" => i64::from(pay_cfg.cancel_rate_limit_window_value.max(1)) * 86_400,
+            _ => i64::from(pay_cfg.cancel_rate_limit_window_value.max(1)) * 3_600,
+        };
+        let now_inst = std::time::Instant::now();
+        let mut win = state.cancel_rate_windows.write().await;
+        let q = win.entry(snap.tenant_id).or_default();
+        if let Some(cutoff) = now_inst.checked_sub(std::time::Duration::from_secs(win_secs as u64)) {
+            while q.front().is_some_and(|t| *t < cutoff) {
+                q.pop_front();
+            }
+        }
+        if q.len() >= pay_cfg.cancel_rate_limit_max_count as usize {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::RateLimited,
+                    429,
+                    "短时间内取消订单次数过多，请稍后再试",
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+        q.push_back(now_inst);
+    }
+
+    let order = {
+        let mut guard = state.records.write().await;
+        let Some(o) = guard
+            .payment_orders
+            .iter_mut()
+            .find(|o| o.out_trade_no == out_trade_no && o.tenant_id == snap.tenant_id)
+        else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到可取消的订单"),
+                Protocol::OpenAiChat,
+            );
+        };
+        if o.status != "pending" {
+            return error_to_http_response(
+                &CanonicalError::bad_request("仅待支付订单可以取消"),
+                Protocol::OpenAiChat,
+            );
+        }
+        o.status = "cancelled".to_string();
+        o.clone()
+    };
+    state.persist_site_state().await;
+    Json(json!({ "order": order })).into_response()
+}
+
+async fn alipay_notify(
+    State(state): State<AppState>,
+    axum::Form(params): axum::Form<BTreeMap<String, String>>,
+) -> Response {
+    let out_trade_no = params.get("out_trade_no").map(String::as_str).unwrap_or("");
+    let trade_status = params.get("trade_status").map(String::as_str).unwrap_or("");
+    let trade_no = params.get("trade_no").map(String::as_str);
+    if out_trade_no.is_empty() {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    }
+
+    let (order_opt, provider_opt) = {
+        let guard = state.records.read().await;
+        let ord = guard
+            .payment_orders
+            .iter()
+            .find(|o| o.out_trade_no == out_trade_no)
+            .cloned();
+        let prov = ord
+            .as_ref()
+            .and_then(|o| find_payment_provider(&guard.site_settings.payment, &o.provider_id));
+        (ord, prov)
+    };
+    let (Some(order), Some(provider)) = (order_opt, provider_opt) else {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    };
+    if provider.public_key.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    }
+    match payment::verify_alipay_notify_params(&params, &provider.public_key) {
+        Ok(true) => {}
+        _ => return (StatusCode::BAD_REQUEST, "fail").into_response(),
+    }
+    if trade_status != "TRADE_SUCCESS" && trade_status != "TRADE_FINISHED" {
+        return (StatusCode::OK, "success").into_response();
+    }
+    if let Some(total_amount_str) = params.get("total_amount")
+        && let (Ok(cb_amt), Ok(ord_amt)) = (
+            total_amount_str.trim().parse::<f64>(),
+            order.amount_cny.trim().parse::<f64>(),
+        )
+        && (cb_amt - ord_amt).abs() > 0.011
+    {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    }
+
+    match settle_payment_order_paid(&state, out_trade_no, trade_no).await {
+        Ok(_) => (StatusCode::OK, "success").into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "fail").into_response(),
+    }
+}
+
+async fn handle_epay_notify_params(
+    state: AppState,
+    params: BTreeMap<String, String>,
+) -> Response {
+    let out_trade_no = params.get("out_trade_no").map(String::as_str).unwrap_or("");
+    let trade_status = params.get("trade_status").map(String::as_str).unwrap_or("");
+    let trade_no = params.get("trade_no").map(String::as_str);
+    if out_trade_no.is_empty() {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    }
+    let (order_opt, provider_opt) = {
+        let guard = state.records.read().await;
+        let ord = guard
+            .payment_orders
+            .iter()
+            .find(|o| o.out_trade_no == out_trade_no)
+            .cloned();
+        let prov = ord
+            .as_ref()
+            .and_then(|o| find_payment_provider(&guard.site_settings.payment, &o.provider_id));
+        (ord, prov)
+    };
+    let (Some(order), Some(provider)) = (order_opt, provider_opt) else {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    };
+    if provider.merchant_key.trim().is_empty() || !payment::verify_epay_md5(&params, &provider.merchant_key)
+    {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    }
+    if trade_status != "TRADE_SUCCESS" {
+        return (StatusCode::OK, "success").into_response();
+    }
+    if let Some(money_str) = params.get("money")
+        && let (Ok(cb_amt), Ok(ord_amt)) = (
+            money_str.trim().parse::<f64>(),
+            order.amount_cny.trim().parse::<f64>(),
+        )
+        && (cb_amt - ord_amt).abs() > 0.011
+    {
+        return (StatusCode::BAD_REQUEST, "fail").into_response();
+    }
+    match settle_payment_order_paid(&state, out_trade_no, trade_no).await {
+        Ok(_) => (StatusCode::OK, "success").into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "fail").into_response(),
+    }
+}
+
+async fn epay_notify_get(
+    State(state): State<AppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    handle_epay_notify_params(state, params).await
+}
+
+async fn epay_notify_post(
+    State(state): State<AppState>,
+    axum::Form(params): axum::Form<BTreeMap<String, String>>,
+) -> Response {
+    handle_epay_notify_params(state, params).await
+}
+
+async fn admin_list_payment_orders(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let mut items: Vec<Value> = guard
+        .payment_orders
+        .iter()
+        .map(|o| {
+            let allow_refund = find_payment_provider(&guard.site_settings.payment, &o.provider_id)
+                .is_some_and(|p| p.allow_refund);
+            let current_balance_nano_cny = guard
+                .tenants
+                .get(&o.tenant_id)
+                .map(|t| t.balance_nano_cny)
+                .unwrap_or(0);
+            json!({
+                "order": o,
+                "allow_refund": allow_refund,
+                "current_balance_nano_cny": current_balance_nano_cny,
+                "current_balance_cny": nano_to_cny_string(current_balance_nano_cny),
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        let ta = a["order"]["created_at"].as_str().unwrap_or("");
+        let tb = b["order"]["created_at"].as_str().unwrap_or("");
+        tb.cmp(ta)
+    });
+    Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AdminRefundOrderReq {
+    refund_amount_cny: Option<f64>,
+    reason: Option<String>,
+    #[serde(default = "default_true_flag")]
+    deduct_balance: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+async fn admin_refund_payment_order(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<AdminRefundOrderReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("管理员退款")
+        .to_string();
+
+    // LinkSyncx 2-Phase Admin Refund:
+    // Phase 1: Validate order status, provider allow_refund, and check user balance shortfall.
+    // Phase 2: Lock order -> deduct available balance -> call payment gateway refund -> roll back on failure.
+    let (order_snapshot, provider, actual_deducted) = {
+        let mut guard = state.records.write().await;
+        let idx = match guard.payment_orders.iter().position(|o| o.id == id) {
+            Some(i) => i,
+            None => {
+                return error_to_http_response(
+                    &CanonicalError::bad_request("未找到对应充值订单"),
+                    Protocol::OpenAiChat,
+                );
+            }
+        };
+        let order = guard.payment_orders[idx].clone();
+        if order.status != "paid" && order.status != "refund_failed" {
+            return error_to_http_response(
+                &CanonicalError::bad_request(format!(
+                    "订单状态为「{}」，仅已支付或退款失败订单可执行退款",
+                    order.status
+                )),
+                Protocol::OpenAiChat,
+            );
+        }
+        let Some(provider) = find_payment_provider(&guard.site_settings.payment, &order.provider_id) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到该订单关联的支付服务商实例"),
+                Protocol::OpenAiChat,
+            );
+        };
+        if !provider.allow_refund {
+            return error_to_http_response(
+                &CanonicalError::bad_request("该支付服务商实例未开启「允许退款」开关，请先在支付设置中启用"),
+                Protocol::OpenAiChat,
+            );
+        }
+
+        let refund_nano = match req.refund_amount_cny {
+            Some(v) if v.is_finite() && v > 0.0 => {
+                let r = ((v * 100.0).round() / 100.0 * NANO_PER_CNY as f64).round() as i64;
+                r.min(order.amount_nano_cny)
+            }
+            _ => order.amount_nano_cny,
+        };
+        if refund_nano <= 0 || refund_nano > order.amount_nano_cny {
+            return error_to_http_response(
+                &CanonicalError::bad_request("退款金额无效或超过订单原金额"),
+                Protocol::OpenAiChat,
+            );
+        }
+
+        let mut deducted = 0i64;
+        if req.deduct_balance
+            && let Some(t) = guard.tenants.get(&order.tenant_id)
+        {
+            if t.balance_nano_cny < refund_nano && !req.force {
+                let cur_bal = t.balance_nano_cny;
+                return Json(json!({
+                    "success": false,
+                    "require_force": true,
+                    "current_balance_nano_cny": cur_bal,
+                    "current_balance_cny": nano_to_cny_string(cur_bal),
+                    "refund_amount_nano_cny": refund_nano,
+                    "refund_amount_cny": nano_to_cny_string(refund_nano),
+                    "warning": format!(
+                        "用户当前可用余额（¥{}）低于退款金额（¥{}），部分额度已被消费。勾选「强制退款」后将扣减其全部可用余额（剩余不足部分忽略）并向网关原路退款。",
+                        nano_to_cny_string(cur_bal),
+                        nano_to_cny_string(refund_nano)
+                    ),
+                }))
+                .into_response();
+            }
+            deducted = refund_nano.min(t.balance_nano_cny.max(0));
+        }
+
+        // Atomic transition to `refunding` & pre-deduct balance before calling gateway.
+        guard.payment_orders[idx].status = "refunding".to_string();
+        guard.payment_orders[idx].refund_amount_nano_cny = refund_nano;
+        guard.payment_orders[idx].refund_reason = Some(reason.clone());
+        guard.payment_orders[idx].force_refund = req.force;
+        guard.payment_orders[idx].refund_error = None;
+        if deducted > 0
+            && let Some(t) = guard.tenants.get_mut(&order.tenant_id)
+        {
+            t.balance_nano_cny -= deducted;
+            let bal_after = t.balance_nano_cny;
+            guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
+                id: Uuid::now_v7(),
+                tenant_id: order.tenant_id,
+                delta_nano_cny: -deducted,
+                balance_after_nano_cny: bal_after,
+                kind: "refund".to_string(),
+                reason: format!("订单退款扣回 ({})", order.out_trade_no),
+                ref_id: format!("refund:{}", order.out_trade_no),
+                created_at: Utc::now(),
+            });
+        }
+        (guard.payment_orders[idx].clone(), provider, deducted)
+    };
+
+    let refund_cny_str = format!(
+        "{:.2}",
+        order_snapshot.refund_amount_nano_cny as f64 / NANO_PER_CNY as f64
+    );
+    let out_request_no = format!("RFND{}", Uuid::now_v7().simple());
+    let gateway_res = if provider.provider_type == "alipay" {
+        let client = reqwest::Client::new();
+        payment::alipay_trade_refund(
+            &client,
+            &provider,
+            &order_snapshot.out_trade_no,
+            order_snapshot.trade_no.as_deref(),
+            &refund_cny_str,
+            &reason,
+            &out_request_no,
+        )
+        .await
+    } else {
+        Err(format!(
+            "服务商类型「{}」暂不支持自动网关原路退款，请至商户后台处理",
+            provider.provider_type
+        ))
+    };
+
+    match gateway_res {
+        Ok(()) => {
+            let final_order = {
+                let mut guard = state.records.write().await;
+                let idx = guard.payment_orders.iter().position(|o| o.id == id).unwrap();
+                guard.payment_orders[idx].status = "refunded".to_string();
+                guard.payment_orders[idx].refunded_at = Some(Utc::now());
+                guard.payment_orders[idx].refund_error = None;
+                guard.payment_orders[idx].clone()
+            };
+            state.cache.invalidate_all().await;
+            state.persist_site_state().await;
+            Json(json!({
+                "success": true,
+                "order": final_order,
+            }))
+            .into_response()
+        }
+        Err(gw_err) => {
+            // Rollback pre-deducted balance on gateway failure.
+            {
+                let mut guard = state.records.write().await;
+                if actual_deducted > 0
+                    && let Some(t) = guard.tenants.get_mut(&order_snapshot.tenant_id)
+                {
+                    t.balance_nano_cny += actual_deducted;
+                    let bal_after = t.balance_nano_cny;
+                    guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
+                        id: Uuid::now_v7(),
+                        tenant_id: order_snapshot.tenant_id,
+                        delta_nano_cny: actual_deducted,
+                        balance_after_nano_cny: bal_after,
+                        kind: "refund_rollback".to_string(),
+                        reason: format!("退款网关失败回滚 ({})", order_snapshot.out_trade_no),
+                        ref_id: format!("refund_rb:{}", Uuid::now_v7().simple()),
+                        created_at: Utc::now(),
+                    });
+                }
+                if let Some(o) = guard.payment_orders.iter_mut().find(|o| o.id == id) {
+                    o.status = "refund_failed".to_string();
+                    o.refund_error = Some(gw_err.clone());
+                }
+            }
+            state.cache.invalidate_all().await;
+            state.persist_site_state().await;
+            error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    502,
+                    format!("网关退款失败（已自动回滚用户余额）：{gw_err}"),
+                ),
+                Protocol::OpenAiChat,
+            )
+        }
+    }
+}
+
+// ---------- Admin Console Handlers ----------
+
+async fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let token = extract_bearer_or_api_key(headers);
+    if let Some(tok) = token.as_deref()
+        && state.is_admin_token(tok).await
+    {
+        Ok(())
+    } else {
+        Err(error_to_http_response(
+            &CanonicalError::new(ErrorKind::Unauthorized, 401, "登录状态已失效，请重新登录"),
+            Protocol::OpenAiChat,
+        ))
+    }
+}
+
+async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+
+    let batches = state.mem_logs.batches.lock().await;
+    let events: Vec<&RequestChargeEvent> = batches.iter().flatten().collect();
+    let (summary, series, by_model, by_protocol) = aggregate_events(&events);
+    drop(batches);
+
+    let guard = state.records.read().await;
+    let mut healthy_primary = 0usize;
+    let mut probing_failback = Vec::new();
+    let mut backup_count = 0usize;
+
+    for acc in guard.accounts.values() {
+        let slot = state.router.get_account(&acc.id);
+        match acc.role {
+            AccountRole::Primary => match slot.map(|s| s.health) {
+                Some(AccountHealth::ProbingFailback {
+                    attempt,
+                    reason,
+                    ..
+                }) => probing_failback.push(json!({
+                    "id": acc.id,
+                    "name": acc.name,
+                    "attempt": attempt,
+                    "reason": reason,
+                })),
+                Some(AccountHealth::Healthy) | None => healthy_primary += 1,
+                _ => {}
+            },
+            AccountRole::Backup => backup_count += 1,
+        }
+    }
+
+    Json(json!({
+        "total_requests": summary["total_requests"],
+        "total_cost_nano_cny": summary["total_cost_nano_cny"],
+        "total_cost_cny": summary["total_cost_cny"],
+        "total_revenue_nano_cny": summary["total_revenue_nano_cny"],
+        "total_revenue_cny": summary["total_revenue_cny"],
+        "total_upstream_cost_nano_cny": summary["total_upstream_cost_nano_cny"],
+        "total_upstream_cost_cny": summary["total_upstream_cost_cny"],
+        "total_profit_nano_cny": summary["total_profit_nano_cny"],
+        "total_profit_cny": summary["total_profit_cny"],
+        "profit_margin_pct": summary["profit_margin_pct"],
+        "total_tokens": summary["total_tokens"],
+        "avg_ttft_ms": summary["avg_ttft_ms"],
+        "avg_cache_hit_rate": summary["avg_cache_hit_rate"],
+        "fast_path_count": summary["fast_path_count"],
+        "ir_path_count": summary["ir_path_count"],
+        "error_count": summary["error_count"],
+        "group_count": guard.groups.len(),
+        "account_count": guard.accounts.len(),
+        "healthy_primary_count": healthy_primary,
+        "backup_count": backup_count,
+        "probing_failback_accounts": probing_failback,
+        "tenant_count": guard.tenants.len(),
+        "log_retention_days": guard.log_retention_days,
+        "series": series,
+        "by_model": by_model,
+        "by_protocol": by_protocol,
+    }))
+    .into_response()
+}
+
+async fn admin_list_groups(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let mut items = guard.groups.clone();
+    items.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+    Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertGroupReq {
+    id: Option<String>,
+    slug: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    category: GroupCategory,
+    rate_multiplier_bps: u32,
+    supported_models: Vec<String>,
+    fallback_protocols: Vec<Protocol>,
+    failback_intervals_secs: Option<Vec<u64>>,
+    #[serde(default)]
+    visibility: GroupVisibility,
+    #[serde(default)]
+    min_profit_margin_bps: u32,
+    #[serde(default)]
+    model_mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    system_prompt_enabled: bool,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default = "default_acc_enabled")]
+    enabled: bool,
+    sort_order: Option<i32>,
+    #[serde(default)]
+    web_search_price_per_call_nano: Option<i64>,
+}
+
+async fn admin_upsert_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertGroupReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
+    let mut guard = state.records.write().await;
+    let resolved_sort_order = req.sort_order.unwrap_or_else(|| {
+        if let Some(existing) = guard.groups.iter().find(|g| g.id == id) {
+            existing.sort_order
+        } else {
+            guard
+                .groups
+                .iter()
+                .map(|g| g.sort_order)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0)
+        }
+    });
+    let grp = GroupConfig {
+        id,
+        slug: req.slug,
+        name: req.name,
+        description: req.description,
+        category: req.category,
+        rate_multiplier_bps: req.rate_multiplier_bps,
+        supported_models: req.supported_models,
+        fallback_protocols: req.fallback_protocols,
+        failback_policy: FailbackPolicy {
+            intervals_secs: req.failback_intervals_secs.unwrap_or_else(|| vec![300, 600]),
+        },
+        visibility: req.visibility,
+        min_profit_margin_bps: req.min_profit_margin_bps,
+        model_mapping: req.model_mapping,
+        system_prompt_enabled: req.system_prompt_enabled,
+        system_prompt: req.system_prompt,
+        enabled: req.enabled,
+        sort_order: resolved_sort_order,
+        web_search_price_per_call_nano: req.web_search_price_per_call_nano,
+    };
+    state.router.register_group(grp.clone());
+    if let Some(pos) = guard.groups.iter().position(|g| g.id == grp.id) {
+        guard.groups[pos] = grp.clone();
+    } else {
+        guard.groups.push(grp.clone());
+    }
+    guard
+        .groups
+        .sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+    drop(guard);
+    state.cache.invalidate_all().await;
+    state.persist_site_state().await;
+    Json(grp).into_response()
+}
+
+#[derive(Deserialize)]
+struct ReorderGroupsReq {
+    ids: Vec<String>,
+}
+
+async fn admin_reorder_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderGroupsReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let rank: HashMap<&str, i32> = req
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx as i32))
+        .collect();
+    let tail_start = req.ids.len() as i32;
+    for g in &mut guard.groups {
+        if let Some(&ord) = rank.get(g.id.as_str()) {
+            g.sort_order = ord;
+        } else {
+            g.sort_order += tail_start;
+        }
+        state.router.register_group(g.clone());
+    }
+    guard
+        .groups
+        .sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+    let items = guard.groups.clone();
+    drop(guard);
+    state.cache.invalidate_all().await;
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn admin_delete_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(pos) = guard.groups.iter().position(|g| g.id == id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该分组"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let removed = guard.groups.remove(pos);
+    guard.deleted_groups.insert(id.clone(), removed);
+    drop(guard);
+    state.router.remove_group(&id);
+    state.cache.invalidate_all().await;
+    Json(json!({ "deleted": id })).into_response()
+}
+
+async fn admin_restore_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(grp) = guard.deleted_groups.remove(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到可恢复的分组"),
+            Protocol::OpenAiChat,
+        );
+    };
+    state.router.register_group(grp.clone());
+    guard.groups.push(grp.clone());
+    drop(guard);
+    state.cache.invalidate_all().await;
+    state.persist_site_state().await;
+    Json(grp).into_response()
+}
+
+#[derive(Default, Clone)]
+struct WindowTokenCounts {
+    requests: u64,
+    total_tokens: u64,
+}
+
+async fn compute_account_window_stats_map(
+    state: &AppState,
+) -> HashMap<String, (WindowTokenCounts, WindowTokenCounts)> {
+    let now = Utc::now();
+    let cut_5h = now - chrono::Duration::hours(5);
+    let cut_7d = now - chrono::Duration::days(7);
+    let mut map: HashMap<String, (WindowTokenCounts, WindowTokenCounts)> = HashMap::new();
+    let batches = state.mem_logs.batches.lock().await;
+    for ev in batches.iter().flatten().rev().take(12_000) {
+        let Some(aid) = ev.account_id else {
+            continue;
+        };
+        let ts = event_timestamp(ev);
+        if ts < cut_7d {
+            continue;
+        }
+        let tokens = ev
+            .usage
+            .uncached_input_tokens
+            .saturating_add(ev.usage.cache_read_tokens)
+            .saturating_add(ev.usage.cache_write_5m_tokens)
+            .saturating_add(ev.usage.cache_write_1h_tokens)
+            .saturating_add(ev.usage.output_tokens);
+        let entry = map.entry(aid.to_string()).or_default();
+        entry.1.requests += 1;
+        entry.1.total_tokens = entry.1.total_tokens.saturating_add(tokens);
+        if ts >= cut_5h {
+            entry.0.requests += 1;
+            entry.0.total_tokens = entry.0.total_tokens.saturating_add(tokens);
+        }
+    }
+    map
+}
+
+async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let win_map = compute_account_window_stats_map(&state).await;
+    let guard = state.records.read().await;
+    let mut items: Vec<Value> = Vec::with_capacity(guard.accounts.len());
+    for acc in guard.accounts.values() {
+        let health_label = match state.router.get_account(&acc.id).map(|s| s.health) {
+            Some(AccountHealth::Healthy) => json!({ "status": "healthy" }),
+            Some(AccountHealth::Cooldown { failures, reason, .. }) => json!({
+                "status": "cooldown",
+                "failures": failures,
+                "reason": reason
+            }),
+            Some(AccountHealth::ProbingFailback {
+                attempt, reason, ..
+            }) => json!({
+                "status": "probing_failback",
+                "attempt": attempt,
+                "reason": reason
+            }),
+            Some(AccountHealth::AuthExpired { reason, .. }) => json!({
+                "status": "auth_expired",
+                "reason": reason
+            }),
+            Some(AccountHealth::Disabled { reason }) => json!({
+                "status": "disabled",
+                "reason": reason
+            }),
+            None => json!({ "status": "healthy" }),
+        };
+        let owner_username = acc
+            .owner_tenant_id
+            .and_then(|tid| guard.tenants.get(&tid))
+            .map(|t| t.username.clone());
+        let (oauth_expires_at, oauth_email, oauth_plan_type) = match state.creds.get(&acc.id).await
+        {
+            Some(AccountCredential::OAuth { state: st, .. }) => (
+                Some(st.expires_at_epoch_secs),
+                st.email,
+                st.plan_type,
+            ),
+            _ => (None, None, None),
+        };
+        let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
+        items.push(json!({
+            "account": acc,
+            "health": health_label,
+            "active_concurrency": state.active_account_conc(&acc.id),
+            "owner_tenant_id": acc.owner_tenant_id,
+            "owner_username": owner_username,
+            "oauth_expires_at": oauth_expires_at,
+            "oauth_email": oauth_email,
+            "oauth_plan_type": oauth_plan_type,
+            "window_5h_stats": { "requests": w5.requests, "total_tokens": w5.total_tokens },
+            "window_7d_stats": { "requests": w7.requests, "total_tokens": w7.total_tokens },
+        }));
+    }
+    items.sort_by(|a, b| {
+        a["account"]["priority"]
+            .as_u64()
+            .cmp(&b["account"]["priority"].as_u64())
+    });
+    Json(json!({ "items": items })).into_response()
+}
+
+fn normalize_account_groups(group_id: Option<String>, group_ids: Vec<String>) -> (String, Vec<String>) {
+    let mut normalized = Vec::new();
+    for gid in group_id.into_iter().chain(group_ids) {
+        let clean = gid.trim().to_string();
+        if !clean.is_empty() && !normalized.contains(&clean) {
+            normalized.push(clean);
+        }
+    }
+    let primary = normalized
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "01930000-0000-7000-8000-000000000001".to_string());
+    if normalized.is_empty() {
+        normalized.push(primary.clone());
+    }
+    (primary, normalized)
+}
+
+fn default_acc_platform() -> String {
+    "openai".to_string()
+}
+
+fn default_acc_account_type() -> String {
+    "api_key".to_string()
+}
+
+fn default_platforms_protocols(platform: &str) -> Vec<Protocol> {
+    match platform.to_ascii_lowercase().as_str() {
+        "claude" | "anthropic" => vec![Protocol::AnthropicMessages, Protocol::OpenAiChat],
+        "gemini" | "antigravity" => vec![Protocol::GeminiGenAi, Protocol::GeminiImage],
+        "deepseek" | "kimi" | "zhipu" | "minimax" | "opencode_go" | "command_code"
+        | "codebuddy" => {
+            vec![Protocol::OpenAiChat, Protocol::AnthropicMessages]
+        }
+        "grok" | "perplexity" => vec![Protocol::OpenAiChat, Protocol::OpenAiResponses],
+        _ => vec![
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiImage,
+        ],
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsertAccountReq {
+    id: Option<String>,
+    group_id: Option<String>,
+    #[serde(default)]
+    group_ids: Vec<String>,
+    name: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default = "default_acc_platform")]
+    platform: String,
+    #[serde(default = "default_acc_account_type")]
+    account_type: String,
+    #[serde(default)]
+    extra_meta: BTreeMap<String, String>,
+    role: AccountRole,
+    priority: u32,
+    #[serde(default = "default_weight")]
+    weight: u32,
+    #[serde(default)]
+    concurrency_limit: Option<u32>,
+    #[serde(default)]
+    responses_websocket: bool,
+    base_url: String,
+    #[serde(default)]
+    protocol_overrides: BTreeMap<Protocol, String>,
+    #[serde(default)]
+    enabled_protocols: Vec<Protocol>,
+    #[serde(default)]
+    capabilities: CapabilityFlags,
+    credential: Option<AccountCredential>,
+    #[serde(default)]
+    proxy: AccountProxyConfig,
+    #[serde(default)]
+    proxy_id: Option<String>,
+    #[serde(default)]
+    profile: ProfileKind,
+    balance_probe: Option<BalanceProbeConfig>,
+    #[serde(default = "default_cost_bps")]
+    cost_multiplier_bps: u32,
+    #[serde(default)]
+    declared_multiplier_bps: Option<u32>,
+    #[serde(default)]
+    model_cost_multipliers_bps: BTreeMap<String, u32>,
+    #[serde(default)]
+    allowed_models: Vec<String>,
+    #[serde(default)]
+    upstream_models: Vec<String>,
+    #[serde(default)]
+    model_mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    oauth_quota: Option<OAuthQuotaSnapshot>,
+    #[serde(default = "default_acc_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    probe_results: BTreeMap<Protocol, ProtocolProbeStatus>,
+}
+
+fn default_weight() -> u32 {
+    100
+}
+
+fn default_cost_bps() -> u32 {
+    10000
+}
+
+fn default_acc_enabled() -> bool {
+    true
+}
+
+async fn admin_upsert_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertAccountReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
+    let mut endpoint = ProtocolEndpointConfig::new(req.base_url);
+    for (p, u) in req.protocol_overrides {
+        endpoint = endpoint.with_override(p, u);
+    }
+    let protos = if req.enabled_protocols.is_empty() {
+        default_platforms_protocols(&req.platform)
+    } else {
+        req.enabled_protocols
+    };
+    for p in protos {
+        endpoint = endpoint.with_enabled_protocol(p);
+    }
+
+    let (existing, resolved_proxy, clean_proxy_id) = {
+        let guard = state.records.read().await;
+        let ex = guard.accounts.get(&id).cloned();
+        let pid = req
+            .proxy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let rp = if let Some(ref p_id) = pid {
+            guard
+                .managed_proxies
+                .iter()
+                .find(|p| &p.id == p_id)
+                .map(resolve_proxy_config_for_record)
+                .unwrap_or_else(|| req.proxy.clone())
+        } else {
+            req.proxy.clone()
+        };
+        (ex, rp, pid)
+    };
+
+    let cred_supplied = req.credential.is_some();
+    let cred_kind = if let Some(cred) = req.credential {
+        let kind = match &cred {
+            AccountCredential::ApiKey { .. } => "api_key".to_string(),
+            AccountCredential::OAuth { provider, .. } => format!("oauth:{provider:?}"),
+        };
+        state.creds.upsert(id.clone(), cred).await;
+        kind
+    } else if let Some(prev) = &existing {
+        prev.credential_kind.clone()
+    } else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("新建上游账户必须提供认证凭据"),
+            Protocol::OpenAiChat,
+        );
+    };
+
+    let (primary_group_id, group_ids) = normalize_account_groups(req.group_id, req.group_ids);
+    let slot = AccountSlot {
+        id: id.clone(),
+        group_id: primary_group_id.clone(),
+        group_ids: group_ids.clone(),
+        name: req.name.clone(),
+        role: req.role,
+        priority: req.priority,
+        weight: req.weight,
+        endpoint: endpoint.clone(),
+        capabilities: req.capabilities.clone(),
+        health: if req.enabled {
+            AccountHealth::Healthy
+        } else {
+            AccountHealth::Disabled {
+                reason: "管理员已禁用".to_string(),
+            }
+        },
+    };
+    let owner_tenant_id = existing.as_ref().and_then(|e| e.owner_tenant_id);
+    if owner_tenant_id.is_none() {
+        state.router.upsert_account(slot);
+    }
+
+    let runtime = UpstreamAccountRuntime {
+        account_id: id.clone(),
+        endpoint: endpoint.clone(),
+        capabilities: req.capabilities.clone(),
+        proxy: resolved_proxy.clone(),
+        profile: req.profile,
+    };
+    let balance_probe = req
+        .balance_probe
+        .or_else(|| existing.as_ref().and_then(|e| e.balance_probe.clone()));
+    let oauth_quota = req
+        .oauth_quota
+        .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone()));
+    let upstream_models = if !req.upstream_models.is_empty() {
+        req.upstream_models
+    } else {
+        existing
+            .as_ref()
+            .map(|e| e.upstream_models.clone())
+            .unwrap_or_default()
+    };
+    let rec = AccountAdminRecord {
+        id: id.clone(),
+        group_id: primary_group_id,
+        group_ids,
+        name: req.name,
+        note: req.note,
+        platform: req.platform,
+        account_type: req.account_type,
+        extra_meta: req.extra_meta,
+        role: req.role,
+        priority: req.priority,
+        weight: req.weight,
+        concurrency_limit: req.concurrency_limit,
+        responses_websocket: req.responses_websocket,
+        credential_kind: cred_kind,
+        balance_probe,
+        last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
+        probe_results: existing
+            .as_ref()
+            .map(|e| e.probe_results.clone())
+            .unwrap_or_default(),
+        cost_multiplier_bps: req.cost_multiplier_bps,
+        declared_multiplier_bps: req.declared_multiplier_bps,
+        model_cost_multipliers_bps: req.model_cost_multipliers_bps,
+        allowed_models: req.allowed_models,
+        upstream_models,
+        model_mapping: req.model_mapping,
+        proxy_id: clean_proxy_id,
+        oauth_quota,
+        enabled: req.enabled,
+        owner_tenant_id,
+        runtime: AccountRuntimeDto {
+            endpoint,
+            capabilities: req.capabilities,
+            proxy: resolved_proxy,
+            profile: req.profile,
+        },
+    };
+
+    let should_auto_probe = req.enabled
+        && (existing.is_none()
+            || existing
+                .as_ref()
+                .is_some_and(|e| e.runtime.endpoint.base_url != rec.runtime.endpoint.base_url)
+            || cred_supplied
+            || rec.probe_results.is_empty());
+    let need_fetch_models = rec.upstream_models.is_empty();
+
+    let mut guard = state.records.write().await;
+    guard.runtimes.insert(id.clone(), runtime);
+    guard.accounts.insert(id.clone(), rec.clone());
+    drop(guard);
+    state.persist_site_state().await;
+
+    if should_auto_probe {
+        let bg_state = state.clone();
+        let bg_id = id.clone();
+        tokio::spawn(async move {
+            run_auto_probe_for_account(bg_state, bg_id, need_fetch_models).await;
+        });
+    }
+    Json(rec).into_response()
+}
+
+async fn admin_delete_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    if let Some(acc) = guard.accounts.remove(&id) {
+        guard.deleted_accounts.insert(id.clone(), acc);
+    }
+    guard.runtimes.remove(&id);
+    drop(guard);
+    state.router.remove_account(&id);
+    state.persist_site_state().await;
+    Json(json!({ "deleted": id })).into_response()
+}
+
+async fn admin_restore_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(acc) = guard.deleted_accounts.remove(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到可恢复的账户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let runtime = UpstreamAccountRuntime {
+        account_id: acc.id.clone(),
+        endpoint: acc.runtime.endpoint.clone(),
+        capabilities: acc.runtime.capabilities.clone(),
+        proxy: acc.runtime.proxy.clone(),
+        profile: acc.runtime.profile,
+    };
+    let (_, normalized_groups) = normalize_account_groups(Some(acc.group_id.clone()), acc.group_ids.clone());
+    let slot = AccountSlot {
+        id: acc.id.clone(),
+        group_id: acc.group_id.clone(),
+        group_ids: normalized_groups,
+        name: acc.name.clone(),
+        role: acc.role,
+        priority: acc.priority,
+        weight: acc.weight,
+        endpoint: acc.runtime.endpoint.clone(),
+        capabilities: acc.runtime.capabilities.clone(),
+        health: if acc.enabled {
+            AccountHealth::Healthy
+        } else {
+            AccountHealth::Disabled {
+                reason: "管理员已禁用".to_string(),
+            }
+        },
+    };
+    state.router.upsert_account(slot);
+    guard.runtimes.insert(id.clone(), runtime);
+    guard.accounts.insert(id, acc.clone());
+    Json(acc).into_response()
+}
+
+async fn admin_duplicate_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let orig = {
+        let guard = state.records.read().await;
+        guard.accounts.get(&id).cloned()
+    };
+    let Some(mut copy) = orig else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该上游账户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let new_id = Uuid::now_v7().to_string();
+    copy.id = new_id.clone();
+    copy.name = format!("{} (副本)", copy.name);
+    copy.enabled = false;
+    copy.last_balance = None;
+    let runtime = UpstreamAccountRuntime {
+        account_id: new_id.clone(),
+        endpoint: copy.runtime.endpoint.clone(),
+        capabilities: copy.runtime.capabilities.clone(),
+        proxy: copy.runtime.proxy.clone(),
+        profile: copy.runtime.profile,
+    };
+    let (_, normalized_copy_groups) =
+        normalize_account_groups(Some(copy.group_id.clone()), copy.group_ids.clone());
+    copy.group_ids = normalized_copy_groups.clone();
+    let slot = AccountSlot {
+        id: new_id.clone(),
+        group_id: copy.group_id.clone(),
+        group_ids: normalized_copy_groups,
+        name: copy.name.clone(),
+        role: copy.role,
+        priority: copy.priority,
+        weight: copy.weight,
+        endpoint: copy.runtime.endpoint.clone(),
+        capabilities: copy.runtime.capabilities.clone(),
+        health: AccountHealth::Disabled {
+            reason: "复制账号默认暂停".to_string(),
+        },
+    };
+    if copy.owner_tenant_id.is_none() {
+        state.router.upsert_account(slot);
+    }
+    let mut guard = state.records.write().await;
+    guard.runtimes.insert(new_id.clone(), runtime);
+    guard.accounts.insert(new_id, copy.clone());
+    Json(copy).into_response()
+}
+
+#[derive(Deserialize)]
+struct BatchAccountReq {
+    ids: Vec<String>,
+    enabled: Option<bool>,
+    role: Option<AccountRole>,
+    priority: Option<u32>,
+}
+
+async fn admin_batch_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchAccountReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let mut updated = 0usize;
+    for id in &req.ids {
+        if let Some(acc) = guard.accounts.get_mut(id) {
+            if let Some(en) = req.enabled {
+                acc.enabled = en;
+            }
+            if let Some(r) = req.role {
+                acc.role = r;
+            }
+            if let Some(p) = req.priority {
+                acc.priority = p;
+            }
+            if let Some(mut slot) = state.router.get_account(id) {
+                slot.role = acc.role;
+                slot.priority = acc.priority;
+                slot.health = if acc.enabled {
+                    AccountHealth::Healthy
+                } else {
+                    AccountHealth::Disabled {
+                        reason: "已停用".to_string(),
+                    }
+                };
+                state.router.upsert_account(slot);
+            }
+            updated += 1;
+        }
+    }
+    Json(json!({ "updated": updated })).into_response()
+}
+
+async fn admin_export_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let accounts: Vec<AccountAdminRecord> = {
+        let guard = state.records.read().await;
+        guard.accounts.values().cloned().collect()
+    };
+    let mut items = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+        let (_, gids) = normalize_account_groups(Some(acc.group_id.clone()), acc.group_ids.clone());
+        let cred = state.creds.get(&acc.id).await;
+        items.push(json!({
+            "id": acc.id,
+            "group_id": acc.group_id,
+            "group_ids": gids,
+            "name": acc.name,
+            "note": acc.note,
+            "platform": acc.platform,
+            "account_type": acc.account_type,
+            "extra_meta": acc.extra_meta,
+            "role": acc.role,
+            "priority": acc.priority,
+            "weight": acc.weight,
+            "concurrency_limit": acc.concurrency_limit,
+            "responses_websocket": acc.responses_websocket,
+            "base_url": acc.runtime.endpoint.base_url,
+            "protocol_overrides": acc.runtime.endpoint.overrides,
+            "enabled_protocols": acc.runtime.endpoint.enabled_protocols,
+            "capabilities": acc.runtime.capabilities,
+            "cost_multiplier_bps": acc.cost_multiplier_bps,
+            "declared_multiplier_bps": acc.declared_multiplier_bps,
+            "model_cost_multipliers_bps": acc.model_cost_multipliers_bps,
+            "allowed_models": acc.allowed_models,
+            "upstream_models": acc.upstream_models,
+            "model_mapping": acc.model_mapping,
+            "balance_probe": acc.balance_probe,
+            "proxy": acc.runtime.proxy,
+            "proxy_id": acc.proxy_id,
+            "oauth_quota": acc.oauth_quota,
+            "profile": acc.runtime.profile,
+            "enabled": acc.enabled,
+            "credential": cred,
+        }));
+    }
+    Json(json!({
+        "exported_at": Utc::now(),
+        "count": items.len(),
+        "items": items,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportAccountsReq {
+    items: Vec<UpsertAccountReq>,
+}
+
+async fn admin_import_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportAccountsReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut imported = 0usize;
+    let mut to_probe: Vec<(String, bool)> = Vec::new();
+    for item in req.items {
+        let id = item.id.unwrap_or_else(|| Uuid::now_v7().to_string());
+        let base_url_non_empty = !item.base_url.trim().is_empty();
+        let mut endpoint = ProtocolEndpointConfig::new(item.base_url);
+        for (p, u) in item.protocol_overrides {
+            endpoint = endpoint.with_override(p, u);
+        }
+        let protos = if item.enabled_protocols.is_empty() {
+            default_platforms_protocols(&item.platform)
+        } else {
+            item.enabled_protocols
+        };
+        for p in &protos {
+            endpoint = endpoint.with_enabled_protocol(*p);
+        }
+        let cred = item.credential.unwrap_or(AccountCredential::ApiKey {
+            key: "sk-imported-placeholder".to_string(),
+            header_style: None,
+        });
+        let cred_kind = match &cred {
+            AccountCredential::ApiKey { .. } => "api_key".to_string(),
+            AccountCredential::OAuth { provider, .. } => format!("oauth:{provider:?}"),
+        };
+        state.creds.upsert(id.clone(), cred).await;
+        let (primary_group_id, group_ids) = normalize_account_groups(item.group_id, item.group_ids);
+        let mut capabilities = item.capabilities.clone();
+        if protos.contains(&Protocol::OpenAiImage)
+            || protos.contains(&Protocol::GeminiImage)
+            || item.platform == "image"
+        {
+            capabilities.image_generation = true;
+        }
+        let slot = AccountSlot {
+            id: id.clone(),
+            group_id: primary_group_id.clone(),
+            group_ids: group_ids.clone(),
+            name: item.name.clone(),
+            role: item.role,
+            priority: item.priority,
+            weight: item.weight,
+            endpoint: endpoint.clone(),
+            capabilities: capabilities.clone(),
+            health: if item.enabled {
+                AccountHealth::Healthy
+            } else {
+                AccountHealth::Disabled {
+                    reason: "导入后待启用".to_string(),
+                }
+            },
+        };
+        state.router.upsert_account(slot);
+        let runtime = UpstreamAccountRuntime {
+            account_id: id.clone(),
+            endpoint: endpoint.clone(),
+            capabilities: capabilities.clone(),
+            proxy: item.proxy.clone(),
+            profile: item.profile,
+        };
+        let need_probe = item.enabled && item.probe_results.is_empty() && base_url_non_empty;
+        let need_fetch_models = item.upstream_models.is_empty();
+        let rec = AccountAdminRecord {
+            id: id.clone(),
+            group_id: primary_group_id,
+            group_ids,
+            name: item.name,
+            note: item.note,
+            platform: item.platform,
+            account_type: item.account_type,
+            extra_meta: item.extra_meta,
+            role: item.role,
+            priority: item.priority,
+            weight: item.weight,
+            concurrency_limit: item.concurrency_limit,
+            responses_websocket: item.responses_websocket,
+            credential_kind: cred_kind,
+            balance_probe: item.balance_probe,
+            last_balance: None,
+            probe_results: item.probe_results,
+            cost_multiplier_bps: item.cost_multiplier_bps,
+            declared_multiplier_bps: item.declared_multiplier_bps,
+            model_cost_multipliers_bps: item.model_cost_multipliers_bps,
+            allowed_models: item.allowed_models,
+            upstream_models: item.upstream_models,
+            model_mapping: item.model_mapping,
+            proxy_id: item.proxy_id,
+            oauth_quota: item.oauth_quota,
+            enabled: item.enabled,
+            owner_tenant_id: None,
+            runtime: AccountRuntimeDto {
+                endpoint,
+                capabilities,
+                proxy: item.proxy,
+                profile: item.profile,
+            },
+        };
+        let mut guard = state.records.write().await;
+        guard.runtimes.insert(id.clone(), runtime);
+        guard.accounts.insert(id.clone(), rec);
+        if need_probe {
+            to_probe.push((id, need_fetch_models));
+        }
+        imported += 1;
+    }
+    for (aid, need_fetch) in to_probe {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            run_auto_probe_for_account(bg_state, aid, need_fetch).await;
+        });
+    }
+    Json(json!({ "imported": imported })).into_response()
+}
+
+async fn build_channel_monitor_items(state: &AppState, include_sensitive: bool) -> Vec<Value> {
+    #[derive(Default)]
+    struct RecentAccAgg {
+        requests: u64,
+        hit_sum: f64,
+        ttft_sum: u64,
+        ttft_cnt: u64,
+        dur_sum: u64,
+    }
+
+    let batches = state.mem_logs.batches.lock().await;
+    let mut acc_agg: HashMap<String, RecentAccAgg> = HashMap::new();
+    for ev in batches.iter().flatten().rev().take(2000) {
+        if let Some(aid) = &ev.account_id {
+            let entry = acc_agg.entry(aid.to_string()).or_default();
+            entry.requests += 1;
+            entry.hit_sum += ev.usage.cache_hit_rate();
+            entry.dur_sum += ev.metrics.total_duration_ms;
+            if let Some(ttft) = ev.metrics.ttft_ms {
+                entry.ttft_sum += ttft;
+                entry.ttft_cnt += 1;
+            }
+        }
+    }
+    drop(batches);
+
+    let guard = state.records.read().await;
+    guard
+        .accounts
+        .values()
+        .map(|acc| {
+            let (_, gids) = normalize_account_groups(Some(acc.group_id.clone()), acc.group_ids.clone());
+            let group_names: Vec<String> = gids
+                .iter()
+                .map(|gid| {
+                    guard
+                        .groups
+                        .iter()
+                        .find(|g| &g.id == gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| gid.clone())
+                })
+                .collect();
+            let group_name = group_names.join("、");
+            let stats = guard.channel_stats.get(&acc.id).cloned().unwrap_or_default();
+            let avail = if stats.total_checks > 0 {
+                ((stats.success_checks as f64 / stats.total_checks as f64) * 1000.0).round() / 10.0
+            } else if acc.enabled {
+                100.0
+            } else {
+                0.0
+            };
+            let health = match state.router.get_account(&acc.id).map(|s| s.health) {
+                Some(AccountHealth::Healthy) => "healthy",
+                Some(AccountHealth::Cooldown { .. }) => "cooldown",
+                Some(AccountHealth::ProbingFailback { .. }) => "probing_failback",
+                Some(AccountHealth::AuthExpired { .. }) => "auth_expired",
+                Some(AccountHealth::Disabled { .. }) => "disabled",
+                None => "healthy",
+            };
+            let recent = acc_agg.get(&acc.id);
+            let recent_requests = recent.map(|r| r.requests).unwrap_or(0);
+            let avg_cache_hit_rate = recent
+                .filter(|r| r.requests > 0)
+                .map(|r| r.hit_sum / r.requests as f64)
+                .unwrap_or(0.0);
+            let avg_ttft_ms = recent.and_then(|r| r.ttft_sum.checked_div(r.ttft_cnt));
+            let avg_duration_ms = recent
+                .filter(|r| r.requests > 0)
+                .map(|r| r.dur_sum / r.requests);
+
+            json!({
+                "id": acc.id,
+                "name": acc.name,
+                "group_id": acc.group_id,
+                "group_ids": gids,
+                "group_name": group_name,
+                "group_names": group_names,
+                "role": acc.role,
+                "enabled": acc.enabled,
+                "health": health,
+                "base_url": if include_sensitive { acc.runtime.endpoint.base_url.clone() } else { "".to_string() },
+                "availability_pct": avail,
+                "total_checks": stats.total_checks,
+                "success_checks": stats.success_checks,
+                "fail_429": stats.fail_429,
+                "fail_503": stats.fail_503,
+                "fail_other": stats.fail_other,
+                "last_latency_ms": stats.last_latency_ms,
+                "last_checked_at": stats.last_checked_at,
+                "last_error": if include_sensitive { stats.last_error.clone() } else { None },
+                "last_ok": stats.last_ok,
+                "recent_requests": recent_requests,
+                "avg_cache_hit_rate": avg_cache_hit_rate,
+                "avg_ttft_ms": avg_ttft_ms,
+                "avg_duration_ms": avg_duration_ms,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct GroupMonitorQuery {
+    range: Option<String>,
+}
+
+async fn user_group_status_monitor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GroupMonitorQuery>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    let range_key = q.range.as_deref().unwrap_or("90m");
+    let window_secs: i64 = match range_key {
+        "90m" => 90 * 60,
+        "7d" => 7 * 86_400,
+        "30d" => 30 * 86_400,
+        _ => 86_400,
+    };
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::seconds(window_secs);
+    let bucket_count: usize = 18;
+    let bucket_secs = (window_secs / bucket_count as i64).max(1);
+
+    #[derive(Clone, Default)]
+    struct BucketAcc {
+        total: u64,
+        success: u64,
+        hit_sum: f64,
+        ttft_sum: u64,
+        ttft_cnt: u64,
+    }
+    #[derive(Default)]
+    struct GroupAgg {
+        total: u64,
+        success: u64,
+        hit_sum: f64,
+        ttft_sum: u64,
+        ttft_cnt: u64,
+        buckets: Vec<BucketAcc>,
+    }
+
+    let mut per_group: HashMap<String, GroupAgg> = HashMap::new();
+    {
+        let batches = state.mem_logs.batches.lock().await;
+        for ev in batches.iter().flatten().rev().take(8000) {
+            let ts = event_timestamp(ev);
+            if ts < cutoff {
+                continue;
+            }
+            let is_err = ev.status_code >= 400 || ev.error_kind.is_some();
+            if is_err
+                && crate::pipeline::is_client_availability_ignored_error(
+                    ev.status_code,
+                    ev.error_kind.as_deref(),
+                    ev.upstream_error_message
+                        .as_deref()
+                        .or(ev.upstream_error_detail.as_deref()),
+                )
+            {
+                continue;
+            }
+            let elapsed = (ts - cutoff).num_seconds().clamp(0, window_secs - 1);
+            let b_idx = ((elapsed / bucket_secs) as usize).min(bucket_count - 1);
+            let entry = per_group.entry(ev.group_id.to_string()).or_insert_with(|| GroupAgg {
+                buckets: vec![BucketAcc::default(); bucket_count],
+                ..Default::default()
+            });
+            let ok = !is_err;
+            let hit = ev.usage.cache_hit_rate();
+            entry.total += 1;
+            if ok {
+                entry.success += 1;
+            }
+            entry.hit_sum += hit;
+            if let Some(ttft) = ev.metrics.ttft_ms {
+                entry.ttft_sum += ttft;
+                entry.ttft_cnt += 1;
+            }
+            let b = &mut entry.buckets[b_idx];
+            b.total += 1;
+            if ok {
+                b.success += 1;
+            }
+            b.hit_sum += hit;
+            if let Some(ttft) = ev.metrics.ttft_ms {
+                b.ttft_sum += ttft;
+                b.ttft_cnt += 1;
+            }
+        }
+    }
+
+    let guard = state.records.read().await;
+    let tenant = guard.tenants.get(&snap.tenant_id);
+    let is_admin_user = tenant.is_some_and(|t| t.role == "admin");
+    let mut visible_groups: Vec<&GroupConfig> = guard
+        .groups
+        .iter()
+        .filter(|g| g.enabled && (is_admin_user || tenant.is_none_or(|t| user_can_access_group(t, g))))
+        .collect();
+    visible_groups.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+
+    let items: Vec<Value> = visible_groups
+        .into_iter()
+        .map(|g| {
+            let eff_bps = tenant
+                .map(|t| resolve_user_group_multiplier_bps(t, g))
+                .unwrap_or(g.rate_multiplier_bps);
+
+            let mut acc_total = 0usize;
+            let mut acc_healthy = 0usize;
+            for acc in guard.accounts.values() {
+                let gids = if acc.group_ids.is_empty() {
+                    vec![acc.group_id.as_str()]
+                } else {
+                    acc.group_ids.iter().map(String::as_str).collect()
+                };
+                if gids.contains(&g.id.as_str()) {
+                    acc_total += 1;
+                    if acc.enabled
+                        && matches!(
+                            state.router.get_account(&acc.id).map(|s| s.health),
+                            None | Some(AccountHealth::Healthy)
+                        )
+                    {
+                        acc_healthy += 1;
+                    }
+                }
+            }
+
+            let agg = per_group.get(&g.id);
+            let total_requests = agg.map(|a| a.total).unwrap_or(0);
+            let success_count = agg.map(|a| a.success).unwrap_or(0);
+            let success_rate = if total_requests > 0 {
+                Some(((success_count as f64 / total_requests as f64) * 1000.0).round() / 10.0)
+            } else {
+                None
+            };
+            let cache_hit_rate = agg
+                .filter(|a| a.total > 0)
+                .map(|a| a.hit_sum / a.total as f64);
+            let avg_ttft_ms = agg.and_then(|a| a.ttft_sum.checked_div(a.ttft_cnt));
+
+            let buckets: Vec<Value> = (0..bucket_count)
+                .map(|i| {
+                    let b_start = cutoff + chrono::Duration::seconds(bucket_secs * i as i64);
+                    let b_end = b_start + chrono::Duration::seconds(bucket_secs);
+                    let b = agg.and_then(|a| a.buckets.get(i));
+                    let bt = b.map(|x| x.total).unwrap_or(0);
+                    let bs = b.map(|x| x.success).unwrap_or(0);
+                    let b_rate = if bt > 0 {
+                        Some(((bs as f64 / bt as f64) * 1000.0).round() / 10.0)
+                    } else {
+                        None
+                    };
+                    let b_hit = b.filter(|x| x.total > 0).map(|x| x.hit_sum / x.total as f64);
+                    let b_ttft = b.and_then(|x| x.ttft_sum.checked_div(x.ttft_cnt));
+                    json!({
+                        "start_at": b_start.to_rfc3339(),
+                        "end_at": b_end.to_rfc3339(),
+                        "total": bt,
+                        "success": bs,
+                        "error": bt.saturating_sub(bs),
+                        "success_rate": b_rate,
+                        "cache_hit_rate": b_hit,
+                        "avg_ttft_ms": b_ttft,
+                    })
+                })
+                .collect();
+
+            json!({
+                "id": g.id,
+                "slug": g.slug,
+                "name": g.name,
+                "description": g.description,
+                "category": g.category,
+                "sort_order": g.sort_order,
+                "visibility": g.visibility,
+                "rate_multiplier_bps": g.rate_multiplier_bps,
+                "user_multiplier_bps": eff_bps,
+                "effective_multiplier_bps": eff_bps,
+                "account_count": acc_total,
+                "healthy_account_count": acc_healthy,
+                "total_requests": total_requests,
+                "success_count": success_count,
+                "success_rate": success_rate,
+                "cache_hit_rate": cache_hit_rate,
+                "avg_ttft_ms": avg_ttft_ms,
+                "sample_sufficient": total_requests >= 5,
+                "buckets": buckets,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "range": range_key,
+        "items": items,
+    }))
+    .into_response()
+}
+
+async fn user_channel_monitor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = resolve_user_snapshot(&state, &headers).await {
+        return r;
+    }
+    let items = build_channel_monitor_items(&state, false).await;
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn admin_channel_monitor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let items = build_channel_monitor_items(&state, true).await;
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn run_single_channel_check(state: &AppState, id: &str) -> Result<Value, CanonicalError> {
+    let (runtime, acc) = {
+        let guard = state.records.read().await;
+        (guard.runtimes.get(id).cloned(), guard.accounts.get(id).cloned())
+    };
+    let (Some(runtime), Some(acc)) = (runtime, acc) else {
+        return Err(CanonicalError::bad_request("未找到该渠道账户"));
+    };
+    let client = state.clients.client_for(&runtime.proxy).await?;
+    let proto = acc
+        .runtime
+        .endpoint
+        .enabled_protocols
+        .iter()
+        .copied()
+        .next()
+        .unwrap_or(Protocol::OpenAiChat);
+    let model = match proto {
+        Protocol::AnthropicMessages => "claude-haiku-5.5",
+        Protocol::OpenAiResponses => "gpt-6-luna",
+        Protocol::GeminiGenAi => "gemini-2.5-flash",
+        _ => "deepseek-v4-flash",
+    };
+    let auth_headers = state
+        .creds
+        .resolve_auth_headers(id, proto, false)
+        .await
+        .unwrap_or_default();
+    let started = std::time::Instant::now();
+    let st = probe_single_protocol(&client, &runtime.endpoint, proto, model, &auth_headers).await;
+    let latency = started.elapsed().as_millis() as u64;
+    let (ok, code, err_msg) = match &st {
+        ProtocolProbeStatus::Supported => (true, 200u16, None),
+        ProtocolProbeStatus::Unsupported { reason } => (false, 503u16, Some(reason.clone())),
+        ProtocolProbeStatus::Untested => (false, 500u16, Some("未完成探测".to_string())),
+    };
+    state
+        .record_channel_outcome(id, ok, code, latency, err_msg.clone())
+        .await;
+    Ok(json!({
+        "id": id,
+        "ok": ok,
+        "latency_ms": latency,
+        "error": err_msg,
+    }))
+}
+
+async fn admin_channel_monitor_check_one(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    match run_single_channel_check(&state, &id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+async fn admin_channel_monitor_check_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let ids: Vec<String> = {
+        let guard = state.records.read().await;
+        guard.accounts.keys().cloned().collect()
+    };
+    let mut results = Vec::new();
+    for id in ids {
+        if let Ok(v) = run_single_channel_check(&state, &id).await {
+            results.push(v);
+        }
+    }
+    Json(json!({ "checked": results.len(), "results": results })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ToggleProtocolReq {
+    protocol: Protocol,
+    enabled: bool,
+}
+
+async fn admin_toggle_account_protocol(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ToggleProtocolReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(rec) = guard.accounts.get_mut(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该上游账户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    if req.enabled {
+        rec.runtime.endpoint.enabled_protocols.insert(req.protocol);
+    } else {
+        rec.runtime.endpoint.enabled_protocols.remove(&req.protocol);
+    }
+    let updated_ep = rec.runtime.endpoint.clone();
+    if let Some(rt) = guard.runtimes.get_mut(&id) {
+        rt.endpoint = updated_ep.clone();
+    }
+    drop(guard);
+
+    if let Some(mut slot) = state.router.get_account(&id) {
+        slot.endpoint = updated_ep.clone();
+        state.router.upsert_account(slot);
+    }
+    Json(json!({ "account_id": id, "enabled_protocols": updated_ep.enabled_protocols }))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ProbeProtocolsReq {
+    models: Option<HashMap<Protocol, String>>,
+    model: Option<String>,
+    auto_enable_supported: Option<bool>,
+}
+
+fn is_likely_image_only_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("gpt-image")
+        || lower.contains("dall-e")
+        || lower.contains("flux")
+        || lower.contains("midjourney")
+        || lower.contains("imagen")
+        || lower.contains("sdxl")
+        || lower.contains("stable-diffusion")
+        || lower.contains("recraft")
+        || lower.contains("seedream")
+        || lower.contains("ideogram")
+}
+
+fn account_has_image_capability(acc: &AccountAdminRecord, groups: &[GroupConfig]) -> bool {
+    if acc.platform.eq_ignore_ascii_case("image") || acc.runtime.capabilities.image_generation {
+        return true;
+    }
+    if acc
+        .runtime
+        .endpoint
+        .enabled_protocols
+        .contains(&Protocol::OpenAiImage)
+        || acc
+            .runtime
+            .endpoint
+            .enabled_protocols
+            .contains(&Protocol::GeminiImage)
+    {
+        return true;
+    }
+    let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
+        vec![acc.group_id.as_str()]
+    } else {
+        acc.group_ids.iter().map(String::as_str).collect()
+    };
+    if groups.iter().any(|g| {
+        acc_gids.contains(&g.id.as_str())
+            && (g.slug.eq_ignore_ascii_case("image")
+                || matches!(&g.category, GroupCategory::Custom(c) if c.eq_ignore_ascii_case("image") || c == "生图"))
+    }) {
+        return true;
+    }
+    acc.upstream_models
+        .iter()
+        .chain(acc.allowed_models.iter())
+        .chain(acc.model_mapping.values())
+        .any(|m| is_likely_image_only_model(m))
+}
+
+fn account_has_chat_models(acc: &AccountAdminRecord) -> bool {
+    acc.upstream_models
+        .iter()
+        .chain(acc.allowed_models.iter())
+        .chain(acc.model_mapping.values())
+        .map(|s| s.trim())
+        .any(|m| !m.is_empty() && m != "*" && !is_likely_image_only_model(m))
+}
+
+fn pick_probe_model_for_account(
+    acc: &AccountAdminRecord,
+    proto: Protocol,
+    override_model: Option<&str>,
+    per_proto: Option<&HashMap<Protocol, String>>,
+) -> String {
+    if let Some(explicit) = per_proto
+        .and_then(|m| m.get(&proto))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    if let Some(m) = override_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_img = is_likely_image_only_model(m);
+        let target_is_img = matches!(proto, Protocol::OpenAiImage | Protocol::GeminiImage);
+        if target_is_img || !is_img {
+            return m.to_string();
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    for m in acc
+        .upstream_models
+        .iter()
+        .chain(acc.allowed_models.iter())
+        .chain(acc.model_mapping.values())
+    {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && trimmed != "*" && !candidates.iter().any(|x| x == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+    }
+
+    if matches!(proto, Protocol::OpenAiImage | Protocol::GeminiImage) {
+        if let Some(found) = candidates.iter().find(|m| is_likely_image_only_model(m)) {
+            return found.clone();
+        }
+        return "gpt-image-1".to_string();
+    }
+
+    let chat_candidates: Vec<&String> = candidates
+        .iter()
+        .filter(|m| !is_likely_image_only_model(m))
+        .collect();
+    let pool = if !chat_candidates.is_empty() {
+        chat_candidates
+    } else {
+        candidates.iter().collect()
+    };
+
+    if !pool.is_empty() {
+        let matched = match proto {
+            Protocol::AnthropicMessages => pool
+                .iter()
+                .find(|m| m.to_ascii_lowercase().contains("claude")),
+            Protocol::GeminiGenAi | Protocol::GeminiImage => pool
+                .iter()
+                .find(|m| m.to_ascii_lowercase().contains("gemini")),
+            Protocol::OpenAiChat | Protocol::OpenAiResponses => pool.iter().find(|m| {
+                let s = m.to_ascii_lowercase();
+                s.contains("gpt")
+                    || s.contains("deepseek")
+                    || s.contains("o1")
+                    || s.contains("o3")
+                    || s.contains("o4")
+                    || s.contains("qwen")
+            }),
+            Protocol::OpenAiImage => pool.iter().find(|m| is_likely_image_only_model(m)),
+        };
+        if let Some(found) = matched {
+            return (*found).clone();
+        }
+        return pool[0].clone();
+    }
+
+    match proto {
+        Protocol::AnthropicMessages => "claude-3-5-haiku-latest".to_string(),
+        Protocol::GeminiGenAi | Protocol::GeminiImage => "gemini-2.5-flash".to_string(),
+        Protocol::OpenAiImage => "gpt-image-1".to_string(),
+        Protocol::OpenAiChat | Protocol::OpenAiResponses => "gpt-4o-mini".to_string(),
+    }
+}
+
+async fn probe_account_protocols_internal(
+    state: &AppState,
+    id: &str,
+    override_model: Option<&str>,
+    per_proto: Option<&HashMap<Protocol, String>>,
+    auto_enable_supported: bool,
+) -> Result<(BTreeMap<Protocol, ProtocolProbeStatus>, BTreeMap<Protocol, String>), CanonicalError>
+{
+    let (runtime, acc, groups) = {
+        let guard = state.records.read().await;
+        (
+            guard.runtimes.get(id).cloned(),
+            guard.accounts.get(id).cloned(),
+            guard.groups.clone(),
+        )
+    };
+    let (Some(runtime), Some(acc)) = (runtime, acc) else {
+        return Err(CanonicalError::bad_request("未找到该上游账户"));
+    };
+    let client = state.clients.client_for(&runtime.proxy).await?;
+
+    let has_img_cap = account_has_image_capability(&acc, &groups)
+        || override_model
+            .map(str::trim)
+            .is_some_and(is_likely_image_only_model);
+    let has_chat = account_has_chat_models(&acc);
+    let explicit_chat_override = override_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_likely_image_only_model(s))
+        .is_some();
+    let pure_image_channel = has_img_cap && !has_chat && !explicit_chat_override;
+
+    let mut targets = vec![
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        Protocol::GeminiGenAi,
+    ];
+    if has_img_cap {
+        targets.push(Protocol::OpenAiImage);
+    }
+
+    let mut results = BTreeMap::new();
+    let mut used_models = BTreeMap::new();
+    for proto in targets {
+        if pure_image_channel && proto != Protocol::OpenAiImage {
+            results.insert(
+                proto,
+                ProtocolProbeStatus::Unsupported {
+                    reason: "纯生图渠道，不适用文本对话协议".to_string(),
+                },
+            );
+            continue;
+        }
+        let model = pick_probe_model_for_account(&acc, proto, override_model, per_proto);
+        used_models.insert(proto, model.clone());
+        let auth_headers = state
+            .creds
+            .resolve_auth_headers(id, proto, false)
+            .await
+            .unwrap_or_default();
+        let status =
+            probe_single_protocol(&client, &runtime.endpoint, proto, &model, &auth_headers).await;
+        results.insert(proto, status);
+    }
+
+    let mut updated_endpoint = None;
+    {
+        let mut guard = state.records.write().await;
+        if let Some(rec) = guard.accounts.get_mut(id) {
+            rec.probe_results = results.clone();
+            if auto_enable_supported {
+                for (proto, st) in &results {
+                    if matches!(st, ProtocolProbeStatus::Supported) {
+                        rec.runtime.endpoint.enabled_protocols.insert(*proto);
+                    }
+                }
+                if pure_image_channel {
+                    rec.runtime.capabilities.image_generation = true;
+                }
+                updated_endpoint = Some(rec.runtime.endpoint.clone());
+            }
+        }
+        if let Some(ref ep) = updated_endpoint
+            && let Some(rt) = guard.runtimes.get_mut(id)
+        {
+            rt.endpoint = ep.clone();
+        }
+    }
+    if let Some(ep) = updated_endpoint
+        && let Some(mut slot) = state.router.get_account(id)
+    {
+        slot.endpoint = ep;
+        if pure_image_channel {
+            slot.capabilities.image_generation = true;
+        }
+        state.router.upsert_account(slot);
+    }
+
+    Ok((results, used_models))
+}
+
+async fn run_auto_probe_for_account(state: AppState, id: String, fetch_models_first: bool) {
+    if fetch_models_first {
+        let (runtime_opt, token_opt) = {
+            let guard = state.records.read().await;
+            (guard.runtimes.get(&id).cloned(), None::<String>)
+        };
+        if let Some(runtime) = runtime_opt {
+            let tok = match token_opt {
+                Some(t) => Some(t),
+                None => match state.creds.get(&id).await {
+                    Some(AccountCredential::ApiKey { key, .. }) => Some(key),
+                    Some(AccountCredential::OAuth { state: st, .. }) => Some(st.access_token),
+                    None => None,
+                },
+            };
+            if let Ok(client) = state.clients.client_for(&runtime.proxy).await {
+                let trimmed = runtime.endpoint.base_url.trim_end_matches('/');
+                let models_url = if trimmed.ends_with("/v1") {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1/models")
+                };
+                let mut req = client
+                    .get(&models_url)
+                    .timeout(std::time::Duration::from_secs(12));
+                if let Some(ref t) = tok {
+                    req = req.bearer_auth(t);
+                }
+                if let Ok(resp) = req.send().await
+                    && resp.status().is_success()
+                    && let Ok(text) = resp.text().await
+                    && let Ok(val) = serde_json::from_str::<Value>(&text)
+                {
+                    let mut models: Vec<String> = val
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    item.get("id").and_then(Value::as_str).map(str::to_string)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    models.sort();
+                    models.dedup();
+                    if !models.is_empty() {
+                        let mut guard = state.records.write().await;
+                        if let Some(rec) = guard.accounts.get_mut(&id) {
+                            rec.upstream_models = models;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = probe_account_protocols_internal(&state, &id, None, None, true).await;
+}
+
+async fn admin_probe_account_protocols(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ProbeProtocolsReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    match probe_account_protocols_internal(
+        &state,
+        &id,
+        req.model.as_deref(),
+        req.models.as_ref(),
+        req.auto_enable_supported.unwrap_or(true),
+    )
+    .await
+    {
+        Ok((results, used_models)) => Json(json!({
+            "account_id": id,
+            "results": results,
+            "used_models": used_models,
+        }))
+        .into_response(),
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+#[derive(Deserialize)]
+struct TestAccountConnectionReq {
+    mode: Option<String>,
+    model: Option<String>,
+    prompt: Option<String>,
+}
+
+async fn test_account_connection_inner(
+    state: AppState,
+    id: String,
+    req: TestAccountConnectionReq,
+) -> Response {
+    let (runtime, acc) = {
+        let guard = state.records.read().await;
+        (guard.runtimes.get(&id).cloned(), guard.accounts.get(&id).cloned())
+    };
+    let (Some(runtime), Some(acc)) = (runtime, acc) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该上游渠道"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let client = match state.clients.client_for(&runtime.proxy).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+
+    let mode = req.mode.as_deref().unwrap_or("chat").trim().to_ascii_lowercase();
+    let started = std::time::Instant::now();
+
+    if mode == "protocol" {
+        match probe_account_protocols_internal(&state, &id, req.model.as_deref(), None, true).await
+        {
+            Ok((results, used_models)) => {
+                let supported_count = results
+                    .values()
+                    .filter(|st| matches!(st, ProtocolProbeStatus::Supported))
+                    .count();
+                return Json(json!({
+                    "ok": supported_count > 0,
+                    "mode": "protocol",
+                    "latency_ms": started.elapsed().as_millis() as u64,
+                    "protocol_results": results,
+                    "used_models": used_models,
+                }))
+                .into_response();
+            }
+            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+        }
+    }
+
+    let proto = match mode.as_str() {
+        "image" => Protocol::OpenAiImage,
+        "responses" => Protocol::OpenAiResponses,
+        "anthropic" => Protocol::AnthropicMessages,
+        "gemini" => Protocol::GeminiGenAi,
+        _ => Protocol::OpenAiChat,
+    };
+    let requested_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| acc.upstream_models.first().cloned())
+        .unwrap_or_else(|| match proto {
+            Protocol::OpenAiImage => "gpt-image-1".to_string(),
+            Protocol::AnthropicMessages => "claude-3-5-haiku-latest".to_string(),
+            Protocol::GeminiGenAi => "gemini-2.5-flash".to_string(),
+            _ => "gpt-4o-mini".to_string(),
+        });
+    let effective_model = acc
+        .model_mapping
+        .get(&requested_model)
+        .cloned()
+        .unwrap_or(requested_model);
+    let auth_headers = state
+        .creds
+        .resolve_auth_headers(&id, proto, false)
+        .await
+        .unwrap_or_default();
+
+    let prompt_text = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if proto == Protocol::OpenAiImage {
+            "A minimal glowing glass prism on a clean dark studio background"
+        } else {
+            "Reply with exactly OK."
+        });
+
+    let primary_attempt = run_single_account_test(
+        &client,
+        &runtime,
+        &auth_headers,
+        proto,
+        &effective_model,
+        prompt_text,
+    )
+    .await;
+
+    let (
+        used_proto,
+        status_code,
+        ok,
+        url,
+        output_text,
+        image_data_url,
+        error_msg,
+        fallback_note,
+    ) = if !primary_attempt.ok
+        && mode == "chat"
+        && primary_attempt.status_code == Some(400)
+        && runtime
+            .endpoint
+            .enabled_protocols
+            .contains(&Protocol::OpenAiResponses)
+    {
+        let resp_auth = state
+            .creds
+            .resolve_auth_headers(&id, Protocol::OpenAiResponses, false)
+            .await
+            .unwrap_or_default();
+        let fallback_attempt = run_single_account_test(
+            &client,
+            &runtime,
+            &resp_auth,
+            Protocol::OpenAiResponses,
+            &effective_model,
+            prompt_text,
+        )
+        .await;
+        if fallback_attempt.ok {
+            (
+                Protocol::OpenAiResponses,
+                fallback_attempt.status_code,
+                true,
+                fallback_attempt.url,
+                fallback_attempt.output_text,
+                fallback_attempt.image_data_url,
+                None,
+                Some("该上游仅开放 Responses 流式接口，已自动通过 /v1/responses 验证连通".to_string()),
+            )
+        } else {
+            (
+                proto,
+                primary_attempt.status_code,
+                primary_attempt.ok,
+                primary_attempt.url,
+                primary_attempt.output_text,
+                primary_attempt.image_data_url,
+                primary_attempt.error,
+                None,
+            )
+        }
+    } else {
+        (
+            proto,
+            primary_attempt.status_code,
+            primary_attempt.ok,
+            primary_attempt.url,
+            primary_attempt.output_text,
+            primary_attempt.image_data_url,
+            primary_attempt.error,
+            None,
+        )
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    Json(json!({
+        "ok": ok,
+        "mode": mode,
+        "used_protocol": protocol_slug(used_proto),
+        "fallback_note": fallback_note,
+        "status_code": status_code,
+        "latency_ms": latency_ms,
+        "model": effective_model,
+        "endpoint": url,
+        "output_text": output_text,
+        "image_data_url": image_data_url,
+        "error": error_msg,
+    }))
+    .into_response()
+}
+
+struct SingleAccountTestOutcome {
+    ok: bool,
+    status_code: Option<u16>,
+    url: String,
+    output_text: Option<String>,
+    image_data_url: Option<String>,
+    error: Option<String>,
+}
+
+fn extract_responses_sse_text(raw: &str) -> Option<String> {
+    let mut delta_buf = String::new();
+    let mut completed_text: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(data_str) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data_trimmed = data_str.trim();
+        if data_trimmed.is_empty() || data_trimmed == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data_trimmed) else {
+            continue;
+        };
+        let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if ev_type == "response.output_text.delta"
+            && let Some(d) = v.get("delta").and_then(Value::as_str)
+        {
+            delta_buf.push_str(d);
+        } else if ev_type == "response.completed"
+            && let Some(txt) = v
+                .get("response")
+                .and_then(|r| r.get("output"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        item.get("content")
+                            .and_then(Value::as_array)
+                            .and_then(|c| {
+                                c.iter().find_map(|part| part.get("text").and_then(Value::as_str))
+                            })
+                    })
+                })
+        {
+            completed_text = Some(txt.to_string());
+        }
+    }
+    if !delta_buf.is_empty() {
+        Some(delta_buf)
+    } else {
+        completed_text
+    }
+}
+
+async fn run_single_account_test(
+    client: &reqwest::Client,
+    runtime: &UpstreamAccountRuntime,
+    auth_headers: &[(String, String)],
+    proto: Protocol,
+    effective_model: &str,
+    prompt_text: &str,
+) -> SingleAccountTestOutcome {
+    let is_stream = proto == Protocol::OpenAiResponses;
+    let url = runtime
+        .endpoint
+        .resolve_url(proto, Some(effective_model), is_stream);
+    let payload = match proto {
+        Protocol::OpenAiImage => json!({
+            "model": effective_model,
+            "prompt": prompt_text,
+            "n": 1,
+            "size": "1024x1024",
+            "response_format": "b64_json",
+        }),
+        Protocol::OpenAiResponses => json!({
+            "model": effective_model,
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": prompt_text }] }],
+            "stream": true,
+            "store": false,
+        }),
+        Protocol::AnthropicMessages => json!({
+            "model": effective_model,
+            "max_tokens": 32,
+            "messages": [{ "role": "user", "content": prompt_text }],
+            "stream": false,
+        }),
+        Protocol::GeminiGenAi | Protocol::GeminiImage => json!({
+            "contents": [{ "role": "user", "parts": [{ "text": prompt_text }] }],
+            "generationConfig": { "maxOutputTokens": 32 },
+        }),
+        Protocol::OpenAiChat => json!({
+            "model": effective_model,
+            "messages": [{ "role": "user", "content": prompt_text }],
+            "max_tokens": 32,
+            "stream": false,
+        }),
+    };
+
+    let ua = if proto == Protocol::OpenAiResponses {
+        "codex_cli_rs/0.1.0"
+    } else {
+        "Refract-Gateway/1.0"
+    };
+    let mut builder = client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(if proto == Protocol::OpenAiImage { 60 } else { 25 }))
+        .header("User-Agent", ua)
+        .json(&payload);
+    if proto == Protocol::AnthropicMessages {
+        builder = builder.header("anthropic-version", "2023-06-01");
+    }
+    for (k, v) in auth_headers {
+        builder = builder.header(k, v);
+    }
+
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return SingleAccountTestOutcome {
+                ok: false,
+                status_code: None,
+                url,
+                output_text: None,
+                image_data_url: None,
+                error: Some(format!("连接上游失败：{e}")),
+            };
+        }
+    };
+
+    let status_code = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_str(&text).ok();
+
+    let output_text = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    v.get("output_text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    v.get("output")
+                        .and_then(|o| o.get(0))
+                        .and_then(|o| o.get("content"))
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    v.get("content")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    v.get("candidates")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("content"))
+                        .and_then(|c| c.get("parts"))
+                        .and_then(|p| p.get(0))
+                        .and_then(|p| p.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        })
+        .or_else(|| {
+            if ok && proto == Protocol::OpenAiResponses {
+                extract_responses_sse_text(&text)
+            } else {
+                None
+            }
+        });
+
+    let image_data_url = parsed.as_ref().and_then(|v| {
+        v.get("data").and_then(|d| d.get(0)).and_then(|item| {
+            if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
+                if b64.starts_with("data:") {
+                    Some(b64.to_string())
+                } else {
+                    Some(format!("data:image/png;base64,{b64}"))
+                }
+            } else {
+                item.get("url").and_then(Value::as_str).map(str::to_string)
+            }
+        })
+    });
+
+    let error = if ok {
+        None
+    } else {
+        Some(
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(|m| format!("HTTP {status_code}: {m}"))
+                .unwrap_or_else(|| format!("HTTP {status_code}: {text}")),
+        )
+    };
+
+    SingleAccountTestOutcome {
+        ok,
+        status_code: Some(status_code),
+        url,
+        output_text,
+        image_data_url,
+        error,
+    }
+}
+
+fn apply_probe_template_vars(
+    mut cfg: BalanceProbeConfig,
+    base_url: &str,
+    api_key: Option<&str>,
+    access_token: Option<&str>,
+) -> BalanceProbeConfig {
+    let replace_vars = |s: &str| {
+        let base = base_url.trim_end_matches('/');
+        let mut out = s.replace("{{baseUrl}}", base).replace("{{base_url}}", base);
+        if let Some(k) = api_key {
+            out = out.replace("{{apiKey}}", k);
+        }
+        if let Some(tok) = access_token {
+            out = out.replace("{{accessToken}}", tok);
+        } else if let Some(k) = api_key {
+            out = out.replace("{{accessToken}}", k);
+        }
+        out
+    };
+    cfg.url_template = replace_vars(&cfg.url_template);
+    cfg.extra_headers = cfg
+        .extra_headers
+        .into_iter()
+        .map(|(k, v)| (k, replace_vars(&v)))
+        .collect();
+    cfg
+}
+
+#[derive(Deserialize)]
+struct FetchAccountModelsReq {
+    account_id: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    proxy_id: Option<String>,
+}
+
+async fn admin_test_account_connection(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<TestAccountConnectionReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    test_account_connection_inner(state, id, req).await
+}
+
+async fn fetch_account_models_inner(
+    state: AppState,
+    req: FetchAccountModelsReq,
+) -> Response {
+    let (stored_runtime, stored_proxy_cfg) = if let Some(aid) = req.account_id.as_deref() {
+        let guard = state.records.read().await;
+        let rt = guard.runtimes.get(aid).cloned();
+        let pid_proxy = req
+            .proxy_id
+            .as_deref()
+            .and_then(|pid| guard.managed_proxies.iter().find(|p| p.id == pid))
+            .map(resolve_proxy_config_for_record);
+        (rt, pid_proxy)
+    } else {
+        let guard = state.records.read().await;
+        let pid_proxy = req
+            .proxy_id
+            .as_deref()
+            .and_then(|pid| guard.managed_proxies.iter().find(|p| p.id == pid))
+            .map(resolve_proxy_config_for_record);
+        (None, pid_proxy)
+    };
+
+    let base_url = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| stored_runtime.as_ref().map(|r| r.endpoint.base_url.clone()))
+        .unwrap_or_default();
+    if base_url.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请先填写上游基准 URL"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let token = if let Some(k) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k.to_string())
+    } else if let Some(aid) = req.account_id.as_deref() {
+        match state.creds.get(aid).await {
+            Some(AccountCredential::ApiKey { key, .. }) => Some(key),
+            Some(AccountCredential::OAuth { state: st, .. }) => Some(st.access_token),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let proxy_cfg = stored_proxy_cfg
+        .or_else(|| stored_runtime.as_ref().map(|r| r.proxy.clone()))
+        .unwrap_or_default();
+    let client = match state.clients.client_for(&proxy_cfg).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+
+    let trimmed = base_url.trim_end_matches('/');
+    let models_url = if trimmed.ends_with("/v1") {
+        format!("{trimmed}/models")
+    } else {
+        format!("{trimmed}/v1/models")
+    };
+
+    let mut http_req = client
+        .get(&models_url)
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(ref tok) = token {
+        http_req = http_req.bearer_auth(tok);
+    }
+
+    let resp = match http_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    502,
+                    format!("拉取上游模型列表失败: {e}"),
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return error_to_http_response(
+            &CanonicalError::new(
+                ErrorKind::UpstreamUnavailable,
+                status.as_u16(),
+                format!("上游 /models 返回状态 {status}: {body_text}"),
+            ),
+            Protocol::OpenAiChat,
+        );
+    }
+    let val: Value = match serde_json::from_str(&body_text) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::codec(format!("上游模型列表 JSON 解析失败: {e}")),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+
+    let mut models: Vec<String> = val
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let mut declared_bps = val
+        .get("declared_multiplier")
+        .or_else(|| val.get("multiplier"))
+        .and_then(Value::as_f64)
+        .map(|f| (f * 10_000.0).round().max(0.0) as u32);
+
+    if declared_bps.is_none()
+        && let Some(ref tok) = token
+    {
+        let billing_url = format!("{root}/v1/sub2api/billing");
+        if let Ok(b_resp) = client
+            .get(&billing_url)
+            .bearer_auth(tok)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            && b_resp.status().is_success()
+            && let Ok(b_val) = b_resp.json::<Value>().await
+        {
+            declared_bps = b_val
+                .get("effective_rate_multiplier")
+                .or_else(|| b_val.get("resolved_rate_multiplier"))
+                .or_else(|| b_val.get("group_rate_multiplier"))
+                .and_then(Value::as_f64)
+                .map(|f| (f * 10_000.0).round().max(0.0) as u32);
+        }
+    }
+
+    if let Some(aid) = req.account_id.as_deref() {
+        let mut guard = state.records.write().await;
+        if let Some(rec) = guard.accounts.get_mut(aid) {
+            rec.upstream_models = models.clone();
+            if declared_bps.is_some() {
+                rec.declared_multiplier_bps = declared_bps;
+            }
+        }
+    }
+
+    Json(json!({
+        "models": models,
+        "count": models.len(),
+        "declared_multiplier_bps": declared_bps,
+    }))
+    .into_response()
+}
+
+async fn admin_account_stats(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let acc_uuid = match Uuid::parse_str(&id) {
+        Ok(u) => u,
+        Err(_) => {
+            return error_to_http_response(
+                &CanonicalError::bad_request("无效的渠道 ID 格式"),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+    let account_name = {
+        let guard = state.records.read().await;
+        match guard.accounts.get(&id) {
+            Some(a) => a.name.clone(),
+            None => {
+                return error_to_http_response(
+                    &CanonicalError::bad_request("未找到该上游渠道"),
+                    Protocol::OpenAiChat,
+                );
+            }
+        }
+    };
+
+    #[derive(Default)]
+    struct WinAgg {
+        requests: u64,
+        ok_requests: u64,
+        error_requests: u64,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+        image_count: u64,
+        cost_nano: i64,
+        upstream_cost_nano: i64,
+        dur_sum: u64,
+        ttft_sum: u64,
+        ttft_cnt: u64,
+        tps_sum: f64,
+        tps_cnt: u64,
+        hit_sum: f64,
+    }
+    impl WinAgg {
+        fn push(&mut self, ev: &RequestChargeEvent) {
+            self.requests += 1;
+            let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
+            if is_ok {
+                self.ok_requests += 1;
+                self.input_tokens += ev.usage.uncached_input_tokens;
+                self.cache_read_tokens += ev.usage.cache_read_tokens;
+                self.cache_write_tokens +=
+                    ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens;
+                self.output_tokens += ev.usage.output_tokens;
+                self.image_count += u64::from(ev.usage.image_count);
+                self.cost_nano += ev.cost.total_nano_cny;
+                self.upstream_cost_nano += ev.upstream_cost_nano_cny;
+                self.dur_sum += ev.metrics.total_duration_ms;
+                if let Some(t) = ev.metrics.ttft_ms {
+                    self.ttft_sum += t;
+                    self.ttft_cnt += 1;
+                }
+                let tps = ev.metrics.tps(&ev.usage);
+                if tps > 0.0 {
+                    self.tps_sum += tps;
+                    self.tps_cnt += 1;
+                }
+                self.hit_sum += ev.usage.cache_hit_rate();
+            } else {
+                self.error_requests += 1;
+            }
+        }
+        fn to_json(&self) -> Value {
+            let total_tokens = self.input_tokens
+                + self.cache_read_tokens
+                + self.cache_write_tokens
+                + self.output_tokens;
+            let success_rate = if self.requests > 0 {
+                ((self.ok_requests as f64 / self.requests as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
+            json!({
+                "requests": self.requests,
+                "ok_requests": self.ok_requests,
+                "error_requests": self.error_requests,
+                "success_rate": success_rate,
+                "total_tokens": total_tokens,
+                "input_tokens": self.input_tokens,
+                "cache_read_tokens": self.cache_read_tokens,
+                "cache_write_tokens": self.cache_write_tokens,
+                "output_tokens": self.output_tokens,
+                "image_count": self.image_count,
+                "cost_nano_cny": self.cost_nano,
+                "upstream_cost_nano_cny": self.upstream_cost_nano,
+                "profit_nano_cny": self.cost_nano - self.upstream_cost_nano,
+                "avg_ttft_ms": self.ttft_sum.checked_div(self.ttft_cnt),
+                "avg_duration_ms": self.dur_sum.checked_div(self.ok_requests),
+                "avg_tps": if self.tps_cnt > 0 { Some((self.tps_sum / self.tps_cnt as f64 * 10.0).round() / 10.0) } else { None },
+                "cache_hit_rate": if self.ok_requests > 0 { self.hit_sum / self.ok_requests as f64 } else { 0.0 },
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct ModelAgg {
+        requests: u64,
+        ok_requests: u64,
+        tokens: u64,
+        cost_nano: i64,
+    }
+
+    let now = Utc::now();
+    let cut_24h = now - chrono::Duration::hours(24);
+    let cut_7d = now - chrono::Duration::days(7);
+    let mut w_24h = WinAgg::default();
+    let mut w_7d = WinAgg::default();
+    let mut w_all = WinAgg::default();
+    let mut models: HashMap<String, ModelAgg> = HashMap::new();
+    let mut recent_errors: Vec<Value> = Vec::new();
+
+    let batches = state.mem_logs.batches.lock().await;
+    for ev in batches.iter().flatten().rev() {
+        if ev.account_id != Some(acc_uuid) {
+            continue;
+        }
+        let ts = event_timestamp(ev);
+        w_all.push(ev);
+        if ts >= cut_7d {
+            w_7d.push(ev);
+        }
+        if ts >= cut_24h {
+            w_24h.push(ev);
+        }
+        let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
+        let entry = models.entry(ev.model.clone()).or_default();
+        entry.requests += 1;
+        if is_ok {
+            entry.ok_requests += 1;
+            entry.tokens += ev.usage.uncached_input_tokens
+                + ev.usage.cache_read_tokens
+                + ev.usage.cache_write_5m_tokens
+                + ev.usage.cache_write_1h_tokens
+                + ev.usage.output_tokens;
+            entry.cost_nano += ev.cost.total_nano_cny;
+        } else if recent_errors.len() < 8 {
+            recent_errors.push(json!({
+                "id": ev.request_id,
+                "created_at": ts,
+                "model": ev.model,
+                "status_code": ev.upstream_status_code.unwrap_or(ev.status_code),
+                "message": ev.upstream_error_message.clone().or_else(|| ev.error_kind.clone()).unwrap_or_else(|| format!("HTTP {}", ev.status_code)),
+            }));
+        }
+    }
+    drop(batches);
+
+    let mut top_models: Vec<Value> = models
+        .into_iter()
+        .map(|(model, agg)| {
+            json!({
+                "model": model,
+                "requests": agg.requests,
+                "ok_requests": agg.ok_requests,
+                "tokens": agg.tokens,
+                "cost_nano_cny": agg.cost_nano,
+            })
+        })
+        .collect();
+    top_models.sort_by_key(|v| {
+        std::cmp::Reverse(v.get("requests").and_then(Value::as_u64).unwrap_or(0))
+    });
+    top_models.truncate(8);
+
+    Json(json!({
+        "account_id": id,
+        "account_name": account_name,
+        "windows": {
+            "24h": w_24h.to_json(),
+            "7d": w_7d.to_json(),
+            "all": w_all.to_json(),
+        },
+        "top_models": top_models,
+        "recent_errors": recent_errors,
+    }))
+    .into_response()
+}
+
+async fn admin_set_account_balance_probe(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(cfg): Json<Option<BalanceProbeConfig>>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(rec) = guard.accounts.get_mut(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该上游账户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    rec.balance_probe = cfg;
+    Json(rec.clone()).into_response()
+}
+
+async fn admin_probe_account_balance(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    override_cfg: Option<Json<BalanceProbeConfig>>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let (runtime, saved_cfg) = {
+        let guard = state.records.read().await;
+        let rt = guard.runtimes.get(&id).cloned();
+        let cfg = guard
+            .accounts
+            .get(&id)
+            .and_then(|a| a.balance_probe.clone());
+        (rt, cfg)
+    };
+    let Some(runtime) = runtime else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该上游账户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let Some(raw_cfg) = override_cfg.map(|c| c.0).or(saved_cfg) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("该账户尚未配置余额查询模板"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let client = match state.clients.client_for(&runtime.proxy).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+    let (raw_api_key, raw_access_token) = match state.creds.get(&id).await {
+        Some(AccountCredential::ApiKey { key, .. }) => (Some(key), None),
+        Some(AccountCredential::OAuth { state: st, .. }) => (None, Some(st.access_token)),
+        None => (None, None),
+    };
+    let cfg = apply_probe_template_vars(
+        raw_cfg.clone(),
+        &runtime.endpoint.base_url,
+        raw_api_key.as_deref(),
+        raw_access_token.as_deref(),
+    );
+    let auth_headers = if cfg.extra_headers.is_empty() {
+        state
+            .creds
+            .resolve_auth_headers(&id, Protocol::OpenAiChat, false)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    match execute_balance_probe(&client, &cfg, &runtime.endpoint.base_url, &auth_headers).await {
+        Ok(res) => {
+            let mut guard = state.records.write().await;
+            if let Some(rec) = guard.accounts.get_mut(&id) {
+                rec.balance_probe = Some(raw_cfg);
+                rec.last_balance = Some(res.clone());
+            }
+            Json(res).into_response()
+        }
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+async fn admin_list_prices(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    if let Some(pg) = &state.pg
+        && let Ok(loaded) = pg.load_pricing_catalog().await
+    {
+        state.cache.replace_pricing(loaded).await;
+    }
+    let catalog = state.cache.pricing_snapshot().await;
+    Json(json!({ "items": catalog.list_rules() })).into_response()
+}
+
+async fn admin_upsert_price(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut rule): Json<ModelPriceRule>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    rule.model_id = rule.model_id.trim().to_string();
+    rule.id = rule.id.trim().to_string();
+    rule.group_ids = rule
+        .group_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    rule.account_ids = rule
+        .account_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    rule.usage_scope = match rule.usage_scope.trim() {
+        "user" => "user".to_string(),
+        "upstream" => "upstream".to_string(),
+        _ => "both".to_string(),
+    };
+    if rule.id.is_empty() {
+        if rule.group_ids.is_empty() && rule.account_ids.is_empty() && rule.usage_scope == "both"
+        {
+            rule.id = rule.model_id.clone();
+        } else {
+            rule.id = format!("{}#{}", rule.model_id, Uuid::now_v7().simple());
+        }
+    }
+    let mut dedup_aliases: Vec<String> = Vec::new();
+    for alias in rule.model_aliases.drain(..) {
+        let trimmed = alias.trim().to_string();
+        if !trimmed.is_empty() && trimmed != rule.model_id && !dedup_aliases.contains(&trimmed) {
+            dedup_aliases.push(trimmed);
+        }
+    }
+    rule.model_aliases = dedup_aliases;
+    if let Some(pg) = &state.pg
+        && let Err(e) = pg.upsert_model_price(&rule).await
+    {
+        return error_to_http_response(&e, Protocol::OpenAiChat);
+    }
+    let mut catalog = state.cache.pricing_snapshot().await;
+    catalog.upsert(rule.clone());
+    state.cache.replace_pricing(catalog).await;
+    if let Some(redis) = &state.redis {
+        let _ = redis.publish_cache_invalidation("pricing").await;
+    }
+    state.persist_site_state().await;
+    Json(rule).into_response()
+}
+
+async fn admin_delete_price(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut catalog = state.cache.pricing_snapshot().await;
+    let removed = catalog.remove(&model_id);
+    state.cache.replace_pricing(catalog).await;
+    if let Some(rule) = removed {
+        let key = rule.effective_key();
+        state
+            .records
+            .write()
+            .await
+            .deleted_prices
+            .insert(key, rule);
+    }
+    Json(json!({ "deleted": model_id })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RestorePriceReq {
+    model_id: String,
+}
+
+async fn admin_restore_price(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RestorePriceReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let rule = state
+        .records
+        .write()
+        .await
+        .deleted_prices
+        .remove(&req.model_id);
+    let Some(rule) = rule else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到可恢复的模型定价"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let mut catalog = state.cache.pricing_snapshot().await;
+    catalog.upsert(rule.clone());
+    state.cache.replace_pricing(catalog).await;
+    Json(rule).into_response()
+}
+
+async fn admin_list_tenants(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let batches = state.mem_logs.batches.lock().await;
+    let mut spent_map: HashMap<Uuid, i64> = HashMap::new();
+    let mut last_used_map: HashMap<Uuid, chrono::DateTime<Utc>> = HashMap::new();
+    for ev in batches.iter().flatten() {
+        *spent_map.entry(ev.tenant_id).or_insert(0) += ev.cost.total_nano_cny;
+        let ts = event_timestamp(ev);
+        last_used_map
+            .entry(ev.tenant_id)
+            .and_modify(|cur| {
+                if ts > *cur {
+                    *cur = ts;
+                }
+            })
+            .or_insert(ts);
+    }
+    drop(batches);
+
+    let items: Vec<Value> = guard
+        .tenants
+        .values()
+        .map(|t| {
+            let key_count = guard
+                .api_keys
+                .values()
+                .filter(|k| k.tenant_id == t.id && !k.deleted)
+                .count();
+            let spent = spent_map.get(&t.id).copied().unwrap_or(0);
+            json!({
+                "id": t.id,
+                "username": t.username,
+                "email": t.email,
+                "role": t.role,
+                "balance_nano_cny": t.balance_nano_cny,
+                "rate_multiplier_bps": t.rate_multiplier_bps,
+                "active": t.active,
+                "created_at": t.created_at,
+                "last_used_at": last_used_map.get(&t.id),
+                "allowed_exclusive_groups": t.allowed_exclusive_groups,
+                "restrict_public_groups": t.restrict_public_groups,
+                "allowed_public_groups": t.allowed_public_groups,
+                "group_multipliers_bps": t.group_multipliers_bps,
+                "note": t.note,
+                "concurrency_limit": t.concurrency_limit,
+                "allow_self_accounts": t.allow_self_accounts,
+                "key_count": key_count,
+                "spent_nano_cny": spent,
+            })
+        })
+        .collect();
+    Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateTenantReq {
+    id: Option<Uuid>,
+    username: String,
+    email: Option<String>,
+    password: Option<String>,
+    role: Option<String>,
+    balance_nano_cny: Option<i64>,
+    rate_multiplier_bps: Option<u32>,
+    #[serde(default)]
+    allowed_exclusive_groups: Vec<String>,
+    #[serde(default)]
+    group_multipliers_bps: BTreeMap<String, u32>,
+    note: Option<String>,
+    concurrency_limit: Option<u32>,
+    allow_self_accounts: Option<bool>,
+}
+
+async fn admin_create_tenant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTenantReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let role = match req.role.as_deref() {
+        Some("admin") => "admin".to_string(),
+        _ => "user".to_string(),
+    };
+    let tid = req.id.unwrap_or_else(Uuid::now_v7);
+    let rec = TenantRecord {
+        id: tid,
+        username: req.username,
+        email: req.email.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        password_hash: hash_password(req.password.as_deref().unwrap_or("123456")),
+        role,
+        balance_nano_cny: req.balance_nano_cny.unwrap_or(0),
+        rate_multiplier_bps: req.rate_multiplier_bps.unwrap_or(10000),
+        active: true,
+        created_at: chrono::Utc::now(),
+        allowed_exclusive_groups: req.allowed_exclusive_groups,
+        restrict_public_groups: false,
+        allowed_public_groups: Vec::new(),
+        group_multipliers_bps: req.group_multipliers_bps,
+        note: req.note,
+        concurrency_limit: Some(req.concurrency_limit.unwrap_or(10).max(1)),
+        aff_code: generate_aff_code(tid),
+        invited_by: None,
+        aff_balance_nano_cny: 0,
+        aff_total_earned_nano_cny: 0,
+        allow_self_accounts: req.allow_self_accounts.unwrap_or(false),
+    };
+    state.records.write().await.tenants.insert(rec.id, rec.clone());
+    state.persist_site_state().await;
+    Json(rec).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateTenantReq {
+    username: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    role: Option<String>,
+    active: Option<bool>,
+    rate_multiplier_bps: Option<u32>,
+    allowed_exclusive_groups: Option<Vec<String>>,
+    restrict_public_groups: Option<bool>,
+    allowed_public_groups: Option<Vec<String>>,
+    group_multipliers_bps: Option<BTreeMap<String, u32>>,
+    note: Option<String>,
+    concurrency_limit: Option<u32>,
+    allow_self_accounts: Option<bool>,
+}
+
+async fn admin_update_tenant(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateTenantReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(t) = guard.tenants.get_mut(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该用户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    if let Some(u) = req.username {
+        let clean = u.trim();
+        if !clean.is_empty() {
+            t.username = clean.to_string();
+        }
+    }
+    if let Some(e) = req.email {
+        let clean = e.trim().to_string();
+        t.email = if clean.is_empty() { None } else { Some(clean) };
+    }
+    if let Some(pw) = req.password
+        && pw.trim().len() >= 6
+    {
+        t.password_hash = hash_password(pw.trim());
+    }
+    if let Some(r) = req.role {
+        t.role = if r == "admin" {
+            "admin".to_string()
+        } else {
+            "user".to_string()
+        };
+    }
+    if let Some(act) = req.active {
+        t.active = act;
+    }
+    if let Some(bps) = req.rate_multiplier_bps {
+        t.rate_multiplier_bps = bps;
+    }
+    if let Some(ex) = req.allowed_exclusive_groups {
+        t.allowed_exclusive_groups = ex;
+    }
+    if let Some(restrict) = req.restrict_public_groups {
+        t.restrict_public_groups = restrict;
+    }
+    if let Some(pub_grps) = req.allowed_public_groups {
+        t.allowed_public_groups = pub_grps;
+    }
+    if let Some(gm) = req.group_multipliers_bps {
+        t.group_multipliers_bps = gm;
+    }
+    if req.note.is_some() {
+        t.note = req.note;
+    }
+    if let Some(conc) = req.concurrency_limit {
+        t.concurrency_limit = if conc == 0 { None } else { Some(conc) };
+    }
+    if let Some(allow_self) = req.allow_self_accounts {
+        t.allow_self_accounts = allow_self;
+    }
+    let updated = t.clone();
+    drop(guard);
+    state.persist_site_state().await;
+    state.cache.invalidate_all().await;
+    Json(updated).into_response()
+}
+
+async fn admin_delete_tenant(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(removed) = guard.tenants.remove(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该用户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    guard.deleted_tenants.insert(id, removed);
+    drop(guard);
+    state.cache.invalidate_all().await;
+    state.persist_site_state().await;
+    Json(json!({ "deleted": id })).into_response()
+}
+
+async fn admin_restore_tenant(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(t) = guard.deleted_tenants.remove(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到可恢复的用户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    guard.tenants.insert(id, t.clone());
+    drop(guard);
+    state.cache.invalidate_all().await;
+    Json(t).into_response()
+}
+
+async fn admin_tenant_detail(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let Some(user) = guard.tenants.get(&id).cloned() else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该用户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let keys: Vec<Value> = guard
+        .api_keys
+        .values()
+        .filter(|k| k.tenant_id == id && !k.deleted)
+        .map(|k| {
+            json!({
+                "id": k.id,
+                "name": k.name,
+                "key_prefix": k.key_prefix,
+                "group_slug": k.group_slug,
+                "routing_mode": k.routing_mode,
+                "spent_nano_cny": k.spent_nano_cny,
+                "active": k.active,
+            })
+        })
+        .collect();
+    let mut recharge_records: Vec<_> = guard
+        .balance_ledger
+        .iter()
+        .filter(|entry| entry.tenant_id == id)
+        .cloned()
+        .collect();
+    recharge_records.reverse();
+    drop(guard);
+
+    let batches = state.mem_logs.batches.lock().await;
+    let recent_logs: Vec<Value> = batches
+        .iter()
+        .flatten()
+        .rev()
+        .filter(|ev| ev.tenant_id == id)
+        .take(30)
+        .map(summarize_charge_event)
+        .collect();
+    Json(json!({
+        "user": user,
+        "keys": keys,
+        "recent_logs": recent_logs,
+        "recharge_records": recharge_records,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AdjustBalanceReq {
+    delta_nano_cny: i64,
+    reason: Option<String>,
+    ref_id: Option<String>,
+}
+
+async fn admin_adjust_tenant_balance(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<AdjustBalanceReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let ref_id = req
+        .ref_id
+        .unwrap_or_else(|| format!("admin:{}", Uuid::now_v7()));
+    let reason = req.reason.unwrap_or_else(|| "admin_adjust".to_string());
+
+    if let Some(pg) = &state.pg {
+        return match pg
+            .admin_adjust_balance(id, req.delta_nano_cny, &ref_id, &reason)
+            .await
+        {
+            Ok(res) => {
+                state.cache.invalidate_all().await;
+                Json(res).into_response()
+            }
+            Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+        };
+    }
+
+    let (bal, kind, tenant_email, tenant_username) = {
+        let mut guard = state.records.write().await;
+        let Some(t) = guard.tenants.get_mut(&id) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到该用户"),
+                Protocol::OpenAiChat,
+            );
+        };
+        t.balance_nano_cny += req.delta_nano_cny;
+        let bal = t.balance_nano_cny;
+        let tenant_email = t.email.clone();
+        let tenant_username = t.username.clone();
+        let kind = if req.delta_nano_cny >= 0 {
+            "recharge".to_string()
+        } else {
+            "refund".to_string()
+        };
+        guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
+            id: Uuid::now_v7(),
+            tenant_id: id,
+            delta_nano_cny: req.delta_nano_cny,
+            balance_after_nano_cny: bal,
+            kind: kind.clone(),
+            reason: reason.clone(),
+            ref_id: ref_id.clone(),
+            created_at: chrono::Utc::now(),
+        });
+        if req.delta_nano_cny > 0 {
+            credit_aff_commission_if_applicable(&mut guard, id, req.delta_nano_cny, &kind);
+        }
+        (bal, kind, tenant_email, tenant_username)
+    };
+    let site_for_mail = state.records.read().await.site_settings.clone();
+    state.persist_site_state().await;
+    state.cache.invalidate_all().await;
+    if req.delta_nano_cny > 0
+        && let Some(email) = tenant_email
+    {
+        let method = if kind == "recharge" {
+            "管理员充值"
+        } else {
+            "余额调整"
+        };
+        spawn_recharge_email_notification(
+            site_for_mail,
+            email,
+            tenant_username,
+            req.delta_nano_cny,
+            bal,
+            method,
+            ref_id.clone(),
+        );
+    }
+    Json(json!({
+        "tenant_id": id,
+        "delta_nano_cny": req.delta_nano_cny,
+        "balance_after_nano_cny": bal,
+        "balance_cny": nano_to_cny_string(bal),
+        "ref_id": ref_id,
+    }))
+    .into_response()
+}
+
+async fn admin_list_api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let items: Vec<&ApiKeyRecord> = guard.api_keys.values().collect();
+    Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateApiKeyReq {
+    tenant_id: Uuid,
+    group_id: Uuid,
+    group_slug: String,
+    name: String,
+    quota_nano_cny: Option<i64>,
+    concurrency_limit: Option<u32>,
+}
+
+async fn admin_create_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateApiKeyReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let raw_key = generate_api_key_hex64();
+    let key_hash = hash_secret(&raw_key);
+    let key_prefix = format!("{}...{}", &raw_key[..6], &raw_key[raw_key.len() - 4..]);
+    let rec = ApiKeyRecord {
+        id: Uuid::now_v7(),
+        tenant_id: req.tenant_id,
+        group_id: req.group_id,
+        group_slug: req.group_slug,
+        name: req.name,
+        key_prefix,
+        key_hash: key_hash.clone(),
+        quota_nano_cny: req.quota_nano_cny,
+        spent_nano_cny: 0,
+        concurrency_limit: req.concurrency_limit,
+        rpm_limit: None,
+        active: true,
+        routing_mode: "fixed_group".to_string(),
+        allowed_models: Vec::new(),
+        expires_at: None,
+        deleted: false,
+        raw_key: Some(raw_key.clone()),
+        self_account_ids: Vec::new(),
+    };
+    state
+        .records
+        .write()
+        .await
+        .api_keys
+        .insert(key_hash, rec.clone());
+    state.persist_site_state().await;
+    Json(json!({ "raw_key": raw_key, "record": rec })).into_response()
+}
+
+async fn admin_list_redeem_codes(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let items: Vec<&RedeemCodeRecord> = guard.redeem_codes.values().collect();
+    Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct GenerateRedeemReq {
+    prefix: Option<String>,
+    count: Option<usize>,
+    amount_nano_cny: i64,
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GeneratedCodeDto {
+    code: String,
+    amount_nano_cny: i64,
+}
+
+async fn admin_generate_redeem_codes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GenerateRedeemReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let count = req.count.unwrap_or(1).clamp(1, 100);
+    let prefix = req.prefix.as_deref().unwrap_or("RFR");
+    let mut generated = Vec::with_capacity(count);
+    let mut guard = state.records.write().await;
+    for _ in 0..count {
+        let (code, code_hash) = generate_redeem_code(prefix);
+        let code_prefix = code.chars().take(12).collect();
+        guard.redeem_codes.insert(
+            code_hash.clone(),
+            RedeemCodeRecord {
+                code_prefix,
+                code_hash,
+                amount_nano_cny: req.amount_nano_cny,
+                used_by_tenant_id: None,
+                used_at: None,
+                note: req.note.clone(),
+            },
+        );
+        generated.push(GeneratedCodeDto {
+            code,
+            amount_nano_cny: req.amount_nano_cny,
+        });
+    }
+    Json(json!({ "codes": generated })).into_response()
+}
+
+async fn admin_list_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let batches = state.mem_logs.batches.lock().await;
+    let items: Vec<Value> = batches
+        .iter()
+        .flatten()
+        .rev()
+        .skip(q.offset.unwrap_or(0))
+        .take(q.limit.unwrap_or(100))
+        .map(summarize_charge_event)
+        .collect();
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let probe_status = state.upstream_probe_status.read().await.clone();
+    let has_pg = state.pg.is_some();
+    let has_redis = state.redis.is_some();
+    let site_view = AdminSiteSettingsView::from(&guard.site_settings);
+    let log_retention_days = guard.log_retention_days;
+    drop(guard);
+    let pg_connected = if let Some(ref pg) = state.pg {
+        pg.ping().await.is_ok()
+    } else {
+        false
+    };
+    let redis_connected = if let Some(ref redis) = state.redis {
+        redis.ping().await.is_ok()
+    } else {
+        false
+    };
+    Json(json!({
+        "log_retention_days": log_retention_days,
+        "has_pg": has_pg,
+        "has_redis": has_redis,
+        "pg_connected": pg_connected,
+        "redis_connected": redis_connected,
+        "storage_mode": if has_pg { "postgres" } else { "memory" },
+        "version": crate::APP_VERSION,
+        "repo_url": crate::REPO_URL,
+        "has_mihomo": state.mihomo.is_some(),
+        "site": site_view,
+        "upstream_probe_status": probe_status,
+    }))
+    .into_response()
+}
+
+fn spawn_recharge_email_notification(
+    site: crate::state::SiteSettings,
+    to_email: String,
+    username: String,
+    delta_nano_cny: i64,
+    balance_after_nano_cny: i64,
+    method: &str,
+    order_no: String,
+) {
+    if site.smtp.host.trim().is_empty() || !to_email.contains('@') || delta_nano_cny <= 0 {
+        return;
+    }
+    let amount = nano_to_cny_string(delta_nano_cny);
+    let balance = nano_to_cny_string(balance_after_nano_cny);
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let tpl = site
+        .smtp
+        .email_templates
+        .get("recharge_success")
+        .cloned()
+        .unwrap_or_else(|| EmailTemplateConfig {
+            subject: "{{site_name}} 充值到账通知 (+¥{{amount}})".to_string(),
+            html: crate::smtp::default_recharge_success_html_template(),
+        });
+    let vars = [
+        ("site_name", site.site_name.as_str()),
+        ("username", username.as_str()),
+        ("amount", amount.as_str()),
+        ("balance", balance.as_str()),
+        ("method", method),
+        ("order_no", order_no.as_str()),
+        ("time", now_str.as_str()),
+        ("contact_text", site.contact_text.as_str()),
+    ];
+    let subject = crate::smtp::render_template_vars(&tpl.subject, &vars, Some("{{site_name}} 充值到账通知"));
+    let html_body = crate::smtp::render_template_vars(
+        &tpl.html,
+        &vars,
+        Some(&crate::smtp::default_recharge_success_html_template()),
+    );
+    tokio::spawn(async move {
+        let _ = crate::smtp::send_smtp_html_email(&site.smtp, &to_email, &subject, &html_body).await;
+    });
+}
+
+#[derive(Deserialize)]
+struct SmtpUpdateReq {
+    host: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: Option<String>,
+    from_name: Option<String>,
+    from_email: Option<String>,
+    tls_mode: Option<String>,
+    verify_email_subject: Option<String>,
+    verify_email_html_template: Option<String>,
+    email_templates: Option<BTreeMap<String, EmailTemplateConfig>>,
+}
+
+#[derive(Deserialize)]
+struct PaymentUpdateReq {
+    enabled: Option<bool>,
+    alipay_enabled: Option<bool>,
+    alipay_app_id: Option<String>,
+    alipay_private_key: Option<String>,
+    alipay_public_key: Option<String>,
+    alipay_notify_url: Option<String>,
+    alipay_min_amount_cny: Option<f64>,
+    alipay_max_amount_cny: Option<f64>,
+    alipay_sandbox: Option<bool>,
+    max_pending_orders: Option<u32>,
+    load_balance_strategy: Option<String>,
+    cancel_rate_limit_enabled: Option<bool>,
+    cancel_rate_limit_window_value: Option<u32>,
+    cancel_rate_limit_window_unit: Option<String>,
+    cancel_rate_limit_max_count: Option<u32>,
+    alipay_force_qr: Option<bool>,
+    alipay_mobile_f2f_deeplink: Option<bool>,
+    enabled_provider_types: Option<Vec<String>>,
+    help_image_data_url: Option<String>,
+    help_text: Option<String>,
+    providers: Option<Vec<PaymentProviderInstance>>,
+}
+
+#[derive(Deserialize)]
+struct UpdateGeneralSettingsReq {
+    site_name: Option<String>,
+    site_subtitle: Option<String>,
+    site_logo_data_url: Option<String>,
+    contact_text: Option<String>,
+    primary_api_url: Option<String>,
+    extra_endpoints: Option<Vec<ApiEndpointConfig>>,
+    aff_enabled: Option<bool>,
+    aff_rate_bps: Option<u32>,
+    aff_max_per_user_nano_cny: Option<i64>,
+    registration_enabled: Option<bool>,
+    email_verify_enabled: Option<bool>,
+    email_whitelist_enabled: Option<bool>,
+    email_allowed_domains: Option<Vec<String>>,
+    email_alias_dedup_enabled: Option<bool>,
+    default_user_balance_nano_cny: Option<i64>,
+    default_user_concurrency_limit: Option<u32>,
+    default_user_rpm_limit: Option<u32>,
+    smtp: Option<SmtpUpdateReq>,
+    payment: Option<PaymentUpdateReq>,
+    panel_rate_limit: Option<PanelRateLimitSettings>,
+    rectifier: Option<RectifierSettings>,
+    risk_control: Option<RiskControlSettings>,
+    upstream_rate_probe: Option<UpstreamRateProbeSettings>,
+}
+
+async fn admin_set_general_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateGeneralSettingsReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let updated = {
+        let mut guard = state.records.write().await;
+        let s = &mut guard.site_settings;
+        if let Some(v) = req.site_name {
+            let clean = v.trim().to_string();
+            if !clean.is_empty() {
+                s.site_name = clean;
+            }
+        }
+        if let Some(v) = req.site_subtitle {
+            s.site_subtitle = v.trim().to_string();
+        }
+        if let Some(v) = req.site_logo_data_url {
+            s.site_logo_data_url = v;
+        }
+        if let Some(v) = req.contact_text {
+            s.contact_text = v.trim().to_string();
+        }
+        if let Some(v) = req.primary_api_url {
+            s.primary_api_url = v.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(eps) = req.extra_endpoints {
+            s.extra_endpoints = eps
+                .into_iter()
+                .filter(|e| !e.url.trim().is_empty())
+                .map(|mut e| {
+                    if e.id.trim().is_empty() {
+                        e.id = Uuid::now_v7().to_string();
+                    }
+                    e.name = e.name.trim().to_string();
+                    e.description = e.description.trim().to_string();
+                    e.url = e.url.trim().trim_end_matches('/').to_string();
+                    e
+                })
+                .collect();
+        }
+        if let Some(en) = req.aff_enabled {
+            s.aff_enabled = en;
+        }
+        if let Some(rate) = req.aff_rate_bps {
+            s.aff_rate_bps = rate.min(10_000);
+        }
+        if let Some(cap) = req.aff_max_per_user_nano_cny {
+            s.aff_max_per_user_nano_cny = cap.max(0);
+        }
+        if let Some(v) = req.registration_enabled {
+            s.registration_enabled = v;
+        }
+        if let Some(v) = req.email_verify_enabled {
+            s.email_verify_enabled = v;
+        }
+        if let Some(v) = req.email_whitelist_enabled {
+            s.email_whitelist_enabled = v;
+        }
+        if let Some(domains) = req.email_allowed_domains {
+            s.email_allowed_domains = domains
+                .into_iter()
+                .map(|d| d.trim().trim_start_matches('@').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect();
+        }
+        if let Some(v) = req.email_alias_dedup_enabled {
+            s.email_alias_dedup_enabled = v;
+        }
+        if let Some(v) = req.default_user_balance_nano_cny {
+            s.default_user_balance_nano_cny = v.max(0);
+        }
+        if let Some(v) = req.default_user_concurrency_limit {
+            s.default_user_concurrency_limit = v.clamp(1, 10_000);
+        }
+        if let Some(v) = req.default_user_rpm_limit {
+            s.default_user_rpm_limit = v;
+        }
+        if let Some(smtp) = req.smtp {
+            if let Some(v) = smtp.host {
+                s.smtp.host = v.trim().to_string();
+            }
+            if let Some(v) = smtp.port {
+                s.smtp.port = v.max(1);
+            }
+            if let Some(v) = smtp.username {
+                s.smtp.username = v.trim().to_string();
+            }
+            if let Some(v) = smtp.password
+                && !v.trim().is_empty()
+            {
+                s.smtp.password = v;
+            }
+            if let Some(v) = smtp.from_name {
+                s.smtp.from_name = v.trim().to_string();
+            }
+            if let Some(v) = smtp.from_email {
+                s.smtp.from_email = v.trim().to_string();
+            }
+            if let Some(v) = smtp.tls_mode {
+                s.smtp.tls_mode = match v.trim().to_ascii_lowercase().as_str() {
+                    "starttls" => "starttls".to_string(),
+                    "none" => "none".to_string(),
+                    _ => "implicit_tls".to_string(),
+                };
+            }
+            if let Some(v) = smtp.verify_email_subject {
+                s.smtp.verify_email_subject = v.trim().to_string();
+            }
+            if let Some(v) = smtp.verify_email_html_template {
+                s.smtp.verify_email_html_template = if v.trim().is_empty() {
+                    crate::smtp::default_verify_email_html_template()
+                } else {
+                    v
+                };
+            }
+            if let Some(tpls) = smtp.email_templates {
+                let defaults = crate::smtp::default_email_templates();
+                for (key, mut cfg) in tpls {
+                    if cfg.html.trim().is_empty()
+                        && let Some(def) = defaults.get(&key)
+                    {
+                        cfg.html = def.html.clone();
+                    }
+                    if cfg.subject.trim().is_empty()
+                        && let Some(def) = defaults.get(&key)
+                    {
+                        cfg.subject = def.subject.clone();
+                    }
+                    s.smtp.email_templates.insert(key, cfg);
+                }
+            }
+            if let Some(reg) = s.smtp.email_templates.get("register_verify") {
+                if !reg.subject.trim().is_empty() {
+                    s.smtp.verify_email_subject = reg.subject.clone();
+                }
+                if !reg.html.trim().is_empty() {
+                    s.smtp.verify_email_html_template = reg.html.clone();
+                }
+            }
+        }
+        if let Some(pay) = req.payment {
+            if let Some(v) = pay.enabled {
+                s.payment.enabled = v;
+            }
+            if let Some(v) = pay.alipay_enabled {
+                s.payment.alipay_enabled = v;
+                if v {
+                    s.payment.enabled = true;
+                }
+            }
+            if let Some(v) = pay.alipay_app_id {
+                s.payment.alipay_app_id = v.trim().to_string();
+            }
+            if let Some(v) = pay.alipay_private_key
+                && !v.trim().is_empty()
+            {
+                s.payment.alipay_private_key = v.trim().to_string();
+            }
+            if let Some(v) = pay.alipay_public_key {
+                s.payment.alipay_public_key = v.trim().to_string();
+            }
+            if let Some(v) = pay.alipay_notify_url {
+                s.payment.alipay_notify_url = v.trim().to_string();
+            }
+            if let Some(v) = pay.alipay_min_amount_cny {
+                s.payment.alipay_min_amount_cny = v.clamp(0.01, 100_000.0);
+            }
+            if let Some(v) = pay.alipay_max_amount_cny {
+                s.payment.alipay_max_amount_cny = v.clamp(1.0, 1_000_000.0);
+            }
+            if let Some(v) = pay.alipay_sandbox {
+                s.payment.alipay_sandbox = v;
+            }
+            if let Some(v) = pay.max_pending_orders {
+                s.payment.max_pending_orders = v.clamp(1, 50);
+            }
+            if let Some(v) = pay.load_balance_strategy {
+                s.payment.load_balance_strategy = if v == "weight" {
+                    "weight".to_string()
+                } else {
+                    "round_robin".to_string()
+                };
+            }
+            if let Some(v) = pay.cancel_rate_limit_enabled {
+                s.payment.cancel_rate_limit_enabled = v;
+            }
+            if let Some(v) = pay.cancel_rate_limit_window_value {
+                s.payment.cancel_rate_limit_window_value = v.clamp(1, 365);
+            }
+            if let Some(v) = pay.cancel_rate_limit_window_unit {
+                s.payment.cancel_rate_limit_window_unit = match v.as_str() {
+                    "minute" | "day" => v,
+                    _ => "hour".to_string(),
+                };
+            }
+            if let Some(v) = pay.cancel_rate_limit_max_count {
+                s.payment.cancel_rate_limit_max_count = v.clamp(1, 1000);
+            }
+            if let Some(v) = pay.alipay_force_qr {
+                s.payment.alipay_force_qr = v;
+            }
+            if let Some(v) = pay.alipay_mobile_f2f_deeplink {
+                s.payment.alipay_mobile_f2f_deeplink = v;
+            }
+            if let Some(v) = pay.enabled_provider_types {
+                s.payment.enabled_provider_types = v
+                    .into_iter()
+                    .map(|x| x.trim().to_ascii_lowercase())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            }
+            if let Some(v) = pay.help_image_data_url {
+                s.payment.help_image_data_url = v;
+            }
+            if let Some(v) = pay.help_text {
+                s.payment.help_text = v.trim().to_string();
+            }
+            if let Some(incoming) = pay.providers {
+                let prev = std::mem::take(&mut s.payment.providers);
+                let mut next = Vec::with_capacity(incoming.len());
+                for mut p in incoming {
+                    if p.id.trim().is_empty() {
+                        p.id = Uuid::now_v7().to_string();
+                    }
+                    p.name = p.name.trim().to_string();
+                    p.provider_type = p.provider_type.trim().to_ascii_lowercase();
+                    p.app_id = p.app_id.trim().to_string();
+                    p.public_key = p.public_key.trim().to_string();
+                    p.endpoint_url = p.endpoint_url.trim().trim_end_matches('/').to_string();
+                    p.merchant_id = p.merchant_id.trim().to_string();
+                    p.weight = p.weight.clamp(1, 10_000);
+                    if let Some(old) = prev.iter().find(|o| o.id == p.id) {
+                        if p.private_key.trim().is_empty() {
+                            p.private_key = old.private_key.clone();
+                        }
+                        if p.merchant_key.trim().is_empty() {
+                            p.merchant_key = old.merchant_key.clone();
+                        }
+                    }
+                    p.private_key_set = !p.private_key.trim().is_empty();
+                    p.merchant_key_set = !p.merchant_key.trim().is_empty();
+                    next.push(p);
+                }
+                s.payment.providers = next;
+            }
+            let alipay_provider_active = s
+                .payment
+                .providers
+                .iter()
+                .any(|p| p.enabled && p.provider_type == "alipay")
+                && s.payment.enabled_provider_types.iter().any(|t| t == "alipay");
+            s.payment.alipay_enabled = s.payment.enabled && (alipay_provider_active || !s.payment.alipay_app_id.trim().is_empty());
+        }
+        if let Some(mut rl) = req.panel_rate_limit {
+            rl.user_rpm = rl.user_rpm.min(100_000);
+            rl.heavy_rpm = rl.heavy_rpm.min(100_000);
+            rl.public_ip_rpm = rl.public_ip_rpm.min(100_000);
+            s.panel_rate_limit = rl;
+        }
+        if let Some(mut rect) = req.rectifier {
+            rect.custom_signature_patterns = rect
+                .custom_signature_patterns
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            s.rectifier = rect;
+        }
+        if let Some(mut rc) = req.risk_control {
+            rc.cyber_session_block_ttl_secs = rc.cyber_session_block_ttl_secs.clamp(30, 86_400);
+            rc.cyber_keywords = rc
+                .cyber_keywords
+                .into_iter()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect();
+            s.risk_control = rc;
+        }
+        if let Some(mut probe) = req.upstream_rate_probe {
+            probe.interval_minutes = probe.interval_minutes.clamp(5, 1440);
+            probe.max_auto_multiplier = probe.max_auto_multiplier.clamp(0.1, 100.0);
+            s.upstream_rate_probe = probe;
+        }
+        AdminSiteSettingsView::from(&*s)
+    };
+    state.persist_site_state().await;
+    Json(json!({ "site": updated })).into_response()
+}
+
+#[derive(Deserialize)]
+struct TestEmailReq {
+    to_email: String,
+    smtp: Option<SmtpUpdateReq>,
+    template_key: Option<String>,
+    subject_override: Option<String>,
+    html_override: Option<String>,
+}
+
+async fn admin_test_smtp_email(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestEmailReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let (site_name, contact_text, mut smtp_cfg) = {
+        let guard = state.records.read().await;
+        (
+            guard.site_settings.site_name.clone(),
+            guard.site_settings.contact_text.clone(),
+            guard.site_settings.smtp.clone(),
+        )
+    };
+    if let Some(ov) = req.smtp {
+        if let Some(v) = ov.host {
+            smtp_cfg.host = v.trim().to_string();
+        }
+        if let Some(v) = ov.port {
+            smtp_cfg.port = v.max(1);
+        }
+        if let Some(v) = ov.username {
+            smtp_cfg.username = v.trim().to_string();
+        }
+        if let Some(v) = ov.password
+            && !v.trim().is_empty()
+        {
+            smtp_cfg.password = v;
+        }
+        if let Some(v) = ov.from_name {
+            smtp_cfg.from_name = v.trim().to_string();
+        }
+        if let Some(v) = ov.from_email {
+            smtp_cfg.from_email = v.trim().to_string();
+        }
+        if let Some(v) = ov.tls_mode {
+            smtp_cfg.tls_mode = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = ov.verify_email_subject {
+            smtp_cfg.verify_email_subject = v;
+        }
+        if let Some(v) = ov.verify_email_html_template
+            && !v.trim().is_empty()
+        {
+            smtp_cfg.verify_email_html_template = v;
+        }
+        if let Some(tpls) = ov.email_templates {
+            for (k, v) in tpls {
+                smtp_cfg.email_templates.insert(k, v);
+            }
+        }
+    }
+
+    let tpl_key = req
+        .template_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("register_verify");
+    let defaults = crate::smtp::default_email_templates();
+    let tpl = smtp_cfg
+        .email_templates
+        .get(tpl_key)
+        .or_else(|| defaults.get(tpl_key))
+        .cloned()
+        .unwrap_or_else(|| EmailTemplateConfig {
+            subject: smtp_cfg.verify_email_subject.clone(),
+            html: smtp_cfg.verify_email_html_template.clone(),
+        });
+    let raw_subject = req
+        .subject_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&tpl.subject);
+    let raw_html = req
+        .html_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&tpl.html);
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let vars = [
+        ("site_name", site_name.as_str()),
+        ("code", "884210"),
+        ("expires_minutes", "15"),
+        ("username", "示例用户"),
+        ("amount", "100.00"),
+        ("balance", "188.50"),
+        ("method", "支付宝扫码"),
+        ("order_no", "PAY202612080001"),
+        ("ip", "203.0.113.88"),
+        ("time", now_str.as_str()),
+        ("contact_text", contact_text.as_str()),
+    ];
+    let subject = crate::smtp::render_template_vars(&format!("[测试邮件] {raw_subject}"), &vars, None);
+    let html_body = crate::smtp::render_template_vars(
+        raw_html,
+        &vars,
+        defaults.get(tpl_key).map(|d| d.html.as_str()),
+    );
+
+    match crate::smtp::send_smtp_html_email(&smtp_cfg, &req.to_email, &subject, &html_body).await {
+        Ok(()) => Json(json!({ "ok": true, "message": "测试邮件已成功发送" })).into_response(),
+        Err(e) => error_to_http_response(&CanonicalError::bad_request(e), Protocol::OpenAiChat),
+    }
+}
+
+async fn admin_list_risk_blocks(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let items = state.list_cyber_blocks().await;
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn admin_unblock_risk_session(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let removed = state.unblock_cyber_session(&key).await;
+    Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+async fn admin_clear_risk_blocks(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let cleared = state.clear_cyber_blocks().await;
+    Json(json!({ "ok": true, "cleared": cleared })).into_response()
+}
+
+fn normalize_upstream_root(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/v1")
+        .or_else(|| trimmed.strip_suffix("/V1"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn extract_upstream_multiplier_from_json(val: &Value) -> Option<f64> {
+    let candidates = [
+        val.get("effective_rate_multiplier"),
+        val.get("resolved_rate_multiplier"),
+        val.get("group_rate_multiplier"),
+        val.pointer("/data/effective_rate_multiplier"),
+        val.pointer("/data/resolved_rate_multiplier"),
+        val.pointer("/data/group_rate_multiplier"),
+        val.get("rate_multiplier"),
+        val.get("billing_rate_multiplier"),
+        val.get("multiplier"),
+        val.get("group_ratio"),
+        val.pointer("/data/rate_multiplier"),
+        val.pointer("/data/billing_rate_multiplier"),
+        val.pointer("/data/multiplier"),
+        val.pointer("/data/group_ratio"),
+        val.pointer("/data/rate"),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if let Some(n) = c.as_f64()
+            && n > 0.0
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+        if let Some(s) = c.as_str()
+            && let Ok(n) = s.trim().parse::<f64>()
+            && n > 0.0
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Probes enabled API-key upstream accounts for billing rate multiplier and safely updates `cost_multiplier_bps`.
+pub async fn probe_all_upstream_rates(state: &AppState) -> UpstreamProbeRuntimeStatus {
+    let (probe_cfg, account_list) = {
+        let guard = state.records.read().await;
+        (
+            guard.site_settings.upstream_rate_probe.clone(),
+            guard
+                .accounts
+                .values()
+                .filter(|a| a.enabled)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let mut results = Vec::new();
+    let mut synced_count = 0usize;
+    let mut probed_count = 0usize;
+
+    for acc in account_list {
+        let Some(cred) = state.creds.get(&acc.id).await else {
+            continue;
+        };
+        let AccountCredential::ApiKey { key, .. } = cred else {
+            continue;
+        };
+        probed_count += 1;
+        let root = normalize_upstream_root(&acc.runtime.endpoint.base_url);
+        if root.is_empty() {
+            results.push(UpstreamProbeAccountResult {
+                account_id: acc.id,
+                account_name: acc.name,
+                status: "unsupported".to_string(),
+                previous_bps: acc.cost_multiplier_bps,
+                synced_bps: None,
+                message: "缺少上游 Base URL".to_string(),
+            });
+            continue;
+        }
+        let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await else {
+            results.push(UpstreamProbeAccountResult {
+                account_id: acc.id,
+                account_name: acc.name,
+                status: "failed".to_string(),
+                previous_bps: acc.cost_multiplier_bps,
+                synced_bps: None,
+                message: "代理客户端初始化失败".to_string(),
+            });
+            continue;
+        };
+
+        let url = format!("{root}/v1/sub2api/billing");
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Accept", "application/json")
+            .header("User-Agent", "codex_cli_rs/0.1.0")
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(json_val) = r.json::<Value>().await {
+                    if let Some(mul) = extract_upstream_multiplier_from_json(&json_val) {
+                        if mul > probe_cfg.max_auto_multiplier {
+                            results.push(UpstreamProbeAccountResult {
+                                account_id: acc.id,
+                                account_name: acc.name,
+                                status: "failed".to_string(),
+                                previous_bps: acc.cost_multiplier_bps,
+                                synced_bps: None,
+                                message: format!("上游声明倍率 {mul:.3}x 超出安全上限 {:.1}x，已跳过写入", probe_cfg.max_auto_multiplier),
+                            });
+                        } else {
+                            let new_bps = (mul * 10_000.0).round().clamp(1.0, 1_000_000.0) as u32;
+                            {
+                                let mut guard = state.records.write().await;
+                                if let Some(rec) = guard.accounts.get_mut(&acc.id) {
+                                    rec.cost_multiplier_bps = new_bps;
+                                }
+                            }
+                            synced_count += 1;
+                            results.push(UpstreamProbeAccountResult {
+                                account_id: acc.id,
+                                account_name: acc.name,
+                                status: "synced".to_string(),
+                                previous_bps: acc.cost_multiplier_bps,
+                                synced_bps: Some(new_bps),
+                                message: format!("已同步上游声明倍率 {mul:.4}x"),
+                            });
+                        }
+                    } else {
+                        results.push(UpstreamProbeAccountResult {
+                            account_id: acc.id,
+                            account_name: acc.name,
+                            status: "ok".to_string(),
+                            previous_bps: acc.cost_multiplier_bps,
+                            synced_bps: None,
+                            message: "接口连通，未声明显式倍率字段，沿用当前成本倍率".to_string(),
+                        });
+                    }
+                } else {
+                    results.push(UpstreamProbeAccountResult {
+                        account_id: acc.id,
+                        account_name: acc.name,
+                        status: "unsupported".to_string(),
+                        previous_bps: acc.cost_multiplier_bps,
+                        synced_bps: None,
+                        message: "上游响应非 JSON 格式".to_string(),
+                    });
+                }
+            }
+            Ok(r) => {
+                results.push(UpstreamProbeAccountResult {
+                    account_id: acc.id,
+                    account_name: acc.name,
+                    status: "unsupported".to_string(),
+                    previous_bps: acc.cost_multiplier_bps,
+                    synced_bps: None,
+                    message: format!("上游未开放 /v1/sub2api/billing (HTTP {})", r.status().as_u16()),
+                });
+            }
+            Err(e) => {
+                results.push(UpstreamProbeAccountResult {
+                    account_id: acc.id,
+                    account_name: acc.name,
+                    status: "failed".to_string(),
+                    previous_bps: acc.cost_multiplier_bps,
+                    synced_bps: None,
+                    message: format!("探测请求失败: {e}"),
+                });
+            }
+        }
+    }
+
+    let snapshot = UpstreamProbeRuntimeStatus {
+        last_run_at: Some(Utc::now()),
+        probed_count,
+        synced_count,
+        results,
+    };
+    *state.upstream_probe_status.write().await = snapshot.clone();
+    snapshot
+}
+
+async fn admin_get_upstream_probe_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let status = state.upstream_probe_status.read().await.clone();
+    Json(status).into_response()
+}
+
+async fn admin_trigger_upstream_rate_probe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let status = probe_all_upstream_rates(&state).await;
+    Json(status).into_response()
+}
+
+async fn public_list_announcements(State(state): State<AppState>) -> Response {
+    let now = Utc::now();
+    let guard = state.records.read().await;
+    let mut items: Vec<AnnouncementRecord> = guard
+        .announcements
+        .iter()
+        .filter(|a| {
+            a.status == "published"
+                && a.starts_at.is_none_or(|s| now >= s)
+                && a.ends_at.is_none_or(|e| now <= e)
+        })
+        .cloned()
+        .collect();
+    items.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn admin_list_announcements(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let mut items = guard.announcements.clone();
+    items.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertAnnouncementReq {
+    id: Option<String>,
+    title: String,
+    content_markdown: String,
+    status: String,
+    notify_mode: String,
+    starts_at: Option<DateTime<Utc>>,
+    ends_at: Option<DateTime<Utc>>,
+}
+
+async fn admin_upsert_announcement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertAnnouncementReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("公告标题不能为空"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let status = match req.status.as_str() {
+        "published" | "archived" => req.status,
+        _ => "draft".to_string(),
+    };
+    let notify_mode = if req.notify_mode == "popup" {
+        "popup".to_string()
+    } else {
+        "silent".to_string()
+    };
+    let now = Utc::now();
+    let saved = {
+        let mut guard = state.records.write().await;
+        let id = req.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| Uuid::now_v7().to_string());
+        if let Some(ex) = guard.announcements.iter_mut().find(|a| a.id == id) {
+            ex.title = title;
+            ex.content_markdown = req.content_markdown;
+            ex.status = status;
+            ex.notify_mode = notify_mode;
+            ex.starts_at = req.starts_at;
+            ex.ends_at = req.ends_at;
+            ex.updated_at = now;
+            ex.clone()
+        } else {
+            let rec = AnnouncementRecord {
+                id,
+                title,
+                content_markdown: req.content_markdown,
+                status,
+                notify_mode,
+                starts_at: req.starts_at,
+                ends_at: req.ends_at,
+                created_at: now,
+                updated_at: now,
+            };
+            guard.announcements.push(rec.clone());
+            rec
+        }
+    };
+    state.persist_site_state().await;
+    Json(saved).into_response()
+}
+
+async fn admin_delete_announcement(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    {
+        let mut guard = state.records.write().await;
+        guard.announcements.retain(|a| a.id != id);
+    }
+    state.persist_site_state().await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ValidateAffQuery {
+    code: String,
+}
+
+async fn public_validate_aff(
+    State(state): State<AppState>,
+    Query(q): Query<ValidateAffQuery>,
+) -> Response {
+    let code = q.code.trim().to_ascii_uppercase();
+    let guard = state.records.read().await;
+    let valid = !code.is_empty()
+        && guard.site_settings.aff_enabled
+        && guard
+            .tenants
+            .values()
+            .any(|t| t.active && t.aff_code.eq_ignore_ascii_case(&code));
+    Json(json!({ "valid": valid, "code": code })).into_response()
+}
+
+async fn user_get_aff(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let guard = state.records.read().await;
+    let Some(t) = guard.tenants.get(&snap.tenant_id) else {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Unauthorized, 401, "未找到该用户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let aff_code = if t.aff_code.is_empty() {
+        generate_aff_code(t.id)
+    } else {
+        t.aff_code.clone()
+    };
+    let mut invites: Vec<_> = guard
+        .aff_invites
+        .iter()
+        .filter(|i| i.inviter_id == t.id)
+        .cloned()
+        .collect();
+    invites.sort_by_key(|i| std::cmp::Reverse(i.created_at));
+    let mut commissions: Vec<_> = guard
+        .aff_commissions
+        .iter()
+        .filter(|c| c.inviter_id == t.id)
+        .cloned()
+        .collect();
+    commissions.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    let mut transfers: Vec<_> = guard
+        .aff_transfers
+        .iter()
+        .filter(|tr| tr.tenant_id == t.id)
+        .cloned()
+        .collect();
+    transfers.sort_by_key(|tr| std::cmp::Reverse(tr.created_at));
+
+    Json(json!({
+        "aff_enabled": guard.site_settings.aff_enabled,
+        "aff_rate_bps": guard.site_settings.aff_rate_bps,
+        "aff_max_per_user_nano_cny": guard.site_settings.aff_max_per_user_nano_cny,
+        "aff_code": aff_code,
+        "aff_balance_nano_cny": t.aff_balance_nano_cny,
+        "aff_total_earned_nano_cny": t.aff_total_earned_nano_cny,
+        "invite_count": invites.len(),
+        "invites": invites,
+        "commissions": commissions,
+        "transfers": transfers,
+    }))
+    .into_response()
+}
+
+async fn user_transfer_aff(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let (amount, new_bal) = {
+        let mut guard = state.records.write().await;
+        let Some(t) = guard.tenants.get_mut(&snap.tenant_id) else {
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::Unauthorized, 401, "未找到该用户"),
+                Protocol::OpenAiChat,
+            );
+        };
+        if t.aff_balance_nano_cny <= 0 {
+            return error_to_http_response(
+                &CanonicalError::bad_request("暂无可提取的返利余额"),
+                Protocol::OpenAiChat,
+            );
+        }
+        let amount = t.aff_balance_nano_cny;
+        t.aff_balance_nano_cny = 0;
+        t.balance_nano_cny += amount;
+        let new_bal = t.balance_nano_cny;
+        let ref_id = format!("aff:{}", Uuid::now_v7());
+        guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
+            id: Uuid::now_v7(),
+            tenant_id: snap.tenant_id,
+            delta_nano_cny: amount,
+            balance_after_nano_cny: new_bal,
+            kind: "aff_transfer".to_string(),
+            reason: "邀请返利提取转入钱包余额".to_string(),
+            ref_id,
+            created_at: Utc::now(),
+        });
+        guard.aff_transfers.push(AffTransferRecord {
+            id: Uuid::now_v7().to_string(),
+            tenant_id: snap.tenant_id,
+            amount_nano_cny: amount,
+            balance_after_nano_cny: new_bal,
+            created_at: Utc::now(),
+        });
+        (amount, new_bal)
+    };
+    state.persist_site_state().await;
+    state.cache.invalidate_all().await;
+    Json(json!({
+        "ok": true,
+        "transferred_nano_cny": amount,
+        "balance_after_nano_cny": new_bal,
+    }))
+    .into_response()
+}
+
+async fn admin_aff_overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let user_map: HashMap<Uuid, (String, Option<String>)> = guard
+        .tenants
+        .iter()
+        .map(|(&id, t)| (id, (t.username.clone(), t.email.clone())))
+        .collect();
+
+    let mut invites: Vec<Value> = guard
+        .aff_invites
+        .iter()
+        .map(|inv| {
+            let (inv_name, inv_email) = user_map
+                .get(&inv.inviter_id)
+                .cloned()
+                .unwrap_or_else(|| (inv.inviter_id.to_string(), None));
+            json!({
+                "id": inv.id,
+                "inviter_id": inv.inviter_id,
+                "inviter_username": inv_name,
+                "inviter_email": inv_email,
+                "invitee_id": inv.invitee_id,
+                "invitee_username": inv.invitee_username,
+                "invitee_email": inv.invitee_email,
+                "aff_code": inv.aff_code,
+                "created_at": inv.created_at,
+            })
+        })
+        .collect();
+    invites.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
+
+    let mut commissions: Vec<Value> = guard
+        .aff_commissions
+        .iter()
+        .map(|c| {
+            let (inv_name, _) = user_map
+                .get(&c.inviter_id)
+                .cloned()
+                .unwrap_or_else(|| (c.inviter_id.to_string(), None));
+            json!({
+                "id": c.id,
+                "inviter_id": c.inviter_id,
+                "inviter_username": inv_name,
+                "invitee_id": c.invitee_id,
+                "invitee_username": c.invitee_username,
+                "source_kind": c.source_kind,
+                "recharge_nano_cny": c.recharge_nano_cny,
+                "commission_nano_cny": c.commission_nano_cny,
+                "created_at": c.created_at,
+            })
+        })
+        .collect();
+    commissions.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
+
+    let mut transfers: Vec<Value> = guard
+        .aff_transfers
+        .iter()
+        .map(|tr| {
+            let (uname, email) = user_map
+                .get(&tr.tenant_id)
+                .cloned()
+                .unwrap_or_else(|| (tr.tenant_id.to_string(), None));
+            json!({
+                "id": tr.id,
+                "tenant_id": tr.tenant_id,
+                "username": uname,
+                "email": email,
+                "amount_nano_cny": tr.amount_nano_cny,
+                "balance_after_nano_cny": tr.balance_after_nano_cny,
+                "created_at": tr.created_at,
+            })
+        })
+        .collect();
+    transfers.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
+
+    Json(json!({
+        "invites": invites,
+        "commissions": commissions,
+        "transfers": transfers,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LogRetentionReq {
+    days: i64,
+    purge_now: Option<bool>,
+}
+
+async fn admin_set_log_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LogRetentionReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let days = req.days.max(1);
+    state.records.write().await.log_retention_days = days;
+    let mut dropped = Vec::new();
+    let mut purged_logs = 0usize;
+    if req.purge_now.unwrap_or(false) {
+        if let Some(pg) = &state.pg
+            && let Ok(list) = pg.drop_expired_log_partitions(days).await
+        {
+            dropped = list;
+        }
+        // Only prune detailed request log entries older than retention days; billing/payment/redemption records remain intact.
+        let cutoff = Utc::now() - chrono::Duration::days(days);
+        {
+            let mut batches = state.mem_logs.batches.lock().await;
+            for batch in batches.iter_mut() {
+                let before = batch.len();
+                batch.retain(|ev| event_timestamp(ev) >= cutoff);
+                purged_logs += before.saturating_sub(batch.len());
+            }
+            batches.retain(|b| !b.is_empty());
+        }
+        state.mem_logs.persist_snapshot().await;
+    } else if let Some(pg) = &state.pg
+        && let Err(e) = pg.set_log_retention_days(days).await
+    {
+        return error_to_http_response(&e, Protocol::OpenAiChat);
+    }
+    if req.purge_now.unwrap_or(false)
+        && let Some(pg) = &state.pg
+        && let Err(e) = pg.set_log_retention_days(days).await
+    {
+        return error_to_http_response(&e, Protocol::OpenAiChat);
+    }
+    Json(json!({
+        "log_retention_days": days,
+        "dropped_partitions": dropped,
+        "purged_logs": purged_logs,
+        "preserved_ledgers": ["balance_ledger", "payment_orders", "redeem_codes"],
+    }))
+    .into_response()
+}
+
+fn contains_country_token(upper: &str, token: &str) -> bool {
+    let bytes = upper.as_bytes();
+    let tbytes = token.as_bytes();
+    if tbytes.is_empty() || bytes.len() < tbytes.len() {
+        return false;
+    }
+    for (idx, win) in bytes.windows(tbytes.len()).enumerate() {
+        if win != tbytes {
+            continue;
+        }
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let next_idx = idx + tbytes.len();
+        let next_ok = next_idx >= bytes.len() || !bytes[next_idx].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            if token == "GB" && idx > 0 {
+                let before = upper[..idx].trim_end();
+                if before.bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn is_clash_info_node(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let info_zh = [
+        "剩余流量",
+        "套餐到期",
+        "距离下次重置",
+        "下次重置",
+        "到期时间",
+        "过期时间",
+        "官网",
+        "最新网址",
+        "备用网址",
+        "群组",
+        "通知",
+        "公告",
+        "更新订阅",
+        "流量重置",
+        "使用说明",
+    ];
+    if info_zh.iter().any(|k| name.contains(k)) {
+        return true;
+    }
+    lower.contains("remaining traffic")
+        || lower.contains("expire")
+        || lower.contains("reset")
+        || lower.contains("official")
+}
+
+fn extract_info_from_nodes(nodes: &[ManagedProxyRecord]) -> (Option<u64>, Option<DateTime<Utc>>) {
+    let mut remaining_bytes: Option<u64> = None;
+    let mut expire_at: Option<DateTime<Utc>> = None;
+
+    for node in nodes {
+        let name = node.name.trim();
+        if remaining_bytes.is_none()
+            && (name.contains("剩余流量") || name.to_ascii_lowercase().contains("traffic"))
+        {
+            let upper = name.to_ascii_uppercase();
+            let mut num_buf = String::new();
+            let mut started = false;
+            let mut end_idx = 0usize;
+            for (idx, ch) in upper.char_indices() {
+                if ch.is_ascii_digit() || (ch == '.' && started) {
+                    started = true;
+                    num_buf.push(ch);
+                    end_idx = idx + ch.len_utf8();
+                } else if started {
+                    break;
+                }
+            }
+            if let Ok(val) = num_buf.parse::<f64>() {
+                let tail = upper[end_idx..].trim_start();
+                let mult = if tail.starts_with("TB") || tail.starts_with('T') {
+                    1024.0 * 1024.0 * 1024.0 * 1024.0
+                } else if tail.starts_with("GB") || tail.starts_with('G') {
+                    1024.0 * 1024.0 * 1024.0
+                } else if tail.starts_with("MB") || tail.starts_with('M') {
+                    1024.0 * 1024.0
+                } else {
+                    1.0
+                };
+                if mult > 1.0 {
+                    remaining_bytes = Some((val * mult).round() as u64);
+                }
+            }
+        }
+        if expire_at.is_none()
+            && (name.contains("到期")
+                || name.contains("过期")
+                || name.to_ascii_lowercase().contains("expire"))
+        {
+            for win in name.as_bytes().windows(10) {
+                if let Ok(s) = std::str::from_utf8(win)
+                    && s.as_bytes()[4] == b'-'
+                    && s.as_bytes()[7] == b'-'
+                    && let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                    && let Some(dt) = date.and_hms_opt(23, 59, 59)
+                {
+                    expire_at = Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+                    break;
+                }
+            }
+        }
+    }
+    (remaining_bytes, expire_at)
+}
+
+fn filter_clash_nodes(
+    nodes: Vec<ManagedProxyRecord>,
+    filter_info_nodes: bool,
+    include_keywords: &[String],
+    exclude_keywords: &[String],
+) -> (Vec<ManagedProxyRecord>, usize) {
+    let inc: Vec<String> = include_keywords
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let exc: Vec<String> = exclude_keywords
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let total_raw = nodes.len();
+    let kept: Vec<ManagedProxyRecord> = nodes
+        .into_iter()
+        .filter(|n| {
+            if filter_info_nodes && is_clash_info_node(&n.name) {
+                return false;
+            }
+            let lower = n.name.to_ascii_lowercase();
+            if !inc.is_empty() && !inc.iter().any(|kw| lower.contains(kw)) {
+                return false;
+            }
+            if exc.iter().any(|kw| lower.contains(kw)) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let filtered_out = total_raw.saturating_sub(kept.len());
+    (kept, filtered_out)
+}
+
+fn detect_country_code(name: &str) -> String {
+    if is_clash_info_node(name) {
+        return "OTHER".to_string();
+    }
+    let upper = name.to_ascii_uppercase();
+    if contains_country_token(&upper, "HK") || name.contains("香港") || name.contains("🇭🇰") {
+        "HK".to_string()
+    } else if contains_country_token(&upper, "JP")
+        || name.contains("日本")
+        || name.contains("东京")
+        || name.contains("大阪")
+        || name.contains("🇯🇵")
+    {
+        "JP".to_string()
+    } else if contains_country_token(&upper, "SG")
+        || name.contains("新加坡")
+        || name.contains("狮城")
+        || name.contains("🇸🇬")
+    {
+        "SG".to_string()
+    } else if contains_country_token(&upper, "US")
+        || name.contains("美国")
+        || name.contains("洛杉矶")
+        || name.contains("圣何塞")
+        || name.contains("纽约")
+        || name.contains("硅谷")
+        || name.contains("🇺🇸")
+    {
+        "US".to_string()
+    } else if contains_country_token(&upper, "TW")
+        || name.contains("台湾")
+        || name.contains("台北")
+        || name.contains("🇹🇼")
+    {
+        "TW".to_string()
+    } else if contains_country_token(&upper, "KR")
+        || name.contains("韩国")
+        || name.contains("首尔")
+        || name.contains("🇰🇷")
+    {
+        "KR".to_string()
+    } else if contains_country_token(&upper, "GB")
+        || contains_country_token(&upper, "UK")
+        || name.contains("英国")
+        || name.contains("伦敦")
+        || name.contains("🇬🇧")
+    {
+        "GB".to_string()
+    } else if contains_country_token(&upper, "DE")
+        || name.contains("德国")
+        || name.contains("法兰克福")
+        || name.contains("🇩🇪")
+    {
+        "DE".to_string()
+    } else if contains_country_token(&upper, "FR")
+        || name.contains("法国")
+        || name.contains("巴黎")
+        || name.contains("🇫🇷")
+    {
+        "FR".to_string()
+    } else if contains_country_token(&upper, "NL")
+        || name.contains("荷兰")
+        || name.contains("阿姆斯特丹")
+        || name.contains("🇳🇱")
+    {
+        "NL".to_string()
+    } else if contains_country_token(&upper, "AU")
+        || name.contains("澳大利亚")
+        || name.contains("澳洲")
+        || name.contains("悉尼")
+        || name.contains("🇦🇺")
+    {
+        "AU".to_string()
+    } else if contains_country_token(&upper, "CA")
+        || name.contains("加拿大")
+        || name.contains("多伦多")
+        || name.contains("温哥华")
+        || name.contains("🇨🇦")
+    {
+        "CA".to_string()
+    } else if contains_country_token(&upper, "IN")
+        || name.contains("印度")
+        || name.contains("孟买")
+        || name.contains("🇮🇳")
+    {
+        "IN".to_string()
+    } else if contains_country_token(&upper, "RU")
+        || name.contains("俄罗斯")
+        || name.contains("莫斯科")
+        || name.contains("🇷🇺")
+    {
+        "RU".to_string()
+    } else if contains_country_token(&upper, "TR")
+        || name.contains("土耳其")
+        || name.contains("🇹🇷")
+    {
+        "TR".to_string()
+    } else if contains_country_token(&upper, "MY")
+        || name.contains("马来")
+        || name.contains("吉隆坡")
+        || name.contains("🇲🇾")
+    {
+        "MY".to_string()
+    } else if contains_country_token(&upper, "VN")
+        || name.contains("越南")
+        || name.contains("🇻🇳")
+    {
+        "VN".to_string()
+    } else if contains_country_token(&upper, "TH")
+        || name.contains("泰国")
+        || name.contains("曼谷")
+        || name.contains("🇹🇭")
+    {
+        "TH".to_string()
+    } else if contains_country_token(&upper, "CH")
+        || name.contains("瑞士")
+        || name.contains("🇨🇭")
+    {
+        "CH".to_string()
+    } else if contains_country_token(&upper, "SE")
+        || name.contains("瑞典")
+        || name.contains("🇸🇪")
+    {
+        "SE".to_string()
+    } else if contains_country_token(&upper, "BR")
+        || name.contains("巴西")
+        || name.contains("🇧🇷")
+    {
+        "BR".to_string()
+    } else {
+        "OTHER".to_string()
+    }
+}
+
+fn decode_percent_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn base64_decode_bytes(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    };
+    let mut padded = clean;
+    while !padded.len().is_multiple_of(4) {
+        padded.push(b'=');
+    }
+    let mut out = Vec::with_capacity(padded.len() * 3 / 4);
+    for chunk in padded.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = val(chunk[2])?;
+        let d = val(chunk[3])?;
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if chunk[2] != b'=' {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn parse_subscription_userinfo(
+    header_val: &str,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<DateTime<Utc>>) {
+    let mut upload = None;
+    let mut download = None;
+    let mut total = None;
+    let mut expire = None;
+    for part in header_val.split(';') {
+        let kv = part.trim();
+        if let Some(v) = kv.strip_prefix("upload=") {
+            upload = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = kv.strip_prefix("download=") {
+            download = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = kv.strip_prefix("total=") {
+            total = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = kv.strip_prefix("expire=")
+            && let Ok(secs) = v.trim().parse::<i64>()
+        {
+            expire = DateTime::from_timestamp(secs, 0);
+        }
+    }
+    (upload, download, total, expire)
+}
+
+fn extract_inline_yaml_field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}:");
+    let idx = line.find(&needle)?;
+    let rest = line[idx + needle.len()..].trim();
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    let val = rest[..end].trim().trim_matches('"').trim_matches('\'');
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn parse_proxy_nodes_from_text(sub_id: &str, raw: &str) -> Vec<ManagedProxyRecord> {
+    let text = if !raw.contains("://")
+        && !raw.contains("proxies:")
+        && !raw.trim().starts_with('-')
+    {
+        base64_decode_bytes(raw)
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_else(|| raw.to_string())
+    } else {
+        raw.to_string()
+    };
+
+    let mut nodes = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_type: Option<String> = None;
+    let mut cur_server: Option<String> = None;
+    let mut cur_port: Option<u16> = None;
+
+    let flush_block = |nodes: &mut Vec<ManagedProxyRecord>,
+                       name: &mut Option<String>,
+                       ptype: &mut Option<String>,
+                       server: &mut Option<String>,
+                       port: &mut Option<u16>| {
+        if let (Some(n), Some(srv)) = (name.take(), server.take()) {
+            let proto = ptype.take().unwrap_or_else(|| "clash".to_string());
+            let prt = port.take().unwrap_or(443);
+            let country = detect_country_code(&n);
+            nodes.push(ManagedProxyRecord {
+                id: Uuid::now_v7().to_string(),
+                name: n,
+                kind: "clash_node".to_string(),
+                server: srv,
+                port: prt,
+                protocol: proto,
+                country,
+                source_subscription_id: Some(sub_id.to_string()),
+                proxy_url: None,
+                username: None,
+                password: None,
+                enabled: true,
+                latency_ms: None,
+                last_ok: None,
+                last_error: None,
+                last_checked_at: None,
+                exit_ip: None,
+            });
+        } else {
+            *name = None;
+            *ptype = None;
+            *server = None;
+            *port = None;
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // 1. URI list (vmess/vless/trojan/ss/http/https/socks5)
+        if let Some((scheme, rest)) = line.split_once("://")
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "vmess" | "vless" | "trojan" | "ss" | "ssr" | "http" | "https" | "socks5" | "socks5h"
+            )
+        {
+            flush_block(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server, &mut cur_port);
+            let mut node_name = String::new();
+            let mut server = String::new();
+            let mut port = 443u16;
+            if scheme.eq_ignore_ascii_case("vmess") {
+                if let Some(decoded) = base64_decode_bytes(rest)
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                {
+                    node_name = decoded
+                        .get("ps")
+                        .and_then(Value::as_str)
+                        .unwrap_or("VMess Node")
+                        .to_string();
+                    server = decoded
+                        .get("add")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    port = decoded
+                        .get("port")
+                        .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(443) as u16;
+                }
+            } else {
+                let (before_frag, frag) = rest.split_once('#').unwrap_or((rest, ""));
+                if !frag.is_empty() {
+                    node_name = decode_percent_utf8(frag);
+                }
+                let main_part = before_frag.split('?').next().unwrap_or(before_frag);
+                let host_port = main_part.rsplit_once('@').map(|x| x.1).unwrap_or(main_part);
+                let host_port = host_port.split('/').next().unwrap_or(host_port);
+                if let Some((h, p)) = host_port.rsplit_once(':') {
+                    server = h.trim_matches(['[', ']']).to_string();
+                    port = p.parse::<u16>().unwrap_or(443);
+                }
+                if node_name.is_empty() && !server.is_empty() {
+                    node_name = format!("{scheme}://{server}:{port}");
+                }
+            }
+            if !server.is_empty() {
+                let direct_url = if matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "http" | "https" | "socks5" | "socks5h"
+                ) {
+                    Some(line.split('#').next().unwrap_or(line).to_string())
+                } else {
+                    None
+                };
+                let country = detect_country_code(&node_name);
+                nodes.push(ManagedProxyRecord {
+                    id: Uuid::now_v7().to_string(),
+                    name: node_name,
+                    kind: if direct_url.is_some() {
+                        scheme.to_ascii_lowercase()
+                    } else {
+                        "clash_node".to_string()
+                    },
+                    server,
+                    port,
+                    protocol: scheme.to_ascii_lowercase(),
+                    country,
+                    source_subscription_id: Some(sub_id.to_string()),
+                    proxy_url: direct_url,
+                    username: None,
+                    password: None,
+                    enabled: true,
+                    latency_ms: None,
+                    last_ok: None,
+                    last_error: None,
+                    last_checked_at: None,
+                    exit_ip: None,
+                });
+            }
+            continue;
+        }
+
+        // 2. Clash YAML inline `- { name: ..., type: ..., server: ..., port: ... }`
+        if line.starts_with('-') && line.contains("server:") {
+            flush_block(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server, &mut cur_port);
+            if let (Some(n), Some(srv)) = (
+                extract_inline_yaml_field(line, "name"),
+                extract_inline_yaml_field(line, "server"),
+            ) {
+                let proto = extract_inline_yaml_field(line, "type").unwrap_or_else(|| "clash".into());
+                let prt = extract_inline_yaml_field(line, "port")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(443);
+                let country = detect_country_code(&n);
+                nodes.push(ManagedProxyRecord {
+                    id: Uuid::now_v7().to_string(),
+                    name: n,
+                    kind: "clash_node".to_string(),
+                    server: srv,
+                    port: prt,
+                    protocol: proto,
+                    country,
+                    source_subscription_id: Some(sub_id.to_string()),
+                    proxy_url: None,
+                    username: None,
+                    password: None,
+                    enabled: true,
+                    latency_ms: None,
+                    last_ok: None,
+                    last_error: None,
+                    last_checked_at: None,
+                    exit_ip: None,
+                });
+            }
+            continue;
+        }
+
+        // 3. Multiline Clash YAML block `- name: ...`
+        if let Some(rest) = line.strip_prefix("- name:") {
+            flush_block(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server, &mut cur_port);
+            cur_name = Some(rest.trim().trim_matches(['"', '\'']).to_string());
+        } else if cur_name.is_some() {
+            if let Some(rest) = line.strip_prefix("type:") {
+                cur_type = Some(rest.trim().trim_matches(['"', '\'']).to_string());
+            } else if let Some(rest) = line.strip_prefix("server:") {
+                cur_server = Some(rest.trim().trim_matches(['"', '\'']).to_string());
+            } else if let Some(rest) = line.strip_prefix("port:") {
+                cur_port = rest.trim().parse::<u16>().ok();
+            } else if line.starts_with("- ") {
+                flush_block(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server, &mut cur_port);
+            }
+        }
+    }
+    flush_block(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server, &mut cur_port);
+    nodes
+}
+
+fn format_managed_proxy_url(p: &ManagedProxyRecord) -> Option<String> {
+    if let Some(u) = &p.proxy_url
+        && !u.trim().is_empty()
+    {
+        return Some(u.trim().to_string());
+    }
+    if p.server.trim().is_empty() || p.port == 0 {
+        return None;
+    }
+    let scheme = match p.protocol.to_ascii_lowercase().as_str() {
+        "socks5" | "socks5h" | "socks" => "socks5h",
+        "https" => "https",
+        _ => "http",
+    };
+    let auth = match (&p.username, &p.password) {
+        (Some(u), Some(pw)) if !u.trim().is_empty() => format!("{}:{}@", u.trim(), pw.trim()),
+        (Some(u), None) if !u.trim().is_empty() => format!("{}@", u.trim()),
+        _ => String::new(),
+    };
+    Some(format!("{scheme}://{auth}{}:{}", p.server.trim(), p.port))
+}
+
+fn resolve_proxy_config_for_record(p: &ManagedProxyRecord) -> AccountProxyConfig {
+    if p.kind == "clash_node" {
+        if let Some(url) = format_managed_proxy_url(p) {
+            return AccountProxyConfig::StaticProxy { url };
+        }
+        return AccountProxyConfig::ClashNode {
+            proxy_name: p.name.clone(),
+        };
+    }
+    match format_managed_proxy_url(p) {
+        Some(url) => AccountProxyConfig::StaticProxy { url },
+        None => AccountProxyConfig::Direct,
+    }
+}
+
+async fn admin_list_proxies(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mihomo_proxies = if let Some(mihomo) = &state.mihomo {
+        mihomo.list_proxies().await.ok()
+    } else {
+        None
+    };
+    let guard = state.records.read().await;
+    let mut bound_counts: HashMap<String, usize> = HashMap::new();
+    for acc in guard.accounts.values() {
+        if let Some(pid) = &acc.proxy_id {
+            *bound_counts.entry(pid.clone()).or_default() += 1;
+        }
+    }
+    Json(json!({
+        "configured": state.mihomo.is_some(),
+        "proxies": mihomo_proxies.unwrap_or_else(|| json!({})),
+        "pool_items": guard.managed_proxies,
+        "clash_subscriptions": guard.clash_subscriptions,
+        "bound_counts": bound_counts,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AddStaticProxyReq {
+    id: Option<String>,
+    name: Option<String>,
+    url: Option<String>,
+    protocol: Option<String>,
+    server: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: Option<String>,
+    country: Option<String>,
+}
+
+async fn admin_add_static_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddStaticProxyReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let (protocol, server, port, username, password, proxy_url) = if let Some(raw_url) =
+        req.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let (scheme, rest) = raw_url.split_once("://").unwrap_or(("http", raw_url));
+        let (auth, hp) = rest.rsplit_once('@').map(|(a, b)| (Some(a), b)).unwrap_or((None, rest));
+        let hp_clean = hp.split('/').next().unwrap_or(hp);
+        let (srv, prt) = hp_clean
+            .rsplit_once(':')
+            .map(|(h, p)| (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>().unwrap_or(1080)))
+            .unwrap_or_else(|| (hp_clean.to_string(), 1080));
+        let (user, pass) = auth
+            .and_then(|a| a.split_once(':'))
+            .map(|(u, p)| (Some(u.to_string()), Some(p.to_string())))
+            .unwrap_or((None, None));
+        (
+            scheme.to_ascii_lowercase(),
+            srv,
+            prt,
+            user,
+            pass,
+            Some(raw_url.to_string()),
+        )
+    } else {
+        let srv = req.server.unwrap_or_default().trim().to_string();
+        let prt = req.port.unwrap_or(0);
+        if srv.is_empty() || prt == 0 {
+            return error_to_http_response(
+                &CanonicalError::bad_request("请填写代理地址和端口，或直接粘贴代理 URL"),
+                Protocol::OpenAiChat,
+            );
+        }
+        let proto = req.protocol.unwrap_or_else(|| "socks5h".to_string()).to_ascii_lowercase();
+        let user = req.username.filter(|s| !s.trim().is_empty());
+        let pass = req.password.filter(|s| !s.trim().is_empty());
+        let auth = match (&user, &pass) {
+            (Some(u), Some(p)) => format!("{u}:{p}@"),
+            _ => String::new(),
+        };
+        let url = format!("{proto}://{auth}{srv}:{prt}");
+        (proto, srv, prt, user, pass, Some(url))
+    };
+
+    let name = req
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server}:{port}"));
+    let country = match req.country.as_deref().map(str::trim) {
+        Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("AUTO") => c.to_ascii_uppercase(),
+        _ => detect_country_code(&name),
+    };
+    let rec = ManagedProxyRecord {
+        id: req.id.unwrap_or_else(|| Uuid::now_v7().to_string()),
+        name,
+        kind: protocol.clone(),
+        server,
+        port,
+        protocol,
+        country,
+        source_subscription_id: None,
+        proxy_url,
+        username,
+        password,
+        enabled: true,
+        latency_ms: None,
+        last_ok: None,
+        last_error: None,
+        last_checked_at: None,
+        exit_ip: None,
+    };
+
+    let mut guard = state.records.write().await;
+    if let Some(pos) = guard.managed_proxies.iter().position(|p| p.id == rec.id) {
+        guard.managed_proxies[pos] = rec.clone();
+    } else {
+        guard.managed_proxies.push(rec.clone());
+    }
+    drop(guard);
+    state.persist_site_state().await;
+    Json(rec).into_response()
+}
+
+async fn admin_delete_proxy_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    guard.managed_proxies.retain(|p| p.id != id);
+    for acc in guard.accounts.values_mut() {
+        if acc.proxy_id.as_deref() == Some(id.as_str()) {
+            acc.proxy_id = None;
+            acc.runtime.proxy = AccountProxyConfig::Direct;
+        }
+    }
+    Json(json!({ "deleted": id })).into_response()
+}
+
+async fn admin_toggle_proxy_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    let Some(p) = guard.managed_proxies.iter_mut().find(|p| p.id == id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该代理节点"),
+            Protocol::OpenAiChat,
+        );
+    };
+    p.enabled = !p.enabled;
+    Json(p.clone()).into_response()
+}
+
+async fn admin_test_proxy_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let item = {
+        let guard = state.records.read().await;
+        guard.managed_proxies.iter().find(|p| p.id == id).cloned()
+    };
+    let Some(mut item) = item else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该代理节点"),
+            Protocol::OpenAiChat,
+        );
+    };
+
+    let started = std::time::Instant::now();
+    let test_result: Result<(u64, Option<String>), String> =
+        if let Some(proxy_url) = format_managed_proxy_url(&item) {
+            match reqwest::Proxy::all(&proxy_url) {
+                Ok(proxy) => match reqwest::Client::builder()
+                    .proxy(proxy)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .build()
+                {
+                    Ok(client) => match client.get("https://api.ipify.org?format=json").send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let ms = started.elapsed().as_millis() as u64;
+                            let ip = resp
+                                .json::<Value>()
+                                .await
+                                .ok()
+                                .and_then(|v| v.get("ip").and_then(Value::as_str).map(str::to_string));
+                            Ok((ms, ip))
+                        }
+                        Ok(resp) => Err(format!("连通性探测返回 HTTP {}", resp.status())),
+                        Err(e) => Err(format!("代理连接超时或失败: {e}")),
+                    },
+                    Err(e) => Err(format!("构建代理客户端失败: {e}")),
+                },
+                Err(e) => Err(format!("代理地址格式无效: {e}")),
+            }
+        } else if let Some(mihomo) = &state.mihomo {
+            match mihomo
+                .test_proxy_delay(&item.name, "https://www.gstatic.com/generate_204", 5000)
+                .await
+            {
+                Ok(ms) => Ok((ms, None)),
+                Err(e) => Err(e.message),
+            }
+        } else {
+            Err("该节点仅导入元信息，尚未挂载内置 mihomo 核心进行本地隧道测速".to_string())
+        };
+
+    match test_result {
+        Ok((ms, ip)) => {
+            item.latency_ms = Some(ms);
+            item.last_ok = Some(true);
+            item.last_error = None;
+            item.exit_ip = ip.or(item.exit_ip);
+        }
+        Err(msg) => {
+            item.last_ok = Some(false);
+            item.last_error = Some(msg);
+        }
+    }
+    item.last_checked_at = Some(Utc::now());
+
+    let mut guard = state.records.write().await;
+    if let Some(pos) = guard.managed_proxies.iter().position(|p| p.id == id) {
+        guard.managed_proxies[pos] = item.clone();
+    }
+    Json(item).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddClashSubscriptionReq {
+    name: String,
+    url: Option<String>,
+    raw_content: Option<String>,
+    filter_info_nodes: Option<bool>,
+    #[serde(default)]
+    include_keywords: Vec<String>,
+    #[serde(default)]
+    exclude_keywords: Vec<String>,
+}
+
+async fn sync_clash_subscription_content(
+    sub_id: &str,
+    url: Option<&str>,
+    raw_content: Option<&str>,
+) -> Result<(Vec<ManagedProxyRecord>, Option<u64>, Option<u64>, Option<u64>, Option<DateTime<Utc>>), String> {
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent("clash.meta/1.18")
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+        let resp = client
+            .get(u)
+            .send()
+            .await
+            .map_err(|e| format!("拉取订阅链接失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("订阅地址返回状态 {}", resp.status()));
+        }
+        let userinfo_hdr = resp
+            .headers()
+            .get("subscription-userinfo")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp.text().await.map_err(|e| format!("读取订阅响应失败: {e}"))?;
+        let nodes = parse_proxy_nodes_from_text(sub_id, &body);
+        let (up, down, total, exp) = userinfo_hdr
+            .as_deref()
+            .map(parse_subscription_userinfo)
+            .unwrap_or((None, None, None, None));
+        Ok((nodes, up, down, total, exp))
+    } else if let Some(raw) = raw_content.map(str::trim).filter(|s| !s.is_empty()) {
+        let nodes = parse_proxy_nodes_from_text(sub_id, raw);
+        Ok((nodes, None, None, None, None))
+    } else {
+        Err("请填写 Clash 订阅链接或粘贴节点/YAML 内容".to_string())
+    }
+}
+
+async fn admin_add_clash_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddClashSubscriptionReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let clean_name = req.name.trim().to_string();
+    if clean_name.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请填写订阅名称"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let filter_info = req.filter_info_nodes.unwrap_or(true);
+    let sub_id = Uuid::now_v7().to_string();
+    match sync_clash_subscription_content(&sub_id, req.url.as_deref(), req.raw_content.as_deref()).await
+    {
+        Ok((raw_nodes, upload_bytes, download_bytes, total_bytes, hdr_expire_at)) => {
+            let (remaining_hint, node_expire_at) = extract_info_from_nodes(&raw_nodes);
+            let (nodes, filtered_out_count) = filter_clash_nodes(
+                raw_nodes,
+                filter_info,
+                &req.include_keywords,
+                &req.exclude_keywords,
+            );
+            let sub = ClashSubscriptionRecord {
+                id: sub_id.clone(),
+                name: clean_name,
+                url: req.url.filter(|s| !s.trim().is_empty()),
+                raw_content: req.raw_content.filter(|s| !s.trim().is_empty()),
+                enabled: true,
+                node_count: nodes.len(),
+                upload_bytes,
+                download_bytes,
+                total_bytes,
+                expire_at: hdr_expire_at.or(node_expire_at),
+                updated_at: Utc::now(),
+                last_error: None,
+                filter_info_nodes: filter_info,
+                include_keywords: req.include_keywords,
+                exclude_keywords: req.exclude_keywords,
+                filtered_out_count,
+                remaining_bytes_hint: remaining_hint,
+            };
+            let mut guard = state.records.write().await;
+            guard.clash_subscriptions.push(sub.clone());
+            guard.managed_proxies.extend(nodes);
+            Json(sub).into_response()
+        }
+        Err(msg) => error_to_http_response(&CanonicalError::bad_request(msg), Protocol::OpenAiChat),
+    }
+}
+
+async fn admin_delete_clash_subscription(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let mut guard = state.records.write().await;
+    guard.clash_subscriptions.retain(|s| s.id != id);
+    let removed_ids: Vec<String> = guard
+        .managed_proxies
+        .iter()
+        .filter(|p| p.source_subscription_id.as_deref() == Some(id.as_str()))
+        .map(|p| p.id.clone())
+        .collect();
+    guard
+        .managed_proxies
+        .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
+    for acc in guard.accounts.values_mut() {
+        if let Some(pid) = &acc.proxy_id
+            && removed_ids.contains(pid)
+        {
+            acc.proxy_id = None;
+            acc.runtime.proxy = AccountProxyConfig::Direct;
+        }
+    }
+    Json(json!({ "deleted": id })).into_response()
+}
+
+async fn admin_refresh_clash_subscription(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let sub = {
+        let guard = state.records.read().await;
+        guard.clash_subscriptions.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(mut sub) = sub else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该 Clash 订阅"),
+            Protocol::OpenAiChat,
+        );
+    };
+    match sync_clash_subscription_content(&id, sub.url.as_deref(), sub.raw_content.as_deref()).await {
+        Ok((raw_nodes, up, down, total, exp)) => {
+            let (remaining_hint, node_exp) = extract_info_from_nodes(&raw_nodes);
+            let (nodes, filtered_out_count) = filter_clash_nodes(
+                raw_nodes,
+                sub.filter_info_nodes,
+                &sub.include_keywords,
+                &sub.exclude_keywords,
+            );
+            sub.node_count = nodes.len();
+            sub.upload_bytes = up.or(sub.upload_bytes);
+            sub.download_bytes = down.or(sub.download_bytes);
+            sub.total_bytes = total.or(sub.total_bytes);
+            sub.expire_at = exp.or(node_exp).or(sub.expire_at);
+            sub.remaining_bytes_hint = remaining_hint.or(sub.remaining_bytes_hint);
+            sub.filtered_out_count = filtered_out_count;
+            sub.updated_at = Utc::now();
+            sub.last_error = None;
+            let mut guard = state.records.write().await;
+            guard
+                .managed_proxies
+                .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
+            guard.managed_proxies.extend(nodes);
+            if let Some(pos) = guard.clash_subscriptions.iter().position(|s| s.id == id) {
+                guard.clash_subscriptions[pos] = sub.clone();
+            }
+            Json(sub).into_response()
+        }
+        Err(msg) => {
+            sub.last_error = Some(msg.clone());
+            sub.updated_at = Utc::now();
+            let mut guard = state.records.write().await;
+            if let Some(pos) = guard.clash_subscriptions.iter().position(|s| s.id == id) {
+                guard.clash_subscriptions[pos] = sub.clone();
+            }
+            error_to_http_response(&CanonicalError::bad_request(msg), Protocol::OpenAiChat)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateClashFiltersReq {
+    filter_info_nodes: Option<bool>,
+    include_keywords: Option<Vec<String>>,
+    exclude_keywords: Option<Vec<String>>,
+}
+
+async fn admin_update_clash_subscription_filters(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateClashFiltersReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let sub_opt = {
+        let mut guard = state.records.write().await;
+        if let Some(sub) = guard.clash_subscriptions.iter_mut().find(|s| s.id == id) {
+            if let Some(f) = req.filter_info_nodes {
+                sub.filter_info_nodes = f;
+            }
+            if let Some(inc) = req.include_keywords {
+                sub.include_keywords = inc;
+            }
+            if let Some(exc) = req.exclude_keywords {
+                sub.exclude_keywords = exc;
+            }
+            Some(sub.clone())
+        } else {
+            None
+        }
+    };
+    let Some(mut sub) = sub_opt else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该 Clash 订阅"),
+            Protocol::OpenAiChat,
+        );
+    };
+
+    if let Ok((raw_nodes, up, down, total, exp)) =
+        sync_clash_subscription_content(&id, sub.url.as_deref(), sub.raw_content.as_deref()).await
+    {
+        let (remaining_hint, node_exp) = extract_info_from_nodes(&raw_nodes);
+        let (nodes, filtered_out_count) = filter_clash_nodes(
+            raw_nodes,
+            sub.filter_info_nodes,
+            &sub.include_keywords,
+            &sub.exclude_keywords,
+        );
+        sub.node_count = nodes.len();
+        sub.upload_bytes = up.or(sub.upload_bytes);
+        sub.download_bytes = down.or(sub.download_bytes);
+        sub.total_bytes = total.or(sub.total_bytes);
+        sub.expire_at = exp.or(node_exp).or(sub.expire_at);
+        sub.remaining_bytes_hint = remaining_hint.or(sub.remaining_bytes_hint);
+        sub.filtered_out_count = filtered_out_count;
+        sub.updated_at = Utc::now();
+        sub.last_error = None;
+        let mut guard = state.records.write().await;
+        guard
+            .managed_proxies
+            .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
+        guard.managed_proxies.extend(nodes);
+        if let Some(pos) = guard.clash_subscriptions.iter().position(|s| s.id == id) {
+            guard.clash_subscriptions[pos] = sub.clone();
+        }
+    } else {
+        let mut guard = state.records.write().await;
+        let existing: Vec<ManagedProxyRecord> = guard
+            .managed_proxies
+            .iter()
+            .filter(|p| p.source_subscription_id.as_deref() == Some(id.as_str()))
+            .cloned()
+            .collect();
+        let (nodes, extra_filtered) = filter_clash_nodes(
+            existing,
+            sub.filter_info_nodes,
+            &sub.include_keywords,
+            &sub.exclude_keywords,
+        );
+        guard
+            .managed_proxies
+            .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
+        sub.node_count = nodes.len();
+        sub.filtered_out_count += extra_filtered;
+        guard.managed_proxies.extend(nodes);
+        if let Some(pos) = guard.clash_subscriptions.iter().position(|s| s.id == id) {
+            guard.clash_subscriptions[pos] = sub.clone();
+        }
+    }
+    Json(sub).into_response()
+}
+
+#[derive(Deserialize)]
+struct SelectProxyReq {
+    node: String,
+}
+
+async fn admin_select_proxy(
+    State(state): State<AppState>,
+    Path(group): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SelectProxyReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let Some(mihomo) = &state.mihomo else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("尚未配置内置 Clash (mihomo) 控制器"),
+            Protocol::OpenAiChat,
+        );
+    };
+    match mihomo.select_group_proxy(&group, &req.node).await {
+        Ok(()) => Json(json!({ "group": group, "selected": req.node })).into_response(),
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 0x3F] as char);
+        out.push(TABLE[(n >> 12) & 0x3F] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(n >> 6) & 0x3F] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[n & 0x3F] as char);
+        }
+    }
+    out
+}
+
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(char::from_digit((*b >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                out.push(char::from_digit((*b & 0xF) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct OAuthGenerateUrlReq {
+    platform: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    proxy_id: Option<String>,
+}
+
+async fn admin_fetch_account_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FetchAccountModelsReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    fetch_account_models_inner(state, req).await
+}
+
+async fn oauth_generate_url_inner(
+    state: AppState,
+    req: OAuthGenerateUrlReq,
+) -> Response {
+    let plat = req.platform.trim().to_ascii_lowercase();
+    let mode = req.mode.unwrap_or_else(|| "oauth".to_string());
+    let u1 = Uuid::now_v7();
+    let u2 = Uuid::now_v7();
+    let mut verifier_bytes = [0u8; 32];
+    verifier_bytes[..16].copy_from_slice(u1.as_bytes());
+    verifier_bytes[16..].copy_from_slice(u2.as_bytes());
+    let code_verifier = base64url_encode(&verifier_bytes);
+    let challenge_digest = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = base64url_encode(&challenge_digest);
+    let oauth_state = Uuid::now_v7().simple().to_string();
+    let session_id = Uuid::now_v7().to_string();
+
+    let (client_id, authorize_url, token_url, default_redirect, scope, default_base_url) =
+        match plat.as_str() {
+            "anthropic" | "claude" => {
+                let sc = if mode == "setup_token" {
+                    "user:inference"
+                } else {
+                    "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+                };
+                (
+                    "9d1c250a-e61b-44d9-88ed-5944d1962f5e".to_string(),
+                    "https://claude.com/cai/oauth/authorize".to_string(),
+                    "https://platform.claude.com/v1/oauth/token".to_string(),
+                    "https://platform.claude.com/oauth/code/callback".to_string(),
+                    sc.to_string(),
+                    "https://api.anthropic.com".to_string(),
+                )
+            }
+            "gemini" | "antigravity" => (
+                "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com"
+                    .to_string(),
+                "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+                "https://oauth2.googleapis.com/token".to_string(),
+                "http://localhost:8085/oauth2callback".to_string(),
+                "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
+                    .to_string(),
+                "https://generativelanguage.googleapis.com".to_string(),
+            ),
+            _ => (
+                "app_EMoamEEZ73f0CkXaXp7hrann".to_string(),
+                "https://auth.openai.com/oauth/authorize".to_string(),
+                "https://auth.openai.com/oauth/token".to_string(),
+                "http://localhost:1455/auth/callback".to_string(),
+                "openid profile email offline_access api.connectors.read api.connectors.invoke"
+                    .to_string(),
+                "https://chatgpt.com/backend-api/codex".to_string(),
+            ),
+        };
+
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(default_redirect);
+
+    let mut auth_url = format!(
+        "{authorize_url}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        percent_encode_component(&client_id),
+        percent_encode_component(&redirect_uri),
+        percent_encode_component(&scope),
+        percent_encode_component(&oauth_state),
+        percent_encode_component(&code_challenge),
+    );
+    if matches!(plat.as_str(), "openai") {
+        auth_url.push_str(
+            "&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs",
+        );
+    } else if matches!(plat.as_str(), "gemini" | "antigravity") {
+        auth_url.push_str("&access_type=offline&prompt=consent");
+    }
+
+    let sess = OAuthPkceSession {
+        session_id: session_id.clone(),
+        platform: plat,
+        mode,
+        state: oauth_state,
+        code_verifier,
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        token_url: token_url.clone(),
+        proxy_id: req.proxy_id.filter(|s| !s.trim().is_empty()),
+        created_at: Utc::now(),
+    };
+    state
+        .oauth_sessions
+        .lock()
+        .expect("oauth_sessions lock")
+        .insert(session_id.clone(), sess);
+
+    Json(json!({
+        "session_id": session_id,
+        "auth_url": auth_url,
+        "redirect_uri": redirect_uri,
+        "token_url": token_url,
+        "client_id": client_id,
+        "default_base_url": default_base_url,
+    }))
+    .into_response()
+}
+
+fn extract_oauth_code_and_state(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some((_, mut query)) = trimmed.split_once('?') {
+        if let Some((q_part, _frag)) = query.split_once('#')
+            && q_part.contains("code=")
+        {
+            query = q_part;
+        }
+        let mut parsed_code: Option<String> = None;
+        let mut parsed_state: Option<String> = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "code" {
+                    let clean = decode_percent_utf8(v);
+                    if !clean.is_empty() {
+                        parsed_code = Some(clean);
+                    }
+                } else if k == "state" {
+                    let clean = decode_percent_utf8(v);
+                    if !clean.is_empty() {
+                        parsed_state = Some(clean);
+                    }
+                }
+            }
+        }
+        if let Some(c) = parsed_code {
+            if let Some((pure_code, frag_state)) = c.split_once('#') {
+                return (
+                    Some(pure_code.trim().to_string()),
+                    parsed_state.or_else(|| {
+                        let fs = frag_state.trim();
+                        if fs.is_empty() {
+                            None
+                        } else {
+                            Some(fs.to_string())
+                        }
+                    }),
+                );
+            }
+            return (Some(c), parsed_state);
+        }
+    }
+    if let Some((code_part, state_part)) = trimmed.split_once('#') {
+        let c = code_part.trim();
+        let s = state_part.trim();
+        return (
+            (!c.is_empty()).then(|| c.to_string()),
+            (!s.is_empty()).then(|| s.to_string()),
+        );
+    }
+    (Some(trimmed.to_string()), None)
+}
+
+#[derive(Deserialize)]
+struct OAuthExchangeReq {
+    session_id: String,
+    callback_input: String,
+}
+
+async fn admin_oauth_generate_url(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthGenerateUrlReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    oauth_generate_url_inner(state, req).await
+}
+
+async fn oauth_exchange_inner(
+    state: AppState,
+    req: OAuthExchangeReq,
+) -> Response {
+    let sess = {
+        state
+            .oauth_sessions
+            .lock()
+            .expect("oauth_sessions lock")
+            .get(&req.session_id)
+            .cloned()
+    };
+    let Some(sess) = sess else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("OAuth 授权会话不存在或已过期，请重新生成授权链接"),
+            Protocol::OpenAiChat,
+        );
+    };
+
+    let (maybe_code, maybe_state) = extract_oauth_code_and_state(&req.callback_input);
+    let Some(code) = maybe_code else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请粘贴回调链接或授权码 Code"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let effective_state = maybe_state.unwrap_or_else(|| sess.state.clone());
+
+    let proxy_cfg = if let Some(ref pid) = sess.proxy_id {
+        let guard = state.records.read().await;
+        guard
+            .managed_proxies
+            .iter()
+            .find(|p| &p.id == pid)
+            .map(resolve_proxy_config_for_record)
+            .unwrap_or_default()
+    } else {
+        AccountProxyConfig::Direct
+    };
+    let client = match state.clients.client_for(&proxy_cfg).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+
+    let is_claude = matches!(sess.platform.as_str(), "anthropic" | "claude");
+    let resp = match if is_claude {
+        let mut json_body = serde_json::Map::new();
+        json_body.insert("grant_type".into(), json!("authorization_code"));
+        json_body.insert("code".into(), json!(code));
+        json_body.insert("state".into(), json!(effective_state));
+        json_body.insert("client_id".into(), json!(sess.client_id));
+        json_body.insert("redirect_uri".into(), json!(sess.redirect_uri));
+        json_body.insert("code_verifier".into(), json!(sess.code_verifier));
+        if sess.mode == "setup_token" {
+            json_body.insert("expires_in".into(), json!(31_536_000));
+        }
+        client
+            .post(&sess.token_url)
+            .header("Accept", "application/json")
+            .json(&Value::Object(json_body))
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+    } else {
+        let form_body = [
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", sess.redirect_uri.as_str()),
+            ("client_id", sess.client_id.as_str()),
+            ("code_verifier", sess.code_verifier.as_str()),
+        ];
+        client
+            .post(&sess.token_url)
+            .header("Accept", "application/json")
+            .form(&form_body)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+    } {
+        Ok(r) => r,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    502,
+                    format!("交换 OAuth 令牌请求失败: {e}"),
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return error_to_http_response(
+            &CanonicalError::new(
+                ErrorKind::UpstreamUnavailable,
+                status.as_u16(),
+                format!("OAuth 令牌交换返回 {status}: {text}"),
+            ),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::codec(format!("OAuth 响应 JSON 解析失败: {e}")),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+    let access_token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if access_token.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("OAuth 响应未包含有效的 access_token"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let expires_in = val
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(3600);
+    let expires_at_epoch_secs = Utc::now().timestamp() + expires_in;
+    let (jwt_acc, jwt_email, jwt_plan) = val
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(extract_openai_jwt_claims)
+        .unwrap_or((None, None, None));
+    let (atk_acc, atk_email, atk_plan) = extract_openai_jwt_claims(&access_token);
+    let account_id = val
+        .get("account")
+        .and_then(|a| a.get("uuid"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("account_id").and_then(Value::as_str))
+        .map(str::to_string)
+        .or(jwt_acc)
+        .or(atk_acc);
+    let email = val
+        .get("account")
+        .and_then(|a| a.get("email_address"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or(jwt_email)
+        .or(atk_email);
+    let plan_type = jwt_plan.or(atk_plan);
+    let default_base_url = match sess.platform.as_str() {
+        "anthropic" | "claude" => "https://api.anthropic.com",
+        "gemini" | "antigravity" => "https://generativelanguage.googleapis.com",
+        _ => "https://chatgpt.com/backend-api/codex",
+    };
+
+    Json(json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at_epoch_secs": expires_at_epoch_secs,
+        "token_url": sess.token_url,
+        "client_id": sess.client_id,
+        "account_id": account_id,
+        "email": email,
+        "plan_type": plan_type,
+        "default_base_url": default_base_url,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OAuthRefreshTokenExchangeReq {
+    platform: String,
+    refresh_token: String,
+    proxy_id: Option<String>,
+    client_id: Option<String>,
+    token_url: Option<String>,
+}
+
+async fn oauth_refresh_token_inner(
+    state: AppState,
+    req: OAuthRefreshTokenExchangeReq,
+) -> Response {
+    let rt = req.refresh_token.trim();
+    if rt.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请填写有效的 Refresh Token"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let plat = req.platform.trim().to_ascii_lowercase();
+    let (provider, default_cid, default_token_url, default_base_url) = match plat.as_str() {
+        "anthropic" | "claude" => (
+            OAuthProvider::Claude,
+            "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "https://platform.claude.com/v1/oauth/token",
+            "https://api.anthropic.com",
+        ),
+        "gemini" | "antigravity" => (
+            OAuthProvider::Gemini,
+            "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
+            "https://oauth2.googleapis.com/token",
+            "https://generativelanguage.googleapis.com",
+        ),
+        _ => (
+            OAuthProvider::ChatGptCodex,
+            "app_EMoamEEZ73f0CkXaXp7hrann",
+            "https://auth.openai.com/oauth/token",
+            "https://chatgpt.com/backend-api/codex",
+        ),
+    };
+    let cid = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_cid)
+        .to_string();
+    let tok_url = req
+        .token_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_token_url)
+        .to_string();
+
+    let proxy_cfg = if let Some(ref pid) = req.proxy_id.filter(|s| !s.trim().is_empty()) {
+        let guard = state.records.read().await;
+        guard
+            .managed_proxies
+            .iter()
+            .find(|p| &p.id == pid)
+            .map(resolve_proxy_config_for_record)
+            .unwrap_or_default()
+    } else {
+        AccountProxyConfig::Direct
+    };
+    let client = match state.clients.client_for(&proxy_cfg).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+
+    let resp = match provider {
+        OAuthProvider::Claude => {
+            client
+                .post(&tok_url)
+                .header("Accept", "application/json")
+                .json(&json!({
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt,
+                    "client_id": cid,
+                    "scope": "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins",
+                }))
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+        }
+        _ => {
+            client
+                .post(&tok_url)
+                .header("Accept", "application/json")
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", rt),
+                    ("client_id", cid.as_str()),
+                ])
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+        }
+    };
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    502,
+                    format!("Refresh Token 兑换请求失败: {e}"),
+                ),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return error_to_http_response(
+            &CanonicalError::new(
+                ErrorKind::UpstreamAuthExpired,
+                status.as_u16(),
+                format!("Refresh Token 兑换失败 ({status}): {text}"),
+            ),
+            Protocol::OpenAiChat,
+        );
+    }
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_to_http_response(
+                &CanonicalError::codec(format!("OAuth 响应解析失败: {e}")),
+                Protocol::OpenAiChat,
+            );
+        }
+    };
+    let access_token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if access_token.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("Refresh Token 未返回有效 access_token"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let next_rt = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| rt.to_string());
+    let expires_in = val.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+    let expires_at_epoch_secs = Utc::now().timestamp() + expires_in;
+    let (jwt_acc, jwt_email, jwt_plan) = val
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(extract_openai_jwt_claims)
+        .unwrap_or((None, None, None));
+    let (atk_acc, atk_email, atk_plan) = extract_openai_jwt_claims(&access_token);
+    let account_id = val
+        .get("account")
+        .and_then(|a| a.get("uuid"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("account_id").and_then(Value::as_str))
+        .map(str::to_string)
+        .or(jwt_acc)
+        .or(atk_acc);
+    let email = val
+        .get("account")
+        .and_then(|a| a.get("email_address"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or(jwt_email)
+        .or(atk_email);
+    let plan_type = jwt_plan.or(atk_plan);
+
+    Json(json!({
+        "access_token": access_token,
+        "refresh_token": next_rt,
+        "expires_at_epoch_secs": expires_at_epoch_secs,
+        "token_url": tok_url,
+        "client_id": cid,
+        "account_id": account_id,
+        "email": email,
+        "plan_type": plan_type,
+        "default_base_url": default_base_url,
+    }))
+    .into_response()
+}
+
+async fn admin_oauth_refresh_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthRefreshTokenExchangeReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    oauth_refresh_token_inner(state, req).await
+}
+
+async fn refresh_account_oauth_inner(state: AppState, id: String) -> Response {
+    let lock_owner = Uuid::now_v7().to_string();
+    let mut lock_acquired = false;
+    if let Some(redis) = &state.redis {
+        lock_acquired = redis
+            .acquire_oauth_lock(&id, &lock_owner, 15_000)
+            .await
+            .unwrap_or(false);
+    }
+    let res = state.creds.force_refresh(&id).await;
+    if lock_acquired && let Some(redis) = &state.redis {
+        let _ = redis.release_oauth_lock(&id, &lock_owner).await;
+    }
+    match res {
+        Ok(tok) => {
+            state.persist_site_state().await;
+            Json(json!({
+                "ok": true,
+                "expires_at_epoch_secs": tok.expires_at_epoch_secs,
+                "account_id": tok.account_id,
+                "email": tok.email,
+                "plan_type": tok.plan_type,
+            }))
+            .into_response()
+        }
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
+}
+
+async fn admin_refresh_account_oauth(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    refresh_account_oauth_inner(state, id).await
+}
+
+async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
+    let (acc, proxy_cfg) = {
+        let guard = state.records.read().await;
+        let Some(acc) = guard.accounts.get(&id).cloned() else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到对应账号"),
+                Protocol::OpenAiChat,
+            );
+        };
+        (acc.clone(), acc.runtime.proxy)
+    };
+
+    let Some(cred) = state.creds.get(&id).await else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到账号凭据"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let AccountCredential::OAuth {
+        provider,
+        state: mut tok,
+    } = cred
+    else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("仅 OAuth 授权账号支持主动查询 5h/7d 窗口额度"),
+            Protocol::OpenAiChat,
+        );
+    };
+
+    if tok.is_expiring(Utc::now().timestamp()) && !tok.refresh_token.trim().is_empty()
+        && let Ok(refreshed) = state.creds.force_refresh(&id).await
+    {
+        tok = refreshed;
+    }
+
+    let client = match state.clients.client_for(&proxy_cfg).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+
+    let mut quota = acc.oauth_quota.unwrap_or_default();
+    match provider {
+        OAuthProvider::Claude => {
+            let resp = client
+                .get("https://api.anthropic.com/api/oauth/usage")
+                .header("Authorization", format!("Bearer {}", tok.access_token))
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+                .await;
+            let resp = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    return error_to_http_response(
+                        &CanonicalError::new(
+                            ErrorKind::UpstreamUnavailable,
+                            502,
+                            format!("查询 Claude OAuth 额度失败: {e}"),
+                        ),
+                        Protocol::AnthropicMessages,
+                    );
+                }
+            };
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return error_to_http_response(
+                    &CanonicalError::new(
+                        ErrorKind::UpstreamUnavailable,
+                        status.as_u16(),
+                        format!("Claude OAuth 额度查询返回 {status}: {text}"),
+                    ),
+                    Protocol::AnthropicMessages,
+                );
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(u5) = val.pointer("/five_hour/utilization").and_then(Value::as_f64) {
+                    quota.window_5h_used_pct = Some(u5.clamp(0.0, 999.0).round() as u32);
+                }
+                if let Some(r5) = val.pointer("/five_hour/resets_at").and_then(Value::as_str)
+                    && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(r5)
+                {
+                    quota.window_5h_reset_at = Some(dt.with_timezone(&Utc));
+                }
+                if let Some(u7) = val.pointer("/seven_day/utilization").and_then(Value::as_f64) {
+                    quota.window_7d_used_pct = Some(u7.clamp(0.0, 999.0).round() as u32);
+                }
+                if let Some(r7) = val.pointer("/seven_day/resets_at").and_then(Value::as_str)
+                    && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(r7)
+                {
+                    quota.window_7d_reset_at = Some(dt.with_timezone(&Utc));
+                }
+            }
+        }
+        OAuthProvider::ChatGptCodex => {
+            let mut req_builder = client
+                .get("https://chatgpt.com/backend-api/wham/usage")
+                .header("Authorization", format!("Bearer {}", tok.access_token))
+                .header("Accept", "application/json")
+                .timeout(std::time::Duration::from_secs(15));
+            if let Some(ref acct) = tok.account_id {
+                req_builder = req_builder.header("ChatGPT-Account-Id", acct);
+            }
+            let resp = match req_builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    return error_to_http_response(
+                        &CanonicalError::new(
+                            ErrorKind::UpstreamUnavailable,
+                            502,
+                            format!("查询 Codex 额度失败: {e}"),
+                        ),
+                        Protocol::OpenAiResponses,
+                    );
+                }
+            };
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return error_to_http_response(
+                    &CanonicalError::new(
+                        ErrorKind::UpstreamUnavailable,
+                        status.as_u16(),
+                        format!("Codex /wham/usage 返回 {status}: {text}"),
+                    ),
+                    Protocol::OpenAiResponses,
+                );
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                let rate_limit = val.get("rate_limit").unwrap_or(&val);
+                let parse_win = |win: &Value| -> (Option<u32>, Option<DateTime<Utc>>) {
+                    let pct = win
+                        .get("used_percent")
+                        .and_then(Value::as_f64)
+                        .map(|p| p.clamp(0.0, 999.0).round() as u32);
+                    let reset = win
+                        .get("reset_at")
+                        .and_then(Value::as_i64)
+                        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                        .or_else(|| {
+                            win.get("reset_after_seconds")
+                                .and_then(Value::as_i64)
+                                .map(|s| Utc::now() + chrono::Duration::seconds(s.max(0)))
+                        });
+                    (pct, reset)
+                };
+                if let Some(pri) = rate_limit.get("primary_window") {
+                    let (pct, reset) = parse_win(pri);
+                    let mins = pri
+                        .get("limit_window_seconds")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(18_000)
+                        / 60;
+                    if mins >= 1440 {
+                        if let Some(p) = pct {
+                            quota.window_7d_used_pct = Some(p);
+                        }
+                        if reset.is_some() {
+                            quota.window_7d_reset_at = reset;
+                        }
+                    } else {
+                        if let Some(p) = pct {
+                            quota.window_5h_used_pct = Some(p);
+                        }
+                        if reset.is_some() {
+                            quota.window_5h_reset_at = reset;
+                        }
+                    }
+                }
+                if let Some(sec) = rate_limit.get("secondary_window") {
+                    let (pct, reset) = parse_win(sec);
+                    if let Some(p) = pct {
+                        quota.window_7d_used_pct = Some(p);
+                    }
+                    if reset.is_some() {
+                        quota.window_7d_reset_at = reset;
+                    }
+                }
+            }
+        }
+        OAuthProvider::Gemini => {
+            return Json(json!({ "ok": true, "oauth_quota": quota })).into_response();
+        }
+    }
+
+    {
+        let mut guard = state.records.write().await;
+        if let Some(rec) = guard.accounts.get_mut(&id) {
+            rec.oauth_quota = Some(quota.clone());
+        }
+    }
+    state.persist_site_state().await;
+    Json(json!({ "ok": true, "oauth_quota": quota })).into_response()
+}
+
+async fn admin_probe_account_usage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    probe_account_usage_inner(state, id).await
+}
+
+async fn admin_oauth_exchange(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthExchangeReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    oauth_exchange_inner(state, req).await
+}
+
+async fn require_self_account_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(refract_store::ApiKeySnapshot, TenantRecord), Response> {
+    let snap = resolve_user_snapshot(state, headers).await?;
+    let guard = state.records.read().await;
+    let Some(tenant) = guard.tenants.get(&snap.tenant_id).cloned() else {
+        return Err(error_to_http_response(
+            &CanonicalError::new(ErrorKind::Unauthorized, 401, "未找到对应用户账号"),
+            Protocol::OpenAiChat,
+        ));
+    };
+    if !tenant.active {
+        return Err(error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "账号已被禁用"),
+            Protocol::OpenAiChat,
+        ));
+    }
+    if !tenant.allow_self_accounts {
+        return Err(error_to_http_response(
+            &CanonicalError::new(
+                ErrorKind::Forbidden,
+                403,
+                "管理员尚未为您开启「自建账号」权限，如需使用请联系管理员开通",
+            ),
+            Protocol::OpenAiChat,
+        ));
+    }
+    Ok((snap, tenant))
+}
+
+async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let win_map = compute_account_window_stats_map(&state).await;
+    let guard = state.records.read().await;
+    let mut items: Vec<Value> = Vec::new();
+    for acc in guard
+        .accounts
+        .values()
+        .filter(|a| a.owner_tenant_id == Some(snap.tenant_id))
+    {
+        let (oauth_expires_at, oauth_email, oauth_plan_type) = match state.creds.get(&acc.id).await
+        {
+            Some(AccountCredential::OAuth { state: st, .. }) => (
+                Some(st.expires_at_epoch_secs),
+                st.email,
+                st.plan_type,
+            ),
+            _ => (None, None, None),
+        };
+        let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
+        items.push(json!({
+            "account": acc,
+            "health": if acc.enabled {
+                json!({ "status": "healthy" })
+            } else {
+                json!({ "status": "disabled", "reason": "用户已暂停" })
+            },
+            "active_concurrency": state.active_account_conc(&acc.id),
+            "oauth_expires_at": oauth_expires_at,
+            "oauth_email": oauth_email,
+            "oauth_plan_type": oauth_plan_type,
+            "window_5h_stats": { "requests": w5.requests, "total_tokens": w5.total_tokens },
+            "window_7d_stats": { "requests": w7.requests, "total_tokens": w7.total_tokens },
+        }));
+    }
+    items.sort_by(|a, b| {
+        a["account"]["priority"]
+            .as_u64()
+            .cmp(&b["account"]["priority"].as_u64())
+    });
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn user_upsert_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertAccountReq>,
+) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let clean_name = req.name.trim().to_string();
+    if clean_name.is_empty() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("账号名称不能为空"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
+    let existing = {
+        let guard = state.records.read().await;
+        guard.accounts.get(&id).cloned()
+    };
+    if let Some(ref prev) = existing
+        && prev.owner_tenant_id != Some(snap.tenant_id)
+    {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权操作其他账号"),
+            Protocol::OpenAiChat,
+        );
+    }
+
+    let mut endpoint = ProtocolEndpointConfig::new(req.base_url);
+    for (p, u) in req.protocol_overrides {
+        endpoint = endpoint.with_override(p, u);
+    }
+    let protos = if req.enabled_protocols.is_empty() {
+        default_platforms_protocols(&req.platform)
+    } else {
+        req.enabled_protocols
+    };
+    for p in protos {
+        endpoint = endpoint.with_enabled_protocol(p);
+    }
+
+    let resolved_proxy = {
+        let guard = state.records.read().await;
+        let pid = req
+            .proxy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref p_id) = pid {
+            guard
+                .managed_proxies
+                .iter()
+                .find(|p| &p.id == p_id)
+                .map(resolve_proxy_config_for_record)
+                .unwrap_or_else(|| req.proxy.clone())
+        } else {
+            req.proxy.clone()
+        }
+    };
+
+    let cred_supplied = req.credential.is_some();
+    let cred_kind = if let Some(cred) = req.credential {
+        let kind = match &cred {
+            AccountCredential::ApiKey { .. } => "api_key".to_string(),
+            AccountCredential::OAuth { provider, .. } => format!("oauth:{provider:?}"),
+        };
+        state.creds.upsert(id.clone(), cred).await;
+        kind
+    } else if let Some(prev) = &existing {
+        prev.credential_kind.clone()
+    } else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("新建自建账号必须提供 API Key 或 OAuth 凭据"),
+            Protocol::OpenAiChat,
+        );
+    };
+
+    let runtime = UpstreamAccountRuntime {
+        account_id: id.clone(),
+        endpoint: endpoint.clone(),
+        capabilities: req.capabilities.clone(),
+        proxy: resolved_proxy.clone(),
+        profile: req.profile,
+    };
+    let upstream_models = if !req.upstream_models.is_empty() {
+        req.upstream_models
+    } else {
+        existing
+            .as_ref()
+            .map(|e| e.upstream_models.clone())
+            .unwrap_or_default()
+    };
+    let rec = AccountAdminRecord {
+        id: id.clone(),
+        group_id: String::new(),
+        group_ids: Vec::new(),
+        name: clean_name,
+        note: req.note,
+        platform: req.platform,
+        account_type: req.account_type,
+        extra_meta: req.extra_meta,
+        role: req.role,
+        priority: req.priority,
+        weight: req.weight,
+        concurrency_limit: req.concurrency_limit,
+        responses_websocket: req.responses_websocket,
+        credential_kind: cred_kind,
+        balance_probe: req.balance_probe,
+        last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
+        probe_results: existing
+            .as_ref()
+            .map(|e| e.probe_results.clone())
+            .unwrap_or_default(),
+        cost_multiplier_bps: 10000,
+        declared_multiplier_bps: None,
+        model_cost_multipliers_bps: BTreeMap::new(),
+        allowed_models: req.allowed_models,
+        upstream_models,
+        model_mapping: req.model_mapping,
+        proxy_id: req.proxy_id.filter(|s| !s.trim().is_empty()),
+        oauth_quota: req
+            .oauth_quota
+            .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone())),
+        enabled: req.enabled,
+        owner_tenant_id: Some(snap.tenant_id),
+        runtime: AccountRuntimeDto {
+            endpoint,
+            capabilities: req.capabilities,
+            proxy: resolved_proxy,
+            profile: req.profile,
+        },
+    };
+
+    let should_auto_probe = req.enabled
+        && (existing.is_none()
+            || existing
+                .as_ref()
+                .is_some_and(|e| e.runtime.endpoint.base_url != rec.runtime.endpoint.base_url)
+            || cred_supplied
+            || rec.probe_results.is_empty());
+    let need_fetch_models = rec.upstream_models.is_empty();
+
+    {
+        let mut guard = state.records.write().await;
+        guard.runtimes.insert(id.clone(), runtime);
+        guard.accounts.insert(id.clone(), rec.clone());
+    }
+    state.persist_site_state().await;
+    if should_auto_probe && !rec.runtime.endpoint.base_url.trim().is_empty() {
+        let bg_state = state.clone();
+        let bg_id = id.clone();
+        tokio::spawn(async move {
+            run_auto_probe_for_account(bg_state, bg_id, need_fetch_models).await;
+        });
+    }
+    Json(rec).into_response()
+}
+
+async fn user_delete_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut guard = state.records.write().await;
+    let Some(existing) = guard.accounts.get(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到对应自建账号"),
+            Protocol::OpenAiChat,
+        );
+    };
+    if existing.owner_tenant_id != Some(snap.tenant_id) {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权删除他人的账号"),
+            Protocol::OpenAiChat,
+        );
+    }
+    guard.accounts.remove(&id);
+    guard.runtimes.remove(&id);
+    for k in guard.api_keys.values_mut() {
+        if k.tenant_id == snap.tenant_id {
+            k.self_account_ids.retain(|aid| aid != &id);
+        }
+    }
+    drop(guard);
+    state.cache.invalidate_all().await;
+    state.persist_site_state().await;
+    Json(json!({ "deleted": id })).into_response()
+}
+
+async fn user_test_account_connection(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<TestAccountConnectionReq>,
+) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let is_owner = state
+        .records
+        .read()
+        .await
+        .accounts
+        .get(&id)
+        .is_some_and(|a| a.owner_tenant_id == Some(snap.tenant_id));
+    if !is_owner {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权测试该账号"),
+            Protocol::OpenAiChat,
+        );
+    }
+    test_account_connection_inner(state, id, req).await
+}
+
+async fn user_fetch_account_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FetchAccountModelsReq>,
+) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(ref aid) = req.account_id {
+        let is_owner = state
+            .records
+            .read()
+            .await
+            .accounts
+            .get(aid)
+            .is_some_and(|a| a.owner_tenant_id == Some(snap.tenant_id));
+        if !is_owner {
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::Forbidden, 403, "无权拉取该账号的模型列表"),
+                Protocol::OpenAiChat,
+            );
+        }
+    }
+    fetch_account_models_inner(state, req).await
+}
+
+async fn user_oauth_generate_url(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthGenerateUrlReq>,
+) -> Response {
+    if let Err(r) = require_self_account_user(&state, &headers).await {
+        return r;
+    }
+    oauth_generate_url_inner(state, req).await
+}
+
+async fn user_oauth_exchange(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthExchangeReq>,
+) -> Response {
+    if let Err(r) = require_self_account_user(&state, &headers).await {
+        return r;
+    }
+    oauth_exchange_inner(state, req).await
+}
+
+async fn user_oauth_refresh_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthRefreshTokenExchangeReq>,
+) -> Response {
+    if let Err(r) = require_self_account_user(&state, &headers).await {
+        return r;
+    }
+    oauth_refresh_token_inner(state, req).await
+}
+
+async fn user_refresh_account_oauth(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let is_owner = state
+        .records
+        .read()
+        .await
+        .accounts
+        .get(&id)
+        .is_some_and(|a| a.owner_tenant_id == Some(snap.tenant_id));
+    if !is_owner {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权操作其他账号"),
+            Protocol::OpenAiChat,
+        );
+    }
+    refresh_account_oauth_inner(state, id).await
+}
+
+async fn user_probe_account_usage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (snap, _tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let is_owner = state
+        .records
+        .read()
+        .await
+        .accounts
+        .get(&id)
+        .is_some_and(|a| a.owner_tenant_id == Some(snap.tenant_id));
+    if !is_owner {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权查询其他账号额度"),
+            Protocol::OpenAiChat,
+        );
+    }
+    probe_account_usage_inner(state, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn error_sanitization_hides_upstream_urls_and_keys() {
+        let raw = "upstream https://api.upstream-example.com/v1 returned 429 using sk-secret12345 rate limit exceeded";
+        let redacted = crate::pipeline::redact_sensitive_text(raw);
+        assert!(!redacted.contains("api.upstream-example.com"));
+        assert!(!redacted.contains("sk-secret12345"));
+
+        let (cat, user_msg) = crate::pipeline::sanitize_user_error(
+            429,
+            Some("RateLimited"),
+            Some(&redacted),
+        );
+        assert_eq!(cat, "rate_limit");
+        assert!(!user_msg.contains("api.upstream-example.com"));
+        assert!(!user_msg.contains("sk-"));
+    }
+
+    #[test]
+    fn extract_reasoning_effort_parses_openai_and_anthropic_payloads() {
+        let openai = br#"{"model":"gpt-6.2-sol","reasoning":{"effort":"xhigh"}}"#;
+        assert_eq!(
+            crate::pipeline::extract_reasoning_effort(openai).as_deref(),
+            Some("xhigh")
+        );
+        let anthropic = br#"{"model":"claude-sonnet-4","thinking":{"budget_tokens":10000}}"#;
+        assert_eq!(
+            crate::pipeline::extract_reasoning_effort(anthropic).as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn client_availability_ignores_model_unsupported_and_account_supports_model_filters_upstream() {
+        assert!(crate::pipeline::is_model_unsupported_error(
+            400,
+            "Model \"deepseek-v4.1-flash\" is not available for this group"
+        ));
+        assert!(crate::pipeline::is_client_availability_ignored_error(
+            400,
+            Some("BadRequest"),
+            Some("Model \"deepseek-v4.1-flash\" is not available for this group")
+        ));
+        assert!(crate::pipeline::is_client_availability_ignored_error(
+            502,
+            Some("UpstreamUnavailable"),
+            Some("Input is too long: the request exceeds the model's token context limit. Compact the conversation and retry.")
+        ));
+        assert!(!crate::pipeline::is_client_availability_ignored_error(
+            503,
+            Some("UpstreamUnavailable"),
+            Some("upstream service unavailable")
+        ));
+    }
+
+    #[test]
+    fn upstream_billing_probe_strips_v1_and_reads_effective_multiplier() {
+        assert_eq!(
+            super::normalize_upstream_root("https://api.upstream-example.com/v1"),
+            "https://api.upstream-example.com"
+        );
+        assert_eq!(
+            super::normalize_upstream_root("https://api.upstream-example.com/v1/"),
+            "https://api.upstream-example.com"
+        );
+        let sample = serde_json::json!({
+            "object": "sub2api.key_billing",
+            "schema_version": 1,
+            "billing_scope": "token",
+            "group_rate_multiplier": 0.06,
+            "resolved_rate_multiplier": 0.06,
+            "effective_rate_multiplier": 0.06
+        });
+        assert_eq!(
+            super::extract_upstream_multiplier_from_json(&sample),
+            Some(0.06)
+        );
+    }
+}

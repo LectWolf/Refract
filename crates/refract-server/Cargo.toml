@@ -1,0 +1,38 @@
+[package]
+name = "refract-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+md-5.workspace = true
+refract-codec.workspace = true
+refract-ir.workspace = true
+refract-router.workspace = true
+refract-store.workspace = true
+refract-upstream.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

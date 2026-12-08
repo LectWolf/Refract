@@ -1,0 +1,20 @@
+# Build artifacts
+/target
+**/*.rs.bk
+web/node_modules
+web/dist
+*.tsbuildinfo
+
+# Environment & local runtime data
+.env
+.env.*
+!.env.example
+.refract-local/
+*.log
+*.pid
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

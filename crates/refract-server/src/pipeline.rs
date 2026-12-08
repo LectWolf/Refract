@@ -1,0 +1,2955 @@
+use std::time::Instant;
+
+use axum::{
+    Json,
+    body::Body,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use refract_codec::DecodeContext;
+use refract_ir::{
+    CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, NormalizedUsage, Protocol,
+    RequestMetrics, RetryDisposition,
+};
+use refract_router::RouteRequest;
+use refract_store::{
+    ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
+};
+use refract_upstream::{UpstreamAccountRuntime, UpstreamCall};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+/// Detects thinking-block signature errors (e.g. "Invalid `signature` in `thinking` block").
+pub fn is_thinking_signature_error(err_msg: &str, custom_patterns: &[String]) -> bool {
+    let m = err_msg.to_ascii_lowercase();
+    if m.trim().is_empty() {
+        return false;
+    }
+    if m.contains("signature") {
+        return true;
+    }
+    if m.contains("thinking")
+        && (m.contains("cannot be modified")
+            || m.contains("invalid")
+            || m.contains("must be")
+            || m.contains("expected"))
+    {
+        return true;
+    }
+    custom_patterns
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|p| m.contains(&p.to_ascii_lowercase()))
+}
+
+/// Strips `thinking` / `redacted_thinking` blocks & invalid signatures from message history.
+pub fn rectify_thinking_signature_body(raw: &Bytes) -> Option<Bytes> {
+    let mut val: Value = serde_json::from_slice(raw).ok()?;
+    let obj = val.as_object_mut()?;
+    let mut modified = false;
+
+    for array_key in ["messages", "input"] {
+        if let Some(Value::Array(items)) = obj.get_mut(array_key) {
+            let before_len = items.len();
+            items.retain(|item| {
+                let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+                !matches!(ty, "thinking" | "redacted_thinking")
+            });
+            if items.len() != before_len {
+                modified = true;
+            }
+            for msg in items.iter_mut() {
+                if let Some(mobj) = msg.as_object_mut() {
+                    if mobj.remove("reasoning_content").is_some() {
+                        modified = true;
+                    }
+                    if let Some(Value::Array(blocks)) = mobj.get_mut("content") {
+                        let b_len = blocks.len();
+                        blocks.retain(|b| {
+                            let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
+                            !matches!(ty, "thinking" | "redacted_thinking")
+                        });
+                        if blocks.len() != b_len {
+                            modified = true;
+                            if blocks.is_empty() {
+                                blocks.push(json!({ "type": "text", "text": "" }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !modified {
+        return None;
+    }
+    serde_json::to_vec(&val).ok().map(Bytes::from)
+}
+
+/// Detects thinking budget constraint errors (aligned with LinkSyncx `isThinkingBudgetConstraintError`).
+pub fn is_thinking_budget_constraint_error(err_msg: &str) -> bool {
+    let m = err_msg.to_ascii_lowercase();
+    if m.contains("must be greater than 1024 to reserve tokens for a final answer")
+        && m.contains("baseten reasoning is enabled")
+    {
+        return true;
+    }
+    let has_budget = m.contains("budget_tokens") || m.contains("budget tokens");
+    if !has_budget || !m.contains("thinking") {
+        return false;
+    }
+    m.contains(">= 1024")
+        || m.contains("greater than or equal to 1024")
+        || (m.contains("1024") && m.contains("input should be"))
+}
+
+/// Rectifies thinking.budget_tokens=32000 & max_tokens>=32001 (skips adaptive thinking).
+pub fn rectify_thinking_budget_body(raw: &Bytes) -> Option<Bytes> {
+    let mut val: Value = serde_json::from_slice(raw).ok()?;
+    let obj = val.as_object_mut()?;
+    let current_type = obj
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if current_type == "adaptive" {
+        return None;
+    }
+    let mut modified = false;
+    let thinking_obj = obj
+        .entry("thinking")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()?;
+    if thinking_obj.get("type").and_then(Value::as_str) != Some("enabled") {
+        thinking_obj.insert("type".to_string(), Value::String("enabled".to_string()));
+        modified = true;
+    }
+    if thinking_obj.get("budget_tokens").and_then(Value::as_i64) != Some(32000) {
+        thinking_obj.insert("budget_tokens".to_string(), json!(32000));
+        modified = true;
+    }
+    let cur_max = obj.get("max_tokens").and_then(Value::as_i64).unwrap_or(0);
+    if cur_max < 32001 {
+        obj.insert("max_tokens".to_string(), json!(64000));
+        modified = true;
+    }
+    if !modified {
+        return None;
+    }
+    serde_json::to_vec(&val).ok().map(Bytes::from)
+}
+
+pub fn detect_cyber_policy(
+    err_code: Option<&str>,
+    err_msg: &str,
+    custom_keywords: &[String],
+) -> Option<String> {
+    if err_code.is_some_and(|c| c.trim().eq_ignore_ascii_case("cyber_policy")) {
+        return Some(if err_msg.trim().is_empty() {
+            "cyber_policy".to_string()
+        } else {
+            err_msg.trim().to_string()
+        });
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("cyber_policy") {
+        return Some(err_msg.trim().to_string());
+    }
+    for kw in custom_keywords {
+        let t = kw.trim();
+        if !t.is_empty() && lower.contains(&t.to_ascii_lowercase()) {
+            return Some(format!("命中风控关键词: {t}"));
+        }
+    }
+    None
+}
+
+pub fn derive_cyber_session_keys(
+    api_key_id: Uuid,
+    sticky_key: Option<&str>,
+    raw_body: &Bytes,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(sk) = sticky_key
+        && !sk.trim().is_empty()
+    {
+        candidates.push(format!("explicit:{}", sk.trim()));
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+        for field in ["prompt_cache_key", "session_id", "conversation_id"] {
+            if let Some(s) = val.get(field).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                candidates.push(format!("{field}:{}", s.trim()));
+            }
+        }
+        if let Some(uid) = val
+            .get("metadata")
+            .and_then(|m| m.get("user_id"))
+            .and_then(Value::as_str)
+            && !uid.trim().is_empty()
+        {
+            candidates.push(format!("meta_uid:{}", uid.trim()));
+        }
+        // Fallback transcript prefix fingerprint across turns
+        for key in ["messages", "input"] {
+            if let Some(Value::Array(arr)) = val.get(key)
+                && let Some(first_user) = arr.iter().find(|m| {
+                    m.get("role").and_then(Value::as_str) == Some("user")
+                })
+            {
+                let snippet: String = first_user.to_string().chars().take(240).collect();
+                if !snippet.is_empty() {
+                    candidates.push(format!("transcript:{snippet}"));
+                }
+                break;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(candidates.len());
+    for raw in candidates {
+        let mut h = Sha256::new();
+        h.update(b"refract:cyber:v1:");
+        h.update(api_key_id.as_bytes());
+        h.update(b":");
+        h.update(raw.as_bytes());
+        let hex_key = format!("{:x}", h.finalize());
+        if !out.contains(&hex_key) {
+            out.push(hex_key);
+        }
+    }
+    out
+}
+
+fn check_key_policies(key_snap: &ApiKeySnapshot, model: &str) -> Result<(), CanonicalError> {
+    if let Some(exp) = key_snap.expires_at
+        && exp <= Utc::now()
+    {
+        return Err(CanonicalError::new(
+            ErrorKind::Unauthorized,
+            401,
+            "该 API 密钥已过期",
+        ));
+    }
+    if !key_snap.allowed_models.is_empty()
+        && !key_snap
+            .allowed_models
+            .iter()
+            .any(|m| m == "*" || m == model)
+    {
+        return Err(CanonicalError::new(
+            ErrorKind::Forbidden,
+            403,
+            format!("该 API 密钥未授权调用模型 {model}"),
+        ));
+    }
+    Ok(())
+}
+
+fn rewrite_body_model(raw: &Bytes, mapped_model: &str) -> Bytes {
+    if let Ok(mut val) = serde_json::from_slice::<Value>(raw)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("model".to_string(), Value::String(mapped_model.to_string()));
+        if let Ok(vec) = serde_json::to_vec(&val) {
+            return Bytes::from(vec);
+        }
+    }
+    raw.clone()
+}
+
+fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
+    if prompt.trim().is_empty() {
+        return raw.clone();
+    }
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
+        return raw.clone();
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return raw.clone();
+    };
+    match ingress {
+        Protocol::OpenAiChat => {
+            if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+                msgs.insert(0, json!({ "role": "system", "content": prompt }));
+            } else {
+                obj.insert(
+                    "messages".to_string(),
+                    json!([{ "role": "system", "content": prompt }]),
+                );
+            }
+        }
+        Protocol::OpenAiResponses => {
+            let next = match obj.get("instructions").and_then(Value::as_str) {
+                Some(existing) if !existing.trim().is_empty() => format!("{prompt}\n\n{existing}"),
+                _ => prompt.to_string(),
+            };
+            obj.insert("instructions".to_string(), Value::String(next));
+        }
+        Protocol::AnthropicMessages => match obj.get_mut("system") {
+            Some(Value::String(existing)) => {
+                *existing = if existing.trim().is_empty() {
+                    prompt.to_string()
+                } else {
+                    format!("{prompt}\n\n{existing}")
+                };
+            }
+            Some(Value::Array(arr)) => {
+                arr.insert(0, json!({ "type": "text", "text": prompt }));
+            }
+            _ => {
+                obj.insert("system".to_string(), Value::String(prompt.to_string()));
+            }
+        },
+        Protocol::GeminiGenAi => {
+            if let Some(sys) = obj.get_mut("systemInstruction").and_then(Value::as_object_mut)
+                && let Some(Value::Array(parts)) = sys.get_mut("parts")
+            {
+                parts.insert(0, json!({ "text": prompt }));
+            } else {
+                obj.insert(
+                    "systemInstruction".to_string(),
+                    json!({ "parts": [{ "text": prompt }] }),
+                );
+            }
+        }
+        _ => {}
+    }
+    serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
+}
+
+/// Detects `compaction_trigger` items inside Responses `input[]`, deduplicates them,
+/// and keeps a single `{"type":"compaction_trigger"}` as the trailing item (matching LinkSyncx v2).
+pub fn normalize_compaction_trigger_order(raw: &Bytes) -> (Bytes, bool) {
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
+        return (raw.clone(), false);
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return (raw.clone(), false);
+    };
+    let Some(Value::Array(items)) = obj.get_mut("input") else {
+        return (raw.clone(), false);
+    };
+    let mut trigger_count = 0usize;
+    for item in items.iter() {
+        if item.get("type").and_then(Value::as_str) == Some("compaction_trigger") {
+            trigger_count += 1;
+        }
+    }
+    if trigger_count == 0 {
+        return (raw.clone(), false);
+    }
+    let already_single_last = trigger_count == 1
+        && items
+            .last()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("compaction_trigger");
+    if already_single_last {
+        return (raw.clone(), true);
+    }
+    let mut reordered = Vec::with_capacity(items.len() - trigger_count + 1);
+    for item in items.drain(..) {
+        if item.get("type").and_then(Value::as_str) == Some("compaction_trigger") {
+            continue;
+        }
+        reordered.push(item);
+    }
+    reordered.push(json!({ "type": "compaction_trigger" }));
+    *items = reordered;
+    let encoded = serde_json::to_vec(&val)
+        .map(Bytes::from)
+        .unwrap_or_else(|_| raw.clone());
+    (encoded, true)
+}
+
+/// Forwards safe client protocol/session negotiation headers and ensures
+/// `x-codex-beta-features` advertises `remote_compaction_v2` for native v2 compaction.
+pub fn extract_forwarded_upstream_headers(
+    headers: Option<&axum::http::HeaderMap>,
+    ensure_remote_compaction_v2: bool,
+) -> Vec<(String, String)> {
+    const FORWARD_KEYS: &[&str] = &[
+        "x-codex-beta-features",
+        "openai-beta",
+        "anthropic-beta",
+        "originator",
+        "conversation_id",
+        "session_id",
+        "chatgpt-account-id",
+    ];
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut beta_tokens: Vec<String> = Vec::new();
+
+    if let Some(hdrs) = headers {
+        for &key in FORWARD_KEYS {
+            if key == "x-codex-beta-features" {
+                for val in hdrs.get_all(key) {
+                    if let Ok(s) = val.to_str() {
+                        for tok in s.split(',') {
+                            let clean = tok.trim();
+                            if !clean.is_empty() && !beta_tokens.iter().any(|t| t == clean) {
+                                beta_tokens.push(clean.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(val) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.push((key.to_string(), trimmed.to_string()));
+                }
+            }
+        }
+    }
+
+    if ensure_remote_compaction_v2 && !beta_tokens.iter().any(|t| t == "remote_compaction_v2") {
+        beta_tokens.push("remote_compaction_v2".to_string());
+    }
+    if !beta_tokens.is_empty() {
+        out.push(("x-codex-beta-features".to_string(), beta_tokens.join(",")));
+    }
+    out
+}
+
+/// DeepSeek `/v1/responses` requires stateless mode (`store: false`, no `previous_response_id`)
+/// and expects `function_call_output.output` items to be JSON strings rather than structured arrays.
+pub fn normalize_deepseek_responses_body(raw: &Bytes) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
+        return raw.clone();
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return raw.clone();
+    };
+    let mut modified = false;
+    if obj.get("store").and_then(Value::as_bool) != Some(false) {
+        obj.insert("store".to_string(), Value::Bool(false));
+        modified = true;
+    }
+    if obj.remove("previous_response_id").is_some() {
+        modified = true;
+    }
+    if let Some(Value::Array(items)) = obj.get_mut("input") {
+        for item in items.iter_mut() {
+            if let Some(item_obj) = item.as_object_mut()
+                && item_obj.get("type").and_then(Value::as_str) == Some("function_call_output")
+                && let Some(output_val) = item_obj.get_mut("output")
+                && !output_val.is_string()
+                && let Ok(serialized) = serde_json::to_string(output_val)
+            {
+                *output_val = Value::String(serialized);
+                modified = true;
+            }
+        }
+    }
+    if !modified {
+        return raw.clone();
+    }
+    serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
+}
+
+struct AccountConcGuard {
+    state: AppState,
+    account_id: String,
+    active: bool,
+}
+
+impl AccountConcGuard {
+    fn acquire(state: &AppState, account_id: &str, limit: Option<u32>) -> Option<Self> {
+        if state.try_acquire_account_conc(account_id, limit) {
+            Some(Self {
+                state: state.clone(),
+                account_id: account_id.to_string(),
+                active: true,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AccountConcGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.state.release_account_conc(&self.account_id);
+        }
+    }
+}
+
+fn calc_upstream_cost_and_profit(
+    cost: &CostBreakdown,
+    account_cost_mult_bps: u32,
+) -> (i64, i64) {
+    let upstream_cost =
+        (i128::from(cost.base_nano_cny) * i128::from(account_cost_mult_bps) + 5_000) / 10_000;
+    let upstream_cost_i64 = upstream_cost as i64;
+    let profit = cost.total_nano_cny - upstream_cost_i64;
+    (upstream_cost_i64, profit)
+}
+
+pub fn extract_bearer_or_api_key(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
+    {
+        return Some(token.trim().to_string());
+    }
+    if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        return Some(k.trim().to_string());
+    }
+    if let Some(k) = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) {
+        return Some(k.trim().to_string());
+    }
+    None
+}
+
+pub fn extract_reasoning_effort(raw: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(raw).ok()?;
+    let direct = val
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("reasoning_effort").and_then(Value::as_str))
+        .or_else(|| {
+            val.get("thinking")
+                .and_then(|t| t.get("effort"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            val.get("generationConfig")
+                .and_then(|g| g.get("thinkingConfig"))
+                .and_then(|tc| tc.get("thinkingLevel"))
+                .and_then(Value::as_str)
+        });
+    if let Some(s) = direct {
+        let lower = s.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            return Some(lower);
+        }
+    }
+    let budget = val
+        .get("thinking")
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            val.get("generationConfig")
+                .and_then(|g| g.get("thinkingConfig"))
+                .and_then(|tc| tc.get("thinkingBudget"))
+                .and_then(Value::as_u64)
+        });
+    budget.and_then(|b| {
+        if b == 0 {
+            None
+        } else if b >= 16384 {
+            Some("xhigh".to_string())
+        } else if b >= 8192 {
+            Some("high".to_string())
+        } else if b >= 2048 {
+            Some("medium".to_string())
+        } else {
+            Some("low".to_string())
+        }
+    })
+}
+
+pub fn detect_request_mode(raw: &[u8], stream: bool, is_image: bool) -> String {
+    if is_image {
+        return "image".to_string();
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(raw) {
+        let has_trigger = val
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|it| it.get("type").and_then(Value::as_str) == Some("compaction_trigger"))
+            });
+        let is_compact = has_trigger
+            || val.get("compact").and_then(Value::as_bool).unwrap_or(false)
+            || val
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("compact"));
+        if is_compact {
+            return "compact".to_string();
+        }
+    }
+    if stream {
+        "stream".to_string()
+    } else {
+        "sync".to_string()
+    }
+}
+
+/// Redacts secrets, raw upstream URLs, bearer tokens and IP literals from diagnostic text.
+pub fn redact_sensitive_text(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for part in input.split_whitespace() {
+        if part.starts_with("http://") || part.starts_with("https://") {
+            tokens.push("[upstream-url-redacted]".to_string());
+        } else if let Some(prefix_idx) = part.find("sk-") {
+            let head = &part[..prefix_idx];
+            tokens.push(format!("{head}sk-***"));
+        } else if let Some(prefix_idx) = part.find("AIza") {
+            let head = &part[..prefix_idx];
+            tokens.push(format!("{head}AIza***"));
+        } else {
+            tokens.push(part.to_string());
+        }
+    }
+    let mut joined = tokens.join(" ");
+    for pat in ["Bearer ", "bearer "] {
+        if let Some(pos) = joined.find(pat) {
+            let start = pos + pat.len();
+            let end = joined[start..]
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map(|o| start + o)
+                .unwrap_or(joined.len());
+            joined.replace_range(start..end, "***");
+        }
+    }
+    joined
+}
+
+/// LinkSyncx-aligned channel error taxonomy for availability filtering & diagnostics.
+pub fn classify_channel_error(
+    status_code: u16,
+    error_kind: Option<&str>,
+    msg: Option<&str>,
+) -> &'static str {
+    let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
+    let msg_l = msg.unwrap_or("").to_ascii_lowercase();
+
+    if msg_l.contains("content policy")
+        || msg_l.contains("content_policy")
+        || msg_l.contains("safety policy")
+        || msg_l.contains("moderation")
+        || msg_l.contains("安全策略")
+    {
+        return "content_policy";
+    }
+    if status_code == 401
+        || kind_l.contains("unauthorized")
+        || msg_l.contains("invalid api key")
+        || msg_l.contains("invalid_api_key")
+        || msg_l.contains("密钥无效")
+        || msg_l.contains("已过期")
+    {
+        return "authentication";
+    }
+    if msg_l.contains("context window")
+        || msg_l.contains("context length")
+        || msg_l.contains("context_length")
+        || msg_l.contains("input is too long")
+        || msg_l.contains("token context limit")
+        || msg_l.contains("exceeds the model's")
+        || msg_l.contains("maximum context")
+        || msg_l.contains("maximum prompt length")
+        || msg_l.contains("prompt is too long")
+        || msg_l.contains("too many tokens")
+        || msg_l.contains("上下文限制")
+    {
+        return "context_limit";
+    }
+    if is_model_unsupported_error(status_code, &msg_l) {
+        return "model_unsupported";
+    }
+    if status_code == 403
+        || kind_l.contains("forbidden")
+        || msg_l.contains("group access")
+        || msg_l.contains("未授权访问")
+    {
+        return "group_access";
+    }
+    if status_code == 402
+        || kind_l.contains("insufficientbalance")
+        || msg_l.contains("余额不足")
+        || msg_l.contains("额度已用尽")
+        || msg_l.contains("insufficient balance")
+        || msg_l.contains("insufficient quota")
+    {
+        return "quota_or_balance";
+    }
+    if status_code == 400
+        || status_code == 422
+        || kind_l.contains("badrequest")
+        || kind_l.contains("invalidrequest")
+        || msg_l.contains("invalid request")
+        || msg_l.contains("missing required")
+    {
+        return "invalid_request";
+    }
+    if status_code == 404 {
+        return "not_found";
+    }
+    if status_code == 499 || msg_l.contains("client cancel") {
+        return "client_cancelled";
+    }
+    if status_code == 429
+        || kind_l.contains("ratelimit")
+        || msg_l.contains("rate limit")
+        || msg_l.contains("too many requests")
+        || msg_l.contains("并发")
+    {
+        return "rate_or_capacity";
+    }
+    if status_code == 408
+        || status_code == 504
+        || msg_l.contains("timeout")
+        || msg_l.contains("timed out")
+    {
+        return "timeout";
+    }
+    if status_code >= 500 || kind_l.contains("upstream") {
+        return "upstream_5xx";
+    }
+    "other"
+}
+
+pub fn is_model_unsupported_error(status_code: u16, msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("is not available for this group")
+        || m.contains("not available for this group")
+        || m.contains("does not support the requested model")
+        || m.contains("not supported by any configured account")
+        || m.contains("model_not_found")
+        || m.contains("model not found")
+        || m.contains("unsupported model")
+        || m.contains("model is not supported")
+        || m.contains("unknown model")
+        || m.contains("暂无支持模型")
+    {
+        return true;
+    }
+    (status_code == 400 || status_code == 404)
+        && m.contains("model")
+        && (m.contains("not available") || m.contains("does not exist") || m.contains("not supported"))
+}
+
+/// Errors caused by caller input/policies (LinkSyncx defaults) do not degrade channel availability.
+pub fn is_client_availability_ignored_error(
+    status_code: u16,
+    error_kind: Option<&str>,
+    msg: Option<&str>,
+) -> bool {
+    matches!(
+        classify_channel_error(status_code, error_kind, msg),
+        "authentication"
+            | "client_cancelled"
+            | "content_policy"
+            | "context_limit"
+            | "group_access"
+            | "model_unsupported"
+            | "not_found"
+            | "quota_or_balance"
+            | "invalid_request"
+    )
+}
+
+/// LinkSyncx-inspired error categorization and user-safe message sanitization.
+/// Users never see upstream URLs, keys, channel IDs or raw provider traces.
+pub fn sanitize_user_error(
+    status_code: u16,
+    error_kind: Option<&str>,
+    upstream_msg: Option<&str>,
+) -> (&'static str, String) {
+    let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
+    let msg_l = upstream_msg.unwrap_or("").to_ascii_lowercase();
+
+    if is_model_unsupported_error(status_code, &msg_l) {
+        return (
+            "invalid_request",
+            "当前分组暂不支持该模型，请切换支持此模型的分组或检查模型名称".to_string(),
+        );
+    }
+    if status_code == 402
+        || kind_l.contains("insufficientbalance")
+        || msg_l.contains("余额不足")
+        || msg_l.contains("额度已用尽")
+    {
+        if msg_l.contains("额度") {
+            return ("quota", "当前 API 密钥额度已用尽，请调整限额或更换密钥".to_string());
+        }
+        return ("quota", "账户余额不足，请先充值后再试".to_string());
+    }
+    if status_code == 401 || kind_l.contains("unauthorized") {
+        return ("auth", "API 密钥无效或已过期，请检查授权配置".to_string());
+    }
+    if status_code == 403 || kind_l.contains("forbidden") {
+        if msg_l.contains("model") || msg_l.contains("模型") {
+            return ("auth", "当前分组或密钥暂不支持访问该模型".to_string());
+        }
+        return ("auth", "请求未获得授权访问该资源".to_string());
+    }
+    if status_code == 429 || kind_l.contains("ratelimit") || msg_l.contains("rate limit") || msg_l.contains("too many requests") {
+        if msg_l.contains("并发") {
+            return ("rate_limit", "已达到并发请求上限，请稍后重试".to_string());
+        }
+        return ("rate_limit", "请求频率触发限流，请稍后再试".to_string());
+    }
+    if status_code == 400 || status_code == 422 || kind_l.contains("badrequest") || kind_l.contains("invalidrequest") {
+        if msg_l.contains("context") || (msg_l.contains("token") && msg_l.contains("limit")) {
+            return ("invalid_request", "输入内容长度超出模型上下文限制，请精简后重试".to_string());
+        }
+        if msg_l.contains("safety") || msg_l.contains("policy") || msg_l.contains("moderation") {
+            return ("invalid_request", "请求内容未通过安全策略校验，请调整提示词后重试".to_string());
+        }
+        if msg_l.contains("model") {
+            return ("invalid_request", "指定的模型名称不受支持或参数有误".to_string());
+        }
+        return ("invalid_request", "请求参数格式有误，请检查请求体配置".to_string());
+    }
+    if status_code == 504 || status_code == 408 || msg_l.contains("timeout") || msg_l.contains("timed out") {
+        return ("service_unavailable", "上游响应超时，请稍后重试".to_string());
+    }
+    if status_code == 503 || kind_l.contains("unavailable") {
+        return ("service_unavailable", "上游服务当前繁忙或暂无可用渠道，请稍后重试".to_string());
+    }
+    if status_code >= 500 || kind_l.contains("upstream") {
+        return ("upstream", "上游模型服务异常，本次请求未产生扣费".to_string());
+    }
+    ("other", "请求处理失败，本次请求未产生扣费".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_failed_charge_event(
+    state: &AppState,
+    request_id: Uuid,
+    key_snap: &ApiKeySnapshot,
+    group_id: Uuid,
+    account_id: Option<Uuid>,
+    model: &str,
+    ingress: Protocol,
+    upstream_protocol: Protocol,
+    execution_path: ExecutionPath,
+    request_mode: String,
+    reasoning_effort: Option<String>,
+    err: &CanonicalError,
+    duration_ms: u64,
+    is_self_account: bool,
+    client_ip: Option<&str>,
+) {
+    let redacted_msg = redact_sensitive_text(&err.message);
+    let detail_val = json!({
+        "http_status": err.http_status,
+        "kind": format!("{:?}", err.kind),
+        "upstream_type": err.upstream_type,
+        "upstream_code": err.upstream_code,
+        "message": redacted_msg,
+    });
+    state
+        .enqueue_charge(RequestChargeEvent {
+            request_id,
+            tenant_id: key_snap.tenant_id,
+            api_key_id: key_snap.api_key_id,
+            api_key_name: key_snap.api_key_name.clone(),
+            group_id,
+            account_id,
+            model: model.to_string(),
+            ingress_protocol: ingress,
+            upstream_protocol,
+            execution_path,
+            status_code: err.http_status,
+            usage: NormalizedUsage::default(),
+            metrics: RequestMetrics {
+                ttft_ms: None,
+                total_duration_ms: duration_ms,
+            },
+            cost: CostBreakdown::default(),
+            upstream_cost_nano_cny: 0,
+            profit_nano_cny: 0,
+            error_kind: Some(format!("{:?}", err.kind)),
+            request_mode: Some(request_mode),
+            reasoning_effort,
+            upstream_status_code: Some(err.http_status),
+            upstream_error_message: Some(redacted_msg),
+            upstream_error_detail: Some(detail_val.to_string()),
+            is_self_account,
+            client_ip: client_ip.map(str::to_string),
+        })
+        .await;
+}
+
+/// Lightweight top-level JSON sniff so FastPath never deserializes full message history.
+pub fn extract_model_and_stream(
+    raw: &[u8],
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+) -> Result<(String, bool), CanonicalError> {
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|e| CanonicalError::bad_request(format!("invalid JSON body: {e}")))?;
+    let model = model_override
+        .or_else(|| val.get("model").and_then(Value::as_str).map(str::to_string))
+        .ok_or_else(|| CanonicalError::bad_request("missing 'model' field"))?;
+    let stream = stream_override
+        .unwrap_or_else(|| val.get("stream").and_then(Value::as_bool).unwrap_or(false));
+    Ok((model, stream))
+}
+
+pub async fn execute_chat_request(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+    sticky_key: Option<String>,
+) -> Response {
+    execute_chat_request_with_ip(
+        state,
+        key_snap,
+        ingress,
+        raw_body,
+        model_override,
+        stream_override,
+        sticky_key,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_self_accounts_chat(
+    state: &AppState,
+    key_snap: &ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: &Bytes,
+    model: &str,
+    stream: bool,
+    request_mode: &str,
+    reasoning_effort: Option<&str>,
+    request_id: Uuid,
+    risk_cfg: &crate::state::RiskControlSettings,
+    rectifier_cfg: &crate::state::RectifierSettings,
+    cyber_keys: &[String],
+    conc_acquired: bool,
+    conc_scope: &str,
+    client_ip: Option<&str>,
+    extra_headers: &[(String, String)],
+    path_suffix: Option<&str>,
+) -> Result<Response, Option<CanonicalError>> {
+    let fallback_protocols = [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        Protocol::GeminiGenAi,
+    ];
+    let mut candidates = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|a| {
+                a.owner_tenant_id == Some(key_snap.tenant_id)
+                    && a.enabled
+                    && (key_snap.self_account_ids.is_empty()
+                        || key_snap.self_account_ids.iter().any(|id| id == &a.id))
+                    && crate::state::account_supports_model(a, model)
+                    && !state.is_model_marked_unsupported(&a.id, model)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+
+    let mut last_err: Option<CanonicalError> = None;
+    for acc in candidates {
+        let has_explicit_mapping = acc.model_mapping.contains_key(model);
+        let mapped = acc.model_mapping.get(model).cloned();
+        if !has_explicit_mapping
+            && !acc.allowed_models.is_empty()
+            && !acc
+                .allowed_models
+                .iter()
+                .any(|m| m == "*" || m == model || mapped.as_deref() == Some(m.as_str()))
+        {
+            continue;
+        }
+        let Some((upstream_protocol, execution_path)) = acc
+            .runtime
+            .endpoint
+            .select_upstream_protocol(ingress, &fallback_protocols)
+        else {
+            continue;
+        };
+        let Some(conc_guard) =
+            AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
+        else {
+            continue;
+        };
+        let mut acc_conc_guard = Some(conc_guard);
+
+        let runtime = UpstreamAccountRuntime {
+            account_id: acc.id.clone(),
+            endpoint: acc.runtime.endpoint.clone(),
+            capabilities: acc.runtime.capabilities.clone(),
+            proxy: acc.runtime.proxy.clone(),
+            profile: acc.runtime.profile,
+        };
+        let upstream_model = mapped.unwrap_or_else(|| model.to_string());
+        let mut effective_body = if upstream_model != model {
+            rewrite_body_model(raw_body, &upstream_model)
+        } else {
+            raw_body.clone()
+        };
+        if upstream_protocol == Protocol::OpenAiResponses
+            && (acc.platform == "deepseek"
+                || upstream_model.to_ascii_lowercase().contains("deepseek"))
+        {
+            effective_body = normalize_deepseek_responses_body(&effective_body);
+        }
+        let decode_ctx = DecodeContext {
+            request_model_override: Some(upstream_model.clone()),
+            ..DecodeContext::default()
+        };
+
+        let call_started = Instant::now();
+        for rect_pass in 0..=1u8 {
+            let call = UpstreamCall {
+                ingress,
+                upstream: upstream_protocol,
+                execution_path,
+                model: upstream_model.clone(),
+                raw_body: effective_body.clone(),
+                extra_headers: extra_headers.to_vec(),
+                path_suffix: path_suffix.map(str::to_string),
+            };
+            let call_res: Result<Response, CanonicalError> = if stream {
+                match state.driver.send_chat_stream(&runtime, call, &decode_ctx).await {
+                    Ok(outcome) => {
+                        let path_label = match outcome.execution_path {
+                            ExecutionPath::FastPath => "fast_path",
+                            ExecutionPath::IrPath => "ir_path",
+                        };
+                        let upstream_proto = outcome.upstream_protocol;
+                        let exec_path = outcome.execution_path;
+                        let acc_id_str = acc.id.clone();
+                        let acc_uuid = Uuid::parse_str(&acc.id).ok();
+                        let state_c = state.clone();
+                        let key_snap_c = key_snap.clone();
+                        let model_c = model.to_string();
+                        let conc_scope_c = conc_scope.to_string();
+                        let request_mode_c = request_mode.to_string();
+                        let reasoning_effort_c = reasoning_effort.map(str::to_string);
+                        let client_ip_c = client_ip.map(str::to_string);
+                        let audit_rx = outcome.audit_rx;
+                        let taken_conc_guard = acc_conc_guard.take();
+
+                        tokio::spawn(async move {
+                            let _keep_acc_conc = taken_conc_guard;
+                            if let Ok(report) = audit_rx.await {
+                                let has_err = report.terminal_error.is_some();
+                                let err_ref = report.terminal_error.as_ref();
+                                let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
+                                let redacted_upstream_msg =
+                                    err_ref.map(|e| redact_sensitive_text(&e.message));
+                                let redacted_upstream_detail = err_ref.map(|e| {
+                                    json!({
+                                        "http_status": e.http_status,
+                                        "kind": format!("{:?}", e.kind),
+                                        "upstream_type": e.upstream_type,
+                                        "upstream_code": e.upstream_code,
+                                        "message": redact_sensitive_text(&e.message),
+                                    })
+                                    .to_string()
+                                });
+                                if let Some(ref rl) = report.rate_limits {
+                                    state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
+                                }
+                                state_c
+                                    .record_channel_outcome(
+                                        &acc_id_str,
+                                        !has_err,
+                                        err_status,
+                                        report.metrics.total_duration_ms,
+                                        err_ref.map(|e| e.message.clone()),
+                                    )
+                                    .await;
+                                state_c
+                                    .enqueue_charge(RequestChargeEvent {
+                                        request_id,
+                                        tenant_id: key_snap_c.tenant_id,
+                                        api_key_id: key_snap_c.api_key_id,
+                                        api_key_name: key_snap_c.api_key_name,
+                                        group_id: key_snap_c.group_id,
+                                        account_id: acc_uuid,
+                                        model: model_c,
+                                        ingress_protocol: ingress,
+                                        upstream_protocol: upstream_proto,
+                                        execution_path: exec_path,
+                                        status_code: err_status,
+                                        usage: report.usage,
+                                        metrics: report.metrics,
+                                        cost: CostBreakdown::default(),
+                                        upstream_cost_nano_cny: 0,
+                                        profit_nano_cny: 0,
+                                        error_kind: report
+                                            .terminal_error
+                                            .map(|e| format!("{:?}", e.kind)),
+                                        request_mode: Some(request_mode_c),
+                                        reasoning_effort: reasoning_effort_c,
+                                        upstream_status_code: has_err.then_some(err_status),
+                                        upstream_error_message: redacted_upstream_msg,
+                                        upstream_error_detail: redacted_upstream_detail,
+                                        is_self_account: true,
+                                        client_ip: client_ip_c,
+                                    })
+                                    .await;
+                            }
+                            release_redis_conc(&state_c, conc_acquired, &conc_scope_c).await;
+                        });
+
+                        let mapped_stream = outcome
+                            .stream
+                            .map(|res| res.map_err(|e| std::io::Error::other(e.message)));
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .header(header::CACHE_CONTROL, "no-cache")
+                            .header("x-accel-buffering", "no")
+                            .header("x-refract-path", path_label)
+                            .header("x-refract-request-id", request_id.to_string())
+                            .header("x-refract-self-account", "true")
+                            .body(Body::from_stream(mapped_stream))
+                            .unwrap())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match state
+                    .driver
+                    .send_chat_non_stream(&runtime, call, &decode_ctx)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let path_label = match outcome.execution_path {
+                            ExecutionPath::FastPath => "fast_path",
+                            ExecutionPath::IrPath => "ir_path",
+                        };
+                        if let Some(ref rl) = outcome.rate_limits {
+                            state.apply_rate_limit_snapshot(&acc.id, rl).await;
+                        }
+                        state
+                            .record_channel_outcome(
+                                &acc.id,
+                                true,
+                                200,
+                                outcome.metrics.total_duration_ms,
+                                None,
+                            )
+                            .await;
+                        state
+                            .enqueue_charge(RequestChargeEvent {
+                                request_id,
+                                tenant_id: key_snap.tenant_id,
+                                api_key_id: key_snap.api_key_id,
+                                api_key_name: key_snap.api_key_name.clone(),
+                                group_id: key_snap.group_id,
+                                account_id: Uuid::parse_str(&acc.id).ok(),
+                                model: model.to_string(),
+                                ingress_protocol: ingress,
+                                upstream_protocol: outcome.upstream_protocol,
+                                execution_path: outcome.execution_path,
+                                status_code: 200,
+                                usage: outcome.usage,
+                                metrics: outcome.metrics,
+                                cost: CostBreakdown::default(),
+                                upstream_cost_nano_cny: 0,
+                                profit_nano_cny: 0,
+                                error_kind: None,
+                                request_mode: Some(request_mode.to_string()),
+                                reasoning_effort: reasoning_effort.map(str::to_string),
+                                upstream_status_code: None,
+                                upstream_error_message: None,
+                                upstream_error_detail: None,
+                                is_self_account: true,
+                                client_ip: client_ip.map(str::to_string),
+                            })
+                            .await;
+                        drop(acc_conc_guard.take());
+                        release_redis_conc(state, conc_acquired, conc_scope).await;
+
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("x-refract-path", path_label)
+                            .header("x-refract-request-id", request_id.to_string())
+                            .header("x-refract-self-account", "true")
+                            .body(Body::from(outcome.body))
+                            .unwrap())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            match call_res {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    if risk_cfg.enabled
+                        && risk_cfg.cyber_session_block_enabled
+                        && let Some(reason) = detect_cyber_policy(
+                            err.upstream_code.as_deref(),
+                            &err.message,
+                            &risk_cfg.cyber_keywords,
+                        )
+                    {
+                        for ckey in cyber_keys {
+                            state
+                                .mark_cyber_session_blocked(
+                                    ckey,
+                                    key_snap.api_key_id,
+                                    &reason,
+                                    risk_cfg.cyber_session_block_ttl_secs,
+                                )
+                                .await;
+                        }
+                        release_redis_conc(state, conc_acquired, conc_scope).await;
+                        enqueue_failed_charge_event(
+                            state,
+                            request_id,
+                            key_snap,
+                            key_snap.group_id,
+                            Uuid::parse_str(&acc.id).ok(),
+                            model,
+                            ingress,
+                            upstream_protocol,
+                            execution_path,
+                            request_mode.to_string(),
+                            reasoning_effort.map(str::to_string),
+                            &err,
+                            call_started.elapsed().as_millis() as u64,
+                            true,
+                            client_ip,
+                        )
+                        .await;
+                        return Ok(error_to_http_response(&err, ingress));
+                    }
+                    if rect_pass == 0 && err.http_status == 400 && rectifier_cfg.enabled {
+                        let rectified = if rectifier_cfg.thinking_signature_enabled
+                            && is_thinking_signature_error(
+                                &err.message,
+                                &rectifier_cfg.custom_signature_patterns,
+                            ) {
+                            rectify_thinking_signature_body(&effective_body)
+                        } else if rectifier_cfg.thinking_budget_enabled
+                            && is_thinking_budget_constraint_error(&err.message)
+                        {
+                            rectify_thinking_budget_body(&effective_body)
+                        } else {
+                            None
+                        };
+                        if let Some(new_body) = rectified {
+                            effective_body = new_body;
+                            continue;
+                        }
+                    }
+                    if is_model_unsupported_error(err.http_status, &err.message) {
+                        state.mark_model_unsupported(&acc.id, model);
+                    } else {
+                        let err_kind_str = format!("{:?}", err.kind);
+                        if !is_client_availability_ignored_error(
+                            err.http_status,
+                            Some(&err_kind_str),
+                            Some(&err.message),
+                        ) {
+                            state
+                                .record_channel_outcome(
+                                    &acc.id,
+                                    false,
+                                    err.http_status,
+                                    call_started.elapsed().as_millis() as u64,
+                                    Some(err.message.clone()),
+                                )
+                                .await;
+                        }
+                    }
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_chat_request_with_ip(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+    sticky_key: Option<String>,
+    client_ip: Option<String>,
+) -> Response {
+    execute_chat_request_full(
+        state,
+        key_snap,
+        ingress,
+        raw_body,
+        model_override,
+        stream_override,
+        sticky_key,
+        client_ip,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_chat_request_full(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+    sticky_key: Option<String>,
+    client_ip: Option<String>,
+    client_headers: Option<&axum::http::HeaderMap>,
+    path_suffix: Option<String>,
+) -> Response {
+    let req_started = Instant::now();
+    let (raw_body, has_compaction_trigger) = if ingress == Protocol::OpenAiResponses {
+        normalize_compaction_trigger_order(&raw_body)
+    } else {
+        (raw_body, false)
+    };
+    let (model, stream) = match extract_model_and_stream(&raw_body, model_override, stream_override) {
+        Ok(pair) => pair,
+        Err(e) => return error_to_http_response(&e, ingress),
+    };
+    let mut request_mode = detect_request_mode(&raw_body, stream, false);
+    if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
+        request_mode = "compact".to_string();
+    }
+    let forwarded_headers = extract_forwarded_upstream_headers(client_headers, has_compaction_trigger);
+    let reasoning_effort = extract_reasoning_effort(&raw_body);
+    let request_id = Uuid::now_v7();
+
+    // 0. Check key expiration and allowed_models policy.
+    if let Err(e) = check_key_policies(&key_snap, &model) {
+        enqueue_failed_charge_event(
+            &state,
+            request_id,
+            &key_snap,
+            key_snap.group_id,
+            None,
+            &model,
+            ingress,
+            ingress,
+            ExecutionPath::FastPath,
+            request_mode,
+            reasoning_effort,
+            &e,
+            req_started.elapsed().as_millis() as u64,
+            false,
+            client_ip.as_deref(),
+        )
+        .await;
+        return error_to_http_response(&e, ingress);
+    }
+
+    // 0.5 Cyber session block pre-check (LinkSyncx-style session quarantine).
+    let (risk_cfg, rectifier_cfg) = {
+        let guard = state.records.read().await;
+        (
+            guard.site_settings.risk_control.clone(),
+            guard.site_settings.rectifier.clone(),
+        )
+    };
+    let cyber_keys = derive_cyber_session_keys(key_snap.api_key_id, sticky_key.as_deref(), &raw_body);
+    if risk_cfg.enabled
+        && risk_cfg.cyber_session_block_enabled
+        && !cyber_keys.is_empty()
+        && let Some(_blocked) = state.find_active_cyber_block(&cyber_keys).await
+    {
+        let err = CanonicalError::bad_request(
+            "当前会话因触发安全风控已被临时屏蔽，请开启新对话后重试",
+        );
+        enqueue_failed_charge_event(
+            &state,
+            request_id,
+            &key_snap,
+            key_snap.group_id,
+            None,
+            &model,
+            ingress,
+            ingress,
+            ExecutionPath::FastPath,
+            request_mode,
+            reasoning_effort,
+            &err,
+            req_started.elapsed().as_millis() as u64,
+            false,
+            client_ip.as_deref(),
+        )
+        .await;
+        return error_to_http_response(&err, ingress);
+    }
+
+    // 1. Optional Redis concurrency gate.
+    let conc_scope = format!("key:{}", key_snap.api_key_id);
+    let mut conc_acquired = false;
+    if let (Some(redis), Some(limit)) = (&state.redis, key_snap.concurrency_limit) {
+        match redis.acquire_concurrency(&conc_scope, limit, 120).await {
+            Ok(true) => conc_acquired = true,
+            Ok(false) => {
+                let err = CanonicalError::new(
+                    ErrorKind::RateLimited,
+                    429,
+                    "已达到用户最大并发请求上限，请稍后重试",
+                );
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    key_snap.group_id,
+                    None,
+                    &model,
+                    ingress,
+                    ingress,
+                    ExecutionPath::FastPath,
+                    request_mode,
+                    reasoning_effort,
+                    &err,
+                    req_started.elapsed().as_millis() as u64,
+                    false,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return error_to_http_response(&err, ingress);
+            }
+            Err(_) => {}
+        }
+    }
+
+    // 1.5 BYO Self-Account Routing (`self_only` or `self_first`): 0 CNY billing, full usage log.
+    let is_self_routing = key_snap.allow_self_accounts
+        && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
+    if is_self_routing {
+        match try_self_accounts_chat(
+            &state,
+            &key_snap,
+            ingress,
+            &raw_body,
+            &model,
+            stream,
+            &request_mode,
+            reasoning_effort.as_deref(),
+            request_id,
+            &risk_cfg,
+            &rectifier_cfg,
+            &cyber_keys,
+            conc_acquired,
+            &conc_scope,
+            client_ip.as_deref(),
+            &forwarded_headers,
+            path_suffix.as_deref(),
+        )
+        .await
+        {
+            Ok(resp) => return resp,
+            Err(maybe_err) if key_snap.routing_mode == "self_only" => {
+                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                let final_err = maybe_err.unwrap_or_else(|| {
+                    CanonicalError::new(
+                        ErrorKind::UpstreamUnavailable,
+                        503,
+                        format!("未匹配到支持模型 \"{model}\" 的可用自建账号，请检查「我的账号」配置"),
+                    )
+                });
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    key_snap.group_id,
+                    None,
+                    &model,
+                    ingress,
+                    ingress,
+                    ExecutionPath::FastPath,
+                    request_mode,
+                    reasoning_effort,
+                    &final_err,
+                    req_started.elapsed().as_millis() as u64,
+                    true,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return error_to_http_response(&final_err, ingress);
+            }
+            Err(_) => {
+                // `self_first`: fall through to paid platform group routing.
+            }
+        }
+    }
+
+    // 2. Hard price gate: unconfigured models are strictly blocked (403 ModelPriceNotConfigured).
+    let catalog = state.cache.pricing_snapshot().await;
+    let price_rule = match catalog.require_rule(&model) {
+        Ok(r) => r.clone(),
+        Err(e) => {
+            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            enqueue_failed_charge_event(
+                &state,
+                request_id,
+                &key_snap,
+                key_snap.group_id,
+                None,
+                &model,
+                ingress,
+                ingress,
+                ExecutionPath::FastPath,
+                request_mode,
+                reasoning_effort,
+                &e,
+                req_started.elapsed().as_millis() as u64,
+                false,
+                client_ip.as_deref(),
+            )
+            .await;
+            return error_to_http_response(&e, ingress);
+        }
+    };
+
+    // 3. Balance & key quota pre-check unless explicitly priced at 0 CNY or multiplier is 0.
+    let is_zero_price = is_explicit_zero_price(&price_rule.mode)
+        || (key_snap.routing_mode != "auto_best_value"
+            && (key_snap.group_multiplier_bps == 0 || key_snap.user_multiplier_bps == 0));
+    if !is_zero_price {
+        if key_snap.balance_nano_cny <= 0 {
+            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            let err = CanonicalError::new(
+                ErrorKind::InsufficientBalance,
+                402,
+                "账户人民币余额不足，请先充值",
+            );
+            enqueue_failed_charge_event(
+                &state,
+                request_id,
+                &key_snap,
+                key_snap.group_id,
+                None,
+                &model,
+                ingress,
+                ingress,
+                ExecutionPath::FastPath,
+                request_mode,
+                reasoning_effort,
+                &err,
+                req_started.elapsed().as_millis() as u64,
+                false,
+                client_ip.as_deref(),
+            )
+            .await;
+            return error_to_http_response(&err, ingress);
+        }
+        if let Some(quota) = key_snap.quota_nano_cny
+            && key_snap.spent_nano_cny >= quota
+        {
+            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            let err = CanonicalError::new(
+                ErrorKind::InsufficientBalance,
+                402,
+                "当前 API 密钥额度已用尽",
+            );
+            enqueue_failed_charge_event(
+                &state,
+                request_id,
+                &key_snap,
+                key_snap.group_id,
+                None,
+                &model,
+                ingress,
+                ingress,
+                ExecutionPath::FastPath,
+                request_mode,
+                reasoning_effort,
+                &err,
+                req_started.elapsed().as_millis() as u64,
+                false,
+                client_ip.as_deref(),
+            )
+            .await;
+            return error_to_http_response(&err, ingress);
+        }
+    }
+
+    let (eff_group_id, eff_group_bps, eff_user_bps) = if key_snap.routing_mode == "auto_best_value" {
+        match state
+            .select_best_value_group(key_snap.tenant_id, &model, ingress)
+            .await
+        {
+            Ok((gid, _slug, g_bps, u_bps)) => (gid, g_bps, u_bps),
+            Err(e) => {
+                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    key_snap.group_id,
+                    None,
+                    &model,
+                    ingress,
+                    ingress,
+                    ExecutionPath::FastPath,
+                    request_mode,
+                    reasoning_effort,
+                    &e,
+                    req_started.elapsed().as_millis() as u64,
+                    false,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return error_to_http_response(&e, ingress);
+            }
+        }
+    } else {
+        (
+            key_snap.group_id,
+            key_snap.group_multiplier_bps,
+            key_snap.user_multiplier_bps,
+        )
+    };
+
+    let mut excluded = Vec::new();
+    let mut saw_model_unsupported = false;
+    let redis_sticky_account = if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref()) {
+        redis
+            .get_ephemeral(&format!("sticky:{eff_group_id}:{sk}"))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let route_req = RouteRequest {
+        group_id: eff_group_id.to_string(),
+        ingress_protocol: ingress,
+        requested_model: model.clone(),
+        sticky_key: sticky_key.clone(),
+        require_thinking: false,
+        require_vision: false,
+        require_image: false,
+    };
+
+    for attempt in 0..8 {
+        let now = Instant::now();
+        let decision = match state.router.select_account(&route_req, &excluded, now) {
+            Ok(mut d) => {
+                if attempt == 0
+                    && let Some(ref sticky_aid) = redis_sticky_account
+                    && d.account_id != *sticky_aid
+                    && state.router.get_account(sticky_aid).is_some_and(|s| {
+                        s.group_id == eff_group_id.to_string()
+                            || s.group_ids.iter().any(|g| g == &eff_group_id.to_string())
+                    })
+                {
+                    d.account_id = sticky_aid.clone();
+                }
+                if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref()) {
+                    let _ = redis
+                        .set_ephemeral(&format!("sticky:{eff_group_id}:{sk}"), &d.account_id, 3600)
+                        .await;
+                }
+                d
+            }
+            Err(e) => {
+                let final_err = if saw_model_unsupported {
+                    CanonicalError::bad_request(format!(
+                        "当前分组暂无支持模型 \"{model}\" 的可用渠道，请切换支持该模型的分组或密钥"
+                    ))
+                } else {
+                    e
+                };
+                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    eff_group_id,
+                    None,
+                    &model,
+                    ingress,
+                    ingress,
+                    ExecutionPath::FastPath,
+                    request_mode,
+                    reasoning_effort,
+                    &final_err,
+                    req_started.elapsed().as_millis() as u64,
+                    false,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return error_to_http_response(&final_err, ingress);
+            }
+        };
+
+        let (
+            runtime,
+            acc_enabled,
+            cost_mult_bps,
+            mapped_model,
+            acc_has_explicit_mapping,
+            acc_supports_model_flag,
+            min_margin_bps,
+            acc_allowed_models,
+            acc_conc_limit,
+            grp_sys_prompt,
+            acc_platform,
+            grp_search_price_nano,
+        ) = {
+            let guard = state.records.read().await;
+            let rt = guard.runtimes.get(&decision.account_id).cloned();
+            let acc_rec = guard.accounts.get(&decision.account_id);
+            let grp_rec = guard.groups.iter().find(|g| g.id == eff_group_id.to_string());
+            let acc_has_mapping = acc_rec.is_some_and(|a| a.model_mapping.contains_key(&model));
+            let acc_supports = acc_rec.is_none_or(|a| crate::state::account_supports_model(a, &model));
+            let mapped = acc_rec
+                .and_then(|a| a.model_mapping.get(&model).cloned())
+                .or_else(|| grp_rec.and_then(|g| g.model_mapping.get(&model).cloned()));
+            let effective_cost_bps = acc_rec
+                .and_then(|a| {
+                    a.model_cost_multipliers_bps
+                        .get(&model)
+                        .copied()
+                        .or_else(|| {
+                            mapped
+                                .as_ref()
+                                .and_then(|u| a.model_cost_multipliers_bps.get(u).copied())
+                        })
+                })
+                .unwrap_or_else(|| acc_rec.map(|a| a.cost_multiplier_bps).unwrap_or(10000));
+            let sys_prompt = grp_rec.and_then(|g| {
+                if g.system_prompt_enabled && !g.system_prompt.trim().is_empty() {
+                    Some(g.system_prompt.clone())
+                } else {
+                    None
+                }
+            });
+            (
+                rt,
+                acc_rec.is_none_or(|a| a.enabled),
+                effective_cost_bps,
+                mapped,
+                acc_has_mapping,
+                acc_supports,
+                grp_rec.map(|g| g.min_profit_margin_bps).unwrap_or(0),
+                acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
+                acc_rec.and_then(|a| a.concurrency_limit),
+                sys_prompt,
+                acc_rec.map(|a| a.platform.clone()).unwrap_or_default(),
+                grp_rec.and_then(|g| g.web_search_price_per_call_nano),
+            )
+        };
+        let Some(runtime) = runtime else {
+            excluded.push(decision.account_id);
+            continue;
+        };
+        if !acc_enabled {
+            excluded.push(decision.account_id);
+            continue;
+        }
+        if !acc_supports_model_flag
+            || state.is_model_marked_unsupported(&decision.account_id, &model)
+        {
+            saw_model_unsupported = true;
+            excluded.push(decision.account_id);
+            continue;
+        }
+        if !acc_has_explicit_mapping
+            && !acc_allowed_models.is_empty()
+            && !acc_allowed_models
+                .iter()
+                .any(|m| m == "*" || m == &model || mapped_model.as_deref() == Some(m.as_str()))
+        {
+            saw_model_unsupported = true;
+            excluded.push(decision.account_id);
+            continue;
+        }
+        if min_margin_bps > 0 {
+            let sell_bps = (i64::from(eff_group_bps) * i64::from(eff_user_bps)) / 10_000;
+            let margin_bps = if sell_bps > 0 {
+                ((sell_bps - i64::from(cost_mult_bps)) * 10_000) / sell_bps
+            } else {
+                -10_000
+            };
+            if margin_bps < i64::from(min_margin_bps) {
+                excluded.push(decision.account_id);
+                continue;
+            }
+        }
+        let Some(conc_guard) =
+            AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
+        else {
+            excluded.push(decision.account_id);
+            continue;
+        };
+        let mut acc_conc_guard = Some(conc_guard);
+
+        let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
+        let mut effective_body = if upstream_model != model {
+            rewrite_body_model(&raw_body, &upstream_model)
+        } else {
+            raw_body.clone()
+        };
+        if let Some(sys_prompt) = &grp_sys_prompt {
+            effective_body = inject_system_prompt(&effective_body, ingress, sys_prompt);
+        }
+        if decision.upstream_protocol == Protocol::OpenAiResponses
+            && (acc_platform == "deepseek"
+                || upstream_model.to_ascii_lowercase().contains("deepseek"))
+        {
+            effective_body = normalize_deepseek_responses_body(&effective_body);
+        }
+        let decode_ctx = DecodeContext {
+            request_model_override: Some(upstream_model.clone()),
+            ..DecodeContext::default()
+        };
+
+        let call_started = Instant::now();
+        for rect_pass in 0..=1u8 {
+            let call = UpstreamCall {
+                ingress,
+                upstream: decision.upstream_protocol,
+                execution_path: decision.execution_path,
+                model: upstream_model.clone(),
+                raw_body: effective_body.clone(),
+                extra_headers: forwarded_headers.clone(),
+                path_suffix: if decision.upstream_protocol == Protocol::OpenAiResponses {
+                    path_suffix.clone()
+                } else {
+                    None
+                },
+            };
+            let call_res: Result<Response, CanonicalError> = if stream {
+                match state.driver.send_chat_stream(&runtime, call, &decode_ctx).await {
+                    Ok(outcome) => {
+                        let path_label = match outcome.execution_path {
+                            ExecutionPath::FastPath => "fast_path",
+                            ExecutionPath::IrPath => "ir_path",
+                        };
+                        let upstream_proto = outcome.upstream_protocol;
+                        let exec_path = outcome.execution_path;
+                        let acc_id_str = decision.account_id.clone();
+                        let acc_uuid = Uuid::parse_str(&decision.account_id).ok();
+                        let eff_group_str = eff_group_id.to_string();
+                        let upstream_model_c = upstream_model.clone();
+
+                        // Spawn async billing & concurrency release once stream terminates.
+                        let state_c = state.clone();
+                        let catalog_c = catalog.clone();
+                        let key_snap_c = key_snap.clone();
+                        let model_c = model.clone();
+                        let conc_scope_c = conc_scope.clone();
+                        let request_mode_c = request_mode.clone();
+                        let reasoning_effort_c = reasoning_effort.clone();
+                        let client_ip_c = client_ip.clone();
+                        let audit_rx = outcome.audit_rx;
+                        let taken_conc_guard = acc_conc_guard.take();
+
+                        tokio::spawn(async move {
+                            let _keep_acc_conc = taken_conc_guard;
+                            if let Ok(report) = audit_rx.await {
+                                let has_err = report.terminal_error.is_some();
+                                let err_ref = report.terminal_error.as_ref();
+                                let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
+                                let redacted_upstream_msg =
+                                    err_ref.map(|e| redact_sensitive_text(&e.message));
+                                let redacted_upstream_detail = err_ref.map(|e| {
+                                    json!({
+                                        "http_status": e.http_status,
+                                        "kind": format!("{:?}", e.kind),
+                                        "upstream_type": e.upstream_type,
+                                        "upstream_code": e.upstream_code,
+                                        "message": redact_sensitive_text(&e.message),
+                                    })
+                                    .to_string()
+                                });
+
+                                let cost = if has_err {
+                                    CostBreakdown::default()
+                                } else {
+                                    catalog_c
+                                        .calculate_cost_for_group_with_search(
+                                            &model_c,
+                                            &report.usage,
+                                            Some(&eff_group_str),
+                                            grp_search_price_nano,
+                                            eff_group_bps,
+                                            eff_user_bps,
+                                        )
+                                        .unwrap_or_else(|_| CostBreakdown::default())
+                                };
+                                let upstream_cost_nano = if has_err {
+                                    0
+                                } else {
+                                    catalog_c
+                                        .calculate_upstream_cost(
+                                            &upstream_model_c,
+                                            &report.usage,
+                                            Some(&acc_id_str),
+                                            Some(&eff_group_str),
+                                            cost_mult_bps,
+                                        )
+                                        .or_else(|| {
+                                            catalog_c.calculate_upstream_cost(
+                                                &model_c,
+                                                &report.usage,
+                                                Some(&acc_id_str),
+                                                Some(&eff_group_str),
+                                                cost_mult_bps,
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            calc_upstream_cost_and_profit(&cost, cost_mult_bps).0
+                                        })
+                                };
+                                let profit_nano = cost.total_nano_cny - upstream_cost_nano;
+
+                                if let Some(ref rl) = report.rate_limits {
+                                    state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
+                                }
+                                state_c
+                                    .record_channel_outcome(
+                                        &acc_id_str,
+                                        !has_err,
+                                        err_status,
+                                        report.metrics.total_duration_ms,
+                                        err_ref.map(|e| e.message.clone()),
+                                    )
+                                    .await;
+
+                                state_c
+                                    .enqueue_charge(RequestChargeEvent {
+                                        request_id,
+                                        tenant_id: key_snap_c.tenant_id,
+                                        api_key_id: key_snap_c.api_key_id,
+                                        api_key_name: key_snap_c.api_key_name,
+                                        group_id: eff_group_id,
+                                        account_id: acc_uuid,
+                                        model: model_c,
+                                        ingress_protocol: ingress,
+                                        upstream_protocol: upstream_proto,
+                                        execution_path: exec_path,
+                                        status_code: err_status,
+                                        usage: report.usage,
+                                        metrics: report.metrics,
+                                        cost,
+                                        upstream_cost_nano_cny: upstream_cost_nano,
+                                        profit_nano_cny: profit_nano,
+                                        error_kind: report
+                                            .terminal_error
+                                            .map(|e| format!("{:?}", e.kind)),
+                                        request_mode: Some(request_mode_c),
+                                        reasoning_effort: reasoning_effort_c,
+                                        upstream_status_code: has_err.then_some(err_status),
+                                        upstream_error_message: redacted_upstream_msg,
+                                        upstream_error_detail: redacted_upstream_detail,
+                                        is_self_account: false,
+                                        client_ip: client_ip_c,
+                                    })
+                                    .await;
+                            }
+                            release_redis_conc(&state_c, conc_acquired, &conc_scope_c).await;
+                        });
+
+                        let mapped_stream = outcome
+                            .stream
+                            .map(|res| res.map_err(|e| std::io::Error::other(e.message)));
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .header(header::CACHE_CONTROL, "no-cache")
+                            .header("x-accel-buffering", "no")
+                            .header("x-refract-path", path_label)
+                            .header("x-refract-request-id", request_id.to_string())
+                            .body(Body::from_stream(mapped_stream))
+                            .unwrap())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match state
+                    .driver
+                    .send_chat_non_stream(&runtime, call, &decode_ctx)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let path_label = match outcome.execution_path {
+                            ExecutionPath::FastPath => "fast_path",
+                            ExecutionPath::IrPath => "ir_path",
+                        };
+                        let eff_group_str = eff_group_id.to_string();
+                        let cost = catalog
+                            .calculate_cost_for_group_with_search(
+                                &model,
+                                &outcome.usage,
+                                Some(&eff_group_str),
+                                grp_search_price_nano,
+                                eff_group_bps,
+                                eff_user_bps,
+                            )
+                            .unwrap_or_default();
+                        let upstream_cost_nano = catalog
+                            .calculate_upstream_cost(
+                                &upstream_model,
+                                &outcome.usage,
+                                Some(&decision.account_id),
+                                Some(&eff_group_str),
+                                cost_mult_bps,
+                            )
+                            .or_else(|| {
+                                catalog.calculate_upstream_cost(
+                                    &model,
+                                    &outcome.usage,
+                                    Some(&decision.account_id),
+                                    Some(&eff_group_str),
+                                    cost_mult_bps,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                calc_upstream_cost_and_profit(&cost, cost_mult_bps).0
+                            });
+                        let profit_nano = cost.total_nano_cny - upstream_cost_nano;
+
+                        if let Some(ref rl) = outcome.rate_limits {
+                            state
+                                .apply_rate_limit_snapshot(&decision.account_id, rl)
+                                .await;
+                        }
+                        state
+                            .record_channel_outcome(
+                                &decision.account_id,
+                                true,
+                                200,
+                                outcome.metrics.total_duration_ms,
+                                None,
+                            )
+                            .await;
+                        state
+                            .enqueue_charge(RequestChargeEvent {
+                                request_id,
+                                tenant_id: key_snap.tenant_id,
+                                api_key_id: key_snap.api_key_id,
+                                api_key_name: key_snap.api_key_name.clone(),
+                                group_id: eff_group_id,
+                                account_id: Uuid::parse_str(&decision.account_id).ok(),
+                                model: model.clone(),
+                                ingress_protocol: ingress,
+                                upstream_protocol: outcome.upstream_protocol,
+                                execution_path: outcome.execution_path,
+                                status_code: 200,
+                                usage: outcome.usage,
+                                metrics: outcome.metrics,
+                                cost,
+                                upstream_cost_nano_cny: upstream_cost_nano,
+                                profit_nano_cny: profit_nano,
+                                error_kind: None,
+                                request_mode: Some(request_mode.clone()),
+                                reasoning_effort: reasoning_effort.clone(),
+                                upstream_status_code: None,
+                                upstream_error_message: None,
+                                upstream_error_detail: None,
+                                is_self_account: false,
+                                client_ip: client_ip.clone(),
+                            })
+                            .await;
+                        drop(acc_conc_guard.take());
+                        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("x-refract-path", path_label)
+                            .header("x-refract-request-id", request_id.to_string())
+                            .body(Body::from(outcome.body))
+                            .unwrap())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            match call_res {
+                Ok(resp) => return resp,
+                Err(err) => {
+                    // Cyber policy session quarantine (no failover, no channel penalty, zero cost).
+                    if risk_cfg.enabled
+                        && risk_cfg.cyber_session_block_enabled
+                        && let Some(reason) = detect_cyber_policy(
+                            err.upstream_code.as_deref(),
+                            &err.message,
+                            &risk_cfg.cyber_keywords,
+                        )
+                    {
+                        for ckey in &cyber_keys {
+                            state
+                                .mark_cyber_session_blocked(
+                                    ckey,
+                                    key_snap.api_key_id,
+                                    &reason,
+                                    risk_cfg.cyber_session_block_ttl_secs,
+                                )
+                                .await;
+                        }
+                        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                        enqueue_failed_charge_event(
+                            &state,
+                            request_id,
+                            &key_snap,
+                            eff_group_id,
+                            Uuid::parse_str(&decision.account_id).ok(),
+                            &model,
+                            ingress,
+                            decision.upstream_protocol,
+                            decision.execution_path,
+                            request_mode.clone(),
+                            reasoning_effort.clone(),
+                            &err,
+                            call_started.elapsed().as_millis() as u64,
+                            false,
+                            client_ip.as_deref(),
+                        )
+                        .await;
+                        return error_to_http_response(&err, ingress);
+                    }
+
+                    // Request rectifier: attempt one self-healing retry on 400 signature or budget constraint errors.
+                    if rect_pass == 0 && err.http_status == 400 && rectifier_cfg.enabled {
+                        let rectified = if rectifier_cfg.thinking_signature_enabled
+                            && is_thinking_signature_error(
+                                &err.message,
+                                &rectifier_cfg.custom_signature_patterns,
+                            ) {
+                            rectify_thinking_signature_body(&effective_body)
+                        } else if rectifier_cfg.thinking_budget_enabled
+                            && is_thinking_budget_constraint_error(&err.message)
+                        {
+                            rectify_thinking_budget_body(&effective_body)
+                        } else {
+                            None
+                        };
+                        if let Some(new_body) = rectified {
+                            effective_body = new_body;
+                            continue;
+                        }
+                    }
+
+                    if is_model_unsupported_error(err.http_status, &err.message) {
+                        state.mark_model_unsupported(&decision.account_id, &model);
+                        saw_model_unsupported = true;
+                        excluded.push(decision.account_id.clone());
+                        break;
+                    }
+                    let err_kind_str = format!("{:?}", err.kind);
+                    if !is_client_availability_ignored_error(
+                        err.http_status,
+                        Some(&err_kind_str),
+                        Some(&err.message),
+                    ) {
+                        state
+                            .record_channel_outcome(
+                                &decision.account_id,
+                                false,
+                                err.http_status,
+                                call_started.elapsed().as_millis() as u64,
+                                Some(err.message.clone()),
+                            )
+                            .await;
+                        let disp = state.router.report_failure(
+                            &decision.account_id,
+                            &err,
+                            FirstByteBarrier::PreFirstByte,
+                            Instant::now(),
+                        );
+                        if disp == RetryDisposition::FailoverNextAccount {
+                            excluded.push(decision.account_id.clone());
+                            break;
+                        }
+                    }
+                    release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                    enqueue_failed_charge_event(
+                        &state,
+                        request_id,
+                        &key_snap,
+                        eff_group_id,
+                        Uuid::parse_str(&decision.account_id).ok(),
+                        &model,
+                        ingress,
+                        decision.upstream_protocol,
+                        decision.execution_path,
+                        request_mode.clone(),
+                        reasoning_effort.clone(),
+                        &err,
+                        call_started.elapsed().as_millis() as u64,
+                        false,
+                        client_ip.as_deref(),
+                    )
+                    .await;
+                    return error_to_http_response(&err, ingress);
+                }
+            }
+        }
+    }
+
+    release_redis_conc(&state, conc_acquired, &conc_scope).await;
+    let exhausted = if saw_model_unsupported {
+        CanonicalError::bad_request(format!(
+            "当前分组暂无支持模型 \"{model}\" 的可用渠道，请切换支持该模型的分组或密钥"
+        ))
+    } else {
+        CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            503,
+            "all upstream accounts failed before first byte",
+        )
+    };
+    enqueue_failed_charge_event(
+        &state,
+        request_id,
+        &key_snap,
+        eff_group_id,
+        None,
+        &model,
+        ingress,
+        ingress,
+        ExecutionPath::FastPath,
+        request_mode,
+        reasoning_effort,
+        &exhausted,
+        req_started.elapsed().as_millis() as u64,
+        false,
+        client_ip.as_deref(),
+    )
+    .await;
+    error_to_http_response(&exhausted, ingress)
+}
+
+pub async fn execute_image_request(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+) -> Response {
+    execute_image_request_with_ip(state, key_snap, ingress, raw_body, None).await
+}
+
+pub async fn execute_image_request_with_ip(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    client_ip: Option<String>,
+) -> Response {
+    match execute_image_internal_with_ip(state, key_snap, ingress, raw_body, client_ip).await {
+        Ok((body, path_label)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-refract-path", path_label)
+            .body(Body::from(body))
+            .unwrap(),
+        Err(err) => error_to_http_response(&err, ingress),
+    }
+}
+
+pub async fn execute_image_internal(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+) -> Result<(Bytes, &'static str), CanonicalError> {
+    execute_image_internal_with_ip(state, key_snap, ingress, raw_body, None).await
+}
+
+async fn try_self_accounts_image(
+    state: &AppState,
+    key_snap: &ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: &Bytes,
+    model: &str,
+    request_id: Uuid,
+    client_ip: Option<&str>,
+) -> Result<(Bytes, &'static str), Option<CanonicalError>> {
+    let fallback_protocols = [
+        Protocol::OpenAiImage,
+        Protocol::OpenAiChat,
+        Protocol::GeminiGenAi,
+    ];
+    let mut candidates = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|a| {
+                a.owner_tenant_id == Some(key_snap.tenant_id)
+                    && a.enabled
+                    && (key_snap.self_account_ids.is_empty()
+                        || key_snap.self_account_ids.iter().any(|id| id == &a.id))
+                    && crate::state::account_supports_model(a, model)
+                    && !state.is_model_marked_unsupported(&a.id, model)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+
+    let mut last_err: Option<CanonicalError> = None;
+    for acc in candidates {
+        if !acc.allowed_models.is_empty()
+            && !acc.allowed_models.iter().any(|m| m == "*" || m == model)
+        {
+            continue;
+        }
+        let Some((upstream_protocol, execution_path)) = acc
+            .runtime
+            .endpoint
+            .select_upstream_protocol(ingress, &fallback_protocols)
+        else {
+            continue;
+        };
+        let Some(_acc_conc_guard) =
+            AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
+        else {
+            continue;
+        };
+        let runtime = UpstreamAccountRuntime {
+            account_id: acc.id.clone(),
+            endpoint: acc.runtime.endpoint.clone(),
+            capabilities: acc.runtime.capabilities.clone(),
+            proxy: acc.runtime.proxy.clone(),
+            profile: acc.runtime.profile,
+        };
+        let mapped = acc.model_mapping.get(model).cloned();
+        let upstream_model = mapped.unwrap_or_else(|| model.to_string());
+        let effective_body = if upstream_model != model {
+            rewrite_body_model(raw_body, &upstream_model)
+        } else {
+            raw_body.clone()
+        };
+        let call = UpstreamCall {
+            ingress,
+            upstream: upstream_protocol,
+            execution_path,
+            model: upstream_model,
+            raw_body: effective_body,
+            extra_headers: Vec::new(),
+            path_suffix: None,
+        };
+        let call_started = Instant::now();
+        match state.driver.send_image(&runtime, call).await {
+            Ok(outcome) => {
+                let path_label = match outcome.execution_path {
+                    ExecutionPath::FastPath => "fast_path",
+                    ExecutionPath::IrPath => "ir_path",
+                };
+                state
+                    .record_channel_outcome(
+                        &acc.id,
+                        true,
+                        200,
+                        outcome.metrics.total_duration_ms,
+                        None,
+                    )
+                    .await;
+                state
+                    .enqueue_charge(RequestChargeEvent {
+                        request_id,
+                        tenant_id: key_snap.tenant_id,
+                        api_key_id: key_snap.api_key_id,
+                        api_key_name: key_snap.api_key_name.clone(),
+                        group_id: key_snap.group_id,
+                        account_id: Uuid::parse_str(&acc.id).ok(),
+                        model: model.to_string(),
+                        ingress_protocol: ingress,
+                        upstream_protocol: outcome.upstream_protocol,
+                        execution_path: outcome.execution_path,
+                        status_code: 200,
+                        usage: outcome.usage,
+                        metrics: outcome.metrics,
+                        cost: CostBreakdown::default(),
+                        upstream_cost_nano_cny: 0,
+                        profit_nano_cny: 0,
+                        error_kind: None,
+                        request_mode: Some("image".to_string()),
+                        reasoning_effort: None,
+                        upstream_status_code: None,
+                        upstream_error_message: None,
+                        upstream_error_detail: None,
+                        is_self_account: true,
+                        client_ip: client_ip.map(str::to_string),
+                    })
+                    .await;
+                return Ok((outcome.body, path_label));
+            }
+            Err(err) => {
+                if is_model_unsupported_error(err.http_status, &err.message) {
+                    state.mark_model_unsupported(&acc.id, model);
+                } else {
+                    let err_kind_str = format!("{:?}", err.kind);
+                    if !is_client_availability_ignored_error(
+                        err.http_status,
+                        Some(&err_kind_str),
+                        Some(&err.message),
+                    ) {
+                        state
+                            .record_channel_outcome(
+                                &acc.id,
+                                false,
+                                err.http_status,
+                                call_started.elapsed().as_millis() as u64,
+                                Some(err.message.clone()),
+                            )
+                            .await;
+                    }
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn execute_image_internal_with_ip(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    client_ip: Option<String>,
+) -> Result<(Bytes, &'static str), CanonicalError> {
+    let (model, _) = match extract_model_and_stream(&raw_body, None, Some(false)) {
+        Ok(pair) => pair,
+        Err(_) => ("gpt-image-1".to_string(), false),
+    };
+
+    check_key_policies(&key_snap, &model)?;
+
+    let request_id = Uuid::now_v7();
+    let is_self_routing = key_snap.allow_self_accounts
+        && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
+    if is_self_routing {
+        match try_self_accounts_image(
+            &state,
+            &key_snap,
+            ingress,
+            &raw_body,
+            &model,
+            request_id,
+            client_ip.as_deref(),
+        )
+        .await
+        {
+            Ok(ok) => return Ok(ok),
+            Err(maybe_err) if key_snap.routing_mode == "self_only" => {
+                let err = maybe_err.unwrap_or_else(|| {
+                    CanonicalError::new(
+                        ErrorKind::UpstreamUnavailable,
+                        503,
+                        format!("未匹配到支持生图模型 \"{model}\" 的可用自建账号"),
+                    )
+                });
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    key_snap.group_id,
+                    None,
+                    &model,
+                    ingress,
+                    ingress,
+                    ExecutionPath::FastPath,
+                    "image".to_string(),
+                    None,
+                    &err,
+                    0,
+                    true,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    let catalog = state.cache.pricing_snapshot().await;
+    let price_rule = catalog.require_rule(&model)?.clone();
+    if !is_explicit_zero_price(&price_rule.mode)
+        && key_snap.group_multiplier_bps != 0
+        && key_snap.user_multiplier_bps != 0
+        && key_snap.balance_nano_cny <= 0
+    {
+        return Err(CanonicalError::new(
+            ErrorKind::InsufficientBalance,
+            402,
+            "账户人民币余额不足，请先充值",
+        ));
+    }
+
+    let (eff_group_id, eff_group_bps, eff_user_bps) = if key_snap.routing_mode == "auto_best_value" {
+        let (gid, _slug, g_bps, u_bps) = state
+            .select_best_value_group(key_snap.tenant_id, &model, ingress)
+            .await?;
+        (gid, g_bps, u_bps)
+    } else {
+        (
+            key_snap.group_id,
+            key_snap.group_multiplier_bps,
+            key_snap.user_multiplier_bps,
+        )
+    };
+
+    let mut excluded = Vec::new();
+    let mut saw_model_unsupported = false;
+    let route_req = RouteRequest {
+        group_id: eff_group_id.to_string(),
+        ingress_protocol: ingress,
+        requested_model: model.clone(),
+        sticky_key: None,
+        require_thinking: false,
+        require_vision: false,
+        require_image: true,
+    };
+
+    for _ in 0..8 {
+        let decision = match state
+            .router
+            .select_account(&route_req, &excluded, Instant::now())
+        {
+            Ok(d) => d,
+            Err(e) => {
+                if saw_model_unsupported {
+                    return Err(CanonicalError::bad_request(format!(
+                        "当前分组暂无支持生图模型 \"{model}\" 的可用渠道"
+                    )));
+                }
+                return Err(e);
+            }
+        };
+        let (
+            runtime,
+            acc_enabled,
+            cost_mult_bps,
+            mapped_model,
+            acc_supports_model_flag,
+            acc_allowed_models,
+            acc_conc_limit,
+            grp_search_price_nano,
+        ) = {
+            let guard = state.records.read().await;
+            let rt = guard.runtimes.get(&decision.account_id).cloned();
+            let acc_rec = guard.accounts.get(&decision.account_id);
+            let grp_rec = guard.groups.iter().find(|g| g.id == eff_group_id.to_string());
+            let mapped = acc_rec
+                .and_then(|a| a.model_mapping.get(&model).cloned())
+                .or_else(|| grp_rec.and_then(|g| g.model_mapping.get(&model).cloned()));
+            let effective_cost_bps = acc_rec
+                .and_then(|a| a.model_cost_multipliers_bps.get(&model).copied())
+                .unwrap_or_else(|| acc_rec.map(|a| a.cost_multiplier_bps).unwrap_or(10000));
+            (
+                rt,
+                acc_rec.is_none_or(|a| a.enabled),
+                effective_cost_bps,
+                mapped,
+                acc_rec.is_none_or(|a| crate::state::account_supports_model(a, &model)),
+                acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
+                acc_rec.and_then(|a| a.concurrency_limit),
+                grp_rec.and_then(|g| g.web_search_price_per_call_nano),
+            )
+        };
+        let Some(runtime) = runtime else {
+            excluded.push(decision.account_id);
+            continue;
+        };
+        if !acc_enabled {
+            excluded.push(decision.account_id);
+            continue;
+        }
+        if !acc_supports_model_flag
+            || state.is_model_marked_unsupported(&decision.account_id, &model)
+        {
+            saw_model_unsupported = true;
+            excluded.push(decision.account_id);
+            continue;
+        }
+        if !acc_allowed_models.is_empty()
+            && !acc_allowed_models.iter().any(|m| m == "*" || m == &model)
+        {
+            saw_model_unsupported = true;
+            excluded.push(decision.account_id);
+            continue;
+        }
+        let Some(_acc_conc_guard) =
+            AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
+        else {
+            excluded.push(decision.account_id);
+            continue;
+        };
+
+        let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
+        let effective_body = if upstream_model != model {
+            rewrite_body_model(&raw_body, &upstream_model)
+        } else {
+            raw_body.clone()
+        };
+
+        let call = UpstreamCall {
+            ingress,
+            upstream: decision.upstream_protocol,
+            execution_path: decision.execution_path,
+            model: upstream_model.clone(),
+            raw_body: effective_body,
+            extra_headers: Vec::new(),
+            path_suffix: None,
+        };
+
+        let call_started = Instant::now();
+        let upstream_model_c = upstream_model.clone();
+        let eff_group_str = eff_group_id.to_string();
+        match state.driver.send_image(&runtime, call).await {
+            Ok(outcome) => {
+                let cost = catalog
+                    .calculate_cost_for_group_with_search(
+                        &model,
+                        &outcome.usage,
+                        Some(&eff_group_str),
+                        grp_search_price_nano,
+                        eff_group_bps,
+                        eff_user_bps,
+                    )
+                    .unwrap_or_default();
+                let upstream_cost_nano = catalog
+                    .calculate_upstream_cost(
+                        &upstream_model_c,
+                        &outcome.usage,
+                        Some(&decision.account_id),
+                        Some(&eff_group_str),
+                        cost_mult_bps,
+                    )
+                    .or_else(|| {
+                        catalog.calculate_upstream_cost(
+                            &model,
+                            &outcome.usage,
+                            Some(&decision.account_id),
+                            Some(&eff_group_str),
+                            cost_mult_bps,
+                        )
+                    })
+                    .unwrap_or_else(|| calc_upstream_cost_and_profit(&cost, cost_mult_bps).0);
+                let profit_nano = cost.total_nano_cny - upstream_cost_nano;
+                let path_label = match outcome.execution_path {
+                    ExecutionPath::FastPath => "fast_path",
+                    ExecutionPath::IrPath => "ir_path",
+                };
+                state
+                    .record_channel_outcome(
+                        &decision.account_id,
+                        true,
+                        200,
+                        outcome.metrics.total_duration_ms,
+                        None,
+                    )
+                    .await;
+                state
+                    .enqueue_charge(RequestChargeEvent {
+                        request_id,
+                        tenant_id: key_snap.tenant_id,
+                        api_key_id: key_snap.api_key_id,
+                        api_key_name: key_snap.api_key_name,
+                        group_id: eff_group_id,
+                        account_id: Uuid::parse_str(&decision.account_id).ok(),
+                        model,
+                        ingress_protocol: ingress,
+                        upstream_protocol: outcome.upstream_protocol,
+                        execution_path: outcome.execution_path,
+                        status_code: 200,
+                        usage: outcome.usage,
+                        metrics: outcome.metrics,
+                        cost,
+                        upstream_cost_nano_cny: upstream_cost_nano,
+                        profit_nano_cny: profit_nano,
+                        error_kind: None,
+                        request_mode: Some("image".to_string()),
+                        reasoning_effort: None,
+                        upstream_status_code: None,
+                        upstream_error_message: None,
+                        upstream_error_detail: None,
+                        is_self_account: false,
+                        client_ip: client_ip.clone(),
+                    })
+                    .await;
+                return Ok((outcome.body, path_label));
+            }
+            Err(err) => {
+                if is_model_unsupported_error(err.http_status, &err.message) {
+                    state.mark_model_unsupported(&decision.account_id, &model);
+                    saw_model_unsupported = true;
+                    excluded.push(decision.account_id);
+                    continue;
+                }
+                let err_kind_str = format!("{:?}", err.kind);
+                if !is_client_availability_ignored_error(
+                    err.http_status,
+                    Some(&err_kind_str),
+                    Some(&err.message),
+                ) {
+                    state
+                        .record_channel_outcome(
+                            &decision.account_id,
+                            false,
+                            err.http_status,
+                            call_started.elapsed().as_millis() as u64,
+                            Some(err.message.clone()),
+                        )
+                        .await;
+                    let disp = state.router.report_failure(
+                        &decision.account_id,
+                        &err,
+                        FirstByteBarrier::PreFirstByte,
+                        Instant::now(),
+                    );
+                    if disp == RetryDisposition::FailoverNextAccount {
+                        excluded.push(decision.account_id);
+                        continue;
+                    }
+                }
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    eff_group_id,
+                    Uuid::parse_str(&decision.account_id).ok(),
+                    &model,
+                    ingress,
+                    decision.upstream_protocol,
+                    decision.execution_path,
+                    "image".to_string(),
+                    None,
+                    &err,
+                    call_started.elapsed().as_millis() as u64,
+                    false,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return Err(err);
+            }
+        }
+    }
+
+    let exhausted = if saw_model_unsupported {
+        CanonicalError::bad_request(format!(
+            "当前分组暂无支持生图模型 \"{model}\" 的可用渠道"
+        ))
+    } else {
+        CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            503,
+            "当前分组暂无可用的健康生图渠道，请检查渠道配置与状态",
+        )
+    };
+    enqueue_failed_charge_event(
+        &state,
+        request_id,
+        &key_snap,
+        eff_group_id,
+        None,
+        &model,
+        ingress,
+        ingress,
+        ExecutionPath::FastPath,
+        "image".to_string(),
+        None,
+        &exhausted,
+        0,
+        false,
+        client_ip.as_deref(),
+    )
+    .await;
+    Err(exhausted)
+}
+
+async fn release_redis_conc(state: &AppState, acquired: bool, scope: &str) {
+    if acquired && let Some(redis) = &state.redis {
+        let _ = redis.release_concurrency(scope).await;
+    }
+}
+
+fn is_explicit_zero_price(mode: &PricingMode) -> bool {
+    match mode {
+        PricingMode::PerToken(tp) => {
+            tp.input_per_m_nano == 0
+                && tp.cache_read_per_m_nano == 0
+                && tp.cache_write_5m_per_m_nano == 0
+                && tp.cache_write_1h_per_m_nano == 0
+                && tp.output_per_m_nano == 0
+                && tp.reasoning_per_m_nano.unwrap_or(0) == 0
+        }
+        PricingMode::PerImage(ip) => {
+            ip.default_per_image_nano == 0 && ip.tier_overrides.values().all(|&v| v == 0)
+        }
+        PricingMode::Hybrid { token, image } => {
+            token.input_per_m_nano == 0
+                && token.output_per_m_nano == 0
+                && image.default_per_image_nano == 0
+        }
+    }
+}
+
+pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Response {
+    let status = StatusCode::from_u16(err.http_status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let code_snake = format!("{:?}", err.kind);
+    let body = match ingress {
+        Protocol::AnthropicMessages => json!({
+            "type": "error",
+            "error": {
+                "type": err.upstream_type.clone().unwrap_or(code_snake),
+                "message": err.message,
+            }
+        }),
+        _ => json!({
+            "error": {
+                "message": err.message,
+                "type": err.upstream_type.clone().unwrap_or_else(|| "refract_error".to_string()),
+                "code": err.upstream_code.clone().unwrap_or(code_snake),
+            }
+        }),
+    };
+    (status, Json(body)).into_response()
+}
+
+/// Formats `NormalizedUsage` + `RequestMetrics` + `CostBreakdown` into user-readable summary JSON.
+pub fn summarize_charge_event(ev: &RequestChargeEvent) -> Value {
+    let created_at = ev
+        .request_id
+        .get_timestamp()
+        .and_then(|ts| DateTime::from_timestamp(ts.to_unix().0 as i64, 0))
+        .unwrap_or_else(chrono::Utc::now);
+    let mut out = json!({
+        "id": ev.request_id,
+        "created_at": created_at,
+        "tenant_id": ev.tenant_id,
+        "api_key_id": ev.api_key_id,
+        "api_key_name": ev.api_key_name,
+        "group_id": ev.group_id,
+        "account_id": ev.account_id,
+        "model": ev.model,
+        "ingress_protocol": ev.ingress_protocol,
+        "upstream_protocol": ev.upstream_protocol,
+        "execution_path": ev.execution_path,
+        "status_code": ev.status_code,
+        "cost_nano_cny": ev.cost.total_nano_cny,
+        "cost_cny": refract_store::nano_to_cny_string(ev.cost.total_nano_cny),
+        "base_cost_nano_cny": ev.cost.base_nano_cny,
+        "input_cost_nano_cny": ev.cost.input_nano_cny,
+        "cache_read_cost_nano_cny": ev.cost.cache_read_nano_cny,
+        "cache_write_cost_nano_cny": ev.cost.cache_write_nano_cny,
+        "output_cost_nano_cny": ev.cost.output_nano_cny,
+        "image_cost_nano_cny": ev.cost.image_nano_cny,
+        "upstream_cost_nano_cny": ev.upstream_cost_nano_cny,
+        "upstream_cost_cny": nano_to_cny_string(ev.upstream_cost_nano_cny),
+        "profit_nano_cny": ev.profit_nano_cny,
+        "profit_cny": nano_to_cny_string(ev.profit_nano_cny),
+        "group_multiplier_bps": ev.cost.group_multiplier_bps,
+        "user_multiplier_bps": ev.cost.user_multiplier_bps,
+        "uncached_input_tokens": ev.usage.uncached_input_tokens,
+        "cache_read_tokens": ev.usage.cache_read_tokens,
+        "cache_write_5m_tokens": ev.usage.cache_write_5m_tokens,
+        "cache_write_1h_tokens": ev.usage.cache_write_1h_tokens,
+        "output_tokens": ev.usage.output_tokens,
+        "reasoning_tokens": ev.usage.reasoning_tokens,
+        "image_count": ev.usage.image_count,
+        "cache_hit_rate": ev.usage.cache_hit_rate(),
+        "ttft_ms": ev.metrics.ttft_ms,
+        "total_duration_ms": ev.metrics.total_duration_ms,
+        "tps": ev.metrics.tps(&ev.usage),
+        "error_kind": ev.error_kind,
+        "request_mode": ev.request_mode.clone().unwrap_or_else(|| {
+            if ev.usage.image_count > 0 { "image".to_string() } else { "stream".to_string() }
+        }),
+        "reasoning_effort": ev.reasoning_effort,
+    });
+    if let Some(map) = out.as_object_mut() {
+        map.insert("web_search_calls".to_string(), json!(ev.usage.web_search_calls));
+        map.insert("web_search_cost_nano_cny".to_string(), json!(ev.cost.web_search_nano_cny));
+        map.insert("service_tier".to_string(), json!(ev.usage.service_tier));
+        map.insert("is_self_account".to_string(), json!(ev.is_self_account));
+        map.insert("client_ip".to_string(), json!(ev.client_ip));
+    }
+    out
+}
+
+pub fn flatten_usage_preview(usage: &NormalizedUsage) -> Value {
+    json!({
+        "uncached_input_tokens": usage.uncached_input_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+        "output_tokens": usage.output_tokens,
+        "reasoning_tokens": usage.reasoning_tokens,
+        "image_count": usage.image_count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_rectifier_handles_signature_budget_and_cyber() {
+        assert!(is_thinking_signature_error(
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            &[]
+        ));
+        let sig_body = Bytes::from_static(
+            br#"{"model":"claude-opus-4-6","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"..."},{"type":"text","text":"ok"}]}]}"#,
+        );
+        let rectified = rectify_thinking_signature_body(&sig_body).expect("should strip thinking");
+        let parsed: Value = serde_json::from_slice(&rectified).unwrap();
+        assert_eq!(parsed["messages"][0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["messages"][0]["content"][0]["type"], "text");
+
+        assert!(is_thinking_budget_constraint_error(
+            "thinking.budget_tokens: Input should be greater than or equal to 1024"
+        ));
+        let budget_body =
+            Bytes::from_static(br#"{"model":"claude","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":512}}"#);
+        let rect_budget = rectify_thinking_budget_body(&budget_body).expect("should bump budget");
+        let pb: Value = serde_json::from_slice(&rect_budget).unwrap();
+        assert_eq!(pb["thinking"]["budget_tokens"], 32000);
+        assert_eq!(pb["max_tokens"], 64000);
+
+        assert!(detect_cyber_policy(Some("cyber_policy"), "blocked", &[]).is_some());
+        assert!(detect_cyber_policy(None, "normal error", &[]).is_none());
+
+        let compact_raw = Bytes::from_static(
+            br#"{"model":"gpt-5.4","stream":true,"input":[{"type":"compaction_trigger"},{"role":"user","content":"hi"}]}"#,
+        );
+        let (norm, has_trig) = normalize_compaction_trigger_order(&compact_raw);
+        assert!(has_trig);
+        let v: Value = serde_json::from_slice(&norm).unwrap();
+        assert_eq!(v["input"].as_array().unwrap().len(), 2);
+        assert_eq!(v["input"][1]["type"], "compaction_trigger");
+
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert("x-codex-beta-features", "responses_websockets_v2".parse().unwrap());
+        let fwd = extract_forwarded_upstream_headers(Some(&hdrs), true);
+        let beta = fwd
+            .iter()
+            .find(|(k, _)| k == "x-codex-beta-features")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(beta.contains("responses_websockets_v2"));
+        assert!(beta.contains("remote_compaction_v2"));
+    }
+}

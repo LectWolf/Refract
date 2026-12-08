@@ -1,0 +1,58 @@
+use refract_server::{
+    AppState, DEFAULT_LOCAL_DEV_KEY, ServerConfig,
+    background::{
+        spawn_failback_probe_loop, spawn_log_partition_maintenance_loop,
+        spawn_upstream_rate_probe_loop,
+    },
+    build_app,
+};
+use tracing::info;
+use tracing_subscriber::{EnvFilter, fmt};
+
+#[tokio::main]
+async fn main() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).init();
+
+    let mut cfg = ServerConfig::from_env();
+    if cfg.database_url.is_none()
+        && cfg.local_logs_path.is_none()
+        && std::env::var("REFRACT_LOCAL_LOGS_PATH").ok().as_deref() != Some("none")
+    {
+        cfg.local_logs_path = Some(std::path::PathBuf::from(".refract-local/usage_logs.json"));
+    }
+    let state = AppState::from_config(&cfg)
+        .await
+        .expect("failed to initialize Refract server state");
+
+    if state.pg.is_none() {
+        info!(
+            local_dev_key = DEFAULT_LOCAL_DEV_KEY,
+            "Running in local zero-dependency memory mode (no DATABASE_URL set)"
+        );
+    }
+
+    spawn_failback_probe_loop(state.clone());
+    spawn_log_partition_maintenance_loop(state.clone());
+    spawn_upstream_rate_probe_loop(state.clone());
+
+    let app = build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr)
+        .await
+        .expect("failed to bind listen address");
+
+    info!(listen = %cfg.listen_addr, "Refract gateway listening");
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Shutting down Refract gateway, flushing pending ledger events...");
+        })
+        .await
+        .expect("server exited with error");
+
+    state.shutdown_ledger().await;
+}

@@ -1,0 +1,21 @@
+# Rust build caches & local artifacts
+/target
+Cargo.lock.bak
+**/*.rs.bk
+*.log
+*.pid
+
+# Frontend node_modules & prebuilt dist (rebuilt in container)
+web/node_modules
+web/dist
+web/*.tsbuildinfo
+
+# Local development & secret files
+.git
+.env
+.env.*
+!.env.example
+.refract-local
+docs/screenshots
+tmp
+debug

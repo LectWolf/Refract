@@ -1,0 +1,710 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use refract_ir::Protocol;
+use refract_router::{AccountHealth, AccountRole};
+use refract_server::{AppState, DEFAULT_LOCAL_DEV_KEY, build_app};
+use refract_store::NANO_PER_CNY;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tower::ServiceExt;
+
+async fn read_body_string(resp: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
+    // Primary upstream always returns 503 Service temporarily unavailable / api_error.
+    let pri_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pri_addr = pri_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = pri_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body =
+                r#"{"error":{"message":"Service temporarily unavailable","type":"api_error"}}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Backup upstream returns valid OpenAI Chat SSE stream with cached + reasoning usage.
+    let bak_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bak_addr = bak_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = bak_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "data: {\"id\":\"chat_bak_1\",\"object\":\"chat.completion.chunk\",\"model\":\"claude-sonnet-4-5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"}}]}\n\n",
+                "data: {\"id\":\"chat_bak_1\",\"object\":\"chat.completion.chunk\",\"model\":\"claude-sonnet-4-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":10},\"completion_tokens\":8}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+
+    // Register Primary (Anthropic native) and Backup (OpenAiChat only) under default `openai` group.
+    let add_pri = Request::builder()
+        .method("POST")
+        .uri("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "id": "acc_pri_e2e",
+                "group_id": "01930000-0000-7000-8000-000000000001",
+                "name": "Primary Anthropic",
+                "role": "primary",
+                "priority": 0,
+                "base_url": format!("http://{pri_addr}"),
+                "enabled_protocols": ["anthropic_messages"],
+                "credential": { "kind": "api_key", "key": "sk-pri-test" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(add_pri).await.unwrap().status(), StatusCode::OK);
+
+    let add_bak = Request::builder()
+        .method("POST")
+        .uri("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "id": "acc_bak_e2e",
+                "group_id": "01930000-0000-7000-8000-000000000001",
+                "name": "Backup Chat",
+                "role": "backup",
+                "priority": 1,
+                "base_url": format!("http://{bak_addr}"),
+                "enabled_protocols": ["open_ai_chat"],
+                "credential": { "kind": "api_key", "key": "sk-bak-test" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(add_bak).await.unwrap().status(), StatusCode::OK);
+
+    // 1. Unpriced model must be rejected with 403 ModelPriceNotConfigured.
+    let unpriced_req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("x-api-key", DEFAULT_LOCAL_DEV_KEY)
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let unpriced_resp = app.clone().oneshot(unpriced_req).await.unwrap();
+    assert_eq!(unpriced_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Configure CNY pricing via Admin API.
+    let set_price = Request::builder()
+        .method("POST")
+        .uri("/admin/prices")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "model_id": "claude-sonnet-4-5",
+                "enabled": true,
+                "mode": {
+                    "mode": "per_token",
+                    "input_per_m_nano": 10_000_000_000i64,
+                    "cache_read_per_m_nano": 1_000_000_000i64,
+                    "cache_write_5m_per_m_nano": 12_500_000_000i64,
+                    "cache_write_1h_per_m_nano": 20_000_000_000i64,
+                    "output_per_m_nano": 40_000_000_000i64
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(set_price).await.unwrap().status(), StatusCode::OK);
+
+    // 3. Anthropic streaming request hits Primary 503 -> fails over to Backup OpenAiChat -> IrPath transcoding.
+    let anth_req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("x-api-key", DEFAULT_LOCAL_DEV_KEY)
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let anth_resp = app.clone().oneshot(anth_req).await.unwrap();
+    assert_eq!(anth_resp.status(), StatusCode::OK);
+    assert_eq!(anth_resp.headers().get("x-accel-buffering").unwrap(), "no");
+    assert_eq!(anth_resp.headers().get("x-refract-path").unwrap(), "ir_path");
+    let sse_text = read_body_string(anth_resp).await;
+    assert!(sse_text.contains("event: message_start"));
+    assert!(sse_text.contains("event: message_stop"));
+
+    // Primary account must now be in ProbingFailback state (waiting 5m -> 10m failback probes).
+    let pri_slot = state.router.get_account("acc_pri_e2e").unwrap();
+    assert!(matches!(
+        pri_slot.health,
+        AccountHealth::ProbingFailback { .. }
+    ));
+    assert_eq!(pri_slot.role, AccountRole::Primary);
+
+    // 4. OpenAI Chat request hits Backup OpenAiChat -> FastPath zero-copy passthrough.
+    let chat_req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "claude-sonnet-4-5",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let chat_resp = app.clone().oneshot(chat_req).await.unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(chat_resp.headers().get("x-refract-path").unwrap(), "fast_path");
+    let fast_text = read_body_string(chat_resp).await;
+    assert!(fast_text.contains("data: [DONE]"));
+
+    // Wait for LedgerWorker periodic flush (200ms) and verify detailed user/admin logs.
+    tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+    let logs_req = Request::builder()
+        .method("GET")
+        .uri("/admin/logs")
+        .header("Authorization", "Bearer admin-secret")
+        .body(Body::empty())
+        .unwrap();
+    let logs_resp = app.clone().oneshot(logs_req).await.unwrap();
+    let logs_json: Value = serde_json::from_str(&read_body_string(logs_resp).await).unwrap();
+    let items = logs_json["items"].as_array().unwrap();
+    let billed_items: Vec<&Value> = items
+        .iter()
+        .filter(|it| it["status_code"].as_u64() == Some(200))
+        .collect();
+    let failed_items: Vec<&Value> = items
+        .iter()
+        .filter(|it| it["status_code"].as_u64().unwrap_or(200) >= 400)
+        .collect();
+    assert_eq!(billed_items.len(), 2);
+    assert_eq!(failed_items.len(), 1);
+    assert_eq!(failed_items[0]["status_code"].as_u64(), Some(403));
+    assert_eq!(failed_items[0]["cost_nano_cny"].as_i64(), Some(0));
+    assert!(billed_items[0]["cost_nano_cny"].as_i64().unwrap() > 0);
+    assert!((billed_items[0]["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+
+    // 5. Generate redeem code and verify atomic single-use redemption.
+    let gen_req = Request::builder()
+        .method("POST")
+        .uri("/admin/redeem-codes")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "prefix": "RFR",
+                "count": 1,
+                "amount_nano_cny": 50 * NANO_PER_CNY
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let gen_resp = app.clone().oneshot(gen_req).await.unwrap();
+    let gen_json: Value = serde_json::from_str(&read_body_string(gen_resp).await).unwrap();
+    let code = gen_json["codes"][0]["code"].as_str().unwrap().to_string();
+
+    let redeem_1 = Request::builder()
+        .method("POST")
+        .uri("/api/user/redeem")
+        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({ "code": code }).to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(redeem_1).await.unwrap().status(), StatusCode::OK);
+
+    // Second redemption must fail.
+    let redeem_2 = Request::builder()
+        .method("POST")
+        .uri("/api/user/redeem")
+        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({ "code": code }).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(redeem_2).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Quick compile-time sanity check on Protocol::OpenAiChat export usage.
+    assert!(Protocol::OpenAiChat.supports_streaming());
+}
+
+#[tokio::test]
+async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
+    let temp_dir = std::env::temp_dir().join(format!("refract_spa_test_{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(temp_dir.join("assets")).unwrap();
+    std::fs::write(
+        temp_dir.join("index.html"),
+        "<!doctype html><html><body>REFRACT_SPA_SHELL</body></html>",
+    )
+    .unwrap();
+    std::fs::write(temp_dir.join("assets").join("app.js"), "console.log('ok');").unwrap();
+
+    let mut state = AppState::new_local("admin-secret");
+    state.web_dir = Some(temp_dir.clone());
+    let app = build_app(state);
+
+    // 1. Add a priced model so `/v1/models` and `/api/public/catalog` surface it.
+    let add_price = Request::builder()
+        .method("POST")
+        .uri("/admin/prices")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "model_id": "gpt-6-luna",
+                "enabled": true,
+                "mode": {
+                    "mode": "per_token",
+                    "input_per_m_nano": 14_000_000_000i64,
+                    "cache_read_per_m_nano": 1_400_000_000i64,
+                    "cache_write_5m_per_m_nano": 17_500_000_000i64,
+                    "cache_write_1h_per_m_nano": 28_000_000_000i64,
+                    "output_per_m_nano": 56_000_000_000i64
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(add_price).await.unwrap().status(), StatusCode::OK);
+
+    // 2. Public catalog is accessible without auth.
+    let cat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/public/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cat_resp.status(), StatusCode::OK);
+    let cat_json: Value = serde_json::from_str(&read_body_string(cat_resp).await).unwrap();
+    assert_eq!(cat_json["models"][0]["model_id"], "gpt-6-luna");
+
+    // 3. Register a new user and obtain default API key.
+    let reg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "portal_tester",
+                        "email": "tester@refract.local",
+                        "password": "secret123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+    let reg_json: Value = serde_json::from_str(&read_body_string(reg_resp).await).unwrap();
+    let issued_key = reg_json["default_api_key"].as_str().unwrap().to_string();
+    assert!(issued_key.starts_with("sk-"));
+    assert_eq!(issued_key.len(), 67);
+    assert!(issued_key[3..]
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+    // 4. `/v1/models` works with the newly registered user's API key on the same port.
+    let models_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("Authorization", format!("Bearer {issued_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json: Value = serde_json::from_str(&read_body_string(models_resp).await).unwrap();
+    assert_eq!(models_json["object"], "list");
+    assert_eq!(models_json["data"][0]["id"], "gpt-6-luna");
+
+    // 5. Unknown `/v1/*` path returns JSON 404, NOT HTML.
+    let unknown_v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/unknown-endpoint")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_v1.status(), StatusCode::NOT_FOUND);
+    let err_body = read_body_string(unknown_v1).await;
+    assert!(!err_body.contains("REFRACT_SPA_SHELL"));
+
+    // 6. Root `/` and soft-routed `/console/groups` serve SPA HTML, while `/assets/app.js` serves JS.
+    let root_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    assert!(read_body_string(root_resp).await.contains("REFRACT_SPA_SHELL"));
+
+    let soft_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/console/groups")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(soft_resp.status(), StatusCode::OK);
+    assert!(read_body_string(soft_resp).await.contains("REFRACT_SPA_SHELL"));
+
+    let asset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert!(read_body_string(asset_resp).await.contains("console.log('ok')"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit() {
+    // Mock upstream inspecting the rewritten model field in request body.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req_str.contains("upstream-mapped-model"),
+                "expected mapped model in request body, got: {req_str}"
+            );
+            let body = json!({
+                "id": "chat_map_1",
+                "object": "chat.completion",
+                "model": "upstream-mapped-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 500 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+
+    // Configure pricing for `alias-gpt`.
+    let set_price = Request::builder()
+        .method("POST")
+        .uri("/admin/prices")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "model_id": "alias-gpt",
+                "enabled": true,
+                "mode": {
+                    "mode": "per_token",
+                    "input_per_m_nano": 10_000_000_000i64,
+                    "cache_read_per_m_nano": 1_000_000_000i64,
+                    "cache_write_5m_per_m_nano": 10_000_000_000i64,
+                    "cache_write_1h_per_m_nano": 10_000_000_000i64,
+                    "output_per_m_nano": 20_000_000_000i64
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(set_price).await.unwrap().status(), StatusCode::OK);
+
+    // Create an exclusive VIP group with lower multiplier (0.5x) and model mapping.
+    let vip_grp_id = "01930000-0000-7000-8000-000000000999";
+    let add_grp = Request::builder()
+        .method("POST")
+        .uri("/admin/groups")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "id": vip_grp_id,
+                "slug": "vip-pool",
+                "name": "VIP 专属池",
+                "category": "open_ai",
+                "rate_multiplier_bps": 5000,
+                "supported_models": ["*"],
+                "fallback_protocols": ["open_ai_chat"],
+                "visibility": "exclusive",
+                "model_mapping": { "alias-gpt": "upstream-mapped-model" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(add_grp).await.unwrap().status(), StatusCode::OK);
+
+    // Add account in VIP group with 0.25x upstream cost multiplier so profit is positive.
+    let add_acc = Request::builder()
+        .method("POST")
+        .uri("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "id": "acc_vip_1",
+                "group_id": vip_grp_id,
+                "name": "VIP Upstream",
+                "role": "primary",
+                "priority": 0,
+                "base_url": format!("http://{addr}"),
+                "enabled_protocols": ["open_ai_chat"],
+                "cost_multiplier_bps": 2500,
+                "credential": { "kind": "api_key", "key": "sk-vip" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(add_acc).await.unwrap().status(), StatusCode::OK);
+
+    // Register a regular user & authorize VIP exclusive group + per-group multiplier (0.8x).
+    let reg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "vip_user",
+                        "email": "vip@refract.local",
+                        "password": "password123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let reg_json: Value = serde_json::from_str(&read_body_string(reg_resp).await).unwrap();
+    let user_id = reg_json["user"]["id"].as_str().unwrap().to_string();
+    let sess_token = reg_json["token"].as_str().unwrap().to_string();
+
+    // Credit user balance and grant exclusive group + group multiplier.
+    let adj = Request::builder()
+        .method("POST")
+        .uri(format!("/admin/tenants/{user_id}/adjust-balance"))
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({ "delta_nano_cny": 10 * NANO_PER_CNY }).to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(adj).await.unwrap().status(), StatusCode::OK);
+
+    let upd = Request::builder()
+        .method("PUT")
+        .uri(format!("/admin/tenants/{user_id}"))
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "allowed_exclusive_groups": ["vip-pool"],
+                "group_multipliers_bps": { "vip-pool": 8000 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(upd).await.unwrap().status(), StatusCode::OK);
+
+    // Create an auto_best_value key named "创作工作台专用 Key".
+    let ck_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/user/keys")
+                .header("Authorization", format!("Bearer {sess_token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "创作工作台专用 Key",
+                        "routing_mode": "auto_best_value"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ck_resp.status(), StatusCode::OK);
+    let ck_json: Value = serde_json::from_str(&read_body_string(ck_resp).await).unwrap();
+    let key_id = ck_json["record"]["id"].as_str().unwrap().to_string();
+    let raw_key = ck_json["raw_key"].as_str().unwrap().to_string();
+
+    // Call /v1/chat/completions with `alias-gpt` -> picks `vip-pool` (lowest rate) and rewrites model.
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Authorization", format!("Bearer {raw_key}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "alias-gpt",
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+
+    // Soft-delete the key and verify it returns 401 afterwards, then restore it.
+    let del_k = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/user/keys/{key_id}"))
+        .header("Authorization", format!("Bearer {sess_token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(del_k).await.unwrap().status(), StatusCode::OK);
+
+    // Wait for ledger flush and confirm logs still preserve `api_key_name` and profit metrics.
+    tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+    let ov_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/overview")
+                .header("Authorization", "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ov_json: Value = serde_json::from_str(&read_body_string(ov_resp).await).unwrap();
+    assert!(ov_json["total_profit_nano_cny"].as_i64().unwrap() > 0);
+
+    let logs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/logs")
+                .header("Authorization", "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let logs_json: Value = serde_json::from_str(&read_body_string(logs_resp).await).unwrap();
+    assert_eq!(logs_json["items"][0]["api_key_name"], "创作工作台专用 Key");
+    assert!(logs_json["items"][0]["profit_nano_cny"].as_i64().unwrap() > 0);
+
+    // Restore soft-deleted key.
+    let res_k = Request::builder()
+        .method("POST")
+        .uri(format!("/api/user/keys/{key_id}/restore"))
+        .header("Authorization", format!("Bearer {sess_token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(res_k).await.unwrap().status(), StatusCode::OK);
+
+    // Check channel monitor & export endpoints.
+    let mon_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/channel-monitor")
+                .header("Authorization", "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mon_resp.status(), StatusCode::OK);
+    let exp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/accounts/export")
+                .header("Authorization", "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+}

@@ -1,0 +1,12 @@
+[package]
+name = "refract-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+refract-ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

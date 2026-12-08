@@ -1,0 +1,4 @@
+data: {"responseId":"gem_redacted_01","modelVersion":"gemini-2.5-pro","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Checking constraints...","thought":true,"thoughtSignature":"sig_gem_redacted_01"}]}}],"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":200,"candidatesTokenCount":0,"thoughtsTokenCount":60,"totalTokenCount":560}}
+
+data: {"responseId":"gem_redacted_01","modelVersion":"gemini-2.5-pro","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":200,"candidatesTokenCount":40,"thoughtsTokenCount":60,"totalTokenCount":600}}
+

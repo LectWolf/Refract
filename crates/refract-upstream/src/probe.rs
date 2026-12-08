@@ -1,0 +1,333 @@
+use std::time::Duration;
+
+use refract_ir::{
+    CanonicalError, ErrorKind, Protocol, ProtocolEndpointConfig, ProtocolProbeStatus,
+};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Template-driven upstream balance/usage probe (e.g. `{{baseUrl}}/v1/usage`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceProbeConfig {
+    pub url_template: String,
+    #[serde(default = "default_method")]
+    pub method: String,
+    #[serde(default)]
+    pub extra_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub used_path: Option<String>,
+    #[serde(default)]
+    pub limit_path: Option<String>,
+    #[serde(default)]
+    pub remaining_path: Option<String>,
+    #[serde(default = "default_divisor")]
+    pub unit_divisor: f64,
+}
+
+fn default_method() -> String {
+    "GET".to_string()
+}
+
+fn default_divisor() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceProbeResult {
+    pub used: Option<f64>,
+    pub limit: Option<f64>,
+    pub remaining: Option<f64>,
+    pub raw: Value,
+}
+
+/// Renders `{{baseUrl}}` templates cleanly without producing double slashes.
+pub fn render_probe_url(template: &str, base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    template.replace("{{baseUrl}}", trimmed)
+}
+
+/// Extracts a numeric value from JSON using dot-separated keys and numeric array indices
+/// (supports optional leading `$.`, e.g. `$.data.total_usage` or `items.0.remaining`).
+pub fn extract_json_number(root: &Value, dot_path: &str) -> Option<f64> {
+    let normalized = dot_path.trim().strip_prefix("$.").unwrap_or(dot_path.trim());
+    let mut current = root;
+    for seg in normalized.split('.') {
+        if seg.is_empty() {
+            continue;
+        }
+        current = match current {
+            Value::Object(map) => map.get(seg)?,
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                arr.get(idx)?
+            }
+            _ => return None,
+        };
+    }
+    match current {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+pub async fn execute_balance_probe(
+    client: &reqwest::Client,
+    cfg: &BalanceProbeConfig,
+    base_url: &str,
+    auth_headers: &[(String, String)],
+) -> Result<BalanceProbeResult, CanonicalError> {
+    let url = render_probe_url(&cfg.url_template, base_url);
+    let method = Method::from_bytes(cfg.method.trim().to_ascii_uppercase().as_bytes())
+        .map_err(|e| CanonicalError::bad_request(format!("invalid probe HTTP method: {e}")))?;
+
+    let mut req = client.request(method, &url).timeout(Duration::from_secs(15));
+    for (k, v) in auth_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    for (k, v) in &cfg.extra_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            502,
+            format!("balance probe request failed: {e}"),
+        )
+    })?;
+
+    let status = resp.status();
+    let raw_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            status.as_u16(),
+            format!("balance probe returned HTTP {status}: {raw_text}"),
+        ));
+    }
+
+    let raw: Value = serde_json::from_str(&raw_text).map_err(|e| {
+        CanonicalError::codec(format!("balance probe returned non-JSON payload: {e}"))
+    })?;
+
+    let div = if cfg.unit_divisor == 0.0 {
+        1.0
+    } else {
+        cfg.unit_divisor
+    };
+
+    let used = cfg
+        .used_path
+        .as_deref()
+        .and_then(|p| extract_json_number(&raw, p))
+        .map(|v| v / div);
+    let limit = cfg
+        .limit_path
+        .as_deref()
+        .and_then(|p| extract_json_number(&raw, p))
+        .map(|v| v / div);
+    let remaining = cfg
+        .remaining_path
+        .as_deref()
+        .and_then(|p| extract_json_number(&raw, p))
+        .map(|v| v / div)
+        .or_else(|| match (limit, used) {
+            (Some(l), Some(u)) => Some((l - u).max(0.0)),
+            _ => None,
+        });
+
+    Ok(BalanceProbeResult {
+        used,
+        limit,
+        remaining,
+        raw,
+    })
+}
+
+/// Sends a minimal non-streaming probe to verify whether an upstream account supports `protocol`.
+pub async fn probe_single_protocol(
+    client: &reqwest::Client,
+    endpoint: &ProtocolEndpointConfig,
+    protocol: Protocol,
+    model: &str,
+    auth_headers: &[(String, String)],
+) -> ProtocolProbeStatus {
+    let url = endpoint.resolve_url(protocol, Some(model), false);
+    let body = match protocol {
+        Protocol::OpenAiChat => json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "ping" }]
+        }),
+        Protocol::OpenAiResponses => json!({
+            "model": model,
+            "stream": false,
+            "max_output_tokens": 1,
+            "input": "ping"
+        }),
+        Protocol::AnthropicMessages => json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "ping" }]
+        }),
+        Protocol::GeminiGenAi | Protocol::GeminiImage => json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
+            "generationConfig": { "maxOutputTokens": 1 }
+        }),
+        Protocol::OpenAiImage => json!({
+            "model": model,
+            "prompt": "",
+            "n": 1
+        }),
+    };
+
+    let mut req = client
+        .post(&url)
+        .timeout(Duration::from_secs(15))
+        .json(&body);
+    for (k, v) in auth_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if protocol == Protocol::AnthropicMessages {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => ProtocolProbeStatus::Supported,
+        Ok(resp) => {
+            let status = resp.status();
+            let snippet = resp.text().await.unwrap_or_default();
+            let lower = snippet.to_ascii_lowercase();
+            // Zero-cost image endpoint validation: an empty prompt that triggers parameter 400
+            // (without model_not_found / auth / unsupported errors) proves endpoint + model support.
+            if protocol == Protocol::OpenAiImage
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && !lower.contains("model_not_found")
+                && !lower.contains("does not exist")
+                && !lower.contains("not found")
+                && !lower.contains("not supported")
+                && !lower.contains("unsupported")
+                && !lower.contains("invalid_api_key")
+                && !lower.contains("unauthorized")
+                && !lower.contains("forbidden")
+                && !lower.contains("insufficient")
+            {
+                return ProtocolProbeStatus::Supported;
+            }
+            let short: String = snippet.chars().take(180).collect();
+            ProtocolProbeStatus::Unsupported {
+                reason: format!("HTTP {status}: {short}"),
+            }
+        }
+        Err(e) => ProtocolProbeStatus::Unsupported {
+            reason: format!("request failed: {e}"),
+        },
+    }
+}
+
+/// Active failback health check used for failed Primary accounts (e.g. 5m -> 10m -> 10m).
+pub async fn execute_health_probe(
+    client: &reqwest::Client,
+    url: &str,
+    auth_headers: &[(String, String)],
+    timeout: Duration,
+) -> bool {
+    let mut req = client.get(url).timeout(timeout);
+    for (k, v) in auth_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    matches!(req.send().await, Ok(resp) if resp.status().is_success())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[test]
+    fn renders_base_url_template_and_extracts_nested_json_numbers() {
+        assert_eq!(
+            render_probe_url("{{baseUrl}}/v1/usage", "https://api.example.com/"),
+            "https://api.example.com/v1/usage"
+        );
+        let sample = json!({
+            "total_usage": 1250,
+            "data": {
+                "grants": [{ "hard_limit_usd": 50.0 }]
+            }
+        });
+        assert_eq!(extract_json_number(&sample, "$.total_usage"), Some(1250.0));
+        assert_eq!(
+            extract_json_number(&sample, "data.grants.0.hard_limit_usd"),
+            Some(50.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn balance_probe_and_health_probe_work_against_local_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let req_str = String::from_utf8_lossy(&buf);
+                let body = if req_str.starts_with("GET /v1/usage") {
+                    r#"{"total_usage":2500,"hard_limit":10000}"#
+                } else {
+                    r#"{"data":[{"id":"gpt-6-luna"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://{addr}");
+        let cfg = BalanceProbeConfig {
+            url_template: "{{baseUrl}}/v1/usage".into(),
+            method: "GET".into(),
+            extra_headers: vec![],
+            used_path: Some("total_usage".into()),
+            limit_path: Some("hard_limit".into()),
+            remaining_path: None,
+            unit_divisor: 100.0,
+        };
+
+        let result = execute_balance_probe(
+            &client,
+            &cfg,
+            &base_url,
+            &[("Authorization".into(), "Bearer sk-test".into())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.used, Some(25.0));
+        assert_eq!(result.limit, Some(100.0));
+        assert_eq!(result.remaining, Some(75.0));
+
+        assert!(
+            execute_health_probe(
+                &client,
+                &format!("{base_url}/v1/models"),
+                &[],
+                Duration::from_secs(3),
+            )
+            .await
+        );
+    }
+}

@@ -1,0 +1,125 @@
+use std::time::{Duration, Instant};
+
+use refract_ir::Protocol;
+use refract_upstream::execute_health_probe;
+use tracing::{info, warn};
+
+use crate::state::AppState;
+
+/// Periodically checks failed Primary accounts whose failback probe interval (5m -> 10m -> 10m) is due.
+pub fn spawn_failback_probe_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = Instant::now();
+            let due_ids = state.router.due_failback_probes(now);
+            for acc_id in due_ids {
+                let runtime = {
+                    let guard = state.records.read().await;
+                    guard.runtimes.get(&acc_id).cloned()
+                };
+                let Some(rt) = runtime else {
+                    continue;
+                };
+                let Ok(client) = state.clients.client_for(&rt.proxy).await else {
+                    continue;
+                };
+                let probe_proto = rt
+                    .endpoint
+                    .enabled_protocols
+                    .iter()
+                    .copied()
+                    .next()
+                    .unwrap_or(Protocol::OpenAiChat);
+                let base = rt.endpoint.base_url.trim_end_matches('/');
+                let probe_url = format!("{base}/v1/models");
+                let auth_headers = state
+                    .creds
+                    .resolve_auth_headers(&acc_id, probe_proto, false)
+                    .await
+                    .unwrap_or_default();
+
+                let healthy = execute_health_probe(
+                    &client,
+                    &probe_url,
+                    &auth_headers,
+                    Duration::from_secs(10),
+                )
+                .await;
+                if healthy {
+                    info!(account_id = %acc_id, "Primary account recovered, auto-failing back");
+                    state.router.record_probe_result(&acc_id, true, None, Instant::now());
+                } else {
+                    warn!(account_id = %acc_id, "Primary account failback probe still failing");
+                    state.router.record_probe_result(
+                        &acc_id,
+                        false,
+                        Some("failback probe failed".to_string()),
+                        Instant::now(),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Ensures daily partitions exist and drops expired `request_logs_YYYYMMDD` partitions in PG 18.
+pub fn spawn_log_partition_maintenance_loop(state: AppState) {
+    let Some(pg) = state.pg.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(e) = pg.ensure_daily_log_partitions(7).await {
+                warn!("failed ensuring daily log partitions: {e}");
+            }
+            match pg.get_log_retention_days().await {
+                Ok(days) => {
+                    if let Ok(dropped) = pg.drop_expired_log_partitions(days).await
+                        && !dropped.is_empty()
+                    {
+                        info!(?dropped, retention_days = days, "dropped expired request_logs partitions");
+                    }
+                }
+                Err(e) => warn!("failed reading log_retention_days: {e}"),
+            }
+        }
+    });
+}
+
+/// Periodically runs upstream billing rate probe across enabled API-key accounts according to `upstream_rate_probe`.
+pub fn spawn_upstream_rate_probe_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let cfg = {
+                let guard = state.records.read().await;
+                guard.site_settings.upstream_rate_probe.clone()
+            };
+            if !cfg.enabled {
+                continue;
+            }
+            let interval_secs = (cfg.interval_minutes.clamp(5, 1440) as i64) * 60;
+            let last_run = state.upstream_probe_status.read().await.last_run_at;
+            let is_due = last_run
+                .is_none_or(|t| (chrono::Utc::now() - t).num_seconds() >= interval_secs);
+            if is_due {
+                let status = crate::routes::probe_all_upstream_rates(&state).await;
+                if status.synced_count > 0 {
+                    info!(
+                        probed = status.probed_count,
+                        synced = status.synced_count,
+                        "upstream multiplier probe cycle synced rates"
+                    );
+                }
+            }
+        }
+    });
+}

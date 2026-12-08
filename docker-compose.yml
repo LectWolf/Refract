@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: refract-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-refract}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-refract_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-refract}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-refract} -d $${POSTGRES_DB:-refract}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:8-alpine
+    container_name: refract-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  refract:
+    image: ${REFRACT_IMAGE:-ghcr.io/lectwolf/refract:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: refract-gateway
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${REFRACT_PORT:-5173}:5173"
+    environment:
+      REFRACT_LISTEN_ADDR: 0.0.0.0:5173
+      REFRACT_ADMIN_TOKEN: ${REFRACT_ADMIN_TOKEN:-refract-change-me}
+      REFRACT_DEFAULT_ADMIN_USERNAME: ${REFRACT_DEFAULT_ADMIN_USERNAME:-Admin}
+      REFRACT_DEFAULT_ADMIN_EMAIL: ${REFRACT_DEFAULT_ADMIN_EMAIL:-admin@refract.dev}
+      REFRACT_DEFAULT_ADMIN_PASSWORD: ${REFRACT_DEFAULT_ADMIN_PASSWORD:-refract123456}
+      DATABASE_URL: postgres://${POSTGRES_USER:-refract}:${POSTGRES_PASSWORD:-refract_change_me}@postgres:5432/${POSTGRES_DB:-refract}
+      REDIS_URL: redis://redis:6379
+      PG_MAX_CONNECTIONS: ${PG_MAX_CONNECTIONS:-16}
+      REFRACT_WEB_DIR: /app/web/dist
+      REFRACT_LOCAL_LOGS_PATH: /app/data/usage_logs.json
+      LEDGER_BATCH_SIZE: ${LEDGER_BATCH_SIZE:-100}
+      LEDGER_FLUSH_MS: ${LEDGER_FLUSH_MS:-300}
+    volumes:
+      - refract_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5173/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  pg_data:
+  redis_data:
+  refract_data:

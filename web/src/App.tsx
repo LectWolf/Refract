@@ -1,0 +1,1431 @@
+import { AnimatePresence, motion } from 'framer-motion';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Activity,
+  Bell,
+  ChevronDown,
+  Coins,
+  ExternalLink,
+  FileText,
+  Gift,
+  Home,
+  Image as ImageIcon,
+  KeyRound,
+  Layers,
+  LayoutDashboard,
+  LogOut,
+  Megaphone,
+  Menu,
+  Moon,
+  Network,
+  Search,
+  Server,
+  Settings,
+  Sun,
+  Ticket,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { MarkdownView } from './components/MarkdownView';
+import { ModelMarketplaceView } from './components/ModelMarketplaceView';
+import { PrismLogo } from './components/PrismLogo';
+import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
+import { Dialog } from './components/ui/Dialog';
+import { ToastViewport, type ToastItem } from './components/ui/Toast';
+import { Tooltip } from './components/ui/Tooltip';
+import {
+  ApiError,
+  getAdminToken,
+  getAuthMe,
+  getHealth,
+  getOverview,
+  getPublicCatalog,
+  getSessionToken,
+  getSettings,
+  getUserProfile,
+  listAccounts,
+  listGroups,
+  listPrices,
+  listProxies,
+  listPublicAnnouncements,
+  listRedeemCodes,
+  listTenants,
+  logoutSession,
+  setAdminToken,
+  setPendingAffCode,
+  setSessionToken,
+  validateAffCode,
+} from './lib/api';
+import { formatCnyShort } from './lib/format';
+import { useRouter } from './lib/router';
+import type {
+  AccountWithHealth,
+  AnnouncementRecord,
+  AuthUser,
+  GroupConfig,
+  ModelPriceRule,
+  OverviewData,
+  ProxyPoolState,
+  RedeemCodeRecord,
+  SettingsData,
+  SiteSettings,
+  TenantRecord,
+} from './lib/types';
+import { AffiliatePage } from './pages/AffiliatePage';
+import { AnnouncementsPage } from './pages/AnnouncementsPage';
+import { ApiKeysPage } from './pages/ApiKeysPage';
+import { BalancePage } from './pages/BalancePage';
+import { ChannelMonitorPage } from './pages/ChannelMonitorPage';
+import { ChannelsPage } from './pages/ChannelsPage';
+import { GroupsPage } from './pages/GroupsPage';
+import { LandingPage } from './pages/LandingPage';
+import { LoginPage } from './pages/LoginPage';
+import { MyAccountsPage } from './pages/MyAccountsPage';
+import { OverviewPage } from './pages/OverviewPage';
+import { PricingPage } from './pages/PricingPage';
+import { ProxiesPage } from './pages/ProxiesPage';
+import { RedeemPage } from './pages/RedeemPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { StudioPage } from './pages/StudioPage';
+import { UsageRecordsPage } from './pages/UsageRecordsPage';
+import { UsersPage } from './pages/UsersPage';
+
+const BOOT_CACHE_KEY = 'refract_boot_cache';
+
+interface BootSnapshot {
+  user?: AuthUser | null;
+  balanceNano?: number | null;
+  overview?: OverviewData | null;
+}
+
+function readBootSnapshot(): BootSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(BOOT_CACHE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as BootSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function writeBootSnapshot(snap: BootSnapshot | null): void {
+  try {
+    if (!snap) {
+      sessionStorage.removeItem(BOOT_CACHE_KEY);
+    } else {
+      sessionStorage.setItem(BOOT_CACHE_KEY, JSON.stringify(snap));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+type ViewKey =
+  | 'overview'
+  | 'usage'
+  | 'keys'
+  | 'self_accounts'
+  | 'models'
+  | 'studio'
+  | 'billing'
+  | 'aff'
+  | 'groups'
+  | 'channels'
+  | 'monitor'
+  | 'pricing'
+  | 'proxies'
+  | 'users'
+  | 'redeem'
+  | 'announcements'
+  | 'settings';
+
+function pathToView(path: string, isAdmin: boolean): ViewKey {
+  if (
+    path.startsWith('/portal/usage') ||
+    path.startsWith('/console/logs') ||
+    path.startsWith('/portal/logs')
+  ) {
+    return 'usage';
+  }
+  if (path.startsWith('/portal/models') || path.startsWith('/console/models')) return 'models';
+  if (path.startsWith('/studio') || path.startsWith('/console/playground')) return 'studio';
+  if (path.startsWith('/portal/monitor') || path.startsWith('/console/monitor')) return 'monitor';
+  if (path.startsWith('/portal/aff')) return 'aff';
+  if (path.startsWith('/console/groups')) return 'groups';
+  if (path.startsWith('/console/channels')) return 'channels';
+  if (path.startsWith('/console/pricing')) return 'pricing';
+  if (path.startsWith('/console/proxies')) return 'proxies';
+  if (path.startsWith('/console/users')) return 'users';
+  if (path.startsWith('/console/redeem')) return 'redeem';
+  if (path.startsWith('/console/announcements')) return 'announcements';
+  if (path.startsWith('/console/settings')) return 'settings';
+  if (path.startsWith('/portal/billing')) return 'billing';
+  if (path.startsWith('/portal/accounts')) return 'self_accounts';
+  if (path.startsWith('/portal')) return 'keys';
+  return isAdmin ? 'overview' : 'keys';
+}
+
+const SEEN_POPUPS_KEY = 'refract_seen_popup_announcements_v1';
+const SEEN_BELL_KEY = 'refract_seen_bell_stamp_v1';
+
+function readSeenPopupStamps(): string[] {
+  try {
+    const raw = localStorage.getItem(SEEN_POPUPS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function markSeenPopupStamp(stamp: string) {
+  try {
+    const list = readSeenPopupStamps();
+    if (!list.includes(stamp)) {
+      localStorage.setItem(SEEN_POPUPS_KEY, JSON.stringify([...list.slice(-49), stamp]));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function App() {
+  const { path, navigate } = useRouter();
+
+  const initialBoot = useMemo(() => {
+    const hasAuth = Boolean(getSessionToken() || getAdminToken());
+    return hasAuth ? readBootSnapshot() : null;
+  }, []);
+
+  const [dark, setDark] = useState<boolean>(() => localStorage.getItem('refract_theme') === 'dark');
+  const [authChecked, setAuthChecked] = useState<boolean>(() => Boolean(initialBoot?.user));
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => initialBoot?.user ?? null);
+  const [hasTokenAccess, setHasTokenAccess] = useState<boolean>(() => Boolean(getAdminToken()));
+
+  const [loading, setLoading] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [usageInitialUser, setUsageInitialUser] = useState<string | undefined>(undefined);
+  const [usageInitialModel, setUsageInitialModel] = useState<string | undefined>(undefined);
+  const [channelsInitialGroupFilter, setChannelsInitialGroupFilter] = useState<string | undefined>(
+    undefined,
+  );
+  const [siteSettings, setSiteSettings] = useState<SiteSettings | null>(null);
+  const [publicAnnouncements, setPublicAnnouncements] = useState<AnnouncementRecord[]>([]);
+  const [announcementsOpen, setAnnouncementsOpen] = useState(false);
+  const [popupAnnouncement, setPopupAnnouncement] = useState<AnnouncementRecord | null>(null);
+  const [bellSeenStamp, setBellSeenStamp] = useState<string>(
+    () => localStorage.getItem(SEEN_BELL_KEY) || '',
+  );
+  const [balanceNano, setBalanceNano] = useState<number | null>(
+    () => initialBoot?.balanceNano ?? initialBoot?.user?.balance_nano_cny ?? null,
+  );
+
+  const [avatarOpen, setAvatarOpen] = useState(false);
+  const [avatarMenuPos, setAvatarMenuPos] = useState<{ top: number; right: number } | null>(null);
+  const avatarBtnRef = useRef<HTMLButtonElement | null>(null);
+  const avatarMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [overview, setOverview] = useState<OverviewData | null>(
+    () => initialBoot?.overview ?? null,
+  );
+  const [groups, setGroups] = useState<GroupConfig[]>([]);
+  const [accounts, setAccounts] = useState<AccountWithHealth[]>([]);
+  const [prices, setPrices] = useState<ModelPriceRule[]>([]);
+  const [users, setUsers] = useState<TenantRecord[]>([]);
+  const [redeemCodes, setRedeemCodes] = useState<RedeemCodeRecord[]>([]);
+  const [settings, setSettings] = useState<SettingsData | null>(null);
+  const [proxiesState, setProxiesState] = useState<ProxyPoolState>({
+    configured: false,
+    proxies: {},
+    pool_items: [],
+    clash_subscriptions: [],
+    bound_counts: {},
+  });
+
+  const isAdmin = currentUser?.role === 'admin' || (!currentUser && hasTokenAccess);
+  const viewKey = pathToView(path, isAdmin);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    localStorage.setItem('refract_theme', dark ? 'dark' : 'light');
+  }, [dark]);
+
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [path]);
+
+  // Implicit ?aff=<code> capture: validate against backend, overwrite old pending aff silently, clean URL
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const aff = url.searchParams.get('aff')?.trim();
+    if (!aff) return;
+    url.searchParams.delete('aff');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    validateAffCode(aff)
+      .then((res) => {
+        if (res.valid) {
+          setPendingAffCode(res.code || aff);
+        }
+      })
+      .catch(() => null);
+  }, []);
+
+  const loadPublicSiteAndAnnouncements = useCallback(async () => {
+    try {
+      const [cat, list] = await Promise.all([
+        getPublicCatalog().catch(() => null),
+        listPublicAnnouncements().catch(() => []),
+      ]);
+      if (cat?.site) {
+        setSiteSettings(cat.site);
+      }
+      setPublicAnnouncements(list);
+      const seenPopups = readSeenPopupStamps();
+      const firstPopup = list.find(
+        (a) => a.notify_mode === 'popup' && !seenPopups.includes(`${a.id}:${a.updated_at}`),
+      );
+      if (firstPopup) {
+        setPopupAnnouncement(firstPopup);
+      }
+    } catch {
+      // ignore public metadata errors
+    }
+  }, []);
+
+  useEffect(() => {
+    loadPublicSiteAndAnnouncements();
+  }, [loadPublicSiteAndAnnouncements]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      } else if (e.key === 'Escape') {
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    if (!avatarOpen) return;
+    const updatePos = () => {
+      const rect = avatarBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setAvatarMenuPos({
+        top: rect.bottom + 8,
+        right: Math.max(12, window.innerWidth - rect.right),
+      });
+    };
+    updatePos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (avatarBtnRef.current?.contains(target) || avatarMenuRef.current?.contains(target)) {
+        return;
+      }
+      setAvatarOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAvatarOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [avatarOpen]);
+
+  const notify = useCallback(
+    (
+      message: string,
+      variant: 'success' | 'error' | 'info' = 'info',
+      action?: { label: string; onClick: () => void | Promise<void> },
+    ) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const durationMs = action ? 6500 : variant === 'error' ? 4200 : 3400;
+      setToasts((prev) => [...prev.slice(-3), { id, message, variant, durationMs, action }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, durationMs);
+    },
+    [],
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const clearExpiredSession = useCallback(
+    (redirectLogin = false, silent = false) => {
+      writeBootSnapshot(null);
+      setSessionToken('');
+      setAdminToken('');
+      setCurrentUser(null);
+      setHasTokenAccess(false);
+      if (!silent) {
+        notify('登录状态已失效，请重新登录', 'info');
+      }
+      if (redirectLogin) {
+        navigate('/login', true);
+      }
+    },
+    [navigate, notify],
+  );
+
+  // Verify initial session cleanly — stale tokens after local server restart are wiped silently.
+  useEffect(() => {
+    (async () => {
+      const sess = getSessionToken();
+      if (sess) {
+        try {
+          const res = await getAuthMe();
+          setCurrentUser(res.user);
+          setBalanceNano(res.user.balance_nano_cny);
+          setHasTokenAccess(true);
+          writeBootSnapshot({
+            user: res.user,
+            balanceNano: res.user.balance_nano_cny,
+            overview: readBootSnapshot()?.overview ?? null,
+          });
+        } catch {
+          writeBootSnapshot(null);
+          setSessionToken('');
+          setAdminToken('');
+          setCurrentUser(null);
+          setHasTokenAccess(false);
+        }
+      }
+      setAuthChecked(true);
+    })();
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    setLoading(true);
+    await getHealth().catch(() => null);
+
+    if (!currentUser && !hasTokenAccess) {
+      setLoading(false);
+      return;
+    }
+
+    try {
+      const profilePromise = getUserProfile()
+        .then((p) => setBalanceNano(p.balance_nano_cny))
+        .catch(() => null);
+
+      if (isAdmin) {
+        const [ov, grp, acc, pr, tn, rc, st, px] = await Promise.all([
+          getOverview(),
+          listGroups(),
+          listAccounts(),
+          listPrices(),
+          listTenants(),
+          listRedeemCodes(),
+          getSettings(),
+          listProxies(),
+          profilePromise,
+        ]);
+        setOverview(ov);
+        setGroups(grp);
+        setAccounts(acc);
+        setPrices(pr);
+        setUsers(tn);
+        setRedeemCodes(rc);
+        setSettings(st);
+        setProxiesState(px);
+        writeBootSnapshot({
+          user: currentUser ?? readBootSnapshot()?.user ?? null,
+          balanceNano: readBootSnapshot()?.balanceNano ?? balanceNano,
+          overview: ov,
+        });
+      } else {
+        await profilePromise;
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        clearExpiredSession(true, false);
+      } else {
+        notify(e instanceof Error ? e.message : '拉取系统数据失败', 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [currentUser, hasTokenAccess, isAdmin, clearExpiredSession, notify]);
+
+  useEffect(() => {
+    if (authChecked && (currentUser || hasTokenAccess)) {
+      refreshAll();
+    }
+  }, [authChecked, currentUser, hasTokenAccess, refreshAll]);
+
+  async function handleLogout() {
+    setAvatarOpen(false);
+    writeBootSnapshot(null);
+    await logoutSession();
+    setAdminToken('');
+    setCurrentUser(null);
+    setHasTokenAccess(false);
+    notify('已退出登录', 'info');
+    navigate('/');
+  }
+
+  const navGroups: {
+    group: string;
+    items: { path: string; key: ViewKey; label: string; icon: ReactNode; adminOnly?: boolean }[];
+  }[] = useMemo(
+    () => [
+      {
+        group: '概览与审计',
+        items: [
+          {
+            path: '/console',
+            key: 'overview',
+            label: '数据总览',
+            icon: <LayoutDashboard className="h-4 w-4" />,
+            adminOnly: true,
+          },
+        ],
+      },
+      {
+        group: '使用与接入',
+        items: [
+          {
+            path: '/portal/keys',
+            key: 'keys',
+            label: 'API 密钥',
+            icon: <KeyRound className="h-4 w-4" />,
+          },
+          ...(currentUser?.allow_self_accounts
+            ? [
+                {
+                  path: '/portal/accounts',
+                  key: 'self_accounts' as ViewKey,
+                  label: '我的账号',
+                  icon: <Server className="h-4 w-4" />,
+                },
+              ]
+            : []),
+          {
+            path: '/portal/models',
+            key: 'models',
+            label: '模型广场',
+            icon: <Layers className="h-4 w-4" />,
+          },
+          {
+            path: '/studio',
+            key: 'studio',
+            label: '生图工作台',
+            icon: <ImageIcon className="h-4 w-4" />,
+          },
+          {
+            path: '/portal/usage',
+            key: 'usage',
+            label: '使用记录',
+            icon: <FileText className="h-4 w-4" />,
+          },
+          {
+            path: '/portal/monitor',
+            key: 'monitor',
+            label: '渠道状态',
+            icon: <Activity className="h-4 w-4" />,
+          },
+          {
+            path: '/portal/billing',
+            key: 'billing',
+            label: '余额与充值',
+            icon: <Wallet className="h-4 w-4" />,
+          },
+          {
+            path: '/portal/aff',
+            key: 'aff',
+            label: '邀请返利',
+            icon: <Gift className="h-4 w-4" />,
+          },
+        ],
+      },
+      {
+        group: '网关与运营',
+        items: [
+          {
+            path: '/console/groups',
+            key: 'groups',
+            label: '分组管理',
+            icon: <Layers className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/channels',
+            key: 'channels',
+            label: '渠道管理',
+            icon: <Server className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/pricing',
+            key: 'pricing',
+            label: '模型定价',
+            icon: <Coins className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/proxies',
+            key: 'proxies',
+            label: '代理出站',
+            icon: <Network className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/users',
+            key: 'users',
+            label: '用户管理',
+            icon: <Users className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/redeem',
+            key: 'redeem',
+            label: '兑换码管理',
+            icon: <Ticket className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/announcements',
+            key: 'announcements',
+            label: '公告管理',
+            icon: <Megaphone className="h-4 w-4" />,
+            adminOnly: true,
+          },
+          {
+            path: '/console/settings',
+            key: 'settings',
+            label: '系统设置',
+            icon: <Settings className="h-4 w-4" />,
+            adminOnly: true,
+          },
+        ],
+      },
+    ],
+    [],
+  );
+
+  const visibleNavGroups = useMemo(
+    () =>
+      navGroups
+        .map((g) => ({
+          ...g,
+          items: g.items.filter((i) => !i.adminOnly || isAdmin),
+        }))
+        .filter((g) => g.items.length > 0),
+    [navGroups, isAdmin],
+  );
+
+  const commandActions: CommandAction[] = useMemo(() => {
+    const pageActions: CommandAction[] = visibleNavGroups.flatMap((g) =>
+      g.items.map((item) => ({
+        id: `nav-${item.path}`,
+        label: item.label,
+        group: g.group,
+        keywords: `${item.label} ${item.path}`,
+        icon: item.icon,
+        onSelect: () => navigate(item.path),
+      })),
+    );
+    return [
+      ...pageActions,
+      {
+        id: 'act-models',
+        label: '前往模型与定价广场',
+        group: '页面导航',
+        keywords: 'models pricing plaza',
+        icon: <Coins className="h-4 w-4" />,
+        onSelect: () => navigate('/portal/models'),
+      },
+      {
+        id: 'act-toggle-theme',
+        label: dark ? '切换到浅色极简模式' : '切换到暗色黑曜石模式',
+        group: '快捷操作',
+        keywords: 'theme dark light',
+        icon: dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />,
+        onSelect: () => setDark((d) => !d),
+      },
+      {
+        id: 'act-home',
+        label: '前往商业官网首页',
+        group: '页面导航',
+        keywords: 'home landing',
+        icon: <Home className="h-4 w-4" />,
+        onSelect: () => navigate('/'),
+      },
+    ];
+  }, [visibleNavGroups, navigate, dark]);
+
+  // Public Showcase & Docs Routes
+  if (path === '/' || path === '/models' || path === '/docs') {
+    return (
+      <>
+        <LandingPage
+          path={path}
+          navigate={navigate}
+          dark={dark}
+          onToggleDark={() => setDark((d) => !d)}
+          currentUser={currentUser}
+          hasAdminAccess={isAdmin}
+        />
+        <ToastViewport items={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // Auth Routes
+  if (path === '/login' || path === '/register') {
+    if (authChecked && (currentUser || hasTokenAccess)) {
+      navigate(isAdmin ? '/console' : '/portal/keys', true);
+      return null;
+    }
+    return (
+      <>
+        <LoginPage
+          path={path}
+          navigate={navigate}
+          dark={dark}
+          onToggleDark={() => setDark((d) => !d)}
+          site={siteSettings}
+          onLoginSuccess={(user) => {
+            setCurrentUser(user);
+            setBalanceNano(user.balance_nano_cny);
+            setHasTokenAccess(true);
+            notify(`欢迎回来，${user.username}`, 'success');
+            navigate(user.role === 'admin' ? '/console' : '/portal/keys');
+          }}
+        />
+        <ToastViewport items={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F5F6F7] text-xs text-neutral-500 dark:bg-[#09090B]">
+        正在加载 Refract...
+      </div>
+    );
+  }
+
+  if (!currentUser && !hasTokenAccess) {
+    navigate('/login', true);
+    return null;
+  }
+
+  // Guard admin-only routes cleanly (渠道监控 & 使用记录开放给全部已登录用户)
+  const adminOnlyViews: ViewKey[] = [
+    'overview',
+    'groups',
+    'channels',
+    'pricing',
+    'proxies',
+    'users',
+    'redeem',
+    'announcements',
+    'settings',
+  ];
+  if (!isAdmin && adminOnlyViews.includes(viewKey)) {
+    navigate('/portal/keys', true);
+    return null;
+  }
+
+  const displayName = currentUser?.username || '管理员 Root';
+  const displayEmail = currentUser?.email || (isAdmin ? 'admin@refract.local' : 'user@refract.local');
+  const avatarInitial = displayName.slice(0, 1).toUpperCase();
+
+  const activeTitle =
+    visibleNavGroups.flatMap((g) => g.items).find((i) => i.key === viewKey)?.label ?? '控制台';
+
+  const siteBrandName = siteSettings?.site_name?.trim() || 'Refract';
+  const siteBrandSubtitle = siteSettings?.site_subtitle?.trim() || '全协议 AI 中转网关';
+  const siteContactText = siteSettings?.contact_text?.trim() || '';
+  const latestAnnStamp = publicAnnouncements[0]
+    ? `${publicAnnouncements[0].id}:${publicAnnouncements[0].updated_at}`
+    : '';
+  const hasUnreadAnnouncement = Boolean(latestAnnStamp && latestAnnStamp !== bellSeenStamp);
+
+  const openAnnouncementsDialog = () => {
+    setAnnouncementsOpen(true);
+    if (latestAnnStamp) {
+      setBellSeenStamp(latestAnnStamp);
+      try {
+        localStorage.setItem(SEEN_BELL_KEY, latestAnnStamp);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  };
+
+  const dismissPopupAnnouncement = () => {
+    if (popupAnnouncement) {
+      markSeenPopupStamp(`${popupAnnouncement.id}:${popupAnnouncement.updated_at}`);
+    }
+    setPopupAnnouncement(null);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F5F6F7] text-[#111113] dark:bg-[#09090B] dark:text-[#FAFAFA]">
+      {/* Subtle background refresh bar during F5 SWR revalidation */}
+      {loading && (
+        <div className="fixed inset-x-0 top-0 z-50 h-0.5 overflow-hidden bg-transparent">
+          <div className="h-full w-1/3 animate-pulse bg-gradient-to-r from-emerald-500 via-cyan-400 to-emerald-500" />
+        </div>
+      )}
+      <div className="flex min-h-screen">
+        {/* Sidebar (pinned to viewport; independent internal scroll on short heights) */}
+        <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col justify-between overflow-hidden border-r border-neutral-200/80 bg-[#F7F8F9] px-3.5 py-5 md:flex dark:border-white/8 dark:bg-[#0A0A0C]">
+          <div className="flex min-h-0 flex-1 flex-col">
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="flex w-full shrink-0 items-center gap-2.5 px-2 text-left"
+            >
+              {siteSettings?.site_logo_data_url ? (
+                <img
+                  src={siteSettings.site_logo_data_url}
+                  alt={siteBrandName}
+                  className="h-6.5 w-6.5 shrink-0 rounded-lg object-cover"
+                />
+              ) : (
+                <PrismLogo size={26} />
+              )}
+              <div className="min-w-0">
+                <div className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
+                  {siteBrandName}
+                </div>
+                <div className="truncate text-[11px] text-neutral-400">{siteBrandSubtitle}</div>
+              </div>
+            </button>
+
+            {/* Search Trigger (spicyapi style) */}
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              className="pill-btn mt-4 h-9 w-full shrink-0 justify-between px-3 text-xs"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Search className="h-3.5 w-3.5 text-neutral-400" />
+                <span>搜索页面</span>
+              </span>
+              <kbd className="rounded border border-neutral-200/90 bg-white px-1.5 py-0.5 text-[10px] text-neutral-400 dark:border-white/10 dark:bg-white/6">
+                ⌘K
+              </kbd>
+            </button>
+
+            <nav className="mt-5 min-h-0 flex-1 space-y-5 overflow-y-auto pr-0.5">
+              {visibleNavGroups.map((grp) => (
+                <div key={grp.group}>
+                  <div className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+                    {grp.group}
+                  </div>
+                  <div className="space-y-0.5">
+                    {grp.items.map((item) => {
+                      const active = item.key === viewKey;
+                      return (
+                        <button
+                          key={item.path}
+                          type="button"
+                          onClick={() => navigate(item.path)}
+                          className={`relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                            active
+                              ? 'text-neutral-900 dark:text-white'
+                              : 'text-neutral-600 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/5 dark:hover:text-neutral-100'
+                          }`}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="sidebar-active-pill"
+                              transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                              className="absolute inset-0 rounded-xl border border-neutral-200/80 bg-white shadow-2xs dark:border-white/10 dark:bg-[#18181B]"
+                            />
+                          )}
+                          <span className="relative z-10 flex items-center gap-2.5">
+                            {item.icon}
+                            {item.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </nav>
+          </div>
+
+          <div className="shrink-0 space-y-1.5 border-t border-neutral-200/80 pt-3.5 dark:border-white/8">
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-neutral-600 transition hover:bg-neutral-200/50 dark:text-neutral-300 dark:hover:bg-white/6"
+            >
+              <Home className="h-3.5 w-3.5" />
+              返回商业首页
+            </button>
+            <a
+              href={settings?.repo_url || 'https://github.com/LectWolf/Refract'}
+              target="_blank"
+              rel="noreferrer"
+              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11px] font-medium text-neutral-500 transition hover:bg-neutral-200/50 hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/6 dark:hover:text-neutral-200"
+            >
+              <span className="font-mono-num">v{settings?.version || '0.1.1.1'}</span>
+              <span className="inline-flex items-center gap-1">
+                GitHub
+                <ExternalLink className="h-3 w-3" />
+              </span>
+            </a>
+          </div>
+        </aside>
+
+        {/* Main Area */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-neutral-200/80 bg-white/85 px-3.5 backdrop-blur-xl sm:h-16 sm:px-6 dark:border-white/8 dark:bg-[#09090B]/85">
+            <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="打开导航菜单"
+                className="btn-secondary h-9 w-9 shrink-0 p-0 md:hidden"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+              <h1 className="truncate text-sm font-semibold text-neutral-900 sm:text-base dark:text-white">
+                {activeTitle}
+              </h1>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+              {/* Models Plaza Quick Link */}
+              <button
+                type="button"
+                onClick={() => navigate('/portal/models')}
+                className="pill-btn hidden h-9 px-3 text-xs font-medium sm:inline-flex"
+              >
+                <Coins className="h-3.5 w-3.5 text-neutral-400" />
+                <span>模型广场</span>
+              </button>
+
+              {/* Balance Capsule */}
+              {balanceNano !== null && (
+                <Tooltip content="查看余额与充值">
+                  <button
+                    type="button"
+                    onClick={() => navigate('/portal/billing')}
+                    className="pill-btn font-mono-num h-9 px-3 text-xs font-semibold"
+                  >
+                    <span className="status-dot-green" />
+                    <span>{formatCnyShort(balanceNano)}</span>
+                  </button>
+                </Tooltip>
+              )}
+
+              <Tooltip content="站点公告">
+                <button
+                  type="button"
+                  onClick={openAnnouncementsDialog}
+                  aria-label="站点公告"
+                  className="btn-secondary relative h-9 w-9 p-0"
+                >
+                  <Bell className="h-4 w-4" />
+                  {hasUnreadAnnouncement && (
+                    <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-[#09090B]" />
+                  )}
+                </button>
+              </Tooltip>
+
+              <Tooltip content="切换明暗主题">
+                <button
+                  type="button"
+                  onClick={() => setDark((d) => !d)}
+                  className="btn-secondary h-9 w-9 p-0"
+                >
+                  {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                </button>
+              </Tooltip>
+
+              {/* Top-Right User Avatar Capsule */}
+              <button
+                ref={avatarBtnRef}
+                type="button"
+                onClick={() => setAvatarOpen((v) => !v)}
+                className="flex h-9 items-center gap-2.5 rounded-full border border-neutral-200/90 bg-white pr-2.5 pl-1.5 text-left transition hover:border-neutral-300 hover:bg-neutral-50 dark:border-white/12 dark:bg-[#141418] dark:hover:border-white/25 dark:hover:bg-[#1B1B21]"
+              >
+                <div className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-cyan-500 text-[11px] font-bold text-white shadow-xs">
+                  {avatarInitial}
+                </div>
+                <div className="hidden min-w-0 leading-tight sm:block">
+                  <div className="max-w-[140px] truncate text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                    {displayName}
+                  </div>
+                  <div className="max-w-[175px] truncate text-[10px] text-neutral-400">
+                    {displayEmail}
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 text-neutral-400 transition-transform ${
+                    avatarOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+            </div>
+          </header>
+
+          {avatarOpen &&
+            avatarMenuPos &&
+            createPortal(
+              <div
+                ref={avatarMenuRef}
+                style={{
+                  position: 'fixed',
+                  top: avatarMenuPos.top,
+                  right: avatarMenuPos.right,
+                  zIndex: 80,
+                }}
+                className="w-64 origin-top-right rounded-2xl border border-neutral-200/90 bg-white/95 p-2 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#141418]/95"
+              >
+                <div className="flex items-center gap-3 rounded-xl bg-neutral-50/90 p-2.5 dark:bg-white/[0.04]">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-cyan-500 text-sm font-bold text-white">
+                    {avatarInitial}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-xs font-bold text-neutral-900 dark:text-white">
+                        {displayName}
+                      </span>
+                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                        {isAdmin ? '管理员' : '用户'}
+                      </span>
+                    </div>
+                    <div className="truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+                      {displayEmail}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-2 space-y-1.5 px-2.5 py-1.5 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-neutral-500 dark:text-neutral-400">当前余额</span>
+                    <span className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
+                      {balanceNano !== null ? formatCnyShort(balanceNano) : '-'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-neutral-500 dark:text-neutral-400">账号总并发</span>
+                    <span className="font-mono-num font-semibold text-neutral-800 dark:text-neutral-200">
+                      {currentUser?.concurrency_limit ?? 10} 并发
+                    </span>
+                  </div>
+                  {siteContactText && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(siteContactText);
+                        notify(`已复制联系方式：${siteContactText}`, 'success');
+                      }}
+                      className="block w-full rounded-lg border border-neutral-200/80 bg-neutral-50/90 px-2.5 py-1.5 text-left transition hover:border-emerald-500/40 dark:border-white/10 dark:bg-white/[0.04]"
+                    >
+                      <div className="text-[10px] text-neutral-400">联系与售后（点击复制）</div>
+                      <div className="mt-0.5 break-all font-medium text-neutral-700 dark:text-neutral-200">
+                        {siteContactText}
+                      </div>
+                    </button>
+                  )}
+                </div>
+
+                <div className="my-1.5 border-t border-neutral-200/70 dark:border-white/8" />
+
+                <div className="space-y-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarOpen(false);
+                      navigate('/portal/keys');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-neutral-400" />
+                    API 密钥管理
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarOpen(false);
+                      navigate('/studio');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-neutral-400" />
+                    生图工作台
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarOpen(false);
+                      navigate('/portal/models');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
+                  >
+                    <Coins className="h-3.5 w-3.5 text-neutral-400" />
+                    模型与定价广场
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDark((d) => !d)}
+                    className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
+                  >
+                    <span className="flex items-center gap-2">
+                      {dark ? (
+                        <Sun className="h-3.5 w-3.5 text-amber-400" />
+                      ) : (
+                        <Moon className="h-3.5 w-3.5 text-neutral-400" />
+                      )}
+                      {dark ? '切换浅色外观' : '切换暗色外观'}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="my-1.5 border-t border-neutral-200/70 dark:border-white/8" />
+
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400 dark:hover:bg-rose-500/15"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  退出登录
+                </button>
+              </div>,
+              document.body,
+            )}
+
+          {/* Mobile Slide-Over Drawer (replaces horizontal scroll bar) */}
+          <AnimatePresence>
+            {mobileNavOpen && (
+              <div className="fixed inset-0 z-70 flex md:hidden">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16 }}
+                  onClick={() => setMobileNavOpen(false)}
+                  className="fixed inset-0 bg-black/50 backdrop-blur-xs"
+                />
+                <motion.aside
+                  initial={{ x: '-100%' }}
+                  animate={{ x: 0 }}
+                  exit={{ x: '-100%' }}
+                  transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                  className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col justify-between border-r border-neutral-200/80 bg-[#F7F8F9] px-3.5 py-4 shadow-2xl dark:border-white/10 dark:bg-[#0A0A0C]"
+                >
+                  <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+                    <div className="flex items-center justify-between px-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileNavOpen(false);
+                          navigate('/');
+                        }}
+                        className="flex items-center gap-2.5 text-left"
+                      >
+                        {siteSettings?.site_logo_data_url ? (
+                          <img
+                            src={siteSettings.site_logo_data_url}
+                            alt={siteBrandName}
+                            className="h-6 w-6 shrink-0 rounded-lg object-cover"
+                          />
+                        ) : (
+                          <PrismLogo size={24} />
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
+                            {siteBrandName}
+                          </div>
+                          <div className="truncate text-[11px] text-neutral-400">
+                            {siteBrandSubtitle}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobileNavOpen(false)}
+                        aria-label="关闭导航菜单"
+                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-200/60 hover:text-neutral-700 dark:hover:bg-white/10 dark:hover:text-white"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileNavOpen(false);
+                        setCmdOpen(true);
+                      }}
+                      className="pill-btn mt-4 h-9 w-full justify-between px-3 text-xs"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Search className="h-3.5 w-3.5 text-neutral-400" />
+                        <span>搜索页面</span>
+                      </span>
+                    </button>
+
+                    <nav className="mt-4 space-y-4">
+                      {visibleNavGroups.map((grp) => (
+                        <div key={grp.group}>
+                          <div className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+                            {grp.group}
+                          </div>
+                          <div className="space-y-0.5">
+                            {grp.items.map((item) => {
+                              const active = item.key === viewKey;
+                              return (
+                                <button
+                                  key={item.path}
+                                  type="button"
+                                  onClick={() => {
+                                    setMobileNavOpen(false);
+                                    navigate(item.path);
+                                  }}
+                                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                                    active
+                                      ? 'border border-neutral-200/80 bg-white text-neutral-900 shadow-2xs dark:border-white/10 dark:bg-[#18181B] dark:text-white'
+                                      : 'text-neutral-600 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/5 dark:hover:text-neutral-100'
+                                  }`}
+                                >
+                                  {item.icon}
+                                  {item.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </nav>
+                  </div>
+
+                  <div className="mt-3 space-y-1.5 border-t border-neutral-200/80 pt-3 dark:border-white/8">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileNavOpen(false);
+                        navigate('/');
+                      }}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-neutral-600 transition hover:bg-neutral-200/50 dark:text-neutral-300 dark:hover:bg-white/6"
+                    >
+                      <Home className="h-3.5 w-3.5" />
+                      返回商业首页
+                    </button>
+                  </div>
+                </motion.aside>
+              </div>
+            )}
+          </AnimatePresence>
+
+          <main className="mx-auto w-full max-w-[1680px] flex-1 p-3 sm:px-5 sm:py-5">
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={viewKey}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              >
+                {viewKey === 'overview' && isAdmin && (
+                  <OverviewPage
+                    overview={overview}
+                    onNavigate={navigate}
+                    onOpenModelLogs={(model) => {
+                      setUsageInitialModel(model);
+                      navigate('/console/logs');
+                    }}
+                  />
+                )}
+                {viewKey === 'usage' && (
+                  <UsageRecordsPage
+                    isAdmin={isAdmin}
+                    initialUserQuery={usageInitialUser}
+                    onConsumeInitialUserQuery={() => setUsageInitialUser(undefined)}
+                    initialModelFilter={usageInitialModel}
+                    onConsumeInitialModelFilter={() => setUsageInitialModel(undefined)}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'keys' && <ApiKeysPage onNotify={notify} />}
+                {viewKey === 'self_accounts' && <MyAccountsPage onNotify={notify} />}
+                {viewKey === 'models' && <ModelMarketplaceView compact onNotify={notify} />}
+                {viewKey === 'studio' && <StudioPage notify={notify} onNavigate={navigate} />}
+                {viewKey === 'monitor' && <ChannelMonitorPage isAdmin={isAdmin} onNotify={notify} />}
+                {viewKey === 'billing' && (
+                  <BalancePage onNotify={notify} onBalanceChanged={refreshAll} />
+                )}
+                {viewKey === 'aff' && (
+                  <AffiliatePage onNotify={notify} onBalanceChanged={refreshAll} />
+                )}
+                {viewKey === 'groups' && isAdmin && (
+                  <GroupsPage
+                    groups={groups}
+                    accounts={accounts}
+                    prices={prices}
+                    onRefresh={refreshAll}
+                    onNavigate={navigate}
+                    onOpenGroupChannels={(gid) => {
+                      setChannelsInitialGroupFilter(gid);
+                      navigate('/console/channels');
+                    }}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'channels' && isAdmin && (
+                  <ChannelsPage
+                    groups={groups}
+                    accounts={accounts}
+                    prices={prices}
+                    proxiesState={proxiesState}
+                    initialGroupFilter={channelsInitialGroupFilter}
+                    onConsumeInitialGroupFilter={() => setChannelsInitialGroupFilter(undefined)}
+                    onRefresh={refreshAll}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'pricing' && isAdmin && (
+                  <PricingPage
+                    prices={prices}
+                    accounts={accounts}
+                    groups={groups}
+                    onRefresh={refreshAll}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'proxies' && isAdmin && (
+                  <ProxiesPage
+                    proxiesState={proxiesState}
+                    accounts={accounts}
+                    onRefresh={refreshAll}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'users' && isAdmin && (
+                  <UsersPage
+                    users={users}
+                    groups={groups}
+                    onRefresh={refreshAll}
+                    onViewUsage={(q) => {
+                      setUsageInitialUser(q);
+                      navigate('/portal/usage');
+                    }}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'redeem' && isAdmin && (
+                  <RedeemPage
+                    redeemCodes={redeemCodes}
+                    onRefresh={refreshAll}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'announcements' && isAdmin && (
+                  <AnnouncementsPage
+                    onRefreshPublic={loadPublicSiteAndAnnouncements}
+                    onNotify={notify}
+                  />
+                )}
+                {viewKey === 'settings' && isAdmin && (
+                  <SettingsPage
+                    settings={settings}
+                    onRefresh={refreshAll}
+                    onSiteSettingsChanged={loadPublicSiteAndAnnouncements}
+                    onNotify={notify}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </main>
+        </div>
+      </div>
+
+      {/* Announcements History Dialog */}
+      <Dialog
+        open={announcementsOpen}
+        onClose={() => setAnnouncementsOpen(false)}
+        title="站点公告中心"
+        description={
+          publicAnnouncements.length > 0
+            ? `当前共 ${publicAnnouncements.length} 条有效公告`
+            : '暂无展示中的系统公告'
+        }
+        maxWidthClass="max-w-2xl"
+      >
+        {publicAnnouncements.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-neutral-200 py-10 text-center text-xs text-neutral-400 dark:border-white/10">
+            当前暂无公告内容
+          </div>
+        ) : (
+          <div className="max-h-[65dvh] space-y-3 overflow-y-auto pr-1">
+            {publicAnnouncements.map((ann) => (
+              <div
+                key={ann.id}
+                className="rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]"
+              >
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-semibold text-neutral-900 dark:text-white">
+                    {ann.title}
+                  </div>
+                  <div className="font-mono-num text-[11px] text-neutral-400">
+                    {new Date(ann.updated_at || ann.created_at).toLocaleString('zh-CN')}
+                  </div>
+                </div>
+                <MarkdownView content={ann.content_markdown} />
+              </div>
+            ))}
+          </div>
+        )}
+      </Dialog>
+
+      {/* One-time Popup Announcement Dialog */}
+      <Dialog
+        open={Boolean(popupAnnouncement)}
+        onClose={dismissPopupAnnouncement}
+        title={popupAnnouncement?.title || '系统公告'}
+        maxWidthClass="max-w-xl"
+      >
+        {popupAnnouncement && (
+          <div className="space-y-4">
+            <div className="max-h-[55dvh] overflow-y-auto rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+              <MarkdownView content={popupAnnouncement.content_markdown} />
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={dismissPopupAnnouncement}
+                className="btn-primary h-9 px-4 text-xs"
+              >
+                我已知晓
+              </button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} actions={commandActions} />
+      <ToastViewport items={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
+export default App;

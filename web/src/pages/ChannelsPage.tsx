@@ -1,0 +1,3747 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Coins,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileJson,
+  Globe,
+  Info,
+  KeyRound,
+  Loader2,
+  MoreHorizontal,
+  Pencil,
+  Play,
+  Plus,
+  Radar,
+  RefreshCw,
+  Search,
+  Server,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { AccountUsageWindow } from '../components/AccountUsageWindow';
+import { ChannelTestModal } from '../components/ChannelTestModal';
+import { ModelIcon } from '../components/ModelIcon';
+import {
+  getPlatformSpec,
+  PLATFORM_CATALOG,
+  PlatformIcon,
+  platformDisplayName,
+  resolvePlatformKey,
+  type AccountTypeSpec,
+  type PlatformKey,
+} from '../components/PlatformIcon';
+import { Checkbox } from '../components/ui/Checkbox';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { Dialog } from '../components/ui/Dialog';
+import { Pagination } from '../components/ui/Pagination';
+import { SegmentedControl } from '../components/ui/SegmentedControl';
+import { Select } from '../components/ui/Select';
+import { Switch } from '../components/ui/Switch';
+import { Tooltip } from '../components/ui/Tooltip';
+import {
+  batchAccounts,
+  deleteAccount,
+  duplicateAccount,
+  exchangeOAuthCode,
+  exportAccounts,
+  fetchAccountModels,
+  generateOAuthUrl,
+  getAccountStats,
+  importAccounts,
+  normalizeErrorMessage,
+  probeAccountBalance,
+  probeAccountProtocols,
+  probeAccountUsage,
+  refreshAccountOAuth,
+  refreshOAuthToken,
+  setAccountBalanceProbe,
+  upsertAccount,
+} from '../lib/api';
+import { formatCnyShort, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
+import type {
+  AccountUsageStats,
+  AccountWithHealth,
+  BalanceProbeConfig,
+  BalanceProbeResult,
+  GroupConfig,
+  ModelPriceRule,
+  Protocol,
+  ProxyPoolState,
+} from '../lib/types';
+
+interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
+interface Props {
+  groups: GroupConfig[];
+  accounts: AccountWithHealth[];
+  prices: ModelPriceRule[];
+  proxiesState: ProxyPoolState;
+  initialGroupFilter?: string;
+  onConsumeInitialGroupFilter?: () => void;
+  onRefresh: () => void;
+  onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
+}
+
+type BalancePreset = 'general' | 'newapi' | 'sub2api' | 'custom';
+type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
+
+function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
+  switch (preset) {
+    case 'newapi':
+      return {
+        url_template: '{{baseUrl}}/api/user/self',
+        method: 'GET',
+        extra_headers: [['Authorization', 'Bearer {{accessToken}}']],
+        used_path: 'data.used_quota',
+        limit_path: '',
+        remaining_path: 'data.quota',
+        unit_divisor: 500000,
+      };
+    case 'sub2api':
+      return {
+        url_template: '{{baseUrl}}/v1/usage',
+        method: 'GET',
+        extra_headers: [['Authorization', 'Bearer {{apiKey}}']],
+        used_path: 'data.used_balance',
+        limit_path: 'data.total_balance',
+        remaining_path: 'data.remaining_balance',
+        unit_divisor: 1,
+      };
+    case 'general':
+    default:
+      return {
+        url_template: '{{baseUrl}}/v1/dashboard/billing/subscription',
+        method: 'GET',
+        extra_headers: [['Authorization', 'Bearer {{apiKey}}']],
+        used_path: '',
+        limit_path: 'hard_limit_usd',
+        remaining_path: '',
+        unit_divisor: 1,
+      };
+  }
+}
+
+function detectBalancePreset(cfg?: BalanceProbeConfig | null): BalancePreset {
+  if (!cfg) return 'general';
+  if (cfg.url_template.includes('/api/user/self')) return 'newapi';
+  if (cfg.url_template.includes('/v1/usage')) return 'sub2api';
+  if (cfg.url_template.includes('billing/subscription')) return 'general';
+  return 'custom';
+}
+
+function parseHeaderLines(text: string): [string, string][] {
+  const rows: [string, string][] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx > 0) {
+      const k = trimmed.slice(0, idx).trim();
+      const v = trimmed.slice(idx + 1).trim();
+      if (k && v) rows.push([k, v]);
+    }
+  }
+  return rows;
+}
+
+function formatHeaderLines(headers?: [string, string][]): string {
+  if (!headers || headers.length === 0) return '';
+  return headers.map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+function typeCardIcon(authMode: AccountTypeSpec['authMode']) {
+  if (authMode === 'oauth') {
+    return <Sparkles className="h-4 w-4" />;
+  }
+  return <KeyRound className="h-4 w-4" />;
+}
+
+export function ChannelsPage({
+  groups,
+  accounts,
+  prices: _prices,
+  proxiesState,
+  initialGroupFilter,
+  onConsumeInitialGroupFilter,
+  onRefresh,
+  onNotify,
+}: Props) {
+  const [query, setQuery] = useState('');
+  const [platformFilter, setPlatformFilter] = useState('all');
+  const [groupFilter, setGroupFilter] = useState(initialGroupFilter || 'all');
+  const [ownerFilter, setOwnerFilter] = useState<'all' | 'platform' | 'self'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'unhealthy'>('all');
+
+  useEffect(() => {
+    if (!initialGroupFilter) return;
+    setGroupFilter(initialGroupFilter);
+    setPage(1);
+    onConsumeInitialGroupFilter?.();
+  }, [initialGroupFilter, onConsumeInitialGroupFilter]);
+
+  // High-density table selection & pagination (50-100+ channels)
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<20 | 50 | 100>(20);
+  const [batchDeletingOpen, setBatchDeletingOpen] = useState(false);
+
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [detailAccId, setDetailAccId] = useState<string | null>(null);
+  const [detailProbeModel, setDetailProbeModel] = useState('');
+  const [detailStats, setDetailStats] = useState<AccountUsageStats | null>(null);
+  const [detailStatsLoading, setDetailStatsLoading] = useState(false);
+  const [detailStatsWindow, setDetailStatsWindow] = useState<'24h' | '7d' | 'all'>('24h');
+  const [testTargetAcc, setTestTargetAcc] = useState<AccountWithHealth['account'] | null>(null);
+  const [moreMenuState, setMoreMenuState] = useState<{
+    id: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [pendingDeleteAccId, setPendingDeleteAccId] = useState<string | null>(null);
+
+  // Add/Edit Channel Dialog (default platform: 'custom' 通用中转, empty bound groups)
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingAccId, setEditingAccId] = useState<string | null>(null);
+  const [step, setStep] = useState<1 | 2>(1);
+
+  const [aName, setAName] = useState('');
+  const [aNote, setANote] = useState('');
+  const [aPlatform, setAPlatform] = useState<PlatformKey>('custom');
+  const [aAccountType, setAAccountType] = useState<string>('api_key');
+  const [aOauthMethod, setAOauthMethod] = useState<OAuthAddMethod>('browser');
+
+  const [aRole, setARole] = useState<'primary' | 'backup'>('primary');
+  const [aPriority, setAPriority] = useState('0');
+  const [aConcurrency, setAConcurrency] = useState('');
+  const [aEnabled, setAEnabled] = useState(true);
+  const [aBaseUrl, setABaseUrl] = useState('https://api.openai.com/v1');
+  const [showOverrides, setShowOverrides] = useState(false);
+  const [aOverrideChat, setAOverrideChat] = useState('');
+  const [aOverrideResp, setAOverrideResp] = useState('');
+  const [aOverrideMessages, setAOverrideMessages] = useState('');
+  const [aOverrideGemini, setAOverrideGemini] = useState('');
+
+  // Credentials & platform extras
+  const [aKey, setAKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [aOauthAccess, setAOauthAccess] = useState('');
+  const [aOauthRefresh, setAOauthRefresh] = useState('');
+  const [aOauthExpiresAt, setAOauthExpiresAt] = useState<number | null>(null);
+  const [aOauthTokenUrl, setAOauthTokenUrl] = useState('https://auth.openai.com/oauth/token');
+  const [aOauthClientId, setAOauthClientId] = useState('');
+  const [aOauthEmail, setAOauthEmail] = useState('');
+  const [aOauthPlanType, setAOauthPlanType] = useState('');
+  const [aOauthAccountId, setAOauthAccountId] = useState('');
+  const [aCodexJson, setACodexJson] = useState('');
+
+  // Step 2 OAuth PKCE state
+  const [oauthGenerating, setOauthGenerating] = useState(false);
+  const [oauthExchanging, setOauthExchanging] = useState(false);
+  const [oauthSessionId, setOauthSessionId] = useState('');
+  const [oauthAuthUrl, setOauthAuthUrl] = useState('');
+  const [oauthCallbackInput, setOauthCallbackInput] = useState('');
+
+  const [aProxyId, setAProxyId] = useState('');
+  const [aResponsesWs, setAResponsesWs] = useState(false);
+
+  // Models: fetched upstream + whitelist + mapping
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [aUpstreamModels, setAUpstreamModels] = useState<string[]>([]);
+  const [aRestrictModels, setARestrictModels] = useState(false);
+  const [aAllowedModels, setAAllowedModels] = useState<string[]>([]);
+  const [modelSearch, setModelSearch] = useState('');
+  const [customModelDraft, setCustomModelDraft] = useState('');
+
+  const [aMappings, setAMappings] = useState<{ from: string; to: string }[]>([]);
+  const [mapFromDraft, setMapFromDraft] = useState('');
+  const [mapToDraft, setMapToDraft] = useState('');
+
+  // Multipliers (declared_multiplier_bps is auto-fetched only; edited via standalone Cost Multiplier Modal)
+  const [aDeclaredMulBps, setADeclaredMulBps] = useState<number | null>(null);
+  const [aCostMul, setACostMul] = useState('1.000');
+  const [aModelCostMuls, setAModelCostMuls] = useState<Record<string, number>>({});
+
+  // Bound routing groups (placed at very bottom)
+  const [aBoundGroupIds, setABoundGroupIds] = useState<string[]>([]);
+  const [savingAcc, setSavingAcc] = useState(false);
+
+  // Batch & Selective Import state
+  const importFileRef = useRef<HTMLInputElement>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importSelectedIdxs, setImportSelectedIdxs] = useState<number[]>([]);
+
+  // Standalone Cost Multiplier Modal (moved out of Edit Modal)
+  const [costTarget, setCostTarget] = useState<AccountWithHealth['account'] | null>(null);
+  const [costMulDraft, setCostMulDraft] = useState('1.000');
+  const [costModelMulsDraft, setCostModelMulsDraft] = useState<Record<string, number>>({});
+  const [costModelPick, setCostModelPick] = useState('');
+  const [costModelRateDraft, setCostModelRateDraft] = useState('1.000');
+  const [savingCostMul, setSavingCostMul] = useState(false);
+
+  // Standalone Balance Protocol Modal
+  const [balTarget, setBalTarget] = useState<AccountWithHealth['account'] | null>(null);
+  const [balPreset, setBalPreset] = useState<BalancePreset>('general');
+  const [balMethod, setBalMethod] = useState('GET');
+  const [balUrl, setBalUrl] = useState('');
+  const [balHeaders, setBalHeaders] = useState('');
+  const [balUsedPath, setBalUsedPath] = useState('');
+  const [balLimitPath, setBalLimitPath] = useState('');
+  const [balRemPath, setBalRemPath] = useState('');
+  const [balDivisor, setBalDivisor] = useState('1');
+  const [balTesting, setBalTesting] = useState(false);
+  const [balSaving, setBalSaving] = useState(false);
+  const [balResult, setBalResult] = useState<BalanceProbeResult | null>(null);
+
+  const detailItem = useMemo(
+    () => (detailAccId ? accounts.find((a) => a.account.id === detailAccId) ?? null : null),
+    [detailAccId, accounts],
+  );
+
+  useEffect(() => {
+    if (!detailItem) {
+      setDetailProbeModel('');
+      return;
+    }
+    const candidates = Array.from(
+      new Set([
+        ...(detailItem.account.upstream_models ?? []),
+        ...(detailItem.account.allowed_models ?? []),
+        ...Object.values(detailItem.account.model_mapping ?? {}),
+      ]),
+    ).filter((m) => m && m !== '*');
+    const nonImage = candidates.find(
+      (m) => !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(m),
+    );
+    setDetailProbeModel((prev) =>
+      prev && candidates.includes(prev) ? prev : nonImage || candidates[0] || '',
+    );
+  }, [detailAccId, detailItem]);
+
+  useEffect(() => {
+    if (!detailAccId) {
+      setDetailStats(null);
+      return;
+    }
+    let cancelled = false;
+    setDetailStatsLoading(true);
+    void getAccountStats(detailAccId)
+      .then((res) => {
+        if (!cancelled) setDetailStats(res);
+      })
+      .catch(() => {
+        if (!cancelled) setDetailStats(null);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailStatsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detailAccId]);
+
+  useEffect(() => {
+    if (!moreMenuState) {
+      setPendingDeleteAccId(null);
+      return;
+    }
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-channel-more-wrap]') && !target?.closest('[data-channel-more-menu]')) {
+        setMoreMenuState(null);
+        setPendingDeleteAccId(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreMenuState(null);
+        setPendingDeleteAccId(null);
+      }
+    };
+    const onScrollOrResize = () => setMoreMenuState(null);
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [moreMenuState]);
+
+  function openMoreMenu(id: string, btnEl: HTMLButtonElement) {
+    if (moreMenuState?.id === id) {
+      setMoreMenuState(null);
+      return;
+    }
+    const rect = btnEl.getBoundingClientRect();
+    const menuW = 168;
+    const menuH = 210;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const top = spaceBelow < menuH && rect.top > menuH ? rect.top - menuH - 6 : rect.bottom + 6;
+    const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+    setMoreMenuState({ id, top, left });
+  }
+
+  const selectedPlatformSpec = useMemo(() => getPlatformSpec(aPlatform), [aPlatform]);
+  const selectedTypeSpec = useMemo(
+    () =>
+      selectedPlatformSpec.accountTypes.find((t) => t.id === aAccountType) ??
+      selectedPlatformSpec.accountTypes[0],
+    [selectedPlatformSpec, aAccountType],
+  );
+  const isOAuthBrowserFlow = selectedTypeSpec.authMode === 'oauth' && aOauthMethod === 'browser';
+
+  const row1Platforms = useMemo(() => PLATFORM_CATALOG.filter((p) => p.row === 1), []);
+  const row2Platforms = useMemo(() => PLATFORM_CATALOG.filter((p) => p.row === 2), []);
+
+  const poolItems = proxiesState.pool_items ?? [];
+
+  const groupMap = useMemo(() => {
+    const map: Record<string, GroupConfig> = {};
+    for (const g of groups) map[g.id] = g;
+    return map;
+  }, [groups]);
+
+  const proxyMap = useMemo(() => {
+    const map: Record<string, (typeof poolItems)[number]> = {};
+    for (const p of poolItems) map[p.id] = p;
+    return map;
+  }, [poolItems]);
+
+  const sortedGroups = useMemo(
+    () =>
+      [...groups].sort(
+        (a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.name.localeCompare(b.name),
+      ),
+    [groups],
+  );
+
+  // Channel whitelist/mapping model pool comes strictly from fetched upstream models + saved channel models (never fixed/demo prices)
+  const selectableModels = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of aUpstreamModels) {
+      if (m && m !== '*') set.add(m);
+    }
+    for (const m of aAllowedModels) {
+      if (m && m !== '*') set.add(m);
+    }
+    return Array.from(set).sort();
+  }, [aUpstreamModels, aAllowedModels]);
+
+  const filteredSelectableModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return selectableModels;
+    return selectableModels.filter((m) => m.toLowerCase().includes(q));
+  }, [selectableModels, modelSearch]);
+
+  const filteredAccounts = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return accounts.filter(({ account: acc, health, owner_tenant_id }) => {
+      const isSelf = Boolean(owner_tenant_id ?? acc.owner_tenant_id);
+      if (ownerFilter === 'platform' && isSelf) return false;
+      if (ownerFilter === 'self' && !isSelf) return false;
+      const accPlat = resolvePlatformKey(acc.platform || 'custom');
+      if (platformFilter !== 'all' && accPlat !== platformFilter) {
+        return false;
+      }
+      if (groupFilter !== 'all') {
+        const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+        if (!gids.includes(groupFilter)) return false;
+      }
+      const isEnabled = acc.enabled ?? true;
+      if (statusFilter === 'enabled' && !isEnabled) return false;
+      if (statusFilter === 'disabled' && isEnabled) return false;
+      if (statusFilter === 'unhealthy' && health.status === 'healthy') return false;
+      if (!q) return true;
+      return (
+        acc.name.toLowerCase().includes(q) ||
+        (acc.note || '').toLowerCase().includes(q) ||
+        acc.runtime.endpoint.base_url.toLowerCase().includes(q)
+      );
+    });
+  }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedAccounts = useMemo(
+    () => filteredAccounts.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredAccounts, safePage, pageSize],
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [query, ownerFilter, platformFilter, groupFilter, statusFilter, pageSize]);
+
+  useEffect(() => {
+    const validIds = new Set(accounts.map((a) => a.account.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [accounts]);
+
+  const parsedImportItems = useMemo(() => {
+    if (!importText.trim()) return [];
+    try {
+      const parsed = JSON.parse(importText) as
+        | { items?: Record<string, unknown>[] }
+        | Record<string, unknown>[];
+      const arr = Array.isArray(parsed) ? parsed : parsed.items;
+      return Array.isArray(arr) ? arr.filter((x) => x && typeof x === 'object') : [];
+    } catch {
+      return [];
+    }
+  }, [importText]);
+
+  useEffect(() => {
+    setImportSelectedIdxs(parsedImportItems.map((_, idx) => idx));
+  }, [parsedImportItems]);
+
+  function handleSelectPlatform(platId: PlatformKey) {
+    const spec = getPlatformSpec(platId);
+    setAPlatform(platId);
+    const defaultType = spec.accountTypes[0];
+    setAAccountType(defaultType.id);
+    if (!editingAccId) {
+      setABaseUrl(defaultType.defaultBaseUrl ?? spec.defaultBaseUrl);
+    }
+    setAOauthMethod('browser');
+    if (defaultType.oauthProvider === 'claude') {
+      setAOauthTokenUrl('https://platform.claude.com/v1/oauth/token');
+    } else if (defaultType.oauthProvider === 'gemini') {
+      setAOauthTokenUrl('https://oauth2.googleapis.com/token');
+    } else {
+      setAOauthTokenUrl('https://auth.openai.com/oauth/token');
+    }
+  }
+
+  function handleSelectAccountType(typeSpec: AccountTypeSpec) {
+    setAAccountType(typeSpec.id);
+    if (!editingAccId && typeSpec.defaultBaseUrl) {
+      setABaseUrl(typeSpec.defaultBaseUrl);
+    }
+    setAOauthMethod('browser');
+  }
+
+  function openAddModal() {
+    setEditingAccId(null);
+    setStep(1);
+    setAName('');
+    setANote('');
+    setAPlatform('custom');
+    setAAccountType('api_key');
+    setAOauthMethod('browser');
+    setARole('primary');
+    setAPriority('0');
+    setAConcurrency('');
+    setAEnabled(true);
+    setABaseUrl(getPlatformSpec('custom').defaultBaseUrl);
+    setShowOverrides(false);
+    setAOverrideChat('');
+    setAOverrideResp('');
+    setAOverrideMessages('');
+    setAOverrideGemini('');
+    setAKey('');
+    setShowKey(false);
+    setAOauthAccess('');
+    setAOauthRefresh('');
+    setAOauthExpiresAt(null);
+    setAOauthTokenUrl('https://auth.openai.com/oauth/token');
+    setAOauthClientId('');
+    setAOauthEmail('');
+    setAOauthPlanType('');
+    setAOauthAccountId('');
+    setACodexJson('');
+    setOauthSessionId('');
+    setOauthAuthUrl('');
+    setOauthCallbackInput('');
+    setAProxyId('');
+    setAResponsesWs(false);
+    setAUpstreamModels([]);
+    setARestrictModels(false);
+    setAAllowedModels([]);
+    setModelSearch('');
+    setCustomModelDraft('');
+    setAMappings([]);
+    setMapFromDraft('');
+    setMapToDraft('');
+    setADeclaredMulBps(null);
+    setACostMul('1.000');
+    setAModelCostMuls({});
+    setABoundGroupIds([]);
+    setModalOpen(true);
+  }
+
+  function openEditModal(item: AccountWithHealth) {
+    const acc = item.account;
+    const platKey = resolvePlatformKey(acc.platform ?? 'custom');
+    const spec = getPlatformSpec(platKey);
+    const inferredType =
+      acc.account_type ||
+      (acc.credential_kind.startsWith('oauth')
+        ? spec.accountTypes.find((t) => t.authMode === 'oauth')?.id || spec.accountTypes[0].id
+        : spec.accountTypes.find((t) => t.authMode !== 'oauth')?.id || spec.accountTypes[0].id);
+
+    setEditingAccId(acc.id);
+    setStep(1);
+    setAName(acc.name);
+    setANote(acc.note ?? '');
+    setAPlatform(platKey);
+    setAAccountType(inferredType);
+    setAOauthMethod('token');
+    setARole(acc.role);
+    setAPriority(String(acc.priority));
+    setAConcurrency(acc.concurrency_limit != null ? String(acc.concurrency_limit) : '');
+    setAEnabled(acc.enabled ?? true);
+    setABaseUrl(acc.runtime.endpoint.base_url);
+    const ov = acc.runtime.endpoint.overrides || {};
+    setAOverrideChat(ov.open_ai_chat || '');
+    setAOverrideResp(ov.open_ai_responses || '');
+    setAOverrideMessages(ov.anthropic_messages || '');
+    setAOverrideGemini(ov.gemini_gen_ai || '');
+    setShowOverrides(
+      Boolean(ov.open_ai_chat || ov.open_ai_responses || ov.anthropic_messages || ov.gemini_gen_ai),
+    );
+    setAKey('');
+    setShowKey(false);
+    setAOauthAccess('');
+    setAOauthRefresh('');
+    setAOauthExpiresAt(item.oauth_expires_at ?? null);
+    setAOauthTokenUrl('https://auth.openai.com/oauth/token');
+    setAOauthClientId('');
+    setAOauthEmail(item.oauth_email ?? '');
+    setAOauthPlanType(item.oauth_plan_type ?? '');
+    setAOauthAccountId('');
+    setACodexJson('');
+    setOauthSessionId('');
+    setOauthAuthUrl('');
+    setOauthCallbackInput('');
+    setAProxyId(acc.proxy_id || '');
+    setAResponsesWs(Boolean(acc.responses_websocket));
+    setAUpstreamModels(acc.upstream_models ?? []);
+    const allowed = acc.allowed_models ?? [];
+    setARestrictModels(allowed.length > 0 && !allowed.includes('*'));
+    setAAllowedModels(allowed.filter((m) => m !== '*'));
+    setModelSearch('');
+    setCustomModelDraft('');
+    setAMappings(
+      Object.entries(acc.model_mapping || {}).map(([from, to]) => ({ from, to })),
+    );
+    setMapFromDraft('');
+    setMapToDraft('');
+    setADeclaredMulBps(acc.declared_multiplier_bps ?? null);
+    setACostMul(((acc.cost_multiplier_bps ?? 10000) / 10000).toFixed(3));
+    setAModelCostMuls(acc.model_cost_multipliers_bps ?? {});
+    setABoundGroupIds(
+      acc.group_ids && acc.group_ids.length > 0 ? acc.group_ids : [acc.group_id],
+    );
+    setModalOpen(true);
+  }
+
+  function openCostModal(acc: AccountWithHealth['account']) {
+    const models = Array.from(
+      new Set([
+        ...(acc.upstream_models ?? []),
+        ...(acc.allowed_models ?? []),
+        ...Object.keys(acc.model_mapping ?? {}),
+      ]),
+    ).filter((m) => m && m !== '*');
+    setCostTarget(acc);
+    setCostMulDraft(((acc.cost_multiplier_bps ?? 10000) / 10000).toFixed(3));
+    setCostModelMulsDraft(acc.model_cost_multipliers_bps ?? {});
+    setCostModelPick(models[0] ?? '');
+    setCostModelRateDraft('1.000');
+  }
+
+  async function handleSaveCostModal() {
+    if (!costTarget) return;
+    setSavingCostMul(true);
+    try {
+      await upsertAccount({
+        id: costTarget.id,
+        group_id: costTarget.group_id,
+        group_ids:
+          costTarget.group_ids && costTarget.group_ids.length > 0
+            ? costTarget.group_ids
+            : [costTarget.group_id],
+        name: costTarget.name,
+        note: costTarget.note ?? '',
+        platform: costTarget.platform,
+        account_type: costTarget.account_type,
+        extra_meta: costTarget.extra_meta ?? {},
+        role: costTarget.role,
+        priority: costTarget.priority,
+        concurrency_limit: costTarget.concurrency_limit ?? null,
+        responses_websocket: Boolean(costTarget.responses_websocket),
+        base_url: costTarget.runtime.endpoint.base_url,
+        protocol_overrides: costTarget.runtime.endpoint.overrides ?? {},
+        enabled_protocols: costTarget.runtime.endpoint.enabled_protocols ?? [],
+        proxy_id: costTarget.proxy_id ?? null,
+        cost_multiplier_bps: Math.max(0, Math.round((Number(costMulDraft) || 0) * 10000)),
+        declared_multiplier_bps: costTarget.declared_multiplier_bps ?? null,
+        model_cost_multipliers_bps: costModelMulsDraft,
+        allowed_models: costTarget.allowed_models ?? [],
+        upstream_models: costTarget.upstream_models ?? [],
+        model_mapping: costTarget.model_mapping ?? {},
+        enabled: costTarget.enabled !== false,
+      });
+      onNotify(`已更新渠道「${costTarget.name}」上游成本倍率`, 'success');
+      setCostTarget(null);
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setSavingCostMul(false);
+    }
+  }
+
+  async function handleFetchModelsInModal() {
+    if (!aBaseUrl.trim() && !editingAccId) {
+      onNotify('请先填写上游基准 URL', 'error');
+      return;
+    }
+    setFetchingModels(true);
+    try {
+      const res = await fetchAccountModels({
+        account_id: editingAccId ?? undefined,
+        base_url: aBaseUrl.trim(),
+        api_key: aKey.trim() || aOauthAccess.trim() || undefined,
+        proxy_id: aProxyId || null,
+      });
+      setAUpstreamModels(res.models);
+      if (res.declared_multiplier_bps != null) {
+        setADeclaredMulBps(res.declared_multiplier_bps);
+      }
+      onNotify(`已成功获取 ${res.count} 个上游模型`, 'success');
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setFetchingModels(false);
+    }
+  }
+
+  async function handleProbeProtocols(
+    acc: AccountWithHealth['account'],
+    explicitModel?: string,
+  ) {
+    setProbingId(acc.id);
+    try {
+      let probeModel = (explicitModel ?? '').trim();
+      if (!probeModel && (acc.upstream_models?.length ?? 0) === 0) {
+        try {
+          const fetched = await fetchAccountModels({
+            account_id: acc.id,
+            base_url: acc.runtime.endpoint.base_url,
+            proxy_id: acc.proxy_id || null,
+          });
+          const chatCandidate =
+            fetched.models.find(
+              (m) =>
+                !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(m),
+            ) || fetched.models[0];
+          if (chatCandidate) {
+            probeModel = chatCandidate;
+            if (detailAccId === acc.id) {
+              setDetailProbeModel(chatCandidate);
+            }
+          }
+        } catch {
+          // Fall back to server-side model candidate resolution when /v1/models fails
+        }
+      }
+      const res = await probeAccountProtocols(
+        acc.id,
+        {},
+        true,
+        probeModel || undefined,
+      );
+      const supported = Object.entries(res.results)
+        .filter(([, st]) => st?.status === 'supported')
+        .map(([p]) => PROTOCOL_SHORT_LABELS[p as Protocol] ?? p);
+      onNotify(
+        supported.length > 0
+          ? `探测完成，支持直通协议：${supported.join(' / ')}`
+          : '协议探测完成，未检测到额外直通协议',
+        supported.length > 0 ? 'success' : 'info',
+      );
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setProbingId(null);
+    }
+  }
+
+  function buildCredentialPayload():
+    | { kind: 'api_key'; key: string }
+    | {
+        kind: 'oauth';
+        provider: 'chat_gpt_codex' | 'claude' | 'gemini';
+        state: {
+          access_token: string;
+          refresh_token: string;
+          expires_at_epoch_secs: number;
+          account_id: string | null;
+          token_url: string;
+          client_id?: string | null;
+          email?: string | null;
+          plan_type?: string | null;
+        };
+      }
+    | null {
+    if (selectedTypeSpec.authMode === 'oauth') {
+      if (aOauthMethod === 'codex_json' && aCodexJson.trim()) {
+        const parsed = JSON.parse(aCodexJson) as {
+          OPENAI_API_KEY?: string;
+          tokens?: { access_token?: string; refresh_token?: string; account_id?: string };
+        };
+        const access = parsed.tokens?.access_token || parsed.OPENAI_API_KEY || '';
+        const refresh = parsed.tokens?.refresh_token || '';
+        if (!access) {
+          throw new Error('Codex auth.json 中缺少 tokens.access_token');
+        }
+        return {
+          kind: 'oauth',
+          provider: selectedTypeSpec.oauthProvider ?? 'chat_gpt_codex',
+          state: {
+            access_token: access,
+            refresh_token: refresh,
+            expires_at_epoch_secs: Math.floor(Date.now() / 1000) + 3600,
+            account_id: parsed.tokens?.account_id || aOauthAccountId.trim() || null,
+            token_url: aOauthTokenUrl.trim() || 'https://auth.openai.com/oauth/token',
+          },
+        };
+      }
+      if (aOauthMethod === 'setup_token' && aKey.trim()) {
+        return { kind: 'api_key', key: aKey.trim() };
+      }
+      if (aOauthAccess.trim()) {
+        return {
+          kind: 'oauth',
+          provider: selectedTypeSpec.oauthProvider ?? 'chat_gpt_codex',
+          state: {
+            access_token: aOauthAccess.trim(),
+            refresh_token: aOauthRefresh.trim(),
+            expires_at_epoch_secs: aOauthExpiresAt || Math.floor(Date.now() / 1000) + 3600,
+            account_id: aOauthAccountId.trim() || null,
+            token_url: aOauthTokenUrl.trim() || 'https://auth.openai.com/oauth/token',
+            client_id: aOauthClientId.trim() || null,
+            email: aOauthEmail.trim() || null,
+            plan_type: aOauthPlanType.trim() || null,
+          },
+        };
+      }
+      return null;
+    }
+
+    if (aKey.trim()) {
+      return { kind: 'api_key', key: aKey.trim() };
+    }
+    return null;
+  }
+
+  async function persistChannel(overrideCred?: ReturnType<typeof buildCredentialPayload>) {
+    if (!aName.trim() || !aBaseUrl.trim()) {
+      onNotify('请填写账号名称和上游基准 URL', 'error');
+      return;
+    }
+    if (aBoundGroupIds.length === 0) {
+      onNotify('请在底部至少绑定一个路由分组', 'error');
+      return;
+    }
+
+    let cred: ReturnType<typeof buildCredentialPayload> = null;
+    try {
+      cred = overrideCred ?? buildCredentialPayload();
+    } catch (e) {
+      onNotify((e as Error).message, 'error');
+      return;
+    }
+
+    if (!editingAccId && !cred) {
+      onNotify('请填写有效的凭据或密钥', 'error');
+      return;
+    }
+
+    const overrides: Partial<Record<Protocol, string>> = {};
+    if (aOverrideChat.trim()) overrides.open_ai_chat = aOverrideChat.trim();
+    if (aOverrideResp.trim()) overrides.open_ai_responses = aOverrideResp.trim();
+    if (aOverrideMessages.trim()) overrides.anthropic_messages = aOverrideMessages.trim();
+    if (aOverrideGemini.trim()) overrides.gemini_gen_ai = aOverrideGemini.trim();
+
+    const modelMapping: Record<string, string> = {};
+    for (const row of aMappings) {
+      if (row.from.trim() && row.to.trim()) {
+        modelMapping[row.from.trim()] = row.to.trim();
+      }
+    }
+
+    const extraMeta: Record<string, string> = {};
+
+    const prevAcc = editingAccId
+      ? accounts.find((a) => a.account.id === editingAccId)?.account
+      : undefined;
+
+    const payload: Record<string, unknown> = {
+      id: editingAccId ?? undefined,
+      group_id: aBoundGroupIds[0],
+      group_ids: aBoundGroupIds,
+      name: aName.trim(),
+      note: aNote.trim(),
+      platform: aPlatform,
+      account_type: selectedTypeSpec.id,
+      extra_meta: extraMeta,
+      role: aRole,
+      priority: Number(aPriority) || 0,
+      concurrency_limit: aConcurrency.trim() ? Math.max(1, Number(aConcurrency) || 1) : null,
+      responses_websocket: aResponsesWs,
+      base_url: aBaseUrl.trim(),
+      protocol_overrides: overrides,
+      enabled_protocols: prevAcc?.runtime.endpoint.enabled_protocols ?? [],
+      proxy_id: aProxyId || null,
+      cost_multiplier_bps: Math.max(0, Math.round((Number(aCostMul) || 0) * 10000)),
+      declared_multiplier_bps: aDeclaredMulBps,
+      model_cost_multipliers_bps: aModelCostMuls,
+      allowed_models: aRestrictModels ? aAllowedModels : [],
+      upstream_models: aUpstreamModels,
+      model_mapping: modelMapping,
+      enabled: aEnabled,
+    };
+    if (cred) {
+      payload.credential = cred;
+    }
+
+    setSavingAcc(true);
+    try {
+      await upsertAccount(payload);
+      setModalOpen(false);
+      if (!editingAccId) {
+        onNotify('上游渠道已创建，后台正在自动拉取模型并测试可用协议', 'success');
+        window.setTimeout(() => onRefresh(), 2500);
+        window.setTimeout(() => onRefresh(), 6500);
+      } else {
+        onNotify('渠道配置已更新', 'success');
+      }
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setSavingAcc(false);
+    }
+  }
+
+  async function handleStep1Next() {
+    if (!aName.trim() || !aBaseUrl.trim()) {
+      onNotify('请先填写账号名称与基准 URL', 'error');
+      return;
+    }
+    if (aBoundGroupIds.length === 0) {
+      onNotify('请在底部至少绑定一个路由分组', 'error');
+      return;
+    }
+    setStep(2);
+    if (!oauthAuthUrl) {
+      await handleGenerateOAuthLink();
+    }
+  }
+
+  async function handleGenerateOAuthLink() {
+    setOauthGenerating(true);
+    try {
+      const res = await generateOAuthUrl({
+        platform: aPlatform,
+        mode: aAccountType === 'claude_code' ? 'oauth' : 'oauth',
+        proxy_id: aProxyId || null,
+      });
+      setOauthSessionId(res.session_id);
+      setOauthAuthUrl(res.auth_url);
+      setAOauthTokenUrl(res.token_url);
+      setAOauthClientId(res.client_id);
+      if (res.default_base_url && !editingAccId) {
+        setABaseUrl(res.default_base_url);
+      }
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setOauthGenerating(false);
+    }
+  }
+
+  async function handleExchangeRefreshTokenDraft() {
+    if (!aOauthRefresh.trim()) {
+      onNotify('请先输入 Refresh Token', 'error');
+      return;
+    }
+    setOauthExchanging(true);
+    try {
+      const tok = await refreshOAuthToken({
+        platform: aPlatform,
+        refresh_token: aOauthRefresh.trim(),
+        proxy_id: aProxyId || null,
+      });
+      setAOauthAccess(tok.access_token);
+      setAOauthRefresh(tok.refresh_token);
+      setAOauthExpiresAt(tok.expires_at_epoch_secs);
+      setAOauthTokenUrl(tok.token_url);
+      setAOauthClientId(tok.client_id);
+      setAOauthAccountId(tok.account_id || '');
+      setAOauthEmail(tok.email || '');
+      setAOauthPlanType(tok.plan_type || '');
+      if (tok.default_base_url && !editingAccId) {
+        setABaseUrl(tok.default_base_url);
+      }
+      onNotify('Refresh Token 兑换成功，点击保存渠道即可完成入库', 'success');
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setOauthExchanging(false);
+    }
+  }
+
+  async function handleExchangeAndSave() {
+    if (!oauthSessionId || !oauthCallbackInput.trim()) {
+      onNotify('请完成网页授权后粘贴回调 URL 或 Code', 'error');
+      return;
+    }
+    setOauthExchanging(true);
+    try {
+      const tok = await exchangeOAuthCode({
+        session_id: oauthSessionId,
+        callback_input: oauthCallbackInput.trim(),
+      });
+      setAOauthAccess(tok.access_token);
+      setAOauthRefresh(tok.refresh_token);
+      setAOauthExpiresAt(tok.expires_at_epoch_secs);
+      setAOauthTokenUrl(tok.token_url);
+      setAOauthClientId(tok.client_id);
+      setAOauthEmail(tok.email || '');
+      setAOauthPlanType(tok.plan_type || '');
+      if (tok.default_base_url && !editingAccId) {
+        setABaseUrl(tok.default_base_url);
+      }
+      await persistChannel({
+        kind: 'oauth',
+        provider: selectedTypeSpec.oauthProvider ?? 'chat_gpt_codex',
+        state: {
+          access_token: tok.access_token,
+          refresh_token: tok.refresh_token,
+          expires_at_epoch_secs: tok.expires_at_epoch_secs,
+          account_id: tok.account_id ?? (aOauthAccountId.trim() || null),
+          token_url: tok.token_url,
+          client_id: tok.client_id,
+          email: tok.email ?? null,
+          plan_type: tok.plan_type ?? null,
+        },
+      });
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setOauthExchanging(false);
+    }
+  }
+
+  async function handleConfirmSelectiveExport(idsToExport: string[]) {
+    if (idsToExport.length === 0) {
+      onNotify('请至少勾选一个要导出的渠道', 'error');
+      return;
+    }
+    try {
+      const data = await exportAccounts();
+      const idSet = new Set(idsToExport);
+      const selectedItems = data.items.filter((item) =>
+        idSet.has(String((item as { id?: string }).id || '')),
+      );
+      const finalItems = selectedItems.length > 0 ? selectedItems : data.items;
+      const payload = {
+        exported_at: data.exported_at,
+        count: finalItems.length,
+        items: finalItems,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `refract-channels-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify(`已导出选中的 ${finalItems.length} 个渠道 JSON`, 'success');
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    }
+  }
+
+  async function handleImportJson() {
+    try {
+      if (parsedImportItems.length === 0) {
+        onNotify('未检测到有效的渠道数组 items', 'error');
+        return;
+      }
+      const picked = importSelectedIdxs
+        .map((idx) => parsedImportItems[idx])
+        .filter(Boolean);
+      if (picked.length === 0) {
+        onNotify('请至少勾选一个待导入的渠道', 'error');
+        return;
+      }
+      const res = await importAccounts(picked);
+      setImportOpen(false);
+      setImportText('');
+      setImportSelectedIdxs([]);
+      onNotify(`已成功导入 ${res.imported} 个选中的渠道`, 'success');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    }
+  }
+
+  async function handleBatchEnable(enabled: boolean) {
+    if (selectedIds.length === 0) return;
+    try {
+      const res = await batchAccounts({ ids: selectedIds, enabled });
+      onNotify(
+        enabled ? `已批量启用 ${res.updated} 个渠道` : `已批量停用 ${res.updated} 个渠道`,
+        'info',
+      );
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    }
+  }
+
+  async function handleConfirmBatchDelete() {
+    const targets = [...selectedIds];
+    setBatchDeletingOpen(false);
+    if (targets.length === 0) return;
+    try {
+      await Promise.all(targets.map((id) => deleteAccount(id)));
+      setSelectedIds([]);
+      onNotify(`已批量删除 ${targets.length} 个渠道`, 'info');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    }
+  }
+
+  async function handleToggleEnabled(acc: AccountWithHealth['account']) {
+    const nextEnabled = !(acc.enabled ?? true);
+    try {
+      await batchAccounts({ ids: [acc.id], enabled: nextEnabled });
+      onNotify(
+        nextEnabled ? `已启用渠道「${acc.name}」` : `已停用渠道「${acc.name}」`,
+        'info',
+      );
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    }
+  }
+
+  async function performDeleteChannel(acc: AccountWithHealth['account']) {
+    try {
+      await deleteAccount(acc.id);
+      if (detailAccId === acc.id) setDetailAccId(null);
+      onRefresh();
+      onNotify(`已删除渠道「${acc.name}」`, 'info');
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    }
+  }
+
+  // Standalone Balance Protocol modal handlers
+  function openBalanceModal(acc: AccountWithHealth['account']) {
+    setBalTarget(acc);
+    const existing = acc.balance_probe;
+    const preset = detectBalancePreset(existing);
+    setBalPreset(preset);
+    const cfg = existing ?? buildBalancePreset(preset);
+    setBalMethod(cfg.method || 'GET');
+    setBalUrl(cfg.url_template || '');
+    setBalHeaders(formatHeaderLines(cfg.extra_headers));
+    setBalUsedPath(cfg.used_path || '');
+    setBalLimitPath(cfg.limit_path || '');
+    setBalRemPath(cfg.remaining_path || '');
+    setBalDivisor(String(cfg.unit_divisor ?? 1));
+    setBalResult(acc.last_balance ?? null);
+  }
+
+  function applyBalPreset(next: BalancePreset) {
+    setBalPreset(next);
+    if (next === 'custom') return;
+    const cfg = buildBalancePreset(next);
+    setBalMethod(cfg.method);
+    setBalUrl(cfg.url_template);
+    setBalHeaders(formatHeaderLines(cfg.extra_headers));
+    setBalUsedPath(cfg.used_path || '');
+    setBalLimitPath(cfg.limit_path || '');
+    setBalRemPath(cfg.remaining_path || '');
+    setBalDivisor(String(cfg.unit_divisor));
+  }
+
+  function buildBalancePayload(): BalanceProbeConfig {
+    return {
+      url_template: balUrl.trim(),
+      method: balMethod,
+      extra_headers: parseHeaderLines(balHeaders),
+      used_path: balUsedPath.trim() || null,
+      limit_path: balLimitPath.trim() || null,
+      remaining_path: balRemPath.trim() || null,
+      unit_divisor: Number(balDivisor) || 1,
+    };
+  }
+
+  async function handleTestBalance() {
+    if (!balTarget || !balUrl.trim()) {
+      onNotify('请先填写请求 URL 模板', 'error');
+      return;
+    }
+    setBalTesting(true);
+    try {
+      const res = await probeAccountBalance(balTarget.id, buildBalancePayload());
+      setBalResult(res);
+      onNotify('余额协议探测成功', 'success');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setBalTesting(false);
+    }
+  }
+
+  async function handleSaveBalance() {
+    if (!balTarget) return;
+    if (!balUrl.trim()) {
+      onNotify('请填写请求 URL 模板或点击清除配置', 'error');
+      return;
+    }
+    setBalSaving(true);
+    try {
+      await setAccountBalanceProbe(balTarget.id, buildBalancePayload());
+      setBalTarget(null);
+      onNotify('上游余额协议配置已保存', 'success');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setBalSaving(false);
+    }
+  }
+
+  async function handleClearBalance() {
+    if (!balTarget) return;
+    setBalSaving(true);
+    try {
+      await setAccountBalanceProbe(balTarget.id, null);
+      setBalTarget(null);
+      onNotify('已清除该渠道的余额协议配置', 'info');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setBalSaving(false);
+    }
+  }
+
+  const radioMethods = useMemo<{ value: OAuthAddMethod; label: string }[]>(() => {
+    if (aPlatform === 'anthropic') {
+      return [
+        { value: 'browser', label: 'OAuth 浏览器授权' },
+        { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
+        { value: 'setup_token', label: 'Setup Token' },
+        { value: 'token', label: 'Access / Refresh 手动导入' },
+      ];
+    }
+    if (aPlatform === 'openai') {
+      return [
+        { value: 'browser', label: 'OAuth 浏览器授权' },
+        { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
+        { value: 'token', label: 'Access / Refresh 手动导入' },
+        { value: 'codex_json', label: 'Codex auth.json 导入' },
+      ];
+    }
+    return [
+      { value: 'browser', label: 'OAuth 浏览器授权' },
+      { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
+      { value: 'token', label: 'Token 直接导入' },
+    ];
+  }, [aPlatform]);
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-5">
+        <div>
+          <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-50">
+            渠道管理
+          </h2>
+          <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
+            接入 OpenAI / Anthropic / Gemini / DeepSeek / Kimi / 智谱 / MiniMax 等多平台凭据，自动探测直通协议、同步上游模型与多分组路由绑定
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setImportOpen(true)}
+            className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs leading-none"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>导入 JSON</span>
+          </button>
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="btn-primary inline-flex h-9 items-center px-4 text-xs leading-none"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>新增渠道</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Compact 1-row Filter Bar */}
+      <div className="surface-card flex flex-wrap items-center gap-3 rounded-2xl p-3.5">
+        <div className="relative min-w-0 w-full flex-1 sm:w-auto sm:min-w-[200px]">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索渠道名称、备注或基准 URL..."
+            className="input-field h-9 pl-9 text-xs"
+          />
+        </div>
+        <div className="w-40">
+          <Select
+            size="sm"
+            value={platformFilter}
+            onChange={setPlatformFilter}
+            options={[
+              { value: 'all', label: '全部平台' },
+              ...PLATFORM_CATALOG.map((p) => ({
+                value: p.id,
+                label: p.label,
+                icon: <PlatformIcon platform={p.id} size={14} />,
+              })),
+            ]}
+          />
+        </div>
+        <div className="w-44">
+          <Select
+            size="sm"
+            value={groupFilter}
+            onChange={setGroupFilter}
+            options={[
+              { value: 'all', label: '全部分组' },
+              ...sortedGroups.map((g) => ({
+                value: g.id,
+                label: g.name,
+                icon: <PlatformIcon platform={g.category} size={14} />,
+              })),
+            ]}
+          />
+        </div>
+        <div className="w-36">
+          <Select
+            size="sm"
+            value={statusFilter}
+            onChange={(v) => setStatusFilter(v as typeof statusFilter)}
+            options={[
+              { value: 'all', label: '全部状态' },
+              { value: 'enabled', label: '仅看启用' },
+              { value: 'disabled', label: '已停用' },
+              { value: 'unhealthy', label: '健康异常' },
+            ]}
+          />
+        </div>
+        <SegmentedControl
+          size="sm"
+          value={ownerFilter}
+          onChange={(v) => setOwnerFilter(v as typeof ownerFilter)}
+          options={[
+            { value: 'all', label: '全部来源' },
+            { value: 'platform', label: '平台渠道' },
+            { value: 'self', label: '用户自建' },
+          ]}
+        />
+      </div>
+
+      {/* Sticky Selection Batch Bar */}
+      {selectedIds.length > 0 && (
+        <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/35 bg-emerald-500/8 px-4 py-2.5 text-xs">
+          <div className="flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
+            <span>已选中 {selectedIds.length} 个渠道</span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="text-[11px] text-neutral-500 underline-offset-2 hover:underline dark:text-neutral-300"
+            >
+              清空选择
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleBatchEnable(true)}
+              className="btn-secondary h-8 px-3 text-[11px]"
+            >
+              批量启用
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBatchEnable(false)}
+              className="btn-secondary h-8 px-3 text-[11px]"
+            >
+              批量停用
+            </button>
+            <button
+              type="button"
+              onClick={() => handleConfirmSelectiveExport(selectedIds)}
+              className="btn-secondary h-8 px-3 text-[11px]"
+            >
+              <Download className="h-3 w-3" />
+              导出已选 ({selectedIds.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setBatchDeletingOpen(true)}
+              className="inline-flex h-8 items-center gap-1 rounded-lg bg-rose-500 px-3 text-[11px] font-medium text-white hover:bg-rose-600"
+            >
+              <Trash2 className="h-3 w-3" />
+              批量删除
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Channel List: High-Density Desktop Table + Mobile Cards */}
+      {filteredAccounts.length === 0 ? (
+        <div className="surface-card rounded-2xl p-10 text-center">
+          <Server className="mx-auto h-9 w-9 text-neutral-400" />
+          <p className="mt-3 text-sm font-medium text-neutral-800 dark:text-neutral-200">
+            暂无符合条件的上游渠道
+          </p>
+          <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+            点击右上角「新增渠道」选择平台与授权方式，或调整上方筛选条件
+          </p>
+        </div>
+      ) : (
+        <div className="surface-card overflow-hidden rounded-2xl">
+          {/* Desktop High-Density Table */}
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] uppercase tracking-wider text-neutral-400 dark:border-white/8 dark:bg-[#141417]">
+                <tr>
+                  <th className="w-10 px-4 py-3">
+                    <Checkbox
+                      ariaLabel="全选当前页渠道"
+                      checked={
+                        pagedAccounts.length > 0 &&
+                        pagedAccounts.every((x) => selectedIds.includes(x.account.id))
+                      }
+                      indeterminate={
+                        pagedAccounts.some((x) => selectedIds.includes(x.account.id)) &&
+                        !pagedAccounts.every((x) => selectedIds.includes(x.account.id))
+                      }
+                      onChange={(checked) => {
+                        const pageIds = pagedAccounts.map((x) => x.account.id);
+                        if (checked) {
+                          setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+                        } else {
+                          setSelectedIds((prev) => prev.filter((id) => !pageIds.includes(id)));
+                        }
+                      }}
+                    />
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3 font-medium">渠道名称 / 平台 / 端点</th>
+                  <th className="whitespace-nowrap px-3 py-3 font-medium">绑定分组</th>
+                  <th className="whitespace-nowrap px-3 py-3 font-medium">并发 / 代理</th>
+                  <th className="whitespace-nowrap px-3 py-3 font-medium">倍率 / 余额</th>
+                  <th className="whitespace-nowrap px-3 py-3 font-medium">状态与启停</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
+                {pagedAccounts.map((row) => {
+                  const {
+                    account: acc,
+                    health,
+                    active_concurrency,
+                    owner_tenant_id,
+                    owner_username,
+                  } = row;
+                  const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+                  const isUserOwned = Boolean(owner_tenant_id ?? acc.owner_tenant_id);
+                  const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
+                  const isEnabled = acc.enabled ?? true;
+                  const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
+                  const isProbing = probingId === acc.id;
+                  const checked = selectedIds.includes(acc.id);
+                  const spec = getPlatformSpec(acc.platform || 'custom');
+                  const statusInfo =
+                    !isEnabled || health.status === 'disabled'
+                      ? {
+                          cls: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
+                          text: '已停用',
+                        }
+                      : health.status === 'healthy'
+                        ? {
+                            cls: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                            text: '在线',
+                          }
+                        : health.status === 'cooldown'
+                          ? {
+                              cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+                              text: health.reason || '冷却中',
+                            }
+                          : {
+                              cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+                              text: health.reason || health.status,
+                            };
+
+                  return (
+                    <tr
+                      key={acc.id}
+                      className={`transition-colors hover:bg-neutral-50/80 dark:hover:bg-white/[0.025] ${
+                        !isEnabled ? 'opacity-65' : ''
+                      }`}
+                    >
+                      <td className="px-4 py-3 align-middle">
+                        <Checkbox
+                          ariaLabel={`选择 ${acc.name}`}
+                          checked={checked}
+                          onChange={(next) => {
+                            setSelectedIds((prev) =>
+                              next
+                                ? Array.from(new Set([...prev, acc.id]))
+                                : prev.filter((x) => x !== acc.id),
+                            );
+                          }}
+                        />
+                      </td>
+                      <td className="max-w-[300px] px-3 py-3 align-middle">
+                        <div className="flex items-center gap-2.5">
+                          <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-semibold text-neutral-900 dark:text-neutral-50">
+                                {acc.name}
+                              </span>
+                              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
+                                {platformDisplayName(spec.id)}
+                              </span>
+                              {isUserOwned && (
+                                <span className="shrink-0 rounded bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
+                                  自建{owner_username ? ` · ${owner_username}` : ''}
+                                </span>
+                              )}
+                              <span
+                                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                  acc.role === 'primary'
+                                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                    : 'bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                                }`}
+                              >
+                                {acc.role === 'primary' ? '主' : '备'}·P{acc.priority}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[11px] text-neutral-400">
+                              {acc.note ? `${acc.note} · ` : ''}
+                              {acc.runtime.endpoint.base_url}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="max-w-[180px] px-3 py-3 align-middle">
+                        <div className="flex flex-wrap gap-1">
+                          {boundGroups.length === 0 ? (
+                            <span className="text-[11px] text-neutral-400">未分组</span>
+                          ) : (
+                            boundGroups.slice(0, 2).map((g) => (
+                              <span
+                                key={g.id}
+                                className="inline-flex items-center gap-1 rounded-md border border-neutral-200/80 px-1.5 py-0.5 text-[10px] text-neutral-700 dark:border-white/10 dark:text-neutral-200"
+                              >
+                                <PlatformIcon platform={g.category} size={11} />
+                                {g.name}
+                              </span>
+                            ))
+                          )}
+                          {boundGroups.length > 2 && (
+                            <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8">
+                              +{boundGroups.length - 2}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 align-middle">
+                        <div className="font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
+                          并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
+                        </div>
+                        <div className="mt-0.5 max-w-[130px] truncate text-[10px] text-neutral-400">
+                          {boundProxy
+                            ? `${boundProxy.country}·${boundProxy.name}`
+                            : acc.runtime.proxy.mode === 'direct'
+                              ? '直连出站'
+                              : acc.runtime.proxy.mode === 'static_proxy'
+                                ? acc.runtime.proxy.url
+                                : acc.runtime.proxy.mode}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 align-middle">
+                        <div className="font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
+                          {formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                        </div>
+                        <div className="mt-0.5 font-mono-num text-[10px] text-amber-600 dark:text-amber-400">
+                          {acc.last_balance?.remaining != null
+                            ? `余 ${acc.last_balance.remaining.toFixed(2)}`
+                            : acc.last_balance?.limit != null
+                              ? `额 ${acc.last_balance.limit.toFixed(2)}`
+                              : `${acc.upstream_models?.length ?? 0} 模型`}
+                        </div>
+                        <div className="mt-1">
+                          <AccountUsageWindow
+                            compact
+                            isOAuth={acc.credential_kind.startsWith('oauth')}
+                            quota={acc.oauth_quota}
+                            window5hStats={row.window_5h_stats}
+                            window7dStats={row.window_7d_stats}
+                            oauthExpiresAt={row.oauth_expires_at}
+                            oauthEmail={row.oauth_email}
+                            oauthPlanType={row.oauth_plan_type}
+                            onProbeUsage={async () => {
+                              try {
+                                await probeAccountUsage(acc.id);
+                                onNotify('5h / 7d 窗口额度已刷新', 'success');
+                                onRefresh();
+                              } catch (e) {
+                                onNotify(normalizeErrorMessage((e as Error).message), 'error');
+                              }
+                            }}
+                            onRefreshOAuth={async () => {
+                              try {
+                                await refreshAccountOAuth(acc.id);
+                                onNotify('OAuth 令牌已刷新', 'success');
+                                onRefresh();
+                              } catch (e) {
+                                onNotify(normalizeErrorMessage((e as Error).message), 'error');
+                              }
+                            }}
+                          />
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 align-middle">
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            size="sm"
+                            checked={isEnabled}
+                            onChange={() => handleToggleEnabled(acc)}
+                          />
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusInfo.cls}`}>
+                            {statusInfo.text}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-right align-middle">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Tooltip content="测试模型对话、生图或协议连通性">
+                            <button
+                              type="button"
+                              onClick={() => setTestTargetAcc(acc)}
+                              className="btn-secondary h-7 px-2.5 text-[11px]"
+                            >
+                              <Play className="h-3 w-3 text-emerald-500" />
+                              测试
+                            </button>
+                          </Tooltip>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal({ account: acc, health, active_concurrency })}
+                            className="btn-secondary h-7 px-2.5 text-[11px]"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            编辑
+                          </button>
+                          <Tooltip content="更多操作">
+                            <button
+                              type="button"
+                              data-channel-more-wrap
+                              onClick={(e) => openMoreMenu(acc.id, e.currentTarget)}
+                              className="btn-secondary h-7 px-2 text-[11px]"
+                            >
+                              {isProbing ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-emerald-500" />
+                              ) : (
+                                <MoreHorizontal className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile Compact Cards */}
+          <div className="divide-y divide-neutral-200/70 md:hidden dark:divide-white/8">
+            {pagedAccounts.map(({ account: acc, health, active_concurrency }) => {
+              const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+              const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
+              const isEnabled = acc.enabled ?? true;
+              const isProbing = probingId === acc.id;
+              const checked = selectedIds.includes(acc.id);
+              const spec = getPlatformSpec(acc.platform || 'custom');
+              return (
+                <div key={acc.id} className={`space-y-2.5 p-3.5 text-xs ${!isEnabled ? 'opacity-65' : ''}`}>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <div className="pt-1">
+                        <Checkbox
+                          ariaLabel={`选择 ${acc.name}`}
+                          checked={checked}
+                          onChange={(next) =>
+                            setSelectedIds((prev) =>
+                              next
+                                ? Array.from(new Set([...prev, acc.id]))
+                                : prev.filter((x) => x !== acc.id),
+                            )
+                          }
+                        />
+                      </div>
+                      <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate font-semibold text-neutral-900 dark:text-neutral-50">
+                            {acc.name}
+                          </span>
+                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
+                            {platformDisplayName(spec.id)}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-neutral-400">
+                          {acc.runtime.endpoint.base_url}
+                        </div>
+                      </div>
+                    </div>
+                    <Switch size="sm" checked={isEnabled} onChange={() => handleToggleEnabled(acc)} />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
+                      并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
+                    </span>
+                    <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
+                      {formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                    </span>
+                    {boundGroups.slice(0, 2).map((g) => (
+                      <span
+                        key={g.id}
+                        className="inline-flex items-center gap-1 rounded border border-neutral-200/80 px-1.5 py-0.5 dark:border-white/10"
+                      >
+                        <PlatformIcon platform={g.category} size={10} />
+                        {g.name}
+                      </span>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setTestTargetAcc(acc)}
+                      className="btn-secondary h-7 px-2.5 text-[11px]"
+                    >
+                      <Play className="h-3 w-3 text-emerald-500" />
+                      测试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal({ account: acc, health, active_concurrency })}
+                      className="btn-secondary h-7 px-2.5 text-[11px]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      data-channel-more-wrap
+                      onClick={(e) => openMoreMenu(acc.id, e.currentTarget)}
+                      className="btn-secondary h-7 px-2 text-[11px]"
+                    >
+                      {isProbing ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-emerald-500" />
+                      ) : (
+                        <MoreHorizontal className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Pagination Footer */}
+          <Pagination
+            page={safePage}
+            totalPages={totalPages}
+            totalItems={filteredAccounts.length}
+            unitLabel="个渠道"
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => setPageSize(n as 20 | 50 | 100)}
+          />
+        </div>
+      )}
+
+      {/* Portal More Menu (zero clipping inside scrollable table) */}
+      {typeof document !== 'undefined' &&
+        moreMenuState &&
+        (() => {
+          const item = accounts.find((a) => a.account.id === moreMenuState.id);
+          if (!item) return null;
+          const acc = item.account;
+          const isPendingDel = pendingDeleteAccId === acc.id;
+          return createPortal(
+            <div
+              data-channel-more-menu
+              style={{
+                position: 'fixed',
+                top: moreMenuState.top,
+                left: moreMenuState.left,
+                width: 168,
+                zIndex: 120,
+              }}
+              className="rounded-xl border border-neutral-200/90 bg-white/98 p-1.5 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#18181D]/98"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuState(null);
+                  setDetailAccId(acc.id);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
+              >
+                <Eye className="h-3.5 w-3.5 text-neutral-400" />
+                渠道详情
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuState(null);
+                  setTestTargetAcc(acc);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
+              >
+                <Play className="h-3.5 w-3.5 text-emerald-500" />
+                测试连接
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuState(null);
+                  openBalanceModal(acc);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
+              >
+                <Coins className="h-3.5 w-3.5 text-neutral-400" />
+                余额协议
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuState(null);
+                  openCostModal(acc);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                成本倍率设置
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  setMoreMenuState(null);
+                  try {
+                    await duplicateAccount(acc.id);
+                    onNotify(`已复制渠道「${acc.name}」`, 'success');
+                    onRefresh();
+                  } catch (e) {
+                    onNotify(normalizeErrorMessage((e as Error).message), 'error');
+                  }
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
+              >
+                <Copy className="h-3.5 w-3.5 text-neutral-400" />
+                复制渠道
+              </button>
+              <div className="my-1 border-t border-neutral-200/70 dark:border-white/8" />
+              <button
+                type="button"
+                onClick={() => {
+                  if (isPendingDel) {
+                    setMoreMenuState(null);
+                    setPendingDeleteAccId(null);
+                    void performDeleteChannel(acc);
+                  } else {
+                    setPendingDeleteAccId(acc.id);
+                  }
+                }}
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition ${
+                  isPendingDel
+                    ? 'bg-rose-600 text-white hover:bg-rose-700'
+                    : 'text-rose-600 hover:bg-rose-500/10 dark:text-rose-400'
+                }`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isPendingDel ? '确认删除（再点确认）' : '删除渠道'}
+              </button>
+            </div>,
+            document.body,
+          );
+        })()}
+
+      {/* Add / Edit Channel Dialog (LinkSyncx-style 14-platform + dynamic AccountType + 2-Step OAuth) */}
+      <Dialog
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={editingAccId ? '编辑账号' : '添加账号'}
+        maxWidthClass="max-w-4xl"
+      >
+        {/* 2-Step OAuth Indicator */}
+        {isOAuthBrowserFlow && (
+          <div className="mb-5 flex items-center justify-center gap-4 border-b border-neutral-200/70 pb-4 dark:border-white/8">
+            <div className="flex items-center gap-2">
+              <span
+                className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold ${
+                  step >= 1
+                    ? 'bg-emerald-500 text-white'
+                    : 'bg-neutral-200 text-neutral-500 dark:bg-white/10'
+                }`}
+              >
+                1
+              </span>
+              <span className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
+                授权方式
+              </span>
+            </div>
+            <div className="h-px w-10 bg-neutral-300 dark:bg-white/15" />
+            <div className="flex items-center gap-2">
+              <span
+                className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold ${
+                  step === 2
+                    ? 'bg-emerald-500 text-white'
+                    : 'bg-neutral-200 text-neutral-500 dark:bg-white/10 dark:text-neutral-400'
+                }`}
+              >
+                2
+              </span>
+              <span className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                {selectedPlatformSpec.label} 账号授权
+              </span>
+            </div>
+          </div>
+        )}
+
+        {step === 1 ? (
+          <form
+            autoComplete="off"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (isOAuthBrowserFlow) {
+                handleStep1Next();
+              } else {
+                persistChannel();
+              }
+            }}
+            className="space-y-4 text-xs"
+          >
+            {/* Account Name & Note (matching LinkSyncx layout) */}
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">账号名称</label>
+              <input
+                name="refract_channel_name"
+                autoComplete="off"
+                value={aName}
+                onChange={(e) => setAName(e.target.value)}
+                placeholder="请输入账号名称"
+                className="input-field h-9 text-xs"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">备注</label>
+              <textarea
+                rows={2}
+                name="refract_channel_note"
+                autoComplete="off"
+                value={aNote}
+                onChange={(e) => setANote(e.target.value)}
+                placeholder="请输入备注（可选，例如用途说明或账号标签）"
+                className="input-field text-xs leading-relaxed"
+              />
+            </div>
+
+            {/* 2-Row 8-Platform Segmented Selector (4 + 4 balanced grid) */}
+            <div className="space-y-2">
+              <label className="block text-[11px] font-medium text-neutral-500">平台</label>
+              <div className="grid grid-cols-2 gap-1 rounded-xl border border-neutral-200/80 bg-[#F1F2F4] p-1 sm:grid-cols-4 dark:border-white/10 dark:bg-[#141417]">
+                {row1Platforms.map((p) => {
+                  const active = aPlatform === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleSelectPlatform(p.id)}
+                      className={`flex items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
+                        active
+                          ? `bg-white shadow-xs dark:bg-[#232329] ${p.accentText}`
+                          : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-200'
+                      }`}
+                    >
+                      <PlatformIcon platform={p.id} size={15} />
+                      <span>{p.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="grid grid-cols-2 gap-1 rounded-xl border border-neutral-200/80 bg-[#F1F2F4] p-1 sm:grid-cols-5 dark:border-white/10 dark:bg-[#141417]">
+                {row2Platforms.map((p) => {
+                  const active = aPlatform === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleSelectPlatform(p.id)}
+                      className={`flex items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
+                        active
+                          ? `bg-white shadow-xs dark:bg-[#232329] ${p.accentText}`
+                          : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-200'
+                      }`}
+                    >
+                      <PlatformIcon platform={p.id} size={15} />
+                      <span>{p.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Dynamic Account Type Cards */}
+            <div>
+              <label className="mb-2 block text-[11px] font-medium text-neutral-500">账号类型</label>
+              <div
+                className={`grid gap-2.5 ${
+                  selectedPlatformSpec.accountTypes.length >= 4
+                    ? 'grid-cols-2 sm:grid-cols-4'
+                    : selectedPlatformSpec.accountTypes.length === 3
+                      ? 'grid-cols-1 sm:grid-cols-3'
+                      : selectedPlatformSpec.accountTypes.length === 2
+                        ? 'grid-cols-1 sm:grid-cols-2'
+                        : 'grid-cols-1'
+                }`}
+              >
+                {selectedPlatformSpec.accountTypes.map((typeSpec) => {
+                  const active = selectedTypeSpec.id === typeSpec.id;
+                  return (
+                    <button
+                      key={typeSpec.id}
+                      type="button"
+                      onClick={() => handleSelectAccountType(typeSpec)}
+                      className={`flex items-center gap-2.5 rounded-xl border-2 p-3 text-left transition ${
+                        active
+                          ? selectedPlatformSpec.activeBorder
+                          : 'border-neutral-200/80 hover:border-neutral-300 dark:border-white/10 dark:hover:border-white/20'
+                      }`}
+                    >
+                      <span
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
+                          active
+                            ? selectedPlatformSpec.activeIconBg
+                            : 'bg-neutral-100 text-neutral-500 dark:bg-white/10 dark:text-neutral-400'
+                        }`}
+                      >
+                        {typeCardIcon(typeSpec.authMode)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-neutral-900 dark:text-neutral-50">
+                          {typeSpec.title}
+                        </div>
+                        <div className="truncate text-[10px] text-neutral-500 dark:text-neutral-400">
+                          {typeSpec.subtitle}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Auth Method Selection (Custom Radio Pills - ZERO native input[type=radio]) */}
+            {selectedTypeSpec.authMode === 'oauth' && (
+              <div className="space-y-2.5">
+                <label className="block text-[11px] font-medium text-neutral-500">添加方式</label>
+                <div className="flex flex-wrap gap-2">
+                  {radioMethods.map((m) => {
+                    const active = aOauthMethod === m.value;
+                    return (
+                      <button
+                        key={m.value}
+                        type="button"
+                        onClick={() => setAOauthMethod(m.value)}
+                        className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                          active
+                            ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-neutral-200/80 text-neutral-600 hover:border-neutral-300 dark:border-white/10 dark:text-neutral-300'
+                        }`}
+                      >
+                        <span
+                          className={`flex h-3.5 w-3.5 items-center justify-center rounded-full border ${
+                            active ? 'border-emerald-500' : 'border-neutral-400'
+                          }`}
+                        >
+                          {active && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
+                        </span>
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Auth Credentials */}
+            {isOAuthBrowserFlow ? (
+              <div className="space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-3.5">
+                <div className="font-medium text-emerald-700 dark:text-emerald-300">
+                  已选择 {selectedPlatformSpec.label} · {selectedTypeSpec.title} 浏览器 OAuth 授权
+                </div>
+                <p className="text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+                  确认下方代理与分组配置后点击右下角「下一步」，生成 PKCE 授权链接并粘贴回调 URL 即可完成授权。
+                </p>
+                {(editingAccId && (aOauthExpiresAt || aOauthEmail)) && (
+                  <div className="text-[11px] text-neutral-600 dark:text-neutral-300">
+                    当前凭据：{aOauthEmail || '已授权'}{aOauthPlanType ? ` · ${aOauthPlanType}` : ''}
+                    {aOauthExpiresAt ? ` · 到期 ${new Date(aOauthExpiresAt * 1000).toLocaleString('zh-CN')}` : ''}
+                  </div>
+                )}
+              </div>
+            ) : selectedTypeSpec.authMode === 'oauth' && aOauthMethod === 'refresh_token' ? (
+              <div className="surface-subtle space-y-2.5 rounded-xl p-3.5">
+                <label className="block text-[11px] font-medium text-neutral-500">
+                  输入 Refresh Token 快捷换取完整 OAuth 凭据
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    name="refract_oauth_refresh_quick"
+                    autoComplete="new-password"
+                    value={aOauthRefresh}
+                    onChange={(e) => setAOauthRefresh(e.target.value)}
+                    placeholder="粘贴 Refresh Token..."
+                    className="input-field h-8.5 flex-1 font-mono text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={oauthExchanging || !aOauthRefresh.trim()}
+                    onClick={handleExchangeRefreshTokenDraft}
+                    className="btn-primary h-8.5 px-3 text-[11px] disabled:opacity-50"
+                  >
+                    {oauthExchanging ? '兑换中...' : '立即兑换'}
+                  </button>
+                </div>
+                {aOauthAccess && (
+                  <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                    ✓ 已兑换 Access Token{aOauthEmail ? ` · ${aOauthEmail}` : ''}{aOauthPlanType ? ` (${aOauthPlanType})` : ''}
+                  </div>
+                )}
+              </div>
+            ) : selectedTypeSpec.authMode === 'oauth' && aOauthMethod === 'codex_json' ? (
+              <div className="surface-subtle space-y-2 rounded-xl p-3.5">
+                <label className="block text-[11px] font-medium text-neutral-500">
+                  粘贴 Codex CLI auth.json 内容（~/.codex/auth.json）
+                </label>
+                <textarea
+                  rows={4}
+                  value={aCodexJson}
+                  onChange={(e) => setACodexJson(e.target.value)}
+                  placeholder='{ "tokens": { "access_token": "...", "refresh_token": "...", "account_id": "..." } }'
+                  className="input-field font-mono text-[11px]"
+                />
+              </div>
+            ) : selectedTypeSpec.authMode === 'oauth' && aOauthMethod === 'token' ? (
+              <div className="surface-subtle grid grid-cols-1 gap-2.5 rounded-xl p-3.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[10px] text-neutral-500">Access Token</label>
+                  <input
+                    type="password"
+                    name="refract_oauth_access"
+                    autoComplete="new-password"
+                    value={aOauthAccess}
+                    onChange={(e) => setAOauthAccess(e.target.value)}
+                    placeholder={editingAccId ? '留空保持原 Token' : '粘贴 Access Token'}
+                    className="input-field h-8 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-neutral-500">Refresh Token（可选）</label>
+                  <input
+                    type="password"
+                    name="refract_oauth_refresh"
+                    autoComplete="new-password"
+                    value={aOauthRefresh}
+                    onChange={(e) => setAOauthRefresh(e.target.value)}
+                    className="input-field h-8 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-neutral-500">Account ID / UUID（可选）</label>
+                  <input
+                    name="refract_oauth_acc_id"
+                    autoComplete="off"
+                    value={aOauthAccountId}
+                    onChange={(e) => setAOauthAccountId(e.target.value)}
+                    className="input-field h-8 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-neutral-500">Token 刷新端点</label>
+                  <input
+                    name="refract_oauth_token_url"
+                    autoComplete="off"
+                    value={aOauthTokenUrl}
+                    onChange={(e) => setAOauthTokenUrl(e.target.value)}
+                    className="input-field h-8 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+                  {aOauthMethod === 'setup_token'
+                    ? 'Setup Token（长期有效）'
+                    : '上游 API Key / 认证密钥'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    name="refract_upstream_secret_token"
+                    autoComplete="new-password"
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    value={aKey}
+                    onChange={(e) => setAKey(e.target.value)}
+                    placeholder={editingAccId ? '留空表示保持原有密钥不变' : 'sk-...'}
+                    className="input-field h-9 pr-9 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((v) => !v)}
+                    className="absolute top-1/2 right-2.5 -translate-y-1/2 text-neutral-400 hover:text-neutral-600"
+                  >
+                    {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Schedule & Concurrency */}
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">调度角色</label>
+                <Select
+                  size="sm"
+                  value={aRole}
+                  onChange={(v) => setARole(v as 'primary' | 'backup')}
+                  options={[
+                    { value: 'primary', label: '主用 (Primary)' },
+                    { value: 'backup', label: '备用 (Backup)' },
+                  ]}
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">优先级（越小越优先）</label>
+                <input
+                  name="refract_channel_priority"
+                  autoComplete="off"
+                  type="number"
+                  value={aPriority}
+                  onChange={(e) => setAPriority(e.target.value)}
+                  className="input-field font-mono-num h-9 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">并发上限（留空不限）</label>
+                <input
+                  name="refract_channel_conc"
+                  autoComplete="off"
+                  type="number"
+                  min="1"
+                  value={aConcurrency}
+                  onChange={(e) => setAConcurrency(e.target.value)}
+                  placeholder="不限"
+                  className="input-field font-mono-num h-9 text-xs"
+                />
+              </div>
+            </div>
+
+            {/* Base URL + Collapsible Protocol Overrides */}
+            <div className="space-y-2.5">
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">上游基准 URL</label>
+                <input
+                  name="refract_base_endpoint_url"
+                  autoComplete="off"
+                  data-1p-ignore="true"
+                  value={aBaseUrl}
+                  onChange={(e) => setABaseUrl(e.target.value)}
+                  placeholder="https://api.openai.com/v1"
+                  className="input-field h-9 font-mono text-xs"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowOverrides((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200"
+              >
+                {showOverrides ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                展开各协议独立端点覆盖（Chat / Responses / Messages / Gemini）
+              </button>
+
+              {showOverrides && (
+                <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-neutral-200/80 p-3 sm:grid-cols-2 dark:border-white/10">
+                  <div>
+                    <label className="mb-1 block text-[10px] text-neutral-500">Chat Completions 覆盖</label>
+                    <input
+                      name="refract_ov_chat_endpoint"
+                      autoComplete="off"
+                      data-1p-ignore="true"
+                      value={aOverrideChat}
+                      onChange={(e) => setAOverrideChat(e.target.value)}
+                      placeholder="留空则按基准 URL 自动拼接"
+                      className="input-field h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-neutral-500">Responses API 覆盖</label>
+                    <input
+                      name="refract_ov_resp_endpoint"
+                      autoComplete="off"
+                      data-1p-ignore="true"
+                      value={aOverrideResp}
+                      onChange={(e) => setAOverrideResp(e.target.value)}
+                      placeholder="留空则按基准 URL 自动拼接"
+                      className="input-field h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-neutral-500">Anthropic 端点覆盖</label>
+                    <input
+                      name="refract_ov_anthropic_endpoint"
+                      autoComplete="off"
+                      data-1p-ignore="true"
+                      value={aOverrideMessages}
+                      onChange={(e) => setAOverrideMessages(e.target.value)}
+                      placeholder="留空则按基准 URL 自动拼接"
+                      className="input-field h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-neutral-500">Gemini 端点覆盖</label>
+                    <input
+                      name="refract_ov_gemini_endpoint"
+                      autoComplete="off"
+                      data-1p-ignore="true"
+                      value={aOverrideGemini}
+                      onChange={(e) => setAOverrideGemini(e.target.value)}
+                      placeholder="留空则按基准 URL 自动拼接"
+                      className="input-field h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Aligned Outbound Proxy & Responses WebSocket Row (Exact h-9 + Top Labels) */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+                  绑定出站代理（来自统一代理池）
+                </label>
+                <Select
+                  size="sm"
+                  value={aProxyId}
+                  onChange={setAProxyId}
+                  options={[
+                    { value: '', label: '直连出站（不使用代理）' },
+                    ...poolItems.map((p) => ({
+                      value: p.id,
+                      label: `${p.country} · ${p.name}`,
+                      desc: `${p.server}:${p.port}${p.latency_ms ? ` · ${p.latency_ms}ms` : ''}`,
+                    })),
+                  ]}
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+                  长连接与传输特性
+                </label>
+                <div className="flex h-9 items-center justify-between gap-3 rounded-[10px] border border-neutral-200/90 bg-[#F1F2F4] px-3 dark:border-white/10 dark:bg-[#18181B]">
+                  <span className="truncate text-xs font-medium text-neutral-800 dark:text-neutral-100">
+                    支持 Responses WebSocket
+                  </span>
+                  <Switch size="sm" checked={aResponsesWs} onChange={setAResponsesWs} />
+                </div>
+              </div>
+            </div>
+
+            {/* Card 1: Model Whitelist Restriction */}
+            <div className="space-y-3 rounded-xl border border-neutral-200/80 bg-[#F8F9FA]/60 p-4 dark:border-white/10 dark:bg-white/[0.02]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2 font-semibold text-neutral-900 dark:text-neutral-50">
+                    <span>模型限制（模型白名单）</span>
+                    <span className="rounded-md bg-neutral-900/6 px-2 py-0.5 text-[10px] font-medium text-neutral-600 dark:bg-white/10 dark:text-neutral-300">
+                      上游模型 {aUpstreamModels.length}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                    控制该渠道可参与调度的模型范围，支持拉取上游模型后直接勾选
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={fetchingModels}
+                    onClick={handleFetchModelsInModal}
+                    className="btn-secondary h-8 px-3 text-[11px]"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${fetchingModels ? 'animate-spin' : ''}`} />
+                    获取上游模型
+                  </button>
+                  <SegmentedControl
+                    size="sm"
+                    value={aRestrictModels ? 'custom' : 'all'}
+                    onChange={(v) => setARestrictModels(v === 'custom')}
+                    options={[
+                      { value: 'all', label: '不限制（全部模型）' },
+                      { value: 'custom', label: `仅允许白名单 (${aAllowedModels.length})` },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              {aRestrictModels ? (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative min-w-0 w-full flex-1 sm:w-auto sm:min-w-[180px]">
+                      <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+                      <input
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        placeholder="过滤可选模型..."
+                        className="input-field h-8 pl-8 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAAllowedModels([...selectableModels])}
+                      className="btn-secondary h-8 px-2.5 text-[11px]"
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAAllowedModels([])}
+                      className="btn-secondary h-8 px-2.5 text-[11px]"
+                    >
+                      清空
+                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        value={customModelDraft}
+                        onChange={(e) => setCustomModelDraft(e.target.value)}
+                        placeholder="补充模型 ID"
+                        className="input-field h-8 w-36 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = customModelDraft.trim();
+                          if (!clean) return;
+                          if (!aAllowedModels.includes(clean)) {
+                            setAAllowedModels((prev) => [...prev, clean]);
+                          }
+                          if (!aUpstreamModels.includes(clean)) {
+                            setAUpstreamModels((prev) => [...prev, clean]);
+                          }
+                          setCustomModelDraft('');
+                        }}
+                        className="btn-secondary h-8 px-2.5 text-[11px]"
+                      >
+                        追加
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-neutral-200/80 bg-white/80 p-2.5 dark:border-white/10 dark:bg-black/25">
+                    {filteredSelectableModels.map((m) => {
+                      const checked = aAllowedModels.includes(m);
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() =>
+                            setAAllowedModels((prev) =>
+                              prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m],
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+                            checked
+                              ? 'border-emerald-500/60 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300'
+                              : 'border-neutral-200/80 text-neutral-600 hover:border-neutral-300 dark:border-white/10 dark:text-neutral-300'
+                          }`}
+                        >
+                          <ModelIcon model={m} size={13} />
+                          {checked && <Check className="h-3 w-3" />}
+                          {m}
+                        </button>
+                      );
+                    })}
+                    {filteredSelectableModels.length === 0 && (
+                      <span className="text-[11px] text-neutral-400">暂无匹配模型，请点击「获取上游模型」或在右侧补充</span>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-lg border border-dashed border-neutral-300/90 bg-white/50 p-3 dark:border-white/12 dark:bg-black/15">
+                  <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    当前允许全部模型参与路由；点击下方任意模型可立即切换为「仅允许白名单」并选中该模型：
+                  </div>
+                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                    {selectableModels.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setARestrictModels(true);
+                          setAAllowedModels([m]);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-neutral-200/80 px-2 py-0.5 font-mono text-[11px] text-neutral-600 transition hover:border-emerald-500/50 hover:text-emerald-600 dark:border-white/10 dark:text-neutral-300"
+                      >
+                        <ModelIcon model={m} size={12} />
+                        + {m}
+                      </button>
+                    ))}
+                    {selectableModels.length === 0 && (
+                      <span className="text-[11px] text-neutral-400">可点击右上角「获取上游模型」自动同步可用模型列表</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Card 2: Model Mapping */}
+            <div className="space-y-3 rounded-xl border border-neutral-200/80 bg-[#F8F9FA]/60 p-4 dark:border-white/10 dark:bg-white/[0.02]">
+              <div>
+                <div className="font-semibold text-neutral-900 dark:text-neutral-50">
+                  模型映射（请求模型 → 上游实际模型）
+                </div>
+                <div className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                  填写客户端请求的模型名并指定实际调用的上游模型；已映射的请求模型可直接路由转发，无需额外加入下方白名单。
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1fr_auto] sm:items-center">
+                <input
+                  value={mapFromDraft}
+                  onChange={(e) => setMapFromDraft(e.target.value)}
+                  placeholder="请求模型名，如 deepseek-v4.1-flash"
+                  className="input-field h-9 font-mono text-xs"
+                />
+                <span className="hidden shrink-0 text-center text-neutral-400 sm:block">→</span>
+                <Select
+                  size="sm"
+                  searchable
+                  allowCustom
+                  menuMinWidth={360}
+                  searchPlaceholder="搜索或输入上游实际模型 ID..."
+                  value={mapToDraft}
+                  onChange={setMapToDraft}
+                  placeholder="选择或输入上游实际模型"
+                  options={selectableModels.map((m) => ({
+                    value: m,
+                    label: m,
+                    icon: <ModelIcon model={m} size={14} />,
+                  }))}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!mapFromDraft.trim() || !mapToDraft.trim()) return;
+                    setAMappings((prev) => [
+                      ...prev.filter((r) => r.from !== mapFromDraft.trim()),
+                      { from: mapFromDraft.trim(), to: mapToDraft.trim() },
+                    ]);
+                    setMapFromDraft('');
+                    setMapToDraft('');
+                  }}
+                  className="btn-secondary h-9 shrink-0 px-3 text-[11px]"
+                >
+                  添加映射
+                </button>
+              </div>
+              {aMappings.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {aMappings.map((row) => (
+                    <span
+                      key={row.from}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white/80 px-2.5 py-1 font-mono text-[11px] text-neutral-700 dark:bg-white/10 dark:text-neutral-200"
+                    >
+                      <ModelIcon model={row.to} size={12} />
+                      {row.from} → {row.to}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAMappings((prev) => prev.filter((r) => r.from !== row.from))
+                        }
+                        className="text-rose-500 hover:text-rose-600"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Bound Routing Groups (ALWAYS AT BOTTOM!) */}
+            <div className="space-y-2 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-neutral-800 dark:text-neutral-100">绑定路由分组</div>
+                  <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    支持将该渠道同时加入多个对外分组；点击下方分组卡片多选
+                  </div>
+                </div>
+                <Switch size="sm" checked={aEnabled} onChange={setAEnabled} label={aEnabled ? '启用渠道' : '暂停渠道'} />
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 pt-1 sm:grid-cols-3 md:grid-cols-4">
+                {groups.map((g) => {
+                  const active = aBoundGroupIds.includes(g.id);
+                  return (
+                    <Tooltip key={g.id} content={g.description || g.name}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setABoundGroupIds((prev) =>
+                            prev.includes(g.id) ? prev.filter((x) => x !== g.id) : [...prev, g.id],
+                          )
+                        }
+                        className={`flex w-full items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                          active
+                            ? 'border-emerald-500/60 bg-emerald-500/10'
+                            : 'border-neutral-200/80 hover:border-neutral-300 dark:border-white/10'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <PlatformIcon platform={g.category} size={13} />
+                          <span className="truncate text-[11px] font-semibold text-neutral-800 dark:text-neutral-100">
+                            {g.name}
+                          </span>
+                        </div>
+                        {active && <Check className="h-3 w-3 shrink-0 text-emerald-500" />}
+                      </button>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="btn-secondary h-9 px-4 text-xs"
+              >
+                取消
+              </button>
+              <button type="submit" disabled={savingAcc} className="btn-primary h-9 px-5 text-xs">
+                {isOAuthBrowserFlow ? (
+                  <>
+                    下一步
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </>
+                ) : savingAcc ? (
+                  '保存中...'
+                ) : (
+                  '保存渠道'
+                )}
+              </button>
+            </div>
+          </form>
+        ) : (
+          /* Step 2: OAuth Authorization URL + Code Exchange */
+          <div className="space-y-4 text-xs">
+            <div className="surface-subtle space-y-3 rounded-xl p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-neutral-800 dark:text-neutral-100">
+                  第一步：前往官方页面完成 {selectedPlatformSpec.label} 授权
+                </span>
+                <button
+                  type="button"
+                  disabled={oauthGenerating}
+                  onClick={handleGenerateOAuthLink}
+                  className="btn-secondary h-8 px-3 text-[11px]"
+                >
+                  <RefreshCw className={`h-3 w-3 ${oauthGenerating ? 'animate-spin' : ''}`} />
+                  重新生成链接
+                </button>
+              </div>
+
+              {oauthAuthUrl && (
+                <div className="space-y-2.5">
+                  <div className="rounded-lg border border-neutral-200/80 bg-white/70 p-2.5 font-mono text-[11px] break-all text-neutral-600 dark:border-white/10 dark:bg-black/25 dark:text-neutral-300">
+                    {oauthAuthUrl}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      href={oauthAuthUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn-primary h-8 px-3.5 text-xs"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      打开官方授权页
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(oauthAuthUrl);
+                        onNotify('授权链接已复制到剪贴板', 'success');
+                      }}
+                      className="btn-secondary h-8 px-3 text-xs"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      复制链接
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-[11px] font-medium text-neutral-500">
+                第二步：授权后把浏览器地址栏回调 URL（或页面显示的 Code#State）粘贴到下方
+              </label>
+              <textarea
+                rows={3}
+                value={oauthCallbackInput}
+                onChange={(e) => setOauthCallbackInput(e.target.value)}
+                placeholder="例如：http://localhost:1455/auth/callback?code=...&state=... 或直接粘贴授权码"
+                className="input-field font-mono text-xs"
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => setStep(1)}
+                className="btn-secondary h-9 px-4 text-xs"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                上一步
+              </button>
+              <button
+                type="button"
+                disabled={oauthExchanging || savingAcc}
+                onClick={handleExchangeAndSave}
+                className="btn-primary h-9 px-5 text-xs"
+              >
+                {oauthExchanging ? '兑换令牌中...' : savingAcc ? '创建中...' : '兑换凭据并创建渠道'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      {/* Standalone Balance Protocol Modal */}
+      <Dialog
+        open={Boolean(balTarget)}
+        onClose={() => setBalTarget(null)}
+        title={`余额协议配置 · ${balTarget?.name ?? ''}`}
+        description="独立配置上游余额查询接口与 JSON 提取路径，与渠道编辑表单分离"
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-neutral-500">快捷协议模板</span>
+            <SegmentedControl
+              size="sm"
+              value={balPreset}
+              onChange={(v) => applyBalPreset(v as BalancePreset)}
+              options={[
+                { value: 'general', label: '通用 OpenAI' },
+                { value: 'newapi', label: 'NewAPI' },
+                { value: 'sub2api', label: 'Sub2API' },
+                { value: 'custom', label: '自定义' },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-neutral-500">
+            <span>可用模板变量：</span>
+            {['{{baseUrl}}', '{{apiKey}}', '{{accessToken}}'].map((token) => (
+              <button
+                key={token}
+                type="button"
+                onClick={() => setBalUrl((prev) => prev + token)}
+                className="rounded-md bg-neutral-900/6 px-2 py-0.5 font-mono text-[10px] text-neutral-700 hover:bg-neutral-900/10 dark:bg-white/10 dark:text-neutral-200"
+              >
+                {token}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">请求方法</label>
+              <Select
+                size="sm"
+                value={balMethod}
+                onChange={setBalMethod}
+                options={[
+                  { value: 'GET', label: 'GET' },
+                  { value: 'POST', label: 'POST' },
+                ]}
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">请求 URL 模板</label>
+              <input
+                value={balUrl}
+                onChange={(e) => setBalUrl(e.target.value)}
+                placeholder="{{baseUrl}}/v1/dashboard/billing/subscription"
+                className="input-field h-9 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+              自定义请求头（每行 Header: Value，可留空自动复用渠道认证头）
+            </label>
+            <textarea
+              rows={2}
+              value={balHeaders}
+              onChange={(e) => setBalHeaders(e.target.value)}
+              placeholder={'Authorization: Bearer {{apiKey}}'}
+              className="input-field font-mono text-xs"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">剩余额度 JSON 路径</label>
+              <input
+                value={balRemPath}
+                onChange={(e) => setBalRemPath(e.target.value)}
+                placeholder="data.remaining"
+                className="input-field h-9 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">已用额度 JSON 路径</label>
+              <input
+                value={balUsedPath}
+                onChange={(e) => setBalUsedPath(e.target.value)}
+                placeholder="data.used_quota"
+                className="input-field h-9 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">总额度 JSON 路径</label>
+              <input
+                value={balLimitPath}
+                onChange={(e) => setBalLimitPath(e.target.value)}
+                placeholder="hard_limit_usd"
+                className="input-field h-9 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">单位换算除数</label>
+              <input
+                type="number"
+                step="any"
+                value={balDivisor}
+                onChange={(e) => setBalDivisor(e.target.value)}
+                placeholder="1"
+                className="input-field font-mono-num h-9 text-xs"
+              />
+            </div>
+          </div>
+
+          {balResult && (
+            <div className="surface-subtle space-y-2 rounded-xl p-3">
+              <div className="flex flex-wrap gap-3 text-[11px]">
+                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  剩余：{balResult.remaining ?? '-'}
+                </span>
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  已用：{balResult.used ?? '-'}
+                </span>
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  总额：{balResult.limit ?? '-'}
+                </span>
+              </div>
+              <pre className="max-h-32 overflow-auto rounded-lg bg-black/5 p-2 font-mono text-[10px] text-neutral-600 dark:bg-black/30 dark:text-neutral-300">
+                {JSON.stringify(balResult.raw, null, 2)}
+              </pre>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <button
+              type="button"
+              disabled={balSaving}
+              onClick={handleClearBalance}
+              className="btn-secondary h-9 px-3.5 text-xs text-rose-500"
+            >
+              清除配置
+            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={balTesting}
+                onClick={handleTestBalance}
+                className="btn-secondary h-9 px-3.5 text-xs"
+              >
+                <Globe className={`h-3.5 w-3.5 ${balTesting ? 'animate-spin' : ''}`} />
+                {balTesting ? '测试中...' : '测试查询'}
+              </button>
+              <button
+                type="button"
+                disabled={balSaving}
+                onClick={handleSaveBalance}
+                className="btn-primary h-9 px-4 text-xs"
+              >
+                {balSaving ? '保存中...' : '保存协议'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Standalone Upstream Cost Multiplier Dialog */}
+      <Dialog
+        open={Boolean(costTarget)}
+        onClose={() => setCostTarget(null)}
+        title={costTarget ? `上游成本倍率 · ${costTarget.name}` : '上游成本倍率'}
+        description="单独维护该渠道的默认上游成本倍率及分模型成本覆写倍率"
+        maxWidthClass="max-w-lg"
+      >
+        {costTarget &&
+          (() => {
+            const costModels = Array.from(
+              new Set([
+                ...(costTarget.upstream_models ?? []),
+                ...(costTarget.allowed_models ?? []),
+                ...Object.keys(costTarget.model_mapping ?? {}),
+                ...Object.keys(costModelMulsDraft),
+              ]),
+            ).filter((m) => m && m !== '*');
+
+            return (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div className="min-w-[200px] flex-1">
+                    <label className="mb-1.5 block text-xs font-medium text-neutral-500">
+                      默认上游成本倍率 (x)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={costMulDraft}
+                      onChange={(e) => setCostMulDraft(e.target.value)}
+                      placeholder="1.000"
+                      className="input-field font-mono-num h-10 text-sm"
+                    />
+                  </div>
+                  {costTarget.declared_multiplier_bps != null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const val = Number(((costTarget.declared_multiplier_bps ?? 10000) / 10000).toFixed(4));
+                        setCostMulDraft(String(val));
+                      }}
+                      className="flex h-10 items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 text-xs text-sky-700 transition hover:bg-sky-500/20 dark:text-sky-300"
+                    >
+                      <span>上游声明倍率：</span>
+                      <span className="font-mono-num font-semibold">
+                        {formatMultiplier(costTarget.declared_multiplier_bps)}
+                      </span>
+                      <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium">
+                        一键采用
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-2.5 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 dark:border-white/8 dark:bg-white/[0.03]">
+                  <div className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
+                    按模型单独设置上游成本倍率
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="min-w-[180px] flex-1">
+                      <Select
+                        size="sm"
+                        searchable
+                        menuMinWidth={320}
+                        searchPlaceholder="搜索模型..."
+                        value={costModelPick}
+                        onChange={setCostModelPick}
+                        placeholder={costModels.length > 0 ? '选择模型' : '暂无已同步模型'}
+                        disabled={costModels.length === 0}
+                        options={costModels.map((m) => ({
+                          value: m,
+                          label: m,
+                          icon: <ModelIcon model={m} size={14} />,
+                        }))}
+                      />
+                    </div>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={costModelRateDraft}
+                      onChange={(e) => setCostModelRateDraft(e.target.value)}
+                      placeholder="0.500"
+                      className="input-field font-mono-num h-9 w-24 text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={!costModelPick}
+                      onClick={() => {
+                        if (!costModelPick) return;
+                        const bps = Math.max(0, Math.round((Number(costModelRateDraft) || 0) * 10000));
+                        setCostModelMulsDraft((prev) => ({ ...prev, [costModelPick]: bps }));
+                      }}
+                      className="btn-secondary h-9 px-3 text-xs disabled:opacity-50"
+                    >
+                      添加覆写
+                    </button>
+                  </div>
+
+                  {Object.keys(costModelMulsDraft).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {Object.entries(costModelMulsDraft).map(([m, bps]) => (
+                        <span
+                          key={m}
+                          className="font-mono-num inline-flex items-center gap-1.5 rounded-lg border border-neutral-200/80 bg-white px-2.5 py-1 text-[11px] text-neutral-700 dark:border-white/10 dark:bg-[#181920] dark:text-neutral-200"
+                        >
+                          <ModelIcon model={m} size={12} />
+                          <span>{m}: {formatMultiplier(bps)}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCostModelMulsDraft((prev) => {
+                                const next = { ...prev };
+                                delete next[m];
+                                return next;
+                              })
+                            }
+                            className="text-rose-500 hover:text-rose-600"
+                            aria-label={`移除 ${m}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setCostTarget(null)}
+                    className="btn-secondary h-9 px-4 text-xs"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingCostMul}
+                    onClick={() => void handleSaveCostModal()}
+                    className="btn-primary h-9 px-5 text-xs"
+                  >
+                    {savingCostMul ? '保存中...' : '保存倍率'}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+      </Dialog>
+
+      {/* Selective Import JSON Dialog */}
+      <Dialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="选择性导入渠道"
+        description="上传或粘贴导出的渠道 JSON，可自由勾选需要导入的具体渠道"
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-neutral-500">支持系统导出的 JSON 文件或文本粘贴</span>
+            <div>
+              <input
+                ref={importFileRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const txt = await file.text();
+                  setImportText(txt);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => importFileRef.current?.click()}
+                className="btn-secondary h-8 px-3 text-[11px]"
+              >
+                <FileJson className="h-3.5 w-3.5" />
+                读取 JSON 文件
+              </button>
+            </div>
+          </div>
+
+          <textarea
+            rows={5}
+            value={importText}
+            onChange={(e) => setImportText(e.target.value)}
+            placeholder='{ "items": [ ... ] }'
+            className="input-field font-mono text-xs"
+          />
+
+          {parsedImportItems.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-neutral-200/80 p-3 dark:border-white/10">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                  解析到 {parsedImportItems.length} 个渠道（已选 {importSelectedIdxs.length} 个）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setImportSelectedIdxs(parsedImportItems.map((_, i) => i))}
+                    className="text-[11px] text-emerald-600 hover:underline dark:text-emerald-400"
+                  >
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportSelectedIdxs([])}
+                    className="text-[11px] text-neutral-400 hover:underline"
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                {parsedImportItems.map((item, idx) => {
+                  const name = String(item.name || `未命名渠道 #${idx + 1}`);
+                  const platform = String(item.platform || 'custom');
+                  const baseUrl = String(item.base_url || '');
+                  const checked = importSelectedIdxs.includes(idx);
+                  return (
+                    <div
+                      key={idx}
+                      onClick={() =>
+                        setImportSelectedIdxs((prev) =>
+                          prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx],
+                        )
+                      }
+                      className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 transition ${
+                        checked
+                          ? 'border-emerald-500/45 bg-emerald-500/8'
+                          : 'border-neutral-200/70 hover:bg-neutral-50 dark:border-white/8 dark:hover:bg-white/[0.03]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <Checkbox
+                          checked={checked}
+                          onChange={(next) =>
+                            setImportSelectedIdxs((prev) =>
+                              next
+                                ? Array.from(new Set([...prev, idx]))
+                                : prev.filter((x) => x !== idx),
+                            )
+                          }
+                        />
+                        <PlatformIcon platform={platform} size={14} />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-neutral-900 dark:text-neutral-100">
+                            {name}
+                          </div>
+                          {baseUrl && (
+                            <div className="truncate font-mono text-[10px] text-neutral-400">
+                              {baseUrl}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8 dark:text-neutral-300">
+                        {platformDisplayName(resolvePlatformKey(platform))}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              className="btn-secondary h-9 px-4 text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={importSelectedIdxs.length === 0}
+              onClick={handleImportJson}
+              className="btn-primary h-9 px-4 text-xs disabled:opacity-45"
+            >
+              导入已选 ({importSelectedIdxs.length})
+            </button>
+          </div>
+        </div>
+      </Dialog>
+
+      <ChannelTestModal
+        account={testTargetAcc}
+        open={Boolean(testTargetAcc)}
+        onClose={() => setTestTargetAcc(null)}
+        onProbed={onRefresh}
+        onNotify={onNotify}
+      />
+
+      <ConfirmDialog
+        open={batchDeletingOpen}
+        onClose={() => setBatchDeletingOpen(false)}
+        onConfirm={handleConfirmBatchDelete}
+        title={`确认批量删除选中的 ${selectedIds.length} 个渠道？`}
+        description="删除后这些上游渠道将立即停止接收路由调度。"
+        confirmLabel="批量删除"
+        danger
+      />
+
+      {/* Channel Details Modal */}
+      <Dialog
+        open={Boolean(detailItem)}
+        onClose={() => setDetailAccId(null)}
+        title={detailItem ? `渠道详情 · ${detailItem.account.name}` : '渠道详情'}
+        maxWidthClass="max-w-3xl"
+      >
+        {detailItem &&
+          (() => {
+            const acc = detailItem.account;
+            const health = detailItem.health;
+            const conc = detailItem.active_concurrency ?? 0;
+            const isEnabled = acc.enabled ?? true;
+            const spec = getPlatformSpec(acc.platform || 'openai');
+            const typeSpec = spec.accountTypes.find((t) => t.id === acc.account_type);
+            const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+            const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
+            const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
+            const perModelEntries = Object.entries(acc.model_cost_multipliers_bps || {});
+            const mappingEntries = Object.entries(acc.model_mapping || {});
+            const hasImageCap =
+              acc.platform === 'image' ||
+              Boolean(acc.runtime.capabilities?.image_generation) ||
+              (acc.runtime.endpoint.enabled_protocols ?? []).includes('open_ai_image') ||
+              Boolean(acc.probe_results?.open_ai_image) ||
+              boundGroups.some(
+                (g) =>
+                  g.slug === 'image' ||
+                  (typeof g.category === 'object' &&
+                    (g.category.custom?.toLowerCase() === 'image' || g.category.custom === '生图')),
+              ) ||
+              [
+                ...(acc.upstream_models ?? []),
+                ...(acc.allowed_models ?? []),
+                ...Object.values(acc.model_mapping ?? {}),
+              ].some((m) =>
+                /gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(m),
+              );
+            const hasChatCap = [
+              ...(acc.upstream_models ?? []),
+              ...(acc.allowed_models ?? []),
+              ...Object.values(acc.model_mapping ?? {}),
+            ].some(
+              (m) =>
+                m &&
+                m !== '*' &&
+                !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(m),
+            );
+            const protocolList: Protocol[] =
+              hasImageCap && !hasChatCap
+                ? [
+                    'open_ai_image',
+                    'open_ai_chat',
+                    'open_ai_responses',
+                    'anthropic_messages',
+                    'gemini_gen_ai',
+                  ]
+                : hasImageCap
+                  ? [
+                      'open_ai_chat',
+                      'open_ai_responses',
+                      'anthropic_messages',
+                      'gemini_gen_ai',
+                      'open_ai_image',
+                    ]
+                  : [
+                      'open_ai_chat',
+                      'open_ai_responses',
+                      'anthropic_messages',
+                      'gemini_gen_ai',
+                    ];
+
+            return (
+              <div className="space-y-4 text-xs">
+                {/* Summary Grid */}
+                <div className="grid grid-cols-2 gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
+                  <div>
+                    <div className="text-[10px] text-neutral-400">平台与授权</div>
+                    <div className="mt-0.5 font-semibold text-neutral-900 dark:text-neutral-100">
+                      {platformDisplayName(spec.id)}
+                      {typeSpec ? ` · ${typeSpec.title}` : ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-neutral-400">当前状态</div>
+                    <div className="mt-0.5 font-semibold text-neutral-900 dark:text-neutral-100">
+                      {!isEnabled || health.status === 'disabled'
+                        ? '已停用'
+                        : health.status === 'healthy'
+                          ? '在线正常'
+                          : health.reason || health.status}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-neutral-400">实时并发</div>
+                    <div className="font-mono-num mt-0.5 font-semibold text-neutral-900 dark:text-neutral-100">
+                      {conc} / {acc.concurrency_limit != null ? acc.concurrency_limit : '不限'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-neutral-400">调度角色 / 优先级</div>
+                    <div className="font-mono-num mt-0.5 font-medium text-neutral-800 dark:text-neutral-200">
+                      {acc.role === 'primary' ? '主用' : '备用'} · P{acc.priority}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-neutral-400">出站代理</div>
+                    <div className="mt-0.5 font-medium text-neutral-800 dark:text-neutral-200">
+                      {boundProxy
+                        ? `${boundProxy.country} · ${boundProxy.name}`
+                        : acc.runtime.proxy.mode === 'direct'
+                          ? '直连出站'
+                          : acc.runtime.proxy.mode}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-neutral-400">Responses WebSocket</div>
+                    <div className="mt-0.5 font-medium text-neutral-800 dark:text-neutral-200">
+                      {acc.responses_websocket ? '已开启透传' : '未开启'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Endpoint & Groups */}
+                <div className="space-y-2 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-neutral-500">基准 URL</span>
+                    <span className="font-mono text-[11px] text-neutral-800 dark:text-neutral-200">
+                      {acc.runtime.endpoint.base_url}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-neutral-500">绑定分组</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {boundGroups.length > 0 ? (
+                        boundGroups.map((g) => (
+                          <span
+                            key={g.id}
+                            className="inline-flex items-center gap-1 rounded-md border border-neutral-200/80 px-2 py-0.5 text-[11px] dark:border-white/10"
+                          >
+                            <PlatformIcon platform={g.category} size={12} />
+                            {g.name}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-neutral-400">未绑定分组</span>
+                      )}
+                    </div>
+                  </div>
+                  {acc.note && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-neutral-500">备注</span>
+                      <span className="text-neutral-700 dark:text-neutral-300">{acc.note}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Direct Protocol Support */}
+                <div className="space-y-2.5 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                      支持直连协议
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(() => {
+                        const probeCandidates = Array.from(
+                          new Set([
+                            ...(acc.upstream_models ?? []),
+                            ...(acc.allowed_models ?? []),
+                            ...Object.values(acc.model_mapping ?? {}),
+                            detailProbeModel,
+                          ]),
+                        )
+                          .map((m) => m.trim())
+                          .filter((m) => m && m !== '*');
+                        return probeCandidates.length > 0 ? (
+                          <div className="w-52">
+                            <Select
+                              size="xs"
+                              searchable
+                              menuMinWidth={320}
+                              searchPlaceholder="搜索探测模型..."
+                              value={detailProbeModel}
+                              onChange={setDetailProbeModel}
+                              placeholder="自动选择模型"
+                              options={probeCandidates.map((m) => ({
+                                value: m,
+                                label: m,
+                                icon: <ModelIcon model={m} size={13} />,
+                              }))}
+                            />
+                          </div>
+                        ) : (
+                          <input
+                            value={detailProbeModel}
+                            onChange={(e) => setDetailProbeModel(e.target.value)}
+                            placeholder="探测模型 ID（留空自动发现）"
+                            className="input-field h-8 w-48 font-mono text-[11px]"
+                          />
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        disabled={probingId === acc.id}
+                        onClick={() => handleProbeProtocols(acc, detailProbeModel)}
+                        className="btn-secondary h-8 px-2.5 text-[11px]"
+                      >
+                        {probingId === acc.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin text-emerald-500" />
+                        ) : (
+                          <Radar className="h-3 w-3" />
+                        )}
+                        {probingId === acc.id ? '检测中...' : '检测协议'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {protocolList.map((proto) => {
+                      const st = acc.probe_results?.[proto];
+                      const ok = st?.status === 'supported';
+                      const fail = st?.status === 'unsupported';
+                      return (
+                        <div
+                          key={proto}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200/70 bg-neutral-50/70 px-3 py-2 dark:border-white/8 dark:bg-white/[0.02]"
+                        >
+                          <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                            {PROTOCOL_SHORT_LABELS[proto] ?? proto}
+                          </span>
+                          {ok ? (
+                            <span className="rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              支持直通
+                            </span>
+                          ) : fail ? (
+                            <Tooltip content={st.reason || '上游暂不支持该协议'}>
+                              {st.reason?.includes('不适用') ? (
+                                <span className="inline-flex cursor-help items-center gap-1 rounded bg-neutral-200/70 px-2 py-0.5 text-[10px] font-medium text-neutral-500 dark:bg-white/8 dark:text-neutral-400">
+                                  <span>不适用</span>
+                                  <Info className="h-3 w-3 opacity-80" />
+                                </span>
+                              ) : (
+                                <span className="inline-flex cursor-help items-center gap-1 rounded bg-rose-500/12 px-2 py-0.5 text-[10px] font-medium text-rose-500 dark:text-rose-300">
+                                  <span>不支持</span>
+                                  <Info className="h-3 w-3 opacity-80" />
+                                </span>
+                              )}
+                            </Tooltip>
+                          ) : (
+                            <span className="rounded bg-neutral-200/70 px-2 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8 dark:text-neutral-400">
+                              待检测
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Cost & Multipliers */}
+                <div className="space-y-2 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+                  <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                    成本与倍率配置
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px]">
+                    <span className="font-mono-num rounded-md bg-neutral-100 px-2.5 py-1 dark:bg-white/8">
+                      默认成本倍率：{formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                    </span>
+                    {acc.declared_multiplier_bps != null && (
+                      <span className="font-mono-num rounded-md bg-sky-500/10 px-2.5 py-1 text-sky-700 dark:text-sky-300">
+                        上游声明倍率：{formatMultiplier(acc.declared_multiplier_bps)}
+                      </span>
+                    )}
+                    {acc.last_balance && (
+                      <span className="font-mono-num rounded-md bg-amber-500/10 px-2.5 py-1 text-amber-600 dark:text-amber-400">
+                        余额：
+                        {acc.last_balance.remaining != null
+                          ? `剩余 ${acc.last_balance.remaining.toFixed(2)}`
+                          : acc.last_balance.limit != null
+                            ? `总额 ${acc.last_balance.limit.toFixed(2)}`
+                            : '已探测'}
+                      </span>
+                    )}
+                  </div>
+                  {perModelEntries.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {perModelEntries.map(([m, bps]) => (
+                        <span
+                          key={m}
+                          className="font-mono-num rounded-md border border-neutral-200/80 px-2 py-0.5 text-[10px] dark:border-white/10"
+                        >
+                          {m}: {formatMultiplier(bps)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Whitelist & Mappings */}
+                <div className="space-y-2 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                      模型配置与映射
+                    </span>
+                    <span className="text-[11px] text-neutral-400">
+                      已缓存 {acc.upstream_models?.length ?? 0} 个上游模型
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 text-[11px]">
+                    <div>
+                      <span className="text-neutral-500">模型白名单：</span>
+                      {(acc.allowed_models?.length ?? 0) === 0 ? (
+                        <span className="text-emerald-600 dark:text-emerald-400">全部模型可用</span>
+                      ) : (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {acc.allowed_models!.map((m) => (
+                            <span
+                              key={m}
+                              className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] dark:bg-white/8"
+                            >
+                              {m}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">模型映射：</span>
+                      {mappingEntries.length === 0 ? (
+                        <span className="text-neutral-400">未配置</span>
+                      ) : (
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          {mappingEntries.map(([from, to]) => (
+                            <span
+                              key={from}
+                              className="font-mono-num rounded bg-indigo-500/10 px-2 py-0.5 text-[10px] text-indigo-600 dark:text-indigo-300"
+                            >
+                              {from} → {to}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Channel Detailed Usage Statistics */}
+                <div className="space-y-3 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                      使用统计
+                    </span>
+                    <SegmentedControl
+                      size="sm"
+                      value={detailStatsWindow}
+                      onChange={(v) => setDetailStatsWindow(v as '24h' | '7d' | 'all')}
+                      options={[
+                        { value: '24h', label: '近 24 小时' },
+                        { value: '7d', label: '近 7 天' },
+                        { value: 'all', label: '全部' },
+                      ]}
+                    />
+                  </div>
+                  {detailStatsLoading ? (
+                    <div className="flex items-center gap-2 py-4 text-xs text-neutral-400">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      正在汇总渠道用量明细...
+                    </div>
+                  ) : detailStats ? (
+                    (() => {
+                      const win = detailStats.windows[detailStatsWindow];
+                      return (
+                        <div className="space-y-3">
+                          <div className="grid gap-2.5 sm:grid-cols-4">
+                            <div className="rounded-lg border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]">
+                              <div className="text-[10px] text-neutral-400">请求 / 成功率</div>
+                              <div className="font-mono-num mt-0.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                                {win.requests.toLocaleString()} 次
+                              </div>
+                              <div className="font-mono-num mt-0.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                                成功率 {win.success_rate.toFixed(1)}% · 失败 {win.error_requests}
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]">
+                              <div className="text-[10px] text-neutral-400">Token / 缓存命中</div>
+                              <div className="font-mono-num mt-0.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                                {win.total_tokens >= 1000
+                                  ? `${(win.total_tokens / 1000).toFixed(1)}K`
+                                  : win.total_tokens.toLocaleString()}
+                              </div>
+                              <div className="font-mono-num mt-0.5 text-[11px] text-sky-600 dark:text-sky-400">
+                                缓存率 {formatPercent(win.cache_hit_rate)} · 生图 {win.image_count}
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]">
+                              <div className="text-[10px] text-neutral-400">延迟与速率</div>
+                              <div className="font-mono-num mt-0.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                                {win.avg_ttft_ms != null ? `${(win.avg_ttft_ms / 1000).toFixed(2)}s` : '-'}
+                                <span className="ml-1 text-[11px] font-normal text-neutral-400">首字</span>
+                              </div>
+                              <div className="font-mono-num mt-0.5 text-[11px] text-neutral-500">
+                                耗时 {win.avg_duration_ms != null ? `${(win.avg_duration_ms / 1000).toFixed(2)}s` : '-'} ·{' '}
+                                <span className="text-violet-500 dark:text-violet-300">
+                                  {win.avg_tps != null ? `${win.avg_tps} tok/s` : '-'}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]">
+                              <div className="text-[10px] text-neutral-400">收入 / 上游成本</div>
+                              <div className="font-mono-num mt-0.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                                {formatCnyShort(win.cost_nano_cny)}
+                              </div>
+                              <div className="font-mono-num mt-0.5 text-[11px] text-neutral-400 dark:text-neutral-500">
+                                成本 {formatCnyShort(win.upstream_cost_nano_cny)} · 毛利 {formatCnyShort(win.profit_nano_cny)}
+                              </div>
+                            </div>
+                          </div>
+
+                          {detailStats.top_models.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-neutral-400">热门模型：</span>
+                              {detailStats.top_models.map((tm) => (
+                                <span
+                                  key={tm.model}
+                                  className="font-mono-num inline-flex items-center gap-1 rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 dark:border-white/10 dark:bg-white/5"
+                                >
+                                  <ModelIcon model={tm.model} size={11} />
+                                  <span>{tm.model}</span>
+                                  <span className="text-neutral-400">· {tm.requests}次</span>
+                                  <span className="text-emerald-600 dark:text-emerald-400">
+                                    {formatCnyShort(tm.cost_nano_cny)}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {detailStats.recent_errors.length > 0 && (
+                            <div className="space-y-1 rounded-lg border border-rose-500/20 bg-rose-500/5 p-2 text-[11px]">
+                              <div className="font-medium text-rose-600 dark:text-rose-400">
+                                最近错误（仅统计，不计费）
+                              </div>
+                              {detailStats.recent_errors.slice(0, 3).map((er) => (
+                                <div key={er.id} className="flex items-center justify-between gap-2 text-neutral-600 dark:text-neutral-300">
+                                  <span className="truncate">
+                                    <span className="font-mono-num mr-1.5 rounded bg-rose-500/15 px-1 text-[10px] text-rose-600 dark:text-rose-300">
+                                      HTTP {er.status_code}
+                                    </span>
+                                    {er.model} · {er.message}
+                                  </span>
+                                  <span className="font-mono-num shrink-0 text-[10px] text-neutral-400">
+                                    {new Date(er.created_at).toLocaleTimeString('zh-CN', { hour12: false })}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="py-2 text-xs text-neutral-400">暂无该渠道请求记录</div>
+                  )}
+                </div>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const item = detailItem;
+                      setDetailAccId(null);
+                      openEditModal(item);
+                    }}
+                    className="btn-secondary h-9 px-3.5 text-xs"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    编辑渠道
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailAccId(null)}
+                    className="btn-primary h-9 px-4 text-xs"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+      </Dialog>
+    </div>
+  );
+}
