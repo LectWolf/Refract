@@ -11,9 +11,9 @@ use refract_router::{
     FailbackPolicy, GroupCategory, GroupConfig, GroupVisibility, RouterEngine,
 };
 use refract_store::{
-    ApiKeySnapshot, HotCache, InMemoryLedgerSink, LedgerSink, LedgerWorkerHandle, ModelPriceRule,
-    NANO_PER_CNY, PgLedgerSink, PgStore, PricingCatalog, RedisCoordinator, RequestChargeEvent,
-    hash_secret, spawn_ledger_worker,
+    ApiKeySnapshot, DualLedgerSink, HotCache, InMemoryLedgerSink, LedgerSink, LedgerWorkerHandle,
+    ModelPriceRule, NANO_PER_CNY, PgLedgerSink, PgStore, PricingCatalog, RedisCoordinator,
+    RequestChargeEvent, hash_secret, spawn_ledger_worker,
 };
 use refract_upstream::{
     AccountCredential, BalanceProbeConfig, BalanceProbeResult, CredentialManager, HttpClientPool,
@@ -1310,12 +1310,14 @@ impl AppState {
         let driver = Arc::new(UpstreamDriver::new(clients.clone(), creds.clone()));
         let router = Arc::new(RouterEngine::default());
         let cache = Arc::new(HotCache::default());
-        let mem_logs = Arc::new(
+        let mem_logs = Arc::new(if cfg.database_url.is_some() {
+            InMemoryLedgerSink::default()
+        } else {
             cfg.local_logs_path
                 .clone()
                 .map(InMemoryLedgerSink::with_persist_path)
-                .unwrap_or_default(),
-        );
+                .unwrap_or_default()
+        });
 
         let pg = if let Some(db_url) = &cfg.database_url {
             let store = PgStore::connect(db_url, cfg.pg_max_connections).await?;
@@ -1337,7 +1339,10 @@ impl AppState {
         let mihomo = cfg.mihomo.clone().map(MihomoController::new);
 
         let sink: Arc<dyn LedgerSink> = match &pg {
-            Some(store) => Arc::new(PgLedgerSink::new(store.clone())),
+            Some(store) => Arc::new(DualLedgerSink {
+                primary: Arc::new(PgLedgerSink::new(store.clone())),
+                mirror: mem_logs.clone(),
+            }),
             None => mem_logs.clone(),
         };
         let ledger_handle = spawn_ledger_worker(
@@ -2769,7 +2774,8 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
     }
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for chunk in chunks {
         let hi = (chunk[0] as char).to_digit(16)? as u8;
         let lo = (chunk[1] as char).to_digit(16)? as u8;
         out.push((hi << 4) | lo);

@@ -142,6 +142,22 @@ impl LedgerSink for InMemoryLedgerSink {
     }
 }
 
+/// Composite sink that writes batches to a primary persistent store (e.g. PostgreSQL)
+/// while keeping the in-memory read cache synchronized for live dashboard queries.
+pub struct DualLedgerSink {
+    pub primary: Arc<dyn LedgerSink>,
+    pub mirror: Arc<InMemoryLedgerSink>,
+}
+
+#[async_trait]
+impl LedgerSink for DualLedgerSink {
+    async fn flush_batch(&self, batch: Vec<RequestChargeEvent>) -> Result<(), CanonicalError> {
+        self.primary.flush_batch(batch.clone()).await?;
+        let _ = self.mirror.flush_batch(batch).await;
+        Ok(())
+    }
+}
+
 /// Handle to the non-blocking background billing & request-log batch writer.
 pub struct LedgerWorkerHandle {
     tx: Option<mpsc::Sender<RequestChargeEvent>>,

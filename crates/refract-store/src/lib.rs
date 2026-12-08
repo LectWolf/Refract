@@ -11,7 +11,8 @@ pub use billing::{
 };
 pub use cache::{ApiKeySnapshot, HotCache, hash_secret};
 pub use ledger_worker::{
-    InMemoryLedgerSink, LedgerSink, LedgerWorkerHandle, RequestChargeEvent, spawn_ledger_worker,
+    DualLedgerSink, InMemoryLedgerSink, LedgerSink, LedgerWorkerHandle, RequestChargeEvent,
+    spawn_ledger_worker,
 };
 pub use pg::{PgLedgerSink, PgStore, RequestLogItem, is_partition_expired, partition_name_for_date};
 pub use pricing::{

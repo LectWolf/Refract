@@ -9,4 +9,3 @@ rust-version.workspace = true
 refract-ir.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
