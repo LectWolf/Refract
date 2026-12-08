@@ -1135,16 +1135,36 @@ impl StreamEncoder for OpenAiResponsesStreamEncoder {
             }
             IrStreamEvent::KeepAlive => Ok(Bytes::from_static(b": ping\n\n")),
             IrStreamEvent::Error(err) => {
+                let created_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let resp_id = if self.response_id.is_empty() {
+                    "resp_refract_failed".to_string()
+                } else {
+                    self.response_id.clone()
+                };
                 let mut payload = Map::new();
                 payload.insert(
-                    "error".to_string(),
+                    "response".to_string(),
                     json!({
-                        "message": err.message,
-                        "type": err.upstream_type.clone().unwrap_or_else(|| "api_error".to_string()),
-                        "code": err.upstream_code,
+                        "id": resp_id,
+                        "object": "response",
+                        "created_at": created_at,
+                        "status": "failed",
+                        "model": self.model,
+                        "error": {
+                            "code": err.upstream_code.clone().unwrap_or_else(|| "api_error".to_string()),
+                            "message": err.message,
+                        },
+                        "output": [],
                     }),
                 );
-                self.emit("error", payload)
+                let mut out = BytesMut::new();
+                out.put_slice(&self.emit("response.failed", payload)?);
+                out.put_slice(b"data: [DONE]\n\n");
+                self.sent_done = true;
+                Ok(out.freeze())
             }
         }
     }
@@ -1668,5 +1688,19 @@ mod web_search_tests {
         assert_eq!(err.kind, refract_ir::ErrorKind::BadRequest);
         assert_eq!(err.http_status, 400);
         assert_eq!(err.upstream_code.as_deref(), Some("context_length_exceeded"));
+    }
+
+    #[test]
+    fn responses_encoder_emits_response_failed_sse_on_error() {
+        let mut enc = OpenAiResponsesStreamEncoder::default();
+        let err = CanonicalError::new(refract_ir::ErrorKind::RateLimited, 429, "rate limit exceeded")
+            .with_upstream_meta(Some("rate_limit_exceeded".into()), None, None);
+        let bytes = enc.encode_event(&IrStreamEvent::Error(err)).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("event: response.failed\n"));
+        assert!(text.contains("\"status\":\"failed\""));
+        assert!(text.contains("\"output\":[]"));
+        assert!(text.contains("\"sequence_number\":0"));
+        assert!(text.ends_with("data: [DONE]\n\n"));
     }
 }

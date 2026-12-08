@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Check,
   CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   ExternalLink,
   Gift,
   Layers,
   Loader2,
-  QrCode,
   Receipt,
   RefreshCw,
+  ShieldCheck,
   TrendingUp,
   Wallet,
+  XCircle,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import {
   Area,
   AreaChart,
@@ -48,15 +52,87 @@ interface Props {
 
 type RecordFilter = 'all' | 'redeem' | 'payment' | 'adjust';
 
-const PRESET_TOPUP_AMOUNTS = [10, 50, 100, 500];
+const PRESET_TOPUP_AMOUNTS = [10, 20, 50, 100, 200, 500];
 
-const PROVIDER_LABELS: Record<string, string> = {
-  alipay: '支付宝扫码',
-  epay: '易支付',
-  wechat: '微信支付',
-  stripe: 'Stripe',
-  airwallex: 'Airwallex',
+const PROVIDER_META: Record<
+  string,
+  { label: string; sub: string; accentClass: string; badgeBg: string }
+> = {
+  alipay: {
+    label: '支付宝扫码',
+    sub: '即时到账',
+    accentClass: 'border-[#1677FF]/55 bg-[#1677FF]/[0.07] text-[#1677FF] dark:text-[#60A5FA]',
+    badgeBg: 'bg-[#1677FF]',
+  },
+  wechat: {
+    label: '微信支付',
+    sub: '扫码付款',
+    accentClass: 'border-[#07C160]/55 bg-[#07C160]/[0.07] text-[#07C160] dark:text-[#34D399]',
+    badgeBg: 'bg-[#07C160]',
+  },
+  epay: {
+    label: '易支付',
+    sub: '聚合收银台',
+    accentClass: 'border-indigo-500/55 bg-indigo-500/[0.07] text-indigo-600 dark:text-indigo-400',
+    badgeBg: 'bg-indigo-600',
+  },
+  stripe: {
+    label: 'Stripe',
+    sub: '国际卡收单',
+    accentClass: 'border-[#635BFF]/55 bg-[#635BFF]/[0.07] text-[#635BFF] dark:text-[#A5B4FC]',
+    badgeBg: 'bg-[#635BFF]',
+  },
+  airwallex: {
+    label: 'Airwallex',
+    sub: '全球收单',
+    accentClass: 'border-violet-500/55 bg-violet-500/[0.07] text-violet-600 dark:text-violet-400',
+    badgeBg: 'bg-violet-600',
+  },
 };
+
+function ProviderBrandIcon({ type, size = 20 }: { type: string; size?: number }) {
+  if (type === 'alipay') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 32 32"
+        fill="none"
+        className="shrink-0"
+        aria-hidden="true"
+      >
+        <rect width="32" height="32" rx="8" fill="#1677FF" />
+        <path
+          d="M23.7 19.6c-1.75-.64-3.77-1.45-5.38-2.16.86-1.56 1.52-3.36 1.88-5.14h-4.38v-1.7h5.2V9.3h-5.2V6.6h-2.18v2.7H8.6v1.3h5.04v1.7H9.4v1.26h8.26c-.28 1.24-.75 2.46-1.36 3.56-2.06-.7-4.53-1.2-6.18-.5-2.08.88-2.72 3.2-1.75 4.86 1.06 1.82 3.74 2.25 5.95 1.13 1.4-.72 2.6-1.92 3.55-3.34 2.13 1.04 4.92 2.25 7.43 3.1V19.6h-1.6Zm-10.16 1.38c-1.58.78-3.32.43-3.93-.72-.57-1.08.05-2.36 1.4-2.82 1.3-.45 3.13-.04 4.86.62-.65 1.19-1.45 2.22-2.33 2.92Z"
+          fill="#FFFFFF"
+        />
+      </svg>
+    );
+  }
+  if (type === 'wechat') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 32 32"
+        fill="none"
+        className="shrink-0"
+        aria-hidden="true"
+      >
+        <rect width="32" height="32" rx="8" fill="#07C160" />
+        <path
+          d="M16 7.5c-5.25 0-9.5 3.4-9.5 7.6 0 2.38 1.38 4.5 3.54 5.9l-.88 2.63 3.07-1.54c1.18.35 2.45.55 3.77.55 5.25 0 9.5-3.4 9.5-7.6 0-4.2-4.25-7.54-9.5-7.54Zm-4.2 10.67c-.45 0-.84-.22-1.05-.6l-1.5-2.75a.44.44 0 0 1 .63-.57l1.82 1.3c.24.16.54.19.8.06l8.36-3.72a.36.36 0 0 1 .38.57l-8.46 5.45c-.3.18-.63.26-.98.26Z"
+          fill="#FFFFFF"
+        />
+      </svg>
+    );
+  }
+  return (
+    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
+      <CreditCard className="h-3.5 w-3.5" />
+    </span>
+  );
+}
 
 function billingKindMeta(kind: UserBillingRecord['kind']) {
   switch (kind) {
@@ -88,6 +164,13 @@ function billingKindMeta(kind: UserBillingRecord['kind']) {
   }
 }
 
+function formatCountdown(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   const [profile, setProfile] = useState<UserProfileData | null>(null);
   const [analytics, setAnalytics] = useState<UserAnalyticsData | null>(null);
@@ -98,6 +181,8 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   const [selectedProvider, setSelectedProvider] = useState('alipay');
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [activeOrder, setActiveOrder] = useState<PaymentOrderRecord | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [remainingSecs, setRemainingSecs] = useState<number>(0);
   const [cancellingOrder, setCancellingOrder] = useState(false);
   const [recordFilter, setRecordFilter] = useState<RecordFilter>('all');
 
@@ -106,20 +191,63 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
       const [p, a] = await Promise.all([getUserProfile(), getUserAnalytics()]);
       setProfile(p);
       setAnalytics(a);
-      const firstProvider =
-        p.payment_info?.active_providers?.[0]?.provider_type ||
-        p.payment_info?.enabled_provider_types?.[0];
-      if (firstProvider) {
-        setSelectedProvider(firstProvider);
+      const activeList = (p.payment_info?.active_providers ?? []).map((pr) => pr.provider_type);
+      const fallbackTypes = p.payment_info?.enabled_provider_types ?? [];
+      const merged = activeList.length > 0 ? activeList : fallbackTypes;
+      if (merged.length > 0 && !merged.includes(selectedProvider)) {
+        setSelectedProvider(merged[0]);
       }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '加载账户余额失败', 'error');
     }
-  }, [onNotify]);
+  }, [onNotify, selectedProvider]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Render crisp local QR code data URL whenever activeOrder.qr_code updates
+  useEffect(() => {
+    const code = activeOrder?.qr_code?.trim();
+    if (!code || activeOrder?.status !== 'pending') {
+      setQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(code, {
+      width: 440,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+      color: {
+        dark: '#09090B',
+        light: '#FFFFFF',
+      },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeOrder?.qr_code, activeOrder?.status]);
+
+  // Countdown timer for active pending order
+  useEffect(() => {
+    if (!activeOrder || activeOrder.status !== 'pending' || !activeOrder.expires_at) {
+      setRemainingSecs(0);
+      return;
+    }
+    const update = () => {
+      const diff = Math.floor((new Date(activeOrder.expires_at).getTime() - Date.now()) / 1000);
+      setRemainingSecs(Math.max(0, diff));
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeOrder]);
 
   async function handleRedeem() {
     if (!redeemCode.trim()) {
@@ -200,11 +328,15 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   const series = analytics?.series ?? [];
   const payInfo = profile?.payment_info;
   const activeTypes = useMemo(() => {
-    if (!payInfo) return [];
+    if (!payInfo || !payInfo.enabled) return [];
     const fromProviders = (payInfo.active_providers ?? []).map((p) => p.provider_type);
     const merged = fromProviders.length > 0 ? fromProviders : payInfo.enabled_provider_types ?? [];
     return Array.from(new Set(merged));
   }, [payInfo]);
+
+  const parsedTopup = Number(topupAmount);
+  const topupDisplay =
+    Number.isFinite(parsedTopup) && parsedTopup > 0 ? `¥${parsedTopup.toFixed(2)}` : '¥0.00';
 
   const filteredRecords = useMemo(() => {
     const all = profile?.billing_records ?? [];
@@ -287,112 +419,188 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
       </div>
 
       {/* Recharge & Redeem Grid */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Card 1: Redeem Code */}
-        <div className="surface-card flex flex-col justify-between rounded-2xl p-6">
+        <div className="surface-card flex flex-col justify-between rounded-2xl p-6 lg:col-span-5">
           <div>
-            <div className="flex items-center justify-between text-xs font-medium text-neutral-500 dark:text-neutral-400">
-              <span>卡密兑换充值</span>
-              <Gift className="h-4 w-4 text-emerald-500" />
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+                  <Gift className="h-4 w-4" />
+                </span>
+                卡密兑换充值
+              </div>
+              <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                即时核销
+              </span>
             </div>
-            <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-              输入管理员发放的一次性充值卡密，验证通过后将实时充入当前账号人民币余额并记录流水。
+            <p className="mt-3 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+              输入管理员发放的一次性充值卡密，验证通过后实时充入账号人民币余额并自动记录流水。
             </p>
           </div>
-          <div className="mt-5 flex items-center gap-2.5">
-            <input
-              value={redeemCode}
-              onChange={(e) => setRedeemCode(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleRedeem();
-              }}
-              placeholder="RFR-XXXX-XXXX"
-              className="input-field font-mono-num h-10 min-w-0 flex-1 px-3.5 text-xs"
-            />
-            <button
-              type="button"
-              disabled={redeeming}
-              onClick={() => void handleRedeem()}
-              className="btn-primary h-10 shrink-0 whitespace-nowrap px-4 text-xs"
-            >
-              {redeeming ? '兑换中...' : '立即兑换'}
-            </button>
+
+          <div className="mt-5 space-y-3">
+            <div className="flex items-center gap-2.5">
+              <input
+                value={redeemCode}
+                onChange={(e) => setRedeemCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleRedeem();
+                }}
+                placeholder="RFR-XXXX-XXXX-XXXX"
+                className="input-field font-mono-num h-10.5 min-w-0 flex-1 px-3.5 text-xs tracking-wide"
+              />
+              <button
+                type="button"
+                disabled={redeeming}
+                onClick={() => void handleRedeem()}
+                className="btn-primary h-10.5 shrink-0 whitespace-nowrap px-4 text-xs"
+              >
+                {redeeming ? '兑换中...' : '立即兑换'}
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-neutral-400">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+              支持回车快捷兑换，卡密一次性核销不可重复使用
+            </div>
           </div>
         </div>
 
         {/* Card 2: Online Payment Recharge */}
-        <div className="surface-card flex flex-col justify-between rounded-2xl p-6">
+        <div className="surface-card flex flex-col justify-between rounded-2xl p-6 lg:col-span-7">
           <div>
-            <div className="flex items-center justify-between text-xs font-medium text-neutral-500 dark:text-neutral-400">
-              <span>在线支付充值</span>
-              <CreditCard className="h-4 w-4 text-sky-500" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#1677FF]/12 text-[#1677FF] dark:text-[#60A5FA]">
+                  <CreditCard className="h-4 w-4" />
+                </span>
+                在线支付充值
+              </div>
+              {payInfo?.enabled && activeTypes.length > 0 ? (
+                <span className="font-mono-num rounded-full bg-neutral-100 px-2.5 py-0.5 text-[11px] text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
+                  单笔 ¥{payInfo.min_amount_cny ?? 1} ~ ¥{payInfo.max_amount_cny ?? 5000}
+                </span>
+              ) : (
+                <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-[10.5px] font-medium text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
+                  通道未启用
+                </span>
+              )}
             </div>
 
             {payInfo?.enabled && activeTypes.length > 0 ? (
-              <div className="mt-3 space-y-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  {PRESET_TOPUP_AMOUNTS.map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setTopupAmount(String(amt))}
-                      className={`font-mono-num rounded-xl border px-3 py-1 text-xs font-medium transition ${
-                        Number(topupAmount) === amt
-                          ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300'
-                          : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-600 hover:border-neutral-300 dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-300'
-                      }`}
-                    >
-                      ¥{amt}
-                    </button>
-                  ))}
-                  <input
-                    type="number"
-                    min={payInfo.min_amount_cny ?? 1}
-                    max={payInfo.max_amount_cny ?? 5000}
-                    step="1"
-                    value={topupAmount}
-                    onChange={(e) => setTopupAmount(e.target.value)}
-                    placeholder="自定义金额"
-                    className="input-field font-mono-num h-8 w-28 text-xs"
-                  />
+              <div className="mt-4 space-y-4">
+                {/* 6 Preset Amounts */}
+                <div>
+                  <div className="mb-2 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
+                    <span>选择充值金额</span>
+                    <span>支持快捷档位或自定义</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                    {PRESET_TOPUP_AMOUNTS.map((amt) => {
+                      const active = Number(topupAmount) === amt;
+                      return (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setTopupAmount(String(amt))}
+                          className={`font-mono-num relative flex h-10 items-center justify-center rounded-xl border text-xs font-semibold transition ${
+                            active
+                              ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 shadow-2xs ring-1 ring-emerald-500/30 dark:text-emerald-300'
+                              : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-700 hover:border-neutral-300 hover:bg-white dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-200 dark:hover:border-white/20'
+                          }`}
+                        >
+                          ¥{amt}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-                  <div className="flex flex-wrap gap-1.5">
-                    {activeTypes.map((pt) => (
-                      <button
-                        key={pt}
-                        type="button"
-                        onClick={() => setSelectedProvider(pt)}
-                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                          selectedProvider === pt
-                            ? 'border-emerald-500/50 bg-emerald-500 text-white'
-                            : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-600 dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-300'
-                        }`}
-                      >
-                        {PROVIDER_LABELS[pt] || pt}
-                      </button>
-                    ))}
+                {/* Payment Provider */}
+                <div>
+                  <label className="mb-1.5 block text-[11px] text-neutral-500 dark:text-neutral-400">
+                    支付方式
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    {activeTypes.map((pt) => {
+                      const meta = PROVIDER_META[pt] ?? {
+                        label: pt,
+                        sub: '在线支付',
+                        accentClass:
+                          'border-emerald-500/55 bg-emerald-500/[0.07] text-emerald-700 dark:text-emerald-300',
+                        badgeBg: 'bg-emerald-500',
+                      };
+                      const active = selectedProvider === pt;
+                      return (
+                        <button
+                          key={pt}
+                          type="button"
+                          onClick={() => setSelectedProvider(pt)}
+                          className={`flex h-10.5 min-w-[132px] flex-1 items-center justify-between gap-2 rounded-xl border px-3 text-left transition sm:flex-none ${
+                            active
+                              ? meta.accentClass
+                              : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-700 hover:border-neutral-300 dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-300'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <ProviderBrandIcon type={pt} size={20} />
+                            <span className="truncate text-xs font-semibold">{meta.label}</span>
+                          </span>
+                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
                   </div>
+                </div>
+
+                {/* Custom Amount + Submit */}
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
+                  <div className="min-w-0 flex-1">
+                    <label className="mb-1.5 block text-[11px] text-neutral-500 dark:text-neutral-400">
+                      充值金额 (CNY)
+                    </label>
+                    <div className="relative">
+                      <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 font-mono text-xs font-semibold text-neutral-400">
+                        ¥
+                      </span>
+                      <input
+                        type="number"
+                        min={payInfo.min_amount_cny ?? 1}
+                        max={payInfo.max_amount_cny ?? 5000}
+                        step="1"
+                        value={topupAmount}
+                        onChange={(e) => setTopupAmount(e.target.value)}
+                        placeholder="输入金额"
+                        className="input-field font-mono-num h-10.5 w-full pl-7 text-sm font-semibold"
+                      />
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     disabled={creatingOrder}
                     onClick={() => void handleStartOnlinePay()}
-                    className="btn-primary h-9 px-4 text-xs disabled:opacity-50"
+                    className="btn-primary font-mono-num h-10.5 w-full shrink-0 justify-center whitespace-nowrap px-5 text-xs font-semibold disabled:opacity-50 sm:w-auto"
                   >
-                    {creatingOrder ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                    {creatingOrder ? '创建订单...' : '立即充值'}
+                    {creatingOrder ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ProviderBrandIcon type={selectedProvider} size={16} />
+                    )}
+                    <span>{creatingOrder ? '创建订单...' : `确认支付 ${topupDisplay}`}</span>
                   </button>
                 </div>
 
                 {payInfo.help_text && (
-                  <p className="text-[11px] text-neutral-400">{payInfo.help_text}</p>
+                  <p className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-3 py-2 text-[11px] text-neutral-500 dark:border-white/8 dark:bg-white/[0.03] dark:text-neutral-400">
+                    {payInfo.help_text}
+                  </p>
                 )}
               </div>
             ) : (
-              <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-                在线支付通道暂未开启或未配置商户实例，请先使用左侧「卡密兑换充值」，或通过右上角联系方式向管理员申请充值。
-              </p>
+              <div className="mt-4 rounded-xl border border-dashed border-neutral-200 bg-[#F8F9FA] p-4 text-xs leading-relaxed text-neutral-500 dark:border-white/10 dark:bg-[#141417] dark:text-neutral-400">
+                管理员当前已关闭在线支付或暂未启用支付通道，请使用左侧「卡密兑换充值」，或通过右上角联系方式获取充值支持。
+              </div>
             )}
           </div>
         </div>
@@ -559,78 +767,136 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
         open={Boolean(activeOrder)}
         onClose={() => setActiveOrder(null)}
         title={activeOrder?.status === 'paid' ? '充值成功已到账' : '在线支付收银台'}
-        description={
-          activeOrder ? `${activeOrder.provider_name} · 订单号 ${activeOrder.out_trade_no}` : undefined
-        }
+        description={activeOrder ? `${activeOrder.provider_name}` : undefined}
         maxWidthClass="max-w-md"
       >
         {activeOrder && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-4 py-3 dark:border-white/10 dark:bg-white/[0.04]">
-              <span className="text-xs text-neutral-500 dark:text-neutral-400">应付金额</span>
-              <span className="font-mono-num text-xl font-bold text-emerald-600 dark:text-emerald-400">
-                ¥{activeOrder.amount_cny}
-              </span>
+            {/* Summary Strip */}
+            <div className="flex items-center justify-between rounded-2xl border border-neutral-200/80 bg-[#F8F9FA] px-4 py-3.5 dark:border-white/10 dark:bg-white/[0.04]">
+              <div className="flex items-center gap-2.5">
+                <ProviderBrandIcon type={activeOrder.provider_type} size={28} />
+                <div>
+                  <div className="text-[11px] text-neutral-500 dark:text-neutral-400">应付金额</div>
+                  <div className="font-mono-num text-xl font-bold text-neutral-900 dark:text-white">
+                    ¥{activeOrder.amount_cny}
+                  </div>
+                </div>
+              </div>
+              {activeOrder.status === 'pending' && (
+                <div className="text-right">
+                  <div className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2.5 py-0.5 text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                    <Clock className="h-3 w-3" />
+                    <span className="font-mono-num">{formatCountdown(remainingSecs)}</span>
+                  </div>
+                  <div className="mt-1 flex items-center justify-end gap-1 text-[10.5px] text-neutral-400">
+                    <Loader2 className="h-3 w-3 animate-spin text-emerald-500" />
+                    自动校验到账中
+                  </div>
+                </div>
+              )}
             </div>
 
             {activeOrder.status === 'paid' ? (
-              <div className="flex flex-col items-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/8 py-6 text-center">
-                <CheckCircle2 className="h-10 w-10 text-emerald-500" />
+              <div className="flex flex-col items-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/8 py-7 text-center">
+                <CheckCircle2 className="h-11 w-11 text-emerald-500" />
                 <div className="text-sm font-semibold text-neutral-900 dark:text-white">
                   支付已完成，余额已实时入账
                 </div>
-                <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                  支付宝/网关交易号：{activeOrder.trade_no || activeOrder.out_trade_no}
+                <p className="font-mono-num text-xs text-neutral-500 dark:text-neutral-400">
+                  交易流水号：{activeOrder.trade_no || activeOrder.out_trade_no}
                 </p>
               </div>
             ) : activeOrder.status === 'pending' ? (
-              <div className="space-y-3 rounded-2xl border border-neutral-200/80 p-4 dark:border-white/10">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-neutral-700 dark:text-neutral-200">
-                    <QrCode className="h-4 w-4 text-sky-500" />
-                    扫码或前往收银台付款
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    自动校验入账中
-                  </span>
+              <div className="space-y-3.5 rounded-2xl border border-neutral-200/80 bg-white p-4 dark:border-white/10 dark:bg-[#131317]">
+                {/* Crisp High-Contrast QR Frame */}
+                {qrDataUrl ? (
+                  <div className="flex flex-col items-center">
+                    <div className="rounded-2xl border border-neutral-200/90 bg-white p-3.5 shadow-sm">
+                      <img
+                        src={qrDataUrl}
+                        alt="在线支付二维码"
+                        className="h-52 w-52 select-none"
+                      />
+                    </div>
+                    <p className="mt-2.5 text-center text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                      请使用{' '}
+                      <span className="font-semibold text-[#1677FF] dark:text-[#60A5FA]">
+                        {PROVIDER_META[activeOrder.provider_type]?.label || activeOrder.provider_name}
+                      </span>{' '}
+                      扫一扫完成付款
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-neutral-200 py-8 text-xs text-neutral-500 dark:border-white/10">
+                    正在准备收银通道或请点击下方前往收银台付款
+                  </div>
+                )}
+
+                {/* Order Metadata & Actions */}
+                <div className="flex items-center justify-between rounded-xl bg-neutral-50 px-3 py-2 text-[11px] dark:bg-white/[0.04]">
+                  <span className="text-neutral-500">商户订单号</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(activeOrder.out_trade_no);
+                      onNotify('已复制订单号', 'success');
+                    }}
+                    className="font-mono-num inline-flex items-center gap-1 font-medium text-neutral-700 hover:text-emerald-600 dark:text-neutral-200 dark:hover:text-emerald-400"
+                  >
+                    <span>{activeOrder.out_trade_no}</span>
+                    <Copy className="h-3 w-3" />
+                  </button>
                 </div>
+
                 {activeOrder.qr_code && (
-                  <div className="space-y-2 rounded-xl border border-neutral-200/80 bg-white p-3 dark:border-white/10 dark:bg-[#111114]">
-                    <div className="text-[11px] text-neutral-400">收银码链接（可复制或在移动端打开）：</div>
-                    <div className="font-mono-num break-all text-[11px] text-neutral-800 dark:text-neutral-200">
-                      {activeOrder.qr_code}
-                    </div>
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(activeOrder.qr_code || '');
-                          onNotify('已复制收银付款码内容', 'success');
-                        }}
-                        className="btn-secondary h-8 px-3 text-[11px]"
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(activeOrder.qr_code || '');
+                        onNotify('已复制收银付款链接', 'success');
+                      }}
+                      className="btn-secondary h-8.5 px-3 text-[11px]"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      复制付款链接
+                    </button>
+                    {(activeOrder.pay_url || activeOrder.qr_code)?.startsWith('http') && (
+                      <a
+                        href={activeOrder.pay_url || activeOrder.qr_code || '#'}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn-primary h-8.5 px-3.5 text-[11px]"
                       >
-                        <Copy className="h-3.5 w-3.5" />
-                        复制收款链
-                      </button>
-                      {(activeOrder.pay_url || activeOrder.qr_code)?.startsWith('http') && (
-                        <a
-                          href={activeOrder.pay_url || activeOrder.qr_code || '#'}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn-primary h-8 px-3 text-[11px]"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          打开收银页面
-                        </a>
-                      )}
-                    </div>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        打开收银页面
+                      </a>
+                    )}
                   </div>
                 )}
               </div>
             ) : (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/8 p-4 text-center text-xs text-amber-700 dark:text-amber-300">
-                当前订单状态：{activeOrder.status}
+              <div className="flex flex-col items-center gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/8 py-6 text-center text-xs text-amber-700 dark:text-amber-300">
+                <XCircle className="h-9 w-9 text-amber-500" />
+                <div>
+                  当前订单状态：
+                  {activeOrder.status === 'cancelled'
+                    ? '已取消'
+                    : activeOrder.status === 'expired'
+                      ? '已超时关闭'
+                      : activeOrder.status}
+                </div>
+              </div>
+            )}
+
+            {payInfo?.help_image_data_url && activeOrder.status === 'pending' && (
+              <div className="overflow-hidden rounded-xl border border-neutral-200/80 bg-white p-2 dark:border-white/10 dark:bg-black/20">
+                <img
+                  src={payInfo.help_image_data_url}
+                  alt="支付指引"
+                  className="max-h-36 w-full rounded-lg object-contain"
+                />
               </div>
             )}
 

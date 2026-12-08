@@ -94,6 +94,8 @@ export function GroupsPage({
 
   const [showMapping, setShowMapping] = useState(false);
   const [gMappingRows, setGMappingRows] = useState<MappingRow[]>([]);
+  const [gFallbackGroupId, setGFallbackGroupId] = useState('');
+  const [gModelRoutingRows, setGModelRoutingRows] = useState<{ model: string; accounts: string }[]>([]);
   const [reordering, setReordering] = useState(false);
   const [dragGroupId, setDragGroupId] = useState<string | null>(null);
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
@@ -260,6 +262,8 @@ export function GroupsPage({
     setCustomModelDraft('');
     setShowMapping(false);
     setGMappingRows([]);
+    setGFallbackGroupId('');
+    setGModelRoutingRows([]);
     setModalOpen(true);
   }
 
@@ -295,6 +299,13 @@ export function GroupsPage({
     const rows = Object.entries(grp.model_mapping ?? {}).map(([from, to]) => ({ from, to }));
     setGMappingRows(rows);
     setShowMapping(rows.length > 0);
+    setGFallbackGroupId(grp.fallback_group_id ?? '');
+    setGModelRoutingRows(
+      Object.entries(grp.model_routing ?? {}).map(([model, ids]) => ({
+        model,
+        accounts: (ids ?? []).join(', '),
+      })),
+    );
     setModalOpen(true);
   }
 
@@ -396,6 +407,18 @@ export function GroupsPage({
         system_prompt_enabled: gSysPromptEnabled,
         system_prompt: gSysPrompt,
         enabled: gEnabled,
+        fallback_group_id: gFallbackGroupId || null,
+        model_routing: Object.fromEntries(
+          gModelRoutingRows
+            .map((r) => [
+              r.model.trim(),
+              r.accounts
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+            ])
+            .filter(([m, arr]) => m && (arr as string[]).length > 0),
+        ),
       });
       setModalOpen(false);
       onNotify(editingGroupId ? '分组配置已更新' : '新分组已创建', 'success');
@@ -962,6 +985,77 @@ export function GroupsPage({
                 className="input-field text-xs leading-relaxed"
               />
             )}
+          </div>
+
+          {/* Group Fallback & Per-Model Layer 1 Routing */}
+          <div className="surface-subtle space-y-3 rounded-xl p-3.5">
+            <div>
+              <div className="font-semibold text-neutral-800 dark:text-neutral-100">
+                分组回退与指定模型路由 (Fallback & Model Routing)
+              </div>
+              <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                当分组主池全部不可用时可回退至备用分组，或通过通配符（如 gpt-5*）优先锁死特定渠道 ID 列表
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-neutral-500">备用回退分组</label>
+              <Select
+                value={gFallbackGroupId}
+                onChange={setGFallbackGroupId}
+                options={[
+                  { value: '', label: '不配置回退分组' },
+                  ...groups
+                    .filter((g) => g.id !== editingGroupId)
+                    .map((g) => ({ value: g.id, label: `${g.name} (${g.slug})` })),
+                ]}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-neutral-500">
+                  Layer 1 模型钉选路由 (模型模式 → 逗号分隔渠道 ID)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGModelRoutingRows((prev) => [...prev, { model: '', accounts: '' }])}
+                  className="btn-secondary h-7 px-2 text-[11px]"
+                >
+                  <Plus className="h-3 w-3" />
+                  添加规则
+                </button>
+              </div>
+              {gModelRoutingRows.map((row, idx) => (
+                <div key={idx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
+                  <input
+                    value={row.model}
+                    onChange={(e) =>
+                      setGModelRoutingRows((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, model: e.target.value } : x)),
+                      )
+                    }
+                    placeholder="claude-sonnet*"
+                    className="input-field h-8 font-mono text-xs sm:col-span-5"
+                  />
+                  <input
+                    value={row.accounts}
+                    onChange={(e) =>
+                      setGModelRoutingRows((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, accounts: e.target.value } : x)),
+                      )
+                    }
+                    placeholder="acc_id_1, acc_id_2"
+                    className="input-field h-8 font-mono text-xs sm:col-span-6"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setGModelRoutingRows((prev) => prev.filter((_, i) => i !== idx))}
+                    className="btn-secondary h-8 px-2 text-rose-500 sm:col-span-1"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
 
           {/* Model Whitelist Selector */}

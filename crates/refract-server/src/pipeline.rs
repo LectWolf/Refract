@@ -465,6 +465,8 @@ struct AccountConcGuard {
 impl AccountConcGuard {
     fn acquire(state: &AppState, account_id: &str, limit: Option<u32>) -> Option<Self> {
         if state.try_acquire_account_conc(account_id, limit) {
+            let inflight = state.active_account_conc(account_id);
+            state.router.update_account_inflight(account_id, inflight);
             Some(Self {
                 state: state.clone(),
                 account_id: account_id.to_string(),
@@ -481,8 +483,608 @@ impl Drop for AccountConcGuard {
         if self.active {
             self.active = false;
             self.state.release_account_conc(&self.account_id);
+            let inflight = self.state.active_account_conc(&self.account_id);
+            self.state
+                .router
+                .update_account_inflight(&self.account_id, inflight);
         }
     }
+}
+
+/// LinkSyncx 8-tier prompt-cache-preserving sticky session key extractor:
+/// 1) Explicit headers (`x-refract-session`, `session_id`, `x-session-id`, `x-conversation-id`, `conversation_id`, `x-anthropic-session-id`)
+/// 2) Body OpenAI keys (`prompt_cache_key`, `previous_response_id`, `conversation` / `conversation.id`)
+/// 3) Body user metadata (`metadata.user_id` extracting `session_...`, or `user`)
+/// 4) Claude cache-control prefix hash (`system` + `cache_control` blocks)
+/// 5) Transcript prefix hash (first user turn + `system` + `model`)
+pub fn extract_sticky_key_8_tier(
+    api_key_id: Uuid,
+    group_id: Uuid,
+    headers: Option<&HeaderMap>,
+    raw_body: &Bytes,
+    model: &str,
+    explicit_hint: Option<&str>,
+) -> Option<String> {
+    let mut raw_signal: Option<String> = explicit_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("hdr:{s}"));
+
+    if raw_signal.is_none()
+        && let Some(hdrs) = headers
+    {
+        for name in [
+            "x-refract-session",
+            "session_id",
+            "x-session-id",
+            "x-conversation-id",
+            "conversation_id",
+            "x-anthropic-session-id",
+        ] {
+            if let Some(val) = hdrs.get(name).and_then(|v| v.to_str().ok())
+                && !val.trim().is_empty()
+            {
+                raw_signal = Some(format!("hdr:{}", val.trim()));
+                break;
+            }
+        }
+    }
+
+    if raw_signal.is_none()
+        && let Ok(val) = serde_json::from_slice::<Value>(raw_body)
+    {
+        for key in ["prompt_cache_key", "previous_response_id"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                raw_signal = Some(format!("{key}:{}", s.trim()));
+                break;
+            }
+        }
+        if raw_signal.is_none()
+            && let Some(conv) = val.get("conversation")
+        {
+            let cid = conv
+                .as_str()
+                .or_else(|| conv.get("id").and_then(Value::as_str));
+            if let Some(s) = cid
+                && !s.trim().is_empty()
+            {
+                raw_signal = Some(format!("conv:{}", s.trim()));
+            }
+        }
+        if raw_signal.is_none()
+            && let Some(uid) = val
+                .get("metadata")
+                .and_then(|m| m.get("user_id"))
+                .and_then(Value::as_str)
+            && !uid.trim().is_empty()
+        {
+            let trimmed = uid.trim();
+            let sid = trimmed
+                .find("session_")
+                .map(|idx| &trimmed[idx..])
+                .unwrap_or(trimmed);
+            raw_signal = Some(format!("meta_uid:{sid}"));
+        }
+        if raw_signal.is_none()
+            && let Some(u) = val.get("user").and_then(Value::as_str)
+            && !u.trim().is_empty()
+        {
+            raw_signal = Some(format!("user:{}", u.trim()));
+        }
+        if raw_signal.is_none() {
+            let mut hasher = Sha256::new();
+            let mut has_cache_prefix = false;
+            if let Some(sys) = val.get("system") {
+                let s = sys.to_string();
+                if s.contains("cache_control") {
+                    hasher.update(s.as_bytes());
+                    has_cache_prefix = true;
+                }
+            }
+            if let Some(Value::Array(msgs)) = val.get("messages") {
+                for m in msgs.iter().take(6) {
+                    let s = m.to_string();
+                    if s.contains("cache_control") {
+                        hasher.update(s.as_bytes());
+                        has_cache_prefix = true;
+                    }
+                }
+            }
+            if has_cache_prefix {
+                raw_signal = Some(format!("cc:{:x}", hasher.finalize()));
+            }
+        }
+        if raw_signal.is_none() {
+            let first_turn = val
+                .get("messages")
+                .or_else(|| val.get("input"))
+                .or_else(|| val.get("contents"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .map(|v| v.to_string());
+            if let Some(turn) = first_turn
+                && !turn.is_empty()
+            {
+                let mut hasher = Sha256::new();
+                hasher.update(model.as_bytes());
+                if let Some(sys) = val.get("system").or_else(|| val.get("instructions")) {
+                    hasher.update(sys.to_string().as_bytes());
+                }
+                hasher.update(turn.as_bytes());
+                raw_signal = Some(format!("turn:{:x}", hasher.finalize()));
+            }
+        }
+    }
+
+    raw_signal.map(|sig| {
+        let mut h = Sha256::new();
+        h.update(b"refract:sticky:v2:");
+        h.update(api_key_id.as_bytes());
+        h.update(b":");
+        h.update(group_id.as_bytes());
+        h.update(b":");
+        h.update(sig.as_bytes());
+        format!("{:x}", h.finalize())
+    })
+}
+
+async fn clear_account_transient_strikes(state: &AppState, account_id: &str) {
+    let mut guard = state.records.write().await;
+    if let Some(acc) = guard.accounts.get_mut(account_id)
+        && (!acc.openai_403_strikes.is_empty() || !acc.pool_failure_timestamps.is_empty())
+    {
+        acc.openai_403_strikes.clear();
+        acc.pool_failure_timestamps.clear();
+    }
+}
+
+/// Applies LinkSyncx-parity upstream error semantics (pool rolling breaker, temp_unschedulable rules,
+/// 403 3-strike + HTML/CF-1010 immunity, 401 1st-strike refresh window escalation, 429 exact reset, 529 overload).
+/// Returns `true` if the failure was handled via constraint isolation (without permanent AuthExpired disabling).
+/// Returns `(isolated, raw_body)` so passthrough rules can inspect the raw upstream response.
+async fn handle_upstream_account_failure(
+    state: &AppState,
+    account_id: &str,
+    model: &str,
+    err: &CanonicalError,
+) -> (bool, Option<String>) {
+    if let Some(rl) = state.driver.take_rate_limits(account_id) {
+        state.apply_rate_limit_snapshot(account_id, &rl).await;
+    }
+    let raw_body = state.driver.take_raw_error_body(account_id);
+    let body_lower = raw_body
+        .as_deref()
+        .unwrap_or(&err.message)
+        .to_ascii_lowercase();
+    let msg_lower = err.message.to_ascii_lowercase();
+    let now = Utc::now();
+
+    let (isolated, trigger_oauth_refresh, updated_acc, should_persist) = {
+        let mut guard = state.records.write().await;
+        let Some(acc) = guard.accounts.get_mut(account_id) else {
+            return (false, raw_body);
+        };
+        let mut persist = false;
+        let mut refresh_oauth = false;
+        let mut handled_by_constraint = false;
+
+        if acc.pool_mode {
+            acc.pool_failure_timestamps
+                .retain(|ts| (now - *ts).num_seconds() <= 60);
+            acc.pool_failure_timestamps.push(now);
+            if acc.pool_failure_timestamps.len() >= 5 {
+                acc.temp_unschedulable_until = Some(now + chrono::Duration::seconds(120));
+                acc.temp_unschedulable_reason =
+                    Some("pool_mode 熔断保护 (60s内失败5次)".to_string());
+                persist = true;
+            }
+            handled_by_constraint = true;
+        } else if acc.temp_unschedulable_enabled {
+            let matched = acc.temp_unschedulable_rules.iter().find(|r| {
+                r.error_code == err.http_status
+                    && (r.keywords.is_empty()
+                        || r.keywords.iter().any(|kw| {
+                            let k = kw.trim().to_ascii_lowercase();
+                            !k.is_empty() && (body_lower.contains(&k) || msg_lower.contains(&k))
+                        }))
+            });
+            if let Some(rule) = matched.cloned() {
+                let mins = i64::from(rule.duration_minutes.max(1));
+                acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(mins));
+                acc.temp_unschedulable_reason = Some(if rule.description.trim().is_empty() {
+                    format!("规则命中 HTTP {} ({}m)", rule.error_code, mins)
+                } else {
+                    rule.description.clone()
+                });
+                persist = true;
+                handled_by_constraint = true;
+            }
+        }
+
+        if !acc.pool_mode && !handled_by_constraint {
+            match err.http_status {
+                403 => {
+                    if body_lower.contains("<html") || body_lower.contains("error code: 1010") {
+                        acc.temp_unschedulable_until = Some(now + chrono::Duration::seconds(60));
+                        acc.temp_unschedulable_reason =
+                            Some("403 HTML/Cloudflare 1010 瞬态冷却".to_string());
+                        handled_by_constraint = true;
+                        persist = true;
+                    } else {
+                        acc.openai_403_strikes
+                            .retain(|ts| (now - *ts).num_minutes() <= 180);
+                        acc.openai_403_strikes.push(now);
+                        let strikes = acc.openai_403_strikes.len();
+                        if strikes < 3 {
+                            acc.temp_unschedulable_until =
+                                Some(now + chrono::Duration::minutes(10));
+                            acc.temp_unschedulable_reason =
+                                Some(format!("Upstream 403 temporary cooldown ({strikes}/3)"));
+                            handled_by_constraint = true;
+                            persist = true;
+                        }
+                    }
+                }
+                401 => {
+                    let was_401 = acc
+                        .temp_unschedulable_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("401"));
+                    if !was_401 {
+                        acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(5));
+                        acc.temp_unschedulable_reason =
+                            Some("Upstream 401 temporary cooldown (1/2)".to_string());
+                        if acc.credential_kind.starts_with("oauth") {
+                            refresh_oauth = true;
+                        }
+                        handled_by_constraint = true;
+                        persist = true;
+                    }
+                }
+                429 => {
+                    let wait_ms = err.retry_after_ms.unwrap_or(60_000).max(5_000) as i64;
+                    let reset_dt = now + chrono::Duration::milliseconds(wait_ms);
+                    if body_lower.contains("model_rate_limit")
+                        || body_lower.contains("per model")
+                        || body_lower.contains("for model")
+                    {
+                        acc.model_rate_limits.insert(model.to_string(), reset_dt);
+                    } else if acc.rate_limit_reset_at.is_none_or(|cur| reset_dt > cur) {
+                        acc.rate_limit_reset_at = Some(reset_dt);
+                    }
+                    handled_by_constraint = true;
+                    persist = true;
+                }
+                529 => {
+                    let wait_ms = err.retry_after_ms.unwrap_or(60_000).max(5_000) as i64;
+                    let until = now + chrono::Duration::milliseconds(wait_ms);
+                    if acc.overload_until.is_none_or(|cur| until > cur) {
+                        acc.overload_until = Some(until);
+                    }
+                    handled_by_constraint = true;
+                    persist = true;
+                }
+                _ => {}
+            }
+        }
+
+        (handled_by_constraint, refresh_oauth, acc.clone(), persist)
+    };
+
+    if updated_acc.owner_tenant_id.is_none() {
+        state.sync_account_constraints_to_router(&updated_acc);
+    }
+    if trigger_oauth_refresh {
+        let state_bg = state.clone();
+        let aid = account_id.to_string();
+        tokio::spawn(async move {
+            let _ = state_bg.creds.force_refresh(&aid).await;
+        });
+    }
+    if should_persist {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            state_bg.persist_site_state().await;
+        });
+    }
+    (isolated, raw_body)
+}
+
+fn filter_blocked_beta_headers(
+    headers: &[(String, String)],
+    blocked_betas: &[String],
+) -> Vec<(String, String)> {
+    if blocked_betas.is_empty() {
+        return headers.to_vec();
+    }
+    let blocked: Vec<String> = blocked_betas
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if blocked.is_empty() {
+        return headers.to_vec();
+    }
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("anthropic-beta") || k.eq_ignore_ascii_case("x-codex-beta-features") {
+            let kept: Vec<&str> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|tok| !tok.is_empty() && !blocked.iter().any(|b| b == &tok.to_ascii_lowercase()))
+                .collect();
+            if !kept.is_empty() {
+                out.push((k.clone(), kept.join(",")));
+            }
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn is_warmup_request(raw_body: &Bytes) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
+        return false;
+    };
+    let has_tools = val
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if has_tools {
+        return false;
+    }
+    let max_tok = val
+        .get("max_tokens")
+        .or_else(|| val.get("max_output_tokens"))
+        .and_then(Value::as_u64);
+    if max_tok.is_some_and(|m| m > 32) {
+        return false;
+    }
+    let text_opt = val
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a.first())
+        .and_then(|m| {
+            m.get("content").and_then(|c| {
+                c.as_str().or_else(|| {
+                    c.as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|b| b.get("text").and_then(Value::as_str))
+                })
+            })
+        })
+        .or_else(|| val.get("input").and_then(Value::as_str));
+    text_opt.is_some_and(|t| {
+        let lower = t.trim().to_ascii_lowercase();
+        lower == "warmup" || lower == "ping" || lower == "hi"
+    })
+}
+
+fn synthetic_warmup_response(ingress: Protocol, model: &str, stream: bool, req_id: Uuid) -> Response {
+    if stream {
+        let sse = match ingress {
+            Protocol::AnthropicMessages => format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[],\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"ok\"}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            ),
+            Protocol::OpenAiResponses => format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{{\"id\":\"resp_{req_id}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model}\",\"output\":[]}}}}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{{\"id\":\"resp_{req_id}\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok\"}}]}}]}}}}\n\ndata: [DONE]\n\n"
+            ),
+            _ => format!(
+                "data: {{\"id\":\"chatcmpl-{req_id}\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            ),
+        };
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from(sse))
+            .unwrap();
+    }
+    let body = match ingress {
+        Protocol::AnthropicMessages => json!({
+            "id": format!("msg_{req_id}"),
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{ "type": "text", "text": "ok" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        }),
+        Protocol::OpenAiResponses => json!({
+            "id": format!("resp_{req_id}"),
+            "object": "response",
+            "status": "completed",
+            "model": model,
+            "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "ok" }] }],
+            "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 }
+        }),
+        Protocol::GeminiGenAi => json!({
+            "candidates": [{ "content": { "role": "model", "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }],
+            "usageMetadata": { "promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2 }
+        }),
+        _ => json!({
+            "id": format!("chatcmpl-{req_id}"),
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+        }),
+    };
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+fn format_mid_stream_sse_error(
+    err: &CanonicalError,
+    ingress: Protocol,
+    request_id: Uuid,
+    model: &str,
+) -> Bytes {
+    let created_at = Utc::now().timestamp();
+    let payload = match ingress {
+        Protocol::OpenAiResponses => {
+            let ev = json!({
+                "type": "response.failed",
+                "sequence_number": 9999,
+                "response": {
+                    "id": format!("resp_{request_id}"),
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "failed",
+                    "model": model,
+                    "error": {
+                        "code": err.upstream_code.clone().unwrap_or_else(|| "api_error".to_string()),
+                        "message": err.message,
+                    },
+                    "output": [],
+                }
+            });
+            format!("event: response.failed\ndata: {ev}\n\ndata: [DONE]\n\n")
+        }
+        Protocol::AnthropicMessages => {
+            let ev = json!({
+                "type": "error",
+                "error": {
+                    "type": err.upstream_type.clone().unwrap_or_else(|| "api_error".to_string()),
+                    "message": err.message,
+                }
+            });
+            format!("event: error\ndata: {ev}\n\n")
+        }
+        Protocol::GeminiGenAi => {
+            let ev = json!({
+                "error": {
+                    "code": err.http_status,
+                    "message": err.message,
+                    "status": google_status_str(err.http_status),
+                }
+            });
+            format!("data: {ev}\n\n")
+        }
+        _ => {
+            let ev = json!({
+                "error": {
+                    "message": err.message,
+                    "type": err.upstream_type.clone().unwrap_or_else(|| "api_error".to_string()),
+                    "code": err.upstream_code,
+                }
+            });
+            format!("data: {ev}\n\ndata: [DONE]\n\n")
+        }
+    };
+    Bytes::from(payload)
+}
+
+fn bridge_compact_json_to_sse(body: &Bytes, request_id: Uuid, model: &str) -> Bytes {
+    let parsed = serde_json::from_slice::<Value>(body).unwrap_or_else(|_| {
+        json!({
+            "id": format!("resp_{request_id}"),
+            "object": "response",
+            "status": "completed",
+            "model": model,
+            "output": [],
+        })
+    });
+    let created = json!({
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {
+            "id": parsed.get("id").cloned().unwrap_or_else(|| json!(format!("resp_{request_id}"))),
+            "object": "response",
+            "status": "in_progress",
+            "model": model,
+            "output": [],
+        }
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": parsed,
+    });
+    Bytes::from(format!(
+        "event: response.created\ndata: {created}\n\nevent: response.completed\ndata: {completed}\n\ndata: [DONE]\n\n"
+    ))
+}
+
+fn match_error_passthrough_rule<'a>(
+    err: &CanonicalError,
+    platform: &str,
+    raw_body: Option<&str>,
+    rules: &'a [crate::state::ErrorPassthroughRule],
+) -> Option<&'a crate::state::ErrorPassthroughRule> {
+    let mut active: Vec<&crate::state::ErrorPassthroughRule> =
+        rules.iter().filter(|r| r.enabled).collect();
+    active.sort_by_key(|r| r.priority);
+    let body_lower = raw_body.unwrap_or(&err.message).to_ascii_lowercase();
+    let msg_lower = err.message.to_ascii_lowercase();
+    let plat_lower = platform.to_ascii_lowercase();
+
+    for rule in active {
+        if !rule.platforms.is_empty()
+            && !rule
+                .platforms
+                .iter()
+                .any(|p| p.trim().to_ascii_lowercase() == plat_lower)
+        {
+            continue;
+        }
+        if !rule.error_codes.is_empty() && !rule.error_codes.contains(&err.http_status) {
+            continue;
+        }
+        if !rule.keywords.is_empty() {
+            let kws: Vec<String> = rule
+                .keywords
+                .iter()
+                .map(|k| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect();
+            let kw_ok = if rule.match_mode == "all" {
+                kws.iter()
+                    .all(|k| body_lower.contains(k) || msg_lower.contains(k))
+            } else {
+                kws.iter()
+                    .any(|k| body_lower.contains(k) || msg_lower.contains(k))
+            };
+            if !kw_ok {
+                continue;
+            }
+        }
+        return Some(rule);
+    }
+    None
+}
+
+pub fn apply_error_passthrough_rules(
+    err: &CanonicalError,
+    ingress: Protocol,
+    platform: &str,
+    raw_body: Option<&str>,
+    rules: &[crate::state::ErrorPassthroughRule],
+) -> Option<Response> {
+    let rule = match_error_passthrough_rule(err, platform, raw_body, rules)?;
+    let out_status = if rule.passthrough_code {
+        err.http_status
+    } else {
+        rule.response_code.unwrap_or(err.http_status)
+    };
+    let status = StatusCode::from_u16(out_status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if rule.passthrough_body
+        && let Some(raw) = raw_body
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+    {
+        return Some((status, Json(val)).into_response());
+    }
+    let mut modified = err.clone();
+    modified.http_status = status.as_u16();
+    if let Some(ref custom_msg) = rule.custom_message
+        && !custom_msg.trim().is_empty()
+    {
+        modified.message = custom_msg.clone();
+    }
+    Some(error_to_http_response(&modified, ingress))
 }
 
 fn calc_upstream_cost_and_profit(
@@ -1015,7 +1617,14 @@ async fn try_self_accounts_chat(
         };
 
         let call_started = Instant::now();
-        for rect_pass in 0..=1u8 {
+        let max_passes = if acc.pool_mode {
+            1 + acc.pool_mode_retry_count
+        } else {
+            2
+        };
+        let mut did_rectify = false;
+        let mut _self_pool_retries = 0u32;
+        for _pass in 0..max_passes {
             let call = UpstreamCall {
                 ingress,
                 upstream: upstream_protocol,
@@ -1067,6 +1676,9 @@ async fn try_self_accounts_chat(
                                 if let Some(ref rl) = report.rate_limits {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
+                                if !has_err {
+                                    clear_account_transient_strikes(&state_c, &acc_id_str).await;
+                                }
                                 state_c
                                     .record_channel_outcome(
                                         &acc_id_str,
@@ -1110,9 +1722,16 @@ async fn try_self_accounts_chat(
                             release_redis_conc(&state_c, conc_acquired, &conc_scope_c).await;
                         });
 
-                        let mapped_stream = outcome
-                            .stream
-                            .map(|res| res.map_err(|e| std::io::Error::other(e.message)));
+                        let err_stream_model = model.to_string();
+                        let mapped_stream = outcome.stream.map(move |res| match res {
+                            Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
+                            Err(e) => Ok(format_mid_stream_sse_error(
+                                &e,
+                                ingress,
+                                request_id,
+                                &err_stream_model,
+                            )),
+                        });
                         Ok(Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -1235,7 +1854,7 @@ async fn try_self_accounts_chat(
                         .await;
                         return Ok(error_to_http_response(&err, ingress));
                     }
-                    if rect_pass == 0 && err.http_status == 400 && rectifier_cfg.enabled {
+                    if !did_rectify && err.http_status == 400 && rectifier_cfg.enabled {
                         let rectified = if rectifier_cfg.thinking_signature_enabled
                             && is_thinking_signature_error(
                                 &err.message,
@@ -1250,9 +1869,18 @@ async fn try_self_accounts_chat(
                             None
                         };
                         if let Some(new_body) = rectified {
+                            did_rectify = true;
                             effective_body = new_body;
                             continue;
                         }
+                    }
+                    if acc.pool_mode
+                        && acc.pool_mode_retry_status_codes.contains(&err.http_status)
+                        && _self_pool_retries < acc.pool_mode_retry_count
+                    {
+                        _self_pool_retries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        continue;
                     }
                     if is_model_unsupported_error(err.http_status, &err.message) {
                         state.mark_model_unsupported(&acc.id, model);
@@ -1628,6 +2256,14 @@ pub async fn execute_chat_request_full(
 
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
+    let sticky_key = extract_sticky_key_8_tier(
+        key_snap.api_key_id,
+        eff_group_id,
+        client_headers,
+        &raw_body,
+        &model,
+        sticky_key.as_deref(),
+    );
     let redis_sticky_account = if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref()) {
         redis
             .get_ephemeral(&format!("sticky:{eff_group_id}:{sk}"))
@@ -1654,16 +2290,24 @@ pub async fn execute_chat_request_full(
                 if attempt == 0
                     && let Some(ref sticky_aid) = redis_sticky_account
                     && d.account_id != *sticky_aid
-                    && state.router.get_account(sticky_aid).is_some_and(|s| {
-                        s.group_id == eff_group_id.to_string()
-                            || s.group_ids.iter().any(|g| g == &eff_group_id.to_string())
-                    })
+                    && !excluded.contains(sticky_aid)
+                    && let Some(slot) = state.router.get_account(sticky_aid)
+                    && matches!(slot.health, refract_router::AccountHealth::Healthy)
+                    && slot.belongs_to_group(&eff_group_id.to_string())
                 {
-                    d.account_id = sticky_aid.clone();
+                    let epoch_now = Utc::now().timestamp();
+                    let ok_constraints = state
+                        .router
+                        .get_constraints(sticky_aid)
+                        .is_none_or(|c| c.is_available_for(&model, epoch_now));
+                    if ok_constraints {
+                        d.account_id = sticky_aid.clone();
+                        d.sticky_hit = true;
+                    }
                 }
                 if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref()) {
                     let _ = redis
-                        .set_ephemeral(&format!("sticky:{eff_group_id}:{sk}"), &d.account_id, 3600)
+                        .set_ephemeral(&format!("sticky:{eff_group_id}:{sk}"), &d.account_id, 1800)
                         .await;
                 }
                 d
@@ -1712,16 +2356,31 @@ pub async fn execute_chat_request_full(
             grp_sys_prompt,
             acc_platform,
             grp_search_price_nano,
+            acc_pool_mode,
+            acc_pool_retry_count,
+            acc_pool_retry_codes,
+            acc_intercept_warmup,
+            acc_blocked_betas,
         ) = {
             let guard = state.records.read().await;
             let rt = guard.runtimes.get(&decision.account_id).cloned();
             let acc_rec = guard.accounts.get(&decision.account_id);
             let grp_rec = guard.groups.iter().find(|g| g.id == eff_group_id.to_string());
-            let acc_has_mapping = acc_rec.is_some_and(|a| a.model_mapping.contains_key(&model));
+            let is_compact_req = path_suffix.as_deref() == Some("/compact");
+            let acc_compact_mapped = if is_compact_req {
+                acc_rec.and_then(|a| {
+                    refract_router::resolve_wildcard_map(&a.compact_model_mapping, &model).cloned()
+                })
+            } else {
+                None
+            };
+            let acc_mapped = acc_compact_mapped
+                .or_else(|| acc_rec.and_then(|a| crate::state::resolve_account_model_mapping(a, &model)));
+            let acc_has_mapping = acc_mapped.is_some();
             let acc_supports = acc_rec.is_none_or(|a| crate::state::account_supports_model(a, &model));
-            let mapped = acc_rec
-                .and_then(|a| a.model_mapping.get(&model).cloned())
-                .or_else(|| grp_rec.and_then(|g| g.model_mapping.get(&model).cloned()));
+            let mapped = acc_mapped.or_else(|| {
+                grp_rec.and_then(|g| refract_router::resolve_wildcard_map(&g.model_mapping, &model).cloned())
+            });
             let effective_cost_bps = acc_rec
                 .and_then(|a| {
                     a.model_cost_multipliers_bps
@@ -1754,6 +2413,13 @@ pub async fn execute_chat_request_full(
                 sys_prompt,
                 acc_rec.map(|a| a.platform.clone()).unwrap_or_default(),
                 grp_rec.and_then(|g| g.web_search_price_per_call_nano),
+                acc_rec.is_some_and(|a| a.pool_mode),
+                acc_rec.map(|a| a.pool_mode_retry_count).unwrap_or(3),
+                acc_rec
+                    .map(|a| a.pool_mode_retry_status_codes.clone())
+                    .unwrap_or_else(|| vec![401, 403, 429]),
+                acc_rec.is_some_and(|a| a.intercept_warmup),
+                acc_rec.map(|a| a.blocked_betas.clone()).unwrap_or_default(),
             )
         };
         let Some(runtime) = runtime else {
@@ -1773,9 +2439,12 @@ pub async fn execute_chat_request_full(
         }
         if !acc_has_explicit_mapping
             && !acc_allowed_models.is_empty()
-            && !acc_allowed_models
-                .iter()
-                .any(|m| m == "*" || m == &model || mapped_model.as_deref() == Some(m.as_str()))
+            && !acc_allowed_models.iter().any(|m| {
+                refract_router::matches_model_pattern(m, &model)
+                    || mapped_model
+                        .as_deref()
+                        .is_some_and(|u| refract_router::matches_model_pattern(m, u))
+            })
         {
             saw_model_unsupported = true;
             excluded.push(decision.account_id);
@@ -1793,13 +2462,30 @@ pub async fn execute_chat_request_full(
                 continue;
             }
         }
-        let Some(conc_guard) =
-            AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
-        else {
+        let mut conc_guard_opt =
+            AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit);
+        if conc_guard_opt.is_none() && decision.sticky_hit {
+            for _ in 0..3 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                conc_guard_opt =
+                    AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit);
+                if conc_guard_opt.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(conc_guard) = conc_guard_opt else {
             excluded.push(decision.account_id);
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
+        state.router.mark_account_used(&decision.account_id);
+
+        if acc_intercept_warmup && is_warmup_request(&raw_body) {
+            drop(acc_conc_guard.take());
+            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            return synthetic_warmup_response(ingress, &model, stream, request_id);
+        }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
         let mut effective_body = if upstream_model != model {
@@ -1807,6 +2493,13 @@ pub async fn execute_chat_request_full(
         } else {
             raw_body.clone()
         };
+        if attempt > 0
+            && (ingress == Protocol::GeminiGenAi
+                || decision.upstream_protocol == Protocol::GeminiGenAi)
+        {
+            effective_body =
+                refract_codec::gemini::clean_gemini_thought_signatures(&effective_body);
+        }
         if let Some(sys_prompt) = &grp_sys_prompt {
             effective_body = inject_system_prompt(&effective_body, ingress, sys_prompt);
         }
@@ -1816,27 +2509,37 @@ pub async fn execute_chat_request_full(
         {
             effective_body = normalize_deepseek_responses_body(&effective_body);
         }
+        let account_forwarded_headers =
+            filter_blocked_beta_headers(&forwarded_headers, &acc_blocked_betas);
+        let is_compact_stream_bridge = stream && path_suffix.as_deref() == Some("/compact");
         let decode_ctx = DecodeContext {
             request_model_override: Some(upstream_model.clone()),
             ..DecodeContext::default()
         };
 
         let call_started = Instant::now();
-        for rect_pass in 0..=1u8 {
+        let max_passes = if acc_pool_mode {
+            1 + acc_pool_retry_count
+        } else {
+            2
+        };
+        let mut did_rectify = false;
+        let mut pool_retries_done = 0u32;
+        for _pass in 0..max_passes {
             let call = UpstreamCall {
                 ingress,
                 upstream: decision.upstream_protocol,
                 execution_path: decision.execution_path,
                 model: upstream_model.clone(),
                 raw_body: effective_body.clone(),
-                extra_headers: forwarded_headers.clone(),
+                extra_headers: account_forwarded_headers.clone(),
                 path_suffix: if decision.upstream_protocol == Protocol::OpenAiResponses {
                     path_suffix.clone()
                 } else {
                     None
                 },
             };
-            let call_res: Result<Response, CanonicalError> = if stream {
+            let call_res: Result<Response, CanonicalError> = if stream && !is_compact_stream_bridge {
                 match state.driver.send_chat_stream(&runtime, call, &decode_ctx).await {
                     Ok(outcome) => {
                         let path_label = match outcome.execution_path {
@@ -1924,6 +2627,9 @@ pub async fn execute_chat_request_full(
                                 if let Some(ref rl) = report.rate_limits {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
+                                if !has_err {
+                                    clear_account_transient_strikes(&state_c, &acc_id_str).await;
+                                }
                                 state_c
                                     .record_channel_outcome(
                                         &acc_id_str,
@@ -1968,9 +2674,16 @@ pub async fn execute_chat_request_full(
                             release_redis_conc(&state_c, conc_acquired, &conc_scope_c).await;
                         });
 
-                        let mapped_stream = outcome
-                            .stream
-                            .map(|res| res.map_err(|e| std::io::Error::other(e.message)));
+                        let err_stream_model = model.clone();
+                        let mapped_stream = outcome.stream.map(move |res| match res {
+                            Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
+                            Err(e) => Ok(format_mid_stream_sse_error(
+                                &e,
+                                ingress,
+                                request_id,
+                                &err_stream_model,
+                            )),
+                        });
                         Ok(Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -2032,6 +2745,7 @@ pub async fn execute_chat_request_full(
                                 .apply_rate_limit_snapshot(&decision.account_id, rl)
                                 .await;
                         }
+                        clear_account_transient_strikes(&state, &decision.account_id).await;
                         state
                             .record_channel_outcome(
                                 &decision.account_id,
@@ -2072,13 +2786,27 @@ pub async fn execute_chat_request_full(
                         drop(acc_conc_guard.take());
                         release_redis_conc(&state, conc_acquired, &conc_scope).await;
 
-                        Ok(Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .header("x-refract-path", path_label)
-                            .header("x-refract-request-id", request_id.to_string())
-                            .body(Body::from(outcome.body))
-                            .unwrap())
+                        if is_compact_stream_bridge {
+                            let sse_bytes =
+                                bridge_compact_json_to_sse(&outcome.body, request_id, &model);
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                                .header(header::CACHE_CONTROL, "no-cache")
+                                .header("x-accel-buffering", "no")
+                                .header("x-refract-path", path_label)
+                                .header("x-refract-request-id", request_id.to_string())
+                                .body(Body::from(sse_bytes))
+                                .unwrap())
+                        } else {
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header("x-refract-path", path_label)
+                                .header("x-refract-request-id", request_id.to_string())
+                                .body(Body::from(outcome.body))
+                                .unwrap())
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -2129,7 +2857,7 @@ pub async fn execute_chat_request_full(
                     }
 
                     // Request rectifier: attempt one self-healing retry on 400 signature or budget constraint errors.
-                    if rect_pass == 0 && err.http_status == 400 && rectifier_cfg.enabled {
+                    if !did_rectify && err.http_status == 400 && rectifier_cfg.enabled {
                         let rectified = if rectifier_cfg.thinking_signature_enabled
                             && is_thinking_signature_error(
                                 &err.message,
@@ -2144,32 +2872,78 @@ pub async fn execute_chat_request_full(
                             None
                         };
                         if let Some(new_body) = rectified {
+                            did_rectify = true;
                             effective_body = new_body;
                             continue;
                         }
                     }
 
-                    if is_model_unsupported_error(err.http_status, &err.message) {
-                        state.mark_model_unsupported(&decision.account_id, &model);
-                        saw_model_unsupported = true;
+                    if acc_pool_mode
+                        && acc_pool_retry_codes.contains(&err.http_status)
+                        && pool_retries_done < acc_pool_retry_count
+                    {
+                        pool_retries_done += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        continue;
+                    }
+
+                    if is_model_unsupported_error(err.http_status, &err.message)
+                        || (path_suffix.as_deref() == Some("/compact")
+                            && matches!(err.http_status, 404 | 405 | 501))
+                    {
+                        if let Some(rl) = state.driver.take_rate_limits(&decision.account_id) {
+                            state
+                                .apply_rate_limit_snapshot(&decision.account_id, &rl)
+                                .await;
+                        }
+                        let _ = state.driver.take_raw_error_body(&decision.account_id);
+                        if path_suffix.as_deref() != Some("/compact") {
+                            state.mark_model_unsupported(&decision.account_id, &model);
+                            saw_model_unsupported = true;
+                        }
                         excluded.push(decision.account_id.clone());
                         break;
                     }
+                    let passthrough_rules = {
+                        let guard = state.records.read().await;
+                        guard.error_passthrough_rules.clone()
+                    };
                     let err_kind_str = format!("{:?}", err.kind);
+                    let raw_err_body: Option<String>;
                     if !is_client_availability_ignored_error(
                         err.http_status,
                         Some(&err_kind_str),
                         Some(&err.message),
                     ) {
-                        state
-                            .record_channel_outcome(
-                                &decision.account_id,
-                                false,
-                                err.http_status,
-                                call_started.elapsed().as_millis() as u64,
-                                Some(err.message.clone()),
-                            )
-                            .await;
+                        let (isolated, captured_raw) = handle_upstream_account_failure(
+                            &state,
+                            &decision.account_id,
+                            &model,
+                            &err,
+                        )
+                        .await;
+                        raw_err_body = captured_raw;
+                        let matched_rule = match_error_passthrough_rule(
+                            &err,
+                            &acc_platform,
+                            raw_err_body.as_deref(),
+                            &passthrough_rules,
+                        );
+                        if !matched_rule.is_some_and(|r| r.skip_monitoring) {
+                            state
+                                .record_channel_outcome(
+                                    &decision.account_id,
+                                    false,
+                                    err.http_status,
+                                    call_started.elapsed().as_millis() as u64,
+                                    Some(err.message.clone()),
+                                )
+                                .await;
+                        }
+                        if isolated {
+                            excluded.push(decision.account_id.clone());
+                            break;
+                        }
                         let disp = state.router.report_failure(
                             &decision.account_id,
                             &err,
@@ -2180,6 +2954,13 @@ pub async fn execute_chat_request_full(
                             excluded.push(decision.account_id.clone());
                             break;
                         }
+                    } else {
+                        if let Some(rl) = state.driver.take_rate_limits(&decision.account_id) {
+                            state
+                                .apply_rate_limit_snapshot(&decision.account_id, &rl)
+                                .await;
+                        }
+                        raw_err_body = state.driver.take_raw_error_body(&decision.account_id);
                     }
                     release_redis_conc(&state, conc_acquired, &conc_scope).await;
                     enqueue_failed_charge_event(
@@ -2200,6 +2981,15 @@ pub async fn execute_chat_request_full(
                         client_ip.as_deref(),
                     )
                     .await;
+                    if let Some(resp) = apply_error_passthrough_rules(
+                        &err,
+                        ingress,
+                        &acc_platform,
+                        raw_err_body.as_deref(),
+                        &passthrough_rules,
+                    ) {
+                        return resp;
+                    }
                     return error_to_http_response(&err, ingress);
                 }
             }
@@ -2808,6 +3598,20 @@ fn is_explicit_zero_price(mode: &PricingMode) -> bool {
     }
 }
 
+fn google_status_str(http_status: u16) -> &'static str {
+    match http_status {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        501 => "UNIMPLEMENTED",
+        503 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        _ => "INTERNAL",
+    }
+}
+
 pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Response {
     let status = StatusCode::from_u16(err.http_status).unwrap_or(StatusCode::BAD_GATEWAY);
     let code_snake = format!("{:?}", err.kind);
@@ -2817,6 +3621,13 @@ pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Respon
             "error": {
                 "type": err.upstream_type.clone().unwrap_or(code_snake),
                 "message": err.message,
+            }
+        }),
+        Protocol::GeminiGenAi | Protocol::GeminiImage => json!({
+            "error": {
+                "code": status.as_u16(),
+                "message": err.message,
+                "status": google_status_str(status.as_u16()),
             }
         }),
         _ => json!({
@@ -2951,5 +3762,182 @@ mod tests {
             .unwrap();
         assert!(beta.contains("responses_websockets_v2"));
         assert!(beta.contains("remote_compaction_v2"));
+    }
+
+    #[tokio::test]
+    async fn gemini_error_schema_and_error_passthrough_rules() {
+        let err = CanonicalError::new(ErrorKind::RateLimited, 429, "quota exceeded");
+        let resp = error_to_http_response(&err, Protocol::GeminiGenAi);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["error"]["code"], 429);
+        assert_eq!(val["error"]["status"], "RESOURCE_EXHAUSTED");
+
+        let rules = vec![
+            crate::state::ErrorPassthroughRule {
+                id: "r1".into(),
+                name: "all-match".into(),
+                enabled: true,
+                priority: 1,
+                error_codes: vec![400],
+                keywords: vec!["context".into(), "overflow".into()],
+                match_mode: "all".into(),
+                platforms: vec!["openai".into()],
+                passthrough_code: false,
+                response_code: Some(413),
+                passthrough_body: false,
+                custom_message: Some("too big".into()),
+                skip_monitoring: true,
+            },
+            crate::state::ErrorPassthroughRule {
+                id: "r2".into(),
+                name: "raw-body".into(),
+                enabled: true,
+                priority: 5,
+                error_codes: vec![429],
+                keywords: vec!["quota".into()],
+                match_mode: "any".into(),
+                platforms: vec![],
+                passthrough_code: true,
+                response_code: None,
+                passthrough_body: true,
+                custom_message: None,
+                skip_monitoring: false,
+            },
+        ];
+
+        let e_ctx = CanonicalError::bad_request("context overflow detected");
+        let matched = apply_error_passthrough_rules(
+            &e_ctx,
+            Protocol::OpenAiChat,
+            "openai",
+            None,
+            &rules,
+        )
+        .expect("should match r1");
+        assert_eq!(matched.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mbytes = axum::body::to_bytes(matched.into_body(), 8192).await.unwrap();
+        let mval: Value = serde_json::from_slice(&mbytes).unwrap();
+        assert_eq!(mval["error"]["message"], "too big");
+
+        let raw_up = r#"{"error":{"message":"upstream quota","type":"insufficient_quota"}}"#;
+        let matched2 = apply_error_passthrough_rules(
+            &err,
+            Protocol::OpenAiChat,
+            "anthropic",
+            Some(raw_up),
+            &rules,
+        )
+        .expect("should match r2");
+        assert_eq!(matched2.status(), StatusCode::TOO_MANY_REQUESTS);
+        let m2bytes = axum::body::to_bytes(matched2.into_body(), 8192).await.unwrap();
+        let m2val: Value = serde_json::from_slice(&m2bytes).unwrap();
+        assert_eq!(m2val["error"]["type"], "insufficient_quota");
+    }
+
+    #[tokio::test]
+    async fn pool_mode_and_403_strikes_and_cf1010_and_temp_unsched_rules() {
+        let state = AppState::new_local("adm");
+        let mk_acc = |id: &str, pool_mode: bool| crate::state::AccountAdminRecord {
+            id: id.to_string(),
+            group_id: "g1".to_string(),
+            group_ids: vec!["g1".to_string()],
+            name: id.to_string(),
+            note: String::new(),
+            platform: "openai".to_string(),
+            account_type: "api_key".to_string(),
+            extra_meta: std::collections::BTreeMap::new(),
+            role: refract_router::AccountRole::Primary,
+            priority: 10,
+            weight: 100,
+            concurrency_limit: None,
+            responses_websocket: false,
+            credential_kind: "api_key".to_string(),
+            balance_probe: None,
+            last_balance: None,
+            probe_results: std::collections::BTreeMap::new(),
+            cost_multiplier_bps: 10000,
+            declared_multiplier_bps: None,
+            model_cost_multipliers_bps: std::collections::BTreeMap::new(),
+            allowed_models: vec![],
+            upstream_models: vec![],
+            model_mapping: std::collections::BTreeMap::new(),
+            proxy_id: None,
+            oauth_quota: None,
+            enabled: true,
+            owner_tenant_id: None,
+            pool_mode,
+            pool_mode_retry_count: 3,
+            pool_mode_retry_status_codes: vec![401, 403, 429],
+            temp_unschedulable_enabled: true,
+            temp_unschedulable_rules: vec![crate::state::TempUnschedulableRule {
+                error_code: 502,
+                keywords: vec!["bad_gateway_kw".into()],
+                duration_minutes: 15,
+                description: "custom 502 rule".into(),
+            }],
+            temp_unschedulable_until: None,
+            temp_unschedulable_reason: None,
+            rate_limit_reset_at: None,
+            overload_until: None,
+            model_rate_limits: std::collections::BTreeMap::new(),
+            auto_pause_5h_threshold: None,
+            auto_pause_7d_threshold: None,
+            compact_model_mapping: std::collections::BTreeMap::new(),
+            intercept_warmup: false,
+            blocked_betas: vec![],
+            last_balance_checked_at: None,
+            last_balance_error: None,
+            openai_403_strikes: vec![],
+            pool_failure_timestamps: vec![],
+            runtime: crate::state::AccountRuntimeDto {
+                endpoint: refract_ir::ProtocolEndpointConfig::new("https://api.example.com"),
+                capabilities: refract_ir::CapabilityFlags::default(),
+                proxy: refract_upstream::AccountProxyConfig::Direct,
+                profile: refract_upstream::ProfileKind::Generic,
+            },
+        };
+        {
+            let mut guard = state.records.write().await;
+            guard.accounts.insert("acc_std".into(), mk_acc("acc_std", false));
+            guard.accounts.insert("acc_pool".into(), mk_acc("acc_pool", true));
+        }
+
+        // 1. CF 1010 immunity -> does NOT record strike
+        let err_cf = CanonicalError::new(ErrorKind::UpstreamAuthExpired, 403, "error code: 1010");
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_cf).await.0);
+        {
+            let guard = state.records.read().await;
+            let a = guard.accounts.get("acc_std").unwrap();
+            assert_eq!(a.openai_403_strikes.len(), 0);
+            assert!(a.temp_unschedulable_until.is_some());
+        }
+
+        // 2. Non-HTML 403 3-strike progression
+        let err_403 = CanonicalError::new(ErrorKind::UpstreamAuthExpired, 403, "invalid api key");
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
+        // 3rd strike escalates (returns isolated = false so router marks AuthExpired)
+        assert!(!handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
+
+        // 3. Custom temp_unschedulable rule match
+        let err_rule = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "upstream bad_gateway_kw");
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_rule).await.0);
+        {
+            let guard = state.records.read().await;
+            let a = guard.accounts.get("acc_std").unwrap();
+            assert_eq!(a.temp_unschedulable_reason.as_deref(), Some("custom 502 rule"));
+        }
+
+        // 4. Pool mode 60s rolling 5-failure breaker (always returns isolated=true, never permanently kills)
+        for i in 0..5 {
+            assert!(handle_upstream_account_failure(&state, "acc_pool", "gpt-4o", &err_403).await.0);
+            let guard = state.records.read().await;
+            let a = guard.accounts.get("acc_pool").unwrap();
+            if i == 4 {
+                assert!(a.temp_unschedulable_reason.as_deref().unwrap_or("").contains("pool_mode"));
+            }
+        }
     }
 }

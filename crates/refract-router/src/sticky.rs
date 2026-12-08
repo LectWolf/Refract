@@ -13,23 +13,26 @@ pub trait StickyStore: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct InMemoryStickyStore {
-    entries: RwLock<HashMap<String, (String, Instant)>>,
+    entries: RwLock<HashMap<String, (String, Instant, Duration)>>,
 }
 
 impl StickyStore for InMemoryStickyStore {
     fn get(&self, key: &str, now: Instant) -> Option<String> {
-        let guard = self.entries.read().ok()?;
-        let (account_id, expires_at) = guard.get(key)?;
-        if now < *expires_at {
-            Some(account_id.clone())
+        let mut guard = self.entries.write().ok()?;
+        let entry = guard.get_mut(key)?;
+        if now < entry.1 {
+            // Sliding renewal preserves user prompt cache on active sessions.
+            entry.1 = now + entry.2;
+            Some(entry.0.clone())
         } else {
+            guard.remove(key);
             None
         }
     }
 
     fn set(&self, key: String, account_id: String, ttl: Duration, now: Instant) {
         if let Ok(mut guard) = self.entries.write() {
-            guard.insert(key, (account_id, now + ttl));
+            guard.insert(key, (account_id, now + ttl, ttl));
         }
     }
 

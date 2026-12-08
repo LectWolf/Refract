@@ -86,4 +86,10 @@ pub struct GroupConfig {
     /// Optional per-call web_search price override in nano-CNY (`Some(0)` = free, `None` = model/default).
     #[serde(default)]
     pub web_search_price_per_call_nano: Option<i64>,
+    /// Group-level model pattern -> ordered preferred account IDs (Layer 1 pinning).
+    #[serde(default)]
+    pub model_routing: BTreeMap<String, Vec<String>>,
+    /// Optional fallback group ID when requested model/accounts are unavailable.
+    #[serde(default)]
+    pub fallback_group_id: Option<String>,
 }

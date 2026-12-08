@@ -123,3 +123,38 @@ pub fn spawn_upstream_rate_probe_loop(state: AppState) {
         }
     });
 }
+
+/// Periodically probes upstream account balances for channels with `balance_probe.interval_secs > 0`,
+/// updating `last_balance` and automatically toggling `upstream_balance_low` temporary isolation.
+pub fn spawn_balance_probe_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = chrono::Utc::now();
+            let due_ids: Vec<String> = {
+                let guard = state.records.read().await;
+                guard
+                    .accounts
+                    .values()
+                    .filter(|acc| acc.enabled)
+                    .filter(|acc| {
+                        acc.balance_probe.as_ref().is_some_and(|cfg| {
+                            cfg.interval_secs > 0
+                                && acc.last_balance_checked_at.is_none_or(|t| {
+                                    (now - t).num_seconds() >= cfg.interval_secs as i64
+                                })
+                        })
+                    })
+                    .map(|acc| acc.id.clone())
+                    .collect()
+            };
+            for aid in due_ids {
+                if let Err(e) = crate::routes::probe_single_account_balance(&state, &aid, None).await {
+                    warn!(account_id = %aid, error = %e.message, "scheduled balance probe failed");
+                }
+            }
+        }
+    });
+}

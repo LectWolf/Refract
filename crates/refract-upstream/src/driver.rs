@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -59,7 +60,14 @@ fn hdr_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {
         .and_then(|s| s.trim().parse::<i64>().ok())
 }
 
-fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<UpstreamRateLimitSnapshot> {
+fn epoch_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<UpstreamRateLimitSnapshot> {
     let mut snap = UpstreamRateLimitSnapshot::default();
     let mut any = false;
 
@@ -81,11 +89,9 @@ fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<Upst
         any = true;
     }
 
-    // 2. OpenAI Codex headers (`x-codex-primary-*`, `x-codex-secondary-*`)
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    // 2. OpenAI Codex headers (`x-codex-primary-*`, `x-codex-secondary-*`), normalized strictly by window-minutes
+    // (`<= 360m` -> 5h, `>= 1440m` -> 7d; only fallback by position when window-minutes is absent).
+    let now_secs = epoch_now_secs();
     for prefix in ["x-codex-primary", "x-codex-secondary"] {
         let Some(pct) = hdr_f64(headers, &format!("{prefix}-used-percent")) else {
             continue;
@@ -93,8 +99,11 @@ fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<Upst
         let reset_at = hdr_i64(headers, &format!("{prefix}-reset-after-seconds"))
             .map(|sec| now_secs + sec.max(0));
         let win_mins = hdr_i64(headers, &format!("{prefix}-window-minutes"));
-        let is_7d = win_mins.is_some_and(|m| m >= 1440)
-            || (win_mins.is_none() && prefix == "x-codex-secondary");
+        let is_7d = match win_mins {
+            Some(m) if m >= 1440 => true,
+            Some(m) if m <= 360 => false,
+            _ => prefix == "x-codex-secondary",
+        };
         if is_7d {
             snap.window_7d_used_pct = Some(pct);
             snap.window_7d_reset_at_secs = reset_at.or(snap.window_7d_reset_at_secs);
@@ -106,6 +115,52 @@ fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<Upst
     }
 
     if any { Some(snap) } else { None }
+}
+
+/// Computes exact rate-limit cooldown duration from headers + body, aligning with LinkSyncx.
+pub fn compute_rate_limit_retry_after_ms(
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+    rl: Option<&UpstreamRateLimitSnapshot>,
+) -> Option<u64> {
+    let now_secs = epoch_now_secs();
+    if let Some(snap) = rl {
+        let mut best_reset: Option<i64> = None;
+        if snap.window_5h_used_pct.is_some_and(|p| p >= 100.0)
+            && let Some(r5) = snap.window_5h_reset_at_secs
+            && r5 > now_secs
+        {
+            best_reset = Some(best_reset.map_or(r5, |prev| prev.max(r5)));
+        }
+        if snap.window_7d_used_pct.is_some_and(|p| p >= 100.0)
+            && let Some(r7) = snap.window_7d_reset_at_secs
+            && r7 > now_secs
+        {
+            best_reset = Some(best_reset.map_or(r7, |prev| prev.max(r7)));
+        }
+        if let Some(ts) = best_reset {
+            return Some(((ts - now_secs).clamp(1, 7 * 86_400) as u64) * 1000);
+        }
+    }
+
+    if let Some(ra) = hdr_i64(headers, "retry-after").filter(|&s| s > 0) {
+        return Some((ra.min(7 * 86_400) as u64) * 1000);
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        if let Some(secs) = err_obj.get("resets_in_seconds").and_then(Value::as_i64)
+            && secs > 0
+        {
+            return Some((secs.min(7 * 86_400) as u64) * 1000);
+        }
+        if let Some(ts) = err_obj.get("resets_at").and_then(Value::as_i64)
+            && ts > now_secs
+        {
+            return Some(((ts - now_secs).clamp(1, 7 * 86_400) as u64) * 1000);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +241,8 @@ pub struct UpstreamDriver {
     clients: Arc<HttpClientPool>,
     creds: Arc<CredentialManager>,
     request_timeout: Duration,
+    last_rate_limits: Mutex<HashMap<String, UpstreamRateLimitSnapshot>>,
+    last_raw_error_bodies: Mutex<HashMap<String, String>>,
 }
 
 impl UpstreamDriver {
@@ -194,7 +251,23 @@ impl UpstreamDriver {
             clients,
             creds,
             request_timeout: Duration::from_secs(300),
+            last_rate_limits: Mutex::new(HashMap::new()),
+            last_raw_error_bodies: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn take_rate_limits(&self, account_id: &str) -> Option<UpstreamRateLimitSnapshot> {
+        self.last_rate_limits
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(account_id))
+    }
+
+    pub fn take_raw_error_body(&self, account_id: &str) -> Option<String> {
+        self.last_raw_error_bodies
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(account_id))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -496,17 +569,34 @@ impl UpstreamDriver {
             })?;
 
             if resp.status().is_success() {
+                if let Some(rl) = parse_rate_limit_headers(resp.headers())
+                    && let Ok(mut guard) = self.last_rate_limits.lock()
+                {
+                    guard.insert(account.account_id.clone(), rl);
+                }
                 return Ok(resp);
             }
 
             let status = resp.status();
-            let retry_after_ms = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(|s| s * 1000);
+            let resp_headers = resp.headers().clone();
+            let err_rl = parse_rate_limit_headers(&resp_headers);
             let err_body = resp.text().await.unwrap_or_default();
+            let retry_after_ms = compute_rate_limit_retry_after_ms(
+                &resp_headers,
+                &err_body,
+                err_rl.as_ref(),
+            );
+            if let Some(rl) = err_rl
+                && let Ok(mut guard) = self.last_rate_limits.lock()
+            {
+                guard.insert(account.account_id.clone(), rl);
+            }
+            if !err_body.is_empty()
+                && let Ok(mut guard) = self.last_raw_error_bodies.lock()
+            {
+                let truncated: String = err_body.chars().take(4096).collect();
+                guard.insert(account.account_id.clone(), truncated);
+            }
 
             // For OAuth credentials, try one forced token refresh on HTTP 401 before failing over.
             if status.as_u16() == 401
@@ -788,4 +878,29 @@ pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> C
         upstream_type,
         retry_after_ms,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn codex_swapped_window_minutes_maps_7d_and_5h_strictly_and_computes_429_reset() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", HeaderValue::from_static("100"));
+        headers.insert("x-codex-primary-reset-after-seconds", HeaderValue::from_static("384607"));
+        headers.insert("x-codex-primary-window-minutes", HeaderValue::from_static("10080"));
+        headers.insert("x-codex-secondary-used-percent", HeaderValue::from_static("3"));
+        headers.insert("x-codex-secondary-reset-after-seconds", HeaderValue::from_static("17369"));
+        headers.insert("x-codex-secondary-window-minutes", HeaderValue::from_static("300"));
+
+        let snap = parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(snap.window_7d_used_pct, Some(100.0));
+        assert_eq!(snap.window_5h_used_pct, Some(3.0));
+
+        let ms = compute_rate_limit_retry_after_ms(&headers, "", Some(&snap)).unwrap();
+        let secs = ms / 1000;
+        assert!((384_500..=384_700).contains(&secs));
+    }
 }

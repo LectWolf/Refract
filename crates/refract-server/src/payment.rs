@@ -108,10 +108,25 @@ pub fn verify_alipay_notify_params(
 
 fn alipay_gateway_url(sandbox: bool) -> &'static str {
     if sandbox {
-        "https://openapi-sandbox.dl.alipaydev.com/gateway.do"
+        "https://openapi-sandbox.dl.alipaydev.com/gateway.do?charset=utf-8"
     } else {
-        "https://openapi.alipay.com/gateway.do"
+        "https://openapi.alipay.com/gateway.do?charset=utf-8"
     }
+}
+
+fn decode_alipay_response_json(bytes: &[u8]) -> Result<Value, String> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => encoding_rs::GB18030.decode(bytes).0,
+    };
+    serde_json::from_str::<Value>(text.as_ref()).map_err(|e| {
+        let snippet: String = text
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .take(240)
+            .collect();
+        format!("{e} (响应内容: {snippet})")
+    })
 }
 
 async fn call_alipay_openapi(
@@ -150,19 +165,23 @@ async fn call_alipay_openapi(
     let gateway = alipay_gateway_url(provider.sandbox);
     let resp = client
         .post(gateway)
+        .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
         .form(&params)
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("请求支付宝网关失败: {e}"))?;
     let status = resp.status();
-    let json_val: Value = resp
-        .json()
+    let raw_bytes = resp
+        .bytes()
         .await
+        .map_err(|e| format!("读取支付宝响应失败 (HTTP {status}): {e}"))?;
+    let json_val = decode_alipay_response_json(&raw_bytes)
         .map_err(|e| format!("解析支付宝响应失败 (HTTP {status}): {e}"))?;
     let resp_key = format!("{}_response", method.replace('.', "_"));
     let inner = json_val
         .get(&resp_key)
+        .or_else(|| json_val.get("error_response"))
         .cloned()
         .ok_or_else(|| format!("支付宝响应缺少 {resp_key}: {json_val}"))?;
     let code = inner.get("code").and_then(Value::as_str).unwrap_or_default();
@@ -172,7 +191,14 @@ async fn call_alipay_openapi(
             .or_else(|| inner.get("msg"))
             .and_then(Value::as_str)
             .unwrap_or("未知网关错误");
-        return Err(format!("支付宝网关拒绝 ({code}): {sub_msg}"));
+        let sub_code = inner
+            .get("sub_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        return match sub_code {
+            Some(sc) => Err(format!("支付宝网关拒绝 ({code} / {sc}): {sub_msg}")),
+            None => Err(format!("支付宝网关拒绝 ({code}): {sub_msg}")),
+        };
     }
     Ok(inner)
 }
@@ -438,5 +464,20 @@ mod tests {
         ep.insert("sign".to_string(), sign_epay_md5(&ep, "secret_k"));
         assert!(verify_epay_md5(&ep, "secret_k"));
         assert!(!verify_epay_md5(&ep, "wrong_k"));
+    }
+
+    #[test]
+    fn alipay_response_decoder_handles_utf8_and_gbk_bytes() {
+        let utf8_json = br#"{"alipay_trade_precreate_response":{"code":"10000","msg":"Success","qr_code":"https://qr.alipay.com/bax001"}}"#;
+        let v1 = decode_alipay_response_json(utf8_json).unwrap();
+        assert_eq!(
+            v1["alipay_trade_precreate_response"]["code"].as_str(),
+            Some("10000")
+        );
+
+        let gbk_str = r#"{"error_response":{"code":"40002","msg":"无效的参数","sub_code":"isv.invalid-signature","sub_msg":"验签出错"}}"#;
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(gbk_str);
+        let v2 = decode_alipay_response_json(&gbk_bytes).unwrap();
+        assert_eq!(v2["error_response"]["sub_msg"].as_str(), Some("验签出错"));
     }
 }

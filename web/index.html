@@ -8,11 +8,17 @@
       (function () {
         try {
           var theme = localStorage.getItem('refract_theme');
-          if (theme === 'dark') {
+          var isDark =
+            theme === 'dark' ||
+            (theme !== 'light' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (isDark) {
             document.documentElement.classList.add('dark');
             document.documentElement.style.backgroundColor = '#09090b';
             document.documentElement.style.colorScheme = 'dark';
           } else {
+            document.documentElement.classList.remove('dark');
             document.documentElement.style.backgroundColor = '#f5f6f7';
             document.documentElement.style.colorScheme = 'light';
           }

@@ -4,7 +4,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use refract_ir::{
@@ -13,11 +13,28 @@ use refract_ir::{
 
 use crate::{
     group::GroupConfig,
-    pool::{AccountHealth, AccountRole, AccountSlot},
+    pool::{
+        AccountHealth, AccountRole, AccountSchedulingConstraints, AccountSlot,
+        matches_model_pattern, resolve_wildcard_map,
+    },
     sticky::{InMemoryStickyStore, StickyStore},
 };
 
-const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(900);
+const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(1800);
+
+fn current_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct RouteRequest {
@@ -44,6 +61,7 @@ pub struct RouteDecision {
 struct RouterState {
     groups: HashMap<String, GroupConfig>,
     accounts: HashMap<String, AccountSlot>,
+    constraints: HashMap<String, AccountSchedulingConstraints>,
 }
 
 /// Layer 3 group/priority/primary-backup router with Fast-Path preference & auto-failback probing.
@@ -89,6 +107,7 @@ impl RouterEngine {
     pub fn remove_account(&self, account_id: &str) {
         if let Ok(mut guard) = self.state.write() {
             guard.accounts.remove(account_id);
+            guard.constraints.remove(account_id);
         }
     }
 
@@ -97,6 +116,116 @@ impl RouterEngine {
             .read()
             .ok()
             .and_then(|g| g.accounts.get(account_id).cloned())
+    }
+
+    pub fn get_constraints(&self, account_id: &str) -> Option<AccountSchedulingConstraints> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.constraints.get(account_id).cloned())
+    }
+
+    pub fn set_temp_unschedulable(
+        &self,
+        account_id: &str,
+        until_epoch: Option<i64>,
+        reason: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.temp_unschedulable_until_epoch = until_epoch;
+            entry.temp_unschedulable_reason = reason;
+        }
+    }
+
+    pub fn set_rate_limit_reset(&self, account_id: &str, reset_at_epoch: Option<i64>) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.rate_limit_reset_at_epoch = reset_at_epoch;
+        }
+    }
+
+    pub fn set_overload_until(&self, account_id: &str, until_epoch: Option<i64>) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.overload_until_epoch = until_epoch;
+        }
+    }
+
+    pub fn set_model_rate_limit(&self, account_id: &str, model: &str, until_epoch: i64) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.model_rate_limits_epoch.insert(model.to_string(), until_epoch);
+        }
+    }
+
+    pub fn clear_account_blocks(&self, account_id: &str) {
+        if let Ok(mut guard) = self.state.write() {
+            if let Some(slot) = guard.accounts.get_mut(account_id) {
+                slot.health = AccountHealth::Healthy;
+            }
+            if let Some(c) = guard.constraints.get_mut(account_id) {
+                c.temp_unschedulable_until_epoch = None;
+                c.temp_unschedulable_reason = None;
+                c.rate_limit_reset_at_epoch = None;
+                c.overload_until_epoch = None;
+                c.model_rate_limits_epoch.clear();
+            }
+        }
+    }
+
+    pub fn update_account_quota(
+        &self,
+        account_id: &str,
+        pct_5h: Option<f64>,
+        reset_5h: Option<i64>,
+        pct_7d: Option<f64>,
+        reset_7d: Option<i64>,
+    ) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            if let Some(p) = pct_5h {
+                entry.quota_5h_used_pct = Some(p);
+            }
+            if reset_5h.is_some() {
+                entry.quota_5h_reset_at_epoch = reset_5h;
+            }
+            if let Some(p) = pct_7d {
+                entry.quota_7d_used_pct = Some(p);
+            }
+            if reset_7d.is_some() {
+                entry.quota_7d_reset_at_epoch = reset_7d;
+            }
+        }
+    }
+
+    pub fn update_account_limits(
+        &self,
+        account_id: &str,
+        concurrency_limit: u32,
+        pause_5h_threshold: f64,
+        pause_7d_threshold: f64,
+    ) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.concurrency_limit = concurrency_limit;
+            entry.pause_5h_threshold = pause_5h_threshold;
+            entry.pause_7d_threshold = pause_7d_threshold;
+        }
+    }
+
+    pub fn update_account_inflight(&self, account_id: &str, inflight: u32) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.active_inflight = inflight;
+        }
+    }
+
+    pub fn mark_account_used(&self, account_id: &str) {
+        if let Ok(mut guard) = self.state.write() {
+            let entry = guard.constraints.entry(account_id.to_string()).or_default();
+            entry.last_used_epoch_ms = current_epoch_ms();
+        }
     }
 
     pub fn has_healthy_account(&self, group_id: &str) -> bool {
@@ -111,14 +240,15 @@ impl RouterEngine {
         })
     }
 
-    /// Selects the highest-priority healthy account (Primary pool before Backup pool),
-    /// preferring `ExecutionPath::FastPath` when priorities match.
+    /// Selects the highest-priority healthy account (Layer 1 model routing -> Sticky -> Load/Weight/LRU pool),
+    /// respecting temporary unschedulable windows, 5h/7d quotas, and FastPath preference.
     pub fn select_account(
         &self,
         req: &RouteRequest,
         excluded: &[String],
         now: Instant,
     ) -> Result<RouteDecision, CanonicalError> {
+        let now_epoch = current_epoch_secs();
         let guard = self
             .state
             .read()
@@ -136,7 +266,7 @@ impl RouterEngine {
             && !group
                 .supported_models
                 .iter()
-                .any(|m| m == "*" || m == &req.requested_model)
+                .any(|m| matches_model_pattern(m, &req.requested_model))
         {
             return Err(CanonicalError::new(
                 ErrorKind::ModelNotFound,
@@ -148,14 +278,61 @@ impl RouterEngine {
             ));
         }
 
-        // 1. Check Sticky Session affinity first.
+        let is_slot_ready = |slot: &AccountSlot| -> bool {
+            if !slot.belongs_to_group(&req.group_id)
+                || excluded.contains(&slot.id)
+                || !slot.is_routable(now)
+                || !matches_capabilities(slot, req)
+            {
+                return false;
+            }
+            guard
+                .constraints
+                .get(&slot.id)
+                .is_none_or(|c| c.is_available_for(&req.requested_model, now_epoch))
+        };
+
+        // Layer 1: Group model-to-account pinning (`model_routing`, supports prefix* wildcards).
+        if let Some(pinned_ids) = resolve_wildcard_map(&group.model_routing, &req.requested_model)
+            && !pinned_ids.is_empty()
+        {
+            let mut pinned_candidates: Vec<(&AccountSlot, Protocol, ExecutionPath, u64, i64)> =
+                pinned_ids
+                    .iter()
+                    .filter_map(|aid| guard.accounts.get(aid))
+                    .filter(|slot| is_slot_ready(slot))
+                    .filter_map(|slot| {
+                        let c = guard.constraints.get(&slot.id);
+                        let load = c.map_or(0, |x| x.load_ratio_milli());
+                        let lru = c.map_or(0, |x| x.last_used_epoch_ms);
+                        slot.endpoint
+                            .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
+                            .map(|(proto, path)| (slot, proto, path, load, lru))
+                    })
+                    .collect();
+            if !pinned_candidates.is_empty() {
+                pinned_candidates.sort_by(|a, b| {
+                    a.3.cmp(&b.3)
+                        .then_with(|| a.0.priority.cmp(&b.0.priority))
+                        .then_with(|| a.4.cmp(&b.4))
+                });
+                let (slot, upstream_protocol, execution_path, _, _) = pinned_candidates[0];
+                return Ok(RouteDecision {
+                    account_id: slot.id.clone(),
+                    group_id: req.group_id.clone(),
+                    role: slot.role,
+                    upstream_protocol,
+                    execution_path,
+                    sticky_hit: false,
+                });
+            }
+        }
+
+        // Layer 2: Sticky Session affinity (with sliding renewal & full routability validation).
         if let Some(skey) = &req.sticky_key
             && let Some(acc_id) = self.sticky.get(skey, now)
-            && !excluded.contains(&acc_id)
             && let Some(slot) = guard.accounts.get(&acc_id)
-            && slot.belongs_to_group(&req.group_id)
-            && slot.is_routable(now)
-            && matches_capabilities(slot, req)
+            && is_slot_ready(slot)
             && let Some((upstream_protocol, execution_path)) = slot
                 .endpoint
                 .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
@@ -170,23 +347,21 @@ impl RouterEngine {
             });
         }
 
-        // 2. Collect candidates from Primary pool first, falling back to Backup pool.
+        // Layer 3: Primary pool before Backup pool, sorted by (priority, load_bucket, fast_path, lru_weight).
         let rr_seed = self.rr_counter.fetch_add(1, Ordering::Relaxed);
         for target_role in [AccountRole::Primary, AccountRole::Backup] {
-            let mut candidates: Vec<(&AccountSlot, Protocol, ExecutionPath)> = guard
+            let mut candidates: Vec<(&AccountSlot, Protocol, ExecutionPath, u64, i64)> = guard
                 .accounts
                 .values()
-                .filter(|slot| {
-                    slot.belongs_to_group(&req.group_id)
-                        && slot.role == target_role
-                        && !excluded.contains(&slot.id)
-                        && slot.is_routable(now)
-                        && matches_capabilities(slot, req)
-                })
+                .filter(|slot| slot.role == target_role && is_slot_ready(slot))
                 .filter_map(|slot| {
+                    let c = guard.constraints.get(&slot.id);
+                    // Group load ratio into 10% buckets so LRU + weight spread evenly inside low load bands.
+                    let load_bucket = c.map_or(0, |x| x.load_ratio_milli() / 100);
+                    let lru = c.map_or(0, |x| x.last_used_epoch_ms);
                     slot.endpoint
                         .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
-                        .map(|(proto, path)| (slot, proto, path))
+                        .map(|(proto, path)| (slot, proto, path, load_bucket, lru))
                 })
                 .collect();
 
@@ -194,26 +369,38 @@ impl RouterEngine {
                 continue;
             }
 
-            candidates.sort_by(|(a, _, path_a), (b, _, path_b)| {
+            candidates.sort_by(|(a, _, path_a, load_a, lru_a), (b, _, path_b, load_b, lru_b)| {
                 let fast_a = usize::from(*path_a != ExecutionPath::FastPath);
                 let fast_b = usize::from(*path_b != ExecutionPath::FastPath);
                 a.priority
                     .cmp(&b.priority)
+                    .then_with(|| load_a.cmp(load_b))
                     .then_with(|| fast_a.cmp(&fast_b))
+                    .then_with(|| b.weight.cmp(&a.weight))
+                    .then_with(|| lru_a.cmp(lru_b))
                     .then_with(|| a.id.cmp(&b.id))
             });
 
-            // Among candidates tied for best (priority, fast_path), rotate via rr_seed.
+            // Among candidates tied at the best (priority, load_bucket, fast_path, weight), rotate cleanly or pick LRU.
             let best_priority = candidates[0].0.priority;
+            let best_load = candidates[0].3;
             let best_fast = candidates[0].2 == ExecutionPath::FastPath;
+            let best_weight = candidates[0].0.weight;
             let tied_count = candidates
                 .iter()
-                .take_while(|(s, _, p)| {
-                    s.priority == best_priority && (*p == ExecutionPath::FastPath) == best_fast
+                .take_while(|(s, _, p, l, _)| {
+                    s.priority == best_priority
+                        && *l == best_load
+                        && (*p == ExecutionPath::FastPath) == best_fast
+                        && s.weight == best_weight
                 })
                 .count();
-            let chosen_idx = (rr_seed as usize) % tied_count;
-            let (slot, upstream_protocol, execution_path) = candidates[chosen_idx];
+            let chosen_idx = if candidates[0].4 != candidates[tied_count - 1].4 {
+                0 // Prefer least-recently-used when LRU timestamps differ.
+            } else {
+                (rr_seed as usize) % tied_count
+            };
+            let (slot, upstream_protocol, execution_path, _, _) = candidates[chosen_idx];
 
             if let Some(skey) = &req.sticky_key {
                 self.sticky
@@ -431,6 +618,8 @@ mod tests {
             enabled: true,
             sort_order: 0,
             web_search_price_per_call_nano: None,
+            model_routing: Default::default(),
+            fallback_group_id: None,
         });
 
         router.upsert_account(make_slot(

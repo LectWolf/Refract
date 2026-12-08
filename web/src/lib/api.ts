@@ -1,5 +1,6 @@
 import type {
   AccountAdminRecord,
+  AccountProxyConfig,
   AccountTestResult,
   AccountUsageStats,
   AccountWithHealth,
@@ -15,6 +16,7 @@ import type {
   ChargeLogItem,
   ClashSubscriptionRecord,
   CyberBlockedSession,
+  ErrorPassthroughRule,
   GroupConfig,
   GroupStatusMonitorResponse,
   LoginResponse,
@@ -141,11 +143,16 @@ export function setAdminToken(token: string): void {
 }
 
 export function getUserApiKey(): string {
-  return localStorage.getItem(USER_KEY_STORAGE) || 'sk-refract-local-dev';
+  return localStorage.getItem(USER_KEY_STORAGE) || '';
 }
 
 export function setUserApiKey(key: string): void {
-  localStorage.setItem(USER_KEY_STORAGE, key.trim() || 'sk-refract-local-dev');
+  const clean = key.trim();
+  if (clean) {
+    localStorage.setItem(USER_KEY_STORAGE, clean);
+  } else {
+    localStorage.removeItem(USER_KEY_STORAGE);
+  }
 }
 
 export function getStudioApiKey(): string {
@@ -526,6 +533,8 @@ export async function upsertGroup(payload: {
   system_prompt_enabled?: boolean;
   system_prompt?: string;
   enabled?: boolean;
+  model_routing?: Record<string, string[]>;
+  fallback_group_id?: string | null;
 }): Promise<GroupConfig> {
   return apiFetch('/admin/groups', {
     method: 'POST',
@@ -699,6 +708,78 @@ export async function setAccountBalanceProbe(
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/balance-probe`, {
     method: 'PUT',
     body: JSON.stringify(cfg),
+  });
+}
+
+export async function probeAllAccountBalances(accountIds?: string[]): Promise<{
+  probed: number;
+  ok_count: number;
+  err_count: number;
+  results: {
+    account_id: string;
+    ok: boolean;
+    balance?: BalanceProbeResult;
+    error?: string;
+  }[];
+}> {
+  return apiFetch('/admin/accounts/probe-balances', {
+    method: 'POST',
+    body: JSON.stringify(accountIds?.length ? { account_ids: accountIds } : {}),
+  });
+}
+
+export async function clearAccountStatus(
+  id: string,
+): Promise<{ ok: boolean; account_id: string }> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/clear-status`, {
+    method: 'POST',
+  });
+}
+
+export async function updateAccountProxy(
+  id: string,
+  payload: { proxy_id?: string | null; proxy?: AccountProxyConfig | null },
+): Promise<{
+  ok: boolean;
+  account_id: string;
+  proxy_id?: string | null;
+  proxy: AccountProxyConfig;
+}> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/proxy`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listErrorPassthroughRules(): Promise<ErrorPassthroughRule[]> {
+  const res = await apiFetch<{ items: ErrorPassthroughRule[] }>('/admin/error-passthrough-rules');
+  return res.items;
+}
+
+export async function createErrorPassthroughRule(
+  payload: Omit<ErrorPassthroughRule, 'id'>,
+): Promise<ErrorPassthroughRule> {
+  return apiFetch('/admin/error-passthrough-rules', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateErrorPassthroughRule(
+  id: string,
+  payload: Omit<ErrorPassthroughRule, 'id'>,
+): Promise<ErrorPassthroughRule> {
+  return apiFetch(`/admin/error-passthrough-rules/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteErrorPassthroughRule(
+  id: string,
+): Promise<{ deleted: string }> {
+  return apiFetch(`/admin/error-passthrough-rules/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
   });
 }
 

@@ -1410,3 +1410,54 @@ fn stop_reason_to_gemini_str(r: StopReason) -> &'static str {
         StopReason::ContentFilter => "SAFETY",
     }
 }
+
+/// Strips account-specific `thoughtSignature` / `thought_signature` fields from Gemini request
+/// `contents[*].parts[*]` so cross-account failover retries do not get rejected by Google.
+pub fn clean_gemini_thought_signatures(raw: &Bytes) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
+        return raw.clone();
+    };
+    let mut modified = false;
+    if let Some(contents) = val.get_mut("contents").and_then(Value::as_array_mut) {
+        for item in contents {
+            if let Some(parts) = item.get_mut("parts").and_then(Value::as_array_mut) {
+                for p in parts {
+                    if let Some(obj) = p.as_object_mut() {
+                        if obj.remove("thoughtSignature").is_some() {
+                            modified = true;
+                        }
+                        if obj.remove("thought_signature").is_some() {
+                            modified = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !modified {
+        return raw.clone();
+    }
+    serde_json::to_vec(&val)
+        .map(Bytes::from)
+        .unwrap_or_else(|_| raw.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_gemini_thought_signatures_for_cross_account_failover() {
+        let raw = Bytes::from_static(
+            br#"{"contents":[{"role":"model","parts":[{"thought":true,"text":"think","thoughtSignature":"sig_a"},{"text":"ans","thought_signature":"sig_b"}]}]}"#,
+        );
+        let cleaned = clean_gemini_thought_signatures(&raw);
+        let parsed: Value = serde_json::from_slice(&cleaned).unwrap();
+        let parts = parsed["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["thought"], true);
+        assert_eq!(parts[0]["text"], "think");
+        assert!(parts[0].get("thoughtSignature").is_none());
+        assert_eq!(parts[1]["text"], "ans");
+        assert!(parts[1].get("thought_signature").is_none());
+    }
+}

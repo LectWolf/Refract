@@ -41,7 +41,7 @@ fn default_fixed_routing() -> String {
 }
 
 fn default_user_concurrency() -> Option<u32> {
-    Some(10)
+    Some(5)
 }
 
 fn default_platform() -> String {
@@ -50,6 +50,109 @@ fn default_platform() -> String {
 
 fn default_account_type() -> String {
     "api_key".to_string()
+}
+
+fn default_pool_retry_count() -> u32 {
+    3
+}
+
+fn default_pool_retry_codes() -> Vec<u16> {
+    vec![401, 403, 429]
+}
+
+fn default_temp_unsched_mins() -> u32 {
+    30
+}
+
+fn default_match_mode() -> String {
+    "any".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TempUnschedulableRule {
+    pub error_code: u16,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default = "default_temp_unsched_mins")]
+    pub duration_minutes: u32,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorPassthroughRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub error_codes: Vec<u16>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default = "default_match_mode")]
+    pub match_mode: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default = "default_true")]
+    pub passthrough_code: bool,
+    #[serde(default)]
+    pub response_code: Option<u16>,
+    #[serde(default = "default_true")]
+    pub passthrough_body: bool,
+    #[serde(default)]
+    pub custom_message: Option<String>,
+    #[serde(default)]
+    pub skip_monitoring: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AsyncImageTaskRecord {
+    pub id: String,
+    pub tenant_id: Uuid,
+    pub api_key_id: Uuid,
+    pub group_id: String,
+    pub kind: String, // "generation" | "edit"
+    pub status: String, // "queued" | "in_progress" | "completed" | "failed"
+    pub model: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageBatchItemState {
+    pub index: usize,
+    pub task_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageBatchRecord {
+    pub id: String,
+    pub tenant_id: Uuid,
+    pub api_key_id: Uuid,
+    pub status: String, // "in_progress" | "completed" | "failed"
+    pub total: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    pub items: Vec<ImageBatchItemState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +280,44 @@ pub struct AccountAdminRecord {
     /// When `Some(tenant_id)`, this account is a user's BYO self-added account (excluded from platform pools).
     #[serde(default)]
     pub owner_tenant_id: Option<Uuid>,
+    #[serde(default)]
+    pub pool_mode: bool,
+    #[serde(default = "default_pool_retry_count")]
+    pub pool_mode_retry_count: u32,
+    #[serde(default = "default_pool_retry_codes")]
+    pub pool_mode_retry_status_codes: Vec<u16>,
+    #[serde(default)]
+    pub temp_unschedulable_enabled: bool,
+    #[serde(default)]
+    pub temp_unschedulable_rules: Vec<TempUnschedulableRule>,
+    #[serde(default)]
+    pub temp_unschedulable_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub temp_unschedulable_reason: Option<String>,
+    #[serde(default)]
+    pub rate_limit_reset_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub overload_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub model_rate_limits: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    pub auto_pause_5h_threshold: Option<f64>,
+    #[serde(default)]
+    pub auto_pause_7d_threshold: Option<f64>,
+    #[serde(default)]
+    pub compact_model_mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    pub intercept_warmup: bool,
+    #[serde(default)]
+    pub blocked_betas: Vec<String>,
+    #[serde(default)]
+    pub last_balance_checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_balance_error: Option<String>,
+    #[serde(skip)]
+    pub openai_403_strikes: Vec<DateTime<Utc>>,
+    #[serde(skip)]
+    pub pool_failure_timestamps: Vec<DateTime<Utc>>,
     pub runtime: AccountRuntimeDto,
 }
 
@@ -313,7 +454,7 @@ fn default_allowed_email_domains() -> Vec<String> {
 }
 
 fn default_user_concurrency_value() -> u32 {
-    10
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,7 +815,7 @@ impl From<&SiteSettings> for PublicSiteSettings {
         let has_active_provider = s.payment.providers.iter().any(|p| {
             p.enabled && s.payment.enabled_provider_types.iter().any(|t| t == &p.provider_type)
         });
-        let payment_enabled = s.payment.enabled || s.payment.alipay_enabled || has_active_provider;
+        let payment_enabled = s.payment.enabled && (has_active_provider || !s.payment.alipay_app_id.trim().is_empty());
         Self {
             site_name: s.site_name.clone(),
             site_subtitle: s.site_subtitle.clone(),
@@ -689,7 +830,7 @@ impl From<&SiteSettings> for PublicSiteSettings {
             email_verify_enabled: s.email_verify_enabled,
             email_whitelist_enabled: s.email_whitelist_enabled,
             email_allowed_domains: s.email_allowed_domains.clone(),
-            alipay_enabled: s.payment.alipay_enabled || payment_enabled,
+            alipay_enabled: s.payment.enabled && s.payment.alipay_enabled,
             alipay_min_amount_cny: s.payment.alipay_min_amount_cny,
             alipay_max_amount_cny: s.payment.alipay_max_amount_cny,
             payment_enabled,
@@ -1021,6 +1162,8 @@ struct SitePersistBlob {
     channel_stats: HashMap<String, ChannelMonitorStats>,
     #[serde(default)]
     log_retention_days: Option<i64>,
+    #[serde(default)]
+    error_passthrough_rules: Vec<ErrorPassthroughRule>,
 }
 
 pub fn generate_aff_code(tenant_id: Uuid) -> String {
@@ -1190,6 +1333,7 @@ pub struct LocalRuntimeRecords {
     pub aff_commissions: Vec<AffCommissionRecord>,
     pub aff_transfers: Vec<AffTransferRecord>,
     pub payment_orders: Vec<PaymentOrderRecord>,
+    pub error_passthrough_rules: Vec<ErrorPassthroughRule>,
 }
 
 impl Default for LocalRuntimeRecords {
@@ -1219,6 +1363,7 @@ impl Default for LocalRuntimeRecords {
             aff_commissions: Vec::new(),
             aff_transfers: Vec::new(),
             payment_orders: Vec::new(),
+            error_passthrough_rules: Vec::new(),
         }
     }
 }
@@ -1249,6 +1394,8 @@ pub struct AppState {
     pub panel_rate_windows: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
     pub cyber_blocked_sessions: Arc<RwLock<HashMap<String, CyberBlockedSession>>>,
     pub upstream_probe_status: Arc<RwLock<UpstreamProbeRuntimeStatus>>,
+    pub async_image_tasks: Arc<RwLock<HashMap<String, AsyncImageTaskRecord>>>,
+    pub image_batches: Arc<RwLock<HashMap<String, ImageBatchRecord>>>,
 }
 
 impl AppState {
@@ -1272,7 +1419,7 @@ impl AppState {
 
         let mut records = LocalRuntimeRecords::default();
         seed_default_groups(&router, &mut records);
-        seed_local_dev_tenant(&mut records);
+        seed_local_dev_tenant(&mut records, true);
 
         Self {
             router,
@@ -1299,6 +1446,8 @@ impl AppState {
             panel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
             cyber_blocked_sessions: Arc::new(RwLock::new(HashMap::new())),
             upstream_probe_status: Arc::new(RwLock::new(UpstreamProbeRuntimeStatus::default())),
+            async_image_tasks: Arc::new(RwLock::new(HashMap::new())),
+            image_batches: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -1356,8 +1505,7 @@ impl AppState {
         if let Some(store) = &pg {
             records.log_retention_days = store.get_log_retention_days().await?;
         }
-        seed_default_groups(&router, &mut records);
-        seed_local_dev_tenant(&mut records);
+        seed_local_dev_tenant(&mut records, false);
 
         let site_state_path = cfg
             .local_logs_path
@@ -1395,11 +1543,9 @@ impl AppState {
             if let Some(days) = blob.log_retention_days {
                 records.log_retention_days = days.max(1);
             }
-            if !blob.groups.is_empty() {
-                records.groups = blob.groups;
-                for g in &records.groups {
-                    router.register_group(g.clone());
-                }
+            records.groups = blob.groups;
+            for g in &records.groups {
+                router.register_group(g.clone());
             }
             records.deleted_groups = blob.deleted_groups;
             if !blob.tenants.is_empty() {
@@ -1410,9 +1556,7 @@ impl AppState {
                     }
                 }
             }
-            if !blob.api_keys.is_empty() {
-                records.api_keys = blob.api_keys;
-            }
+            records.api_keys = blob.api_keys;
             if !blob.accounts.is_empty() {
                 records.accounts = blob.accounts;
                 for acc in records.accounts.values() {
@@ -1448,6 +1592,7 @@ impl AppState {
                                 }
                             },
                         });
+                        sync_account_constraints_with_router(&router, acc);
                     }
                 }
             }
@@ -1467,6 +1612,7 @@ impl AppState {
             records.managed_proxies = blob.managed_proxies;
             records.clash_subscriptions = blob.clash_subscriptions;
             records.channel_stats = blob.channel_stats;
+            records.error_passthrough_rules = blob.error_passthrough_rules;
             for (tid, allow) in blob.tenant_allow_self_accounts {
                 if let Some(t) = records.tenants.get_mut(&tid) {
                     t.allow_self_accounts = allow;
@@ -1509,6 +1655,8 @@ impl AppState {
             panel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
             cyber_blocked_sessions: Arc::new(RwLock::new(HashMap::new())),
             upstream_probe_status: Arc::new(RwLock::new(UpstreamProbeRuntimeStatus::default())),
+            async_image_tasks: Arc::new(RwLock::new(HashMap::new())),
+            image_batches: Arc::new(RwLock::new(HashMap::new())),
         };
         if built.pg.is_some() {
             built.persist_site_state().await;
@@ -1573,6 +1721,7 @@ impl AppState {
             clash_subscriptions: guard.clash_subscriptions.clone(),
             channel_stats: guard.channel_stats.clone(),
             log_retention_days: Some(guard.log_retention_days),
+            error_passthrough_rules: guard.error_passthrough_rules.clone(),
         };
         drop(guard);
 
@@ -1822,9 +1971,8 @@ impl AppState {
         };
         let token = sign_session_token(&self.admin_token, &info, ttl_secs);
         guard.sessions.insert(token.clone(), info);
-        let default_key = if matched.id
-            == Uuid::parse_str("01930000-0000-7000-8000-000000000101").unwrap()
-        {
+        let local_key_hash = hash_secret(DEFAULT_LOCAL_DEV_KEY);
+        let default_key = if guard.api_keys.contains_key(&local_key_hash) {
             Some(DEFAULT_LOCAL_DEV_KEY.to_string())
         } else {
             None
@@ -2209,17 +2357,12 @@ impl AppState {
             });
         }
 
-        // Auto-issue a default API key bound to the first available group.
+        // Auto-issue a default API key bound to the first available group (or auto fallback if none).
         let (group_id, group_slug) = guard
             .groups
             .first()
             .and_then(|g| Uuid::parse_str(&g.id).ok().map(|uid| (uid, g.slug.clone())))
-            .unwrap_or_else(|| {
-                (
-                    Uuid::parse_str("01930000-0000-7000-8000-000000000001").unwrap(),
-                    "openai".to_string(),
-                )
-            });
+            .unwrap_or_else(|| (Uuid::nil(), "auto".to_string()));
 
         let raw_key = refract_store::generate_api_key_hex64();
         let key_hash = hash_secret(&raw_key);
@@ -2432,38 +2575,108 @@ impl AppState {
         account_id: &str,
         rl: &refract_upstream::UpstreamRateLimitSnapshot,
     ) {
-        let mut guard = self.records.write().await;
-        let Some(acc) = guard.accounts.get_mut(account_id) else {
-            return;
-        };
-        let mut q = acc.oauth_quota.clone().unwrap_or_default();
-        if let Some(p5) = rl.window_5h_used_pct {
-            q.window_5h_used_pct = Some(p5.clamp(0.0, 999.0).round() as u32);
+        let updated_acc: AccountAdminRecord;
+        {
+            let mut guard = self.records.write().await;
+            let Some(acc) = guard.accounts.get_mut(account_id) else {
+                return;
+            };
+            let mut q = acc.oauth_quota.clone().unwrap_or_default();
+            if let Some(p5) = rl.window_5h_used_pct {
+                q.window_5h_used_pct = Some(p5.clamp(0.0, 999.0).round() as u32);
+            }
+            if let Some(r5) = rl.window_5h_reset_at_secs {
+                q.window_5h_reset_at = DateTime::<Utc>::from_timestamp(r5, 0);
+            }
+            if let Some(p7) = rl.window_7d_used_pct {
+                q.window_7d_used_pct = Some(p7.clamp(0.0, 999.0).round() as u32);
+            }
+            if let Some(r7) = rl.window_7d_reset_at_secs {
+                q.window_7d_reset_at = DateTime::<Utc>::from_timestamp(r7, 0);
+            }
+            let t5 = acc.auto_pause_5h_threshold.unwrap_or(100.0);
+            let t7 = acc.auto_pause_7d_threshold.unwrap_or(100.0);
+            let now = Utc::now();
+            if let Some(p5) = rl.window_5h_used_pct
+                && t5 > 0.0
+                && p5 >= t5
+                && q.window_5h_reset_at.is_some_and(|r| r > now)
+            {
+                let r5 = q.window_5h_reset_at.unwrap();
+                if acc.rate_limit_reset_at.is_none_or(|cur| r5 > cur) {
+                    acc.rate_limit_reset_at = Some(r5);
+                }
+            }
+            if let Some(p7) = rl.window_7d_used_pct
+                && t7 > 0.0
+                && p7 >= t7
+                && q.window_7d_reset_at.is_some_and(|r| r > now)
+            {
+                let r7 = q.window_7d_reset_at.unwrap();
+                if acc.rate_limit_reset_at.is_none_or(|cur| r7 > cur) {
+                    acc.rate_limit_reset_at = Some(r7);
+                }
+            }
+            acc.oauth_quota = Some(q);
+            updated_acc = acc.clone();
         }
-        if let Some(r5) = rl.window_5h_reset_at_secs {
-            q.window_5h_reset_at = DateTime::<Utc>::from_timestamp(r5, 0);
-        }
-        if let Some(p7) = rl.window_7d_used_pct {
-            q.window_7d_used_pct = Some(p7.clamp(0.0, 999.0).round() as u32);
-        }
-        if let Some(r7) = rl.window_7d_reset_at_secs {
-            q.window_7d_reset_at = DateTime::<Utc>::from_timestamp(r7, 0);
-        }
-        acc.oauth_quota = Some(q);
+        self.sync_account_constraints_to_router(&updated_acc);
+    }
+
+    pub fn sync_account_constraints_to_router(&self, acc: &AccountAdminRecord) {
+        sync_account_constraints_with_router(&self.router, acc);
+    }
+}
+
+pub fn sync_account_constraints_with_router(router: &RouterEngine, acc: &AccountAdminRecord) {
+    router.set_temp_unschedulable(
+        &acc.id,
+        acc.temp_unschedulable_until.map(|t| t.timestamp()),
+        acc.temp_unschedulable_reason.clone(),
+    );
+    router.set_rate_limit_reset(&acc.id, acc.rate_limit_reset_at.map(|t| t.timestamp()));
+    router.set_overload_until(&acc.id, acc.overload_until.map(|t| t.timestamp()));
+    for (m, until) in &acc.model_rate_limits {
+        router.set_model_rate_limit(&acc.id, m, until.timestamp());
+    }
+    router.update_account_limits(
+        &acc.id,
+        acc.concurrency_limit.unwrap_or(0),
+        acc.auto_pause_5h_threshold.unwrap_or(100.0),
+        acc.auto_pause_7d_threshold.unwrap_or(100.0),
+    );
+    if let Some(q) = &acc.oauth_quota {
+        router.update_account_quota(
+            &acc.id,
+            q.window_5h_used_pct.map(|v| v as f64),
+            q.window_5h_reset_at.map(|t| t.timestamp()),
+            q.window_7d_used_pct.map(|v| v as f64),
+            q.window_7d_reset_at.map(|t| t.timestamp()),
+        );
     }
 }
 
 pub fn account_supports_model(acc: &AccountAdminRecord, model: &str) -> bool {
-    if acc.model_mapping.contains_key(model) {
+    if refract_router::resolve_wildcard_map(&acc.model_mapping, model).is_some() {
         return true;
     }
     if !acc.allowed_models.is_empty() {
-        return acc.allowed_models.iter().any(|m| m == "*" || m == model);
+        return acc
+            .allowed_models
+            .iter()
+            .any(|m| refract_router::matches_model_pattern(m, model));
     }
     if !acc.upstream_models.is_empty() {
-        return acc.upstream_models.iter().any(|m| m == "*" || m == model);
+        return acc
+            .upstream_models
+            .iter()
+            .any(|m| refract_router::matches_model_pattern(m, model));
     }
     true
+}
+
+pub fn resolve_account_model_mapping(acc: &AccountAdminRecord, model: &str) -> Option<String> {
+    refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned()
 }
 
 pub fn credit_aff_commission_if_applicable(
@@ -2640,13 +2853,15 @@ fn seed_default_groups(router: &RouterEngine, records: &mut LocalRuntimeRecords)
             enabled: true,
             sort_order: idx as i32,
             web_search_price_per_call_nano: None,
+            model_routing: BTreeMap::new(),
+            fallback_group_id: None,
         };
         router.register_group(grp.clone());
         records.groups.push(grp);
     }
 }
 
-fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords) {
+fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords, dev_fixture: bool) {
     let tenant_id = Uuid::parse_str("01930000-0000-7000-8000-000000000101").unwrap();
     let group_id = Uuid::parse_str("01930000-0000-7000-8000-000000000001").unwrap();
     let default_username = std::env::var("REFRACT_DEFAULT_ADMIN_USERNAME")
@@ -2672,7 +2887,7 @@ fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords) {
             email: Some(default_email),
             password_hash: hash_password(&default_password),
             role: "admin".to_string(),
-            balance_nano_cny: 100 * NANO_PER_CNY,
+            balance_nano_cny: if dev_fixture { 100 * NANO_PER_CNY } else { 0 },
             rate_multiplier_bps: 10000,
             active: true,
             created_at: Utc::now(),
@@ -2690,7 +2905,9 @@ fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords) {
         },
     );
 
-    guard_insert_local_key(records, tenant_id, group_id);
+    if dev_fixture {
+        guard_insert_local_key(records, tenant_id, group_id);
+    }
 }
 
 fn guard_insert_local_key(
@@ -2839,12 +3056,20 @@ mod tests {
         let mut cfg = ServerConfig::from_env();
         cfg.database_url = None;
         let state = AppState::from_config(&cfg).await.unwrap();
-        let (token, user, _) = state
+        {
+            let guard = state.records.read().await;
+            assert!(guard.groups.is_empty());
+            assert!(guard.api_keys.is_empty());
+            assert!(guard.accounts.is_empty());
+        }
+        let (token, user, default_key) = state
             .login_with_password("admin@refract.dev", "refract123456", true)
             .await
             .unwrap();
         assert!(token.starts_with("rfr_st1."));
         assert_eq!(user.role, "admin");
+        assert_eq!(user.balance_nano_cny, 0);
+        assert!(default_key.is_none());
 
         // Simulate server restart clearing in-memory sessions cache
         state.records.write().await.sessions.clear();
@@ -2859,9 +3084,7 @@ mod tests {
 
     #[tokio::test]
     async fn best_value_group_routes_image_to_image_group_even_with_other_healthy_groups() {
-        let mut cfg = ServerConfig::from_env();
-        cfg.database_url = None;
-        let state = AppState::from_config(&cfg).await.unwrap();
+        let state = AppState::new_local("test-admin");
 
         let chat_acc_id = "acc-chat-1".to_string();
         let img_acc_id = "acc-img-1".to_string();
@@ -2934,6 +3157,25 @@ mod tests {
                     oauth_quota: None,
                     enabled: true,
                     owner_tenant_id: None,
+                    pool_mode: false,
+                    pool_mode_retry_count: 3,
+                    pool_mode_retry_status_codes: vec![401, 403, 429],
+                    temp_unschedulable_enabled: false,
+                    temp_unschedulable_rules: Vec::new(),
+                    temp_unschedulable_until: None,
+                    temp_unschedulable_reason: None,
+                    rate_limit_reset_at: None,
+                    overload_until: None,
+                    model_rate_limits: BTreeMap::new(),
+                    auto_pause_5h_threshold: None,
+                    auto_pause_7d_threshold: None,
+                    compact_model_mapping: BTreeMap::new(),
+                    intercept_warmup: false,
+                    blocked_betas: Vec::new(),
+                    last_balance_checked_at: None,
+                    last_balance_error: None,
+                    openai_403_strikes: Vec::new(),
+                    pool_failure_timestamps: Vec::new(),
                     runtime: AccountRuntimeDto {
                         endpoint: chat_ep,
                         capabilities: refract_ir::CapabilityFlags::default(),
@@ -2972,6 +3214,25 @@ mod tests {
                     oauth_quota: None,
                     enabled: true,
                     owner_tenant_id: None,
+                    pool_mode: false,
+                    pool_mode_retry_count: 3,
+                    pool_mode_retry_status_codes: vec![401, 403, 429],
+                    temp_unschedulable_enabled: false,
+                    temp_unschedulable_rules: Vec::new(),
+                    temp_unschedulable_until: None,
+                    temp_unschedulable_reason: None,
+                    rate_limit_reset_at: None,
+                    overload_until: None,
+                    model_rate_limits: BTreeMap::new(),
+                    auto_pause_5h_threshold: None,
+                    auto_pause_7d_threshold: None,
+                    compact_model_mapping: BTreeMap::new(),
+                    intercept_warmup: false,
+                    blocked_betas: Vec::new(),
+                    last_balance_checked_at: None,
+                    last_balance_error: None,
+                    openai_403_strikes: Vec::new(),
+                    pool_failure_timestamps: Vec::new(),
                     runtime: AccountRuntimeDto {
                         endpoint: img_ep,
                         capabilities: img_caps,
@@ -3010,6 +3271,8 @@ mod tests {
             sort_order: 1,
             enabled: true,
             web_search_price_per_call_nano: None,
+            model_routing: BTreeMap::new(),
+            fallback_group_id: None,
         };
         let mut tenant = TenantRecord {
             id: Uuid::now_v7(),

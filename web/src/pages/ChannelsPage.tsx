@@ -23,8 +23,10 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
+  ShieldAlert,
   Sparkles,
   Trash2,
   Upload,
@@ -51,6 +53,7 @@ import { Switch } from '../components/ui/Switch';
 import { Tooltip } from '../components/ui/Tooltip';
 import {
   batchAccounts,
+  clearAccountStatus,
   deleteAccount,
   duplicateAccount,
   exchangeOAuthCode,
@@ -63,13 +66,16 @@ import {
   probeAccountBalance,
   probeAccountProtocols,
   probeAccountUsage,
+  probeAllAccountBalances,
   refreshAccountOAuth,
   refreshOAuthToken,
   setAccountBalanceProbe,
+  updateAccountProxy,
   upsertAccount,
 } from '../lib/api';
 import { formatCnyShort, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import type {
+  AccountAdminRecord,
   AccountUsageStats,
   AccountWithHealth,
   BalanceProbeConfig,
@@ -78,6 +84,7 @@ import type {
   ModelPriceRule,
   Protocol,
   ProxyPoolState,
+  TempUnschedulableRule,
 } from '../lib/types';
 
 interface ToastAction {
@@ -96,11 +103,37 @@ interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
-type BalancePreset = 'general' | 'newapi' | 'sub2api' | 'custom';
+type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
 
 function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
   switch (preset) {
+    case 'deepseek':
+      return {
+        url_template: '{{baseUrl}}/user/balance',
+        method: 'GET',
+        extra_headers: [['Authorization', 'Bearer {{apiKey}}']],
+        used_path: '',
+        limit_path: '',
+        remaining_path: 'balance_infos.0.total_balance',
+        unit_divisor: 1,
+        template: 'deepseek',
+        interval_secs: 300,
+        low_balance_threshold: 1,
+      };
+    case 'kimi':
+      return {
+        url_template: '{{baseUrl}}/v1/users/me/balance',
+        method: 'GET',
+        extra_headers: [['Authorization', 'Bearer {{apiKey}}']],
+        used_path: '',
+        limit_path: '',
+        remaining_path: 'data.available_balance',
+        unit_divisor: 1,
+        template: 'kimi',
+        interval_secs: 300,
+        low_balance_threshold: 1,
+      };
     case 'newapi':
       return {
         url_template: '{{baseUrl}}/api/user/self',
@@ -110,6 +143,9 @@ function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
         limit_path: '',
         remaining_path: 'data.quota',
         unit_divisor: 500000,
+        template: 'newapi',
+        interval_secs: 300,
+        low_balance_threshold: 1,
       };
     case 'sub2api':
       return {
@@ -120,6 +156,9 @@ function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
         limit_path: 'data.total_balance',
         remaining_path: 'data.remaining_balance',
         unit_divisor: 1,
+        template: 'sub2api',
+        interval_secs: 300,
+        low_balance_threshold: 1,
       };
     case 'general':
     default:
@@ -131,14 +170,19 @@ function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
         limit_path: 'hard_limit_usd',
         remaining_path: '',
         unit_divisor: 1,
+        template: 'general',
+        interval_secs: 0,
+        low_balance_threshold: null,
       };
   }
 }
 
 function detectBalancePreset(cfg?: BalanceProbeConfig | null): BalancePreset {
   if (!cfg) return 'general';
-  if (cfg.url_template.includes('/api/user/self')) return 'newapi';
-  if (cfg.url_template.includes('/v1/usage')) return 'sub2api';
+  if (cfg.template === 'deepseek' || cfg.url_template.includes('/user/balance')) return 'deepseek';
+  if (cfg.template === 'kimi' || cfg.url_template.includes('/users/me/balance')) return 'kimi';
+  if (cfg.template === 'newapi' || cfg.url_template.includes('/api/user/self')) return 'newapi';
+  if (cfg.template === 'sub2api' || cfg.url_template.includes('/v1/usage')) return 'sub2api';
   if (cfg.url_template.includes('billing/subscription')) return 'general';
   return 'custom';
 }
@@ -303,9 +347,29 @@ export function ChannelsPage({
   const [balLimitPath, setBalLimitPath] = useState('');
   const [balRemPath, setBalRemPath] = useState('');
   const [balDivisor, setBalDivisor] = useState('1');
+  const [balIntervalSecs, setBalIntervalSecs] = useState('0');
+  const [balLowThreshold, setBalLowThreshold] = useState('');
   const [balTesting, setBalTesting] = useState(false);
   const [balSaving, setBalSaving] = useState(false);
   const [balResult, setBalResult] = useState<BalanceProbeResult | null>(null);
+
+  // Phase 1-3: Pool mode, temp unschedulable, protocol advanced & quick actions
+  const [aPoolMode, setAPoolMode] = useState(false);
+  const [aPoolRetryCount, setAPoolRetryCount] = useState('3');
+  const [aPoolRetryCodes, setAPoolRetryCodes] = useState('401, 403, 429');
+  const [aTempUnschedEnabled, setATempUnschedEnabled] = useState(false);
+  const [aTempUnschedRules, setATempUnschedRules] = useState<TempUnschedulableRule[]>([]);
+  const [aAutoPause5h, setAAutoPause5h] = useState('');
+  const [aAutoPause7d, setAAutoPause7d] = useState('');
+  const [aCompactMappings, setACompactMappings] = useState<{ from: string; to: string }[]>([]);
+  const [aInterceptWarmup, setAInterceptWarmup] = useState(false);
+  const [aBlockedBetas, setABlockedBetas] = useState('');
+  const [showAdvancedRouting, setShowAdvancedRouting] = useState(false);
+  const [batchProbingBalances, setBatchProbingBalances] = useState(false);
+  const [clearingStatusId, setClearingStatusId] = useState<string | null>(null);
+  const [proxyTargetAcc, setProxyTargetAcc] = useState<AccountAdminRecord | null>(null);
+  const [proxyDraftId, setProxyDraftId] = useState('');
+  const [savingProxy, setSavingProxy] = useState(false);
 
   const detailItem = useMemo(
     () => (detailAccId ? accounts.find((a) => a.account.id === detailAccId) ?? null : null),
@@ -580,6 +644,17 @@ export function ChannelsPage({
     setADeclaredMulBps(null);
     setACostMul('1.000');
     setAModelCostMuls({});
+    setAPoolMode(false);
+    setAPoolRetryCount('3');
+    setAPoolRetryCodes('401, 403, 429');
+    setATempUnschedEnabled(false);
+    setATempUnschedRules([]);
+    setAAutoPause5h('');
+    setAAutoPause7d('');
+    setACompactMappings([]);
+    setAInterceptWarmup(false);
+    setABlockedBetas('');
+    setShowAdvancedRouting(false);
     setABoundGroupIds([]);
     setModalOpen(true);
   }
@@ -644,6 +719,29 @@ export function ChannelsPage({
     setADeclaredMulBps(acc.declared_multiplier_bps ?? null);
     setACostMul(((acc.cost_multiplier_bps ?? 10000) / 10000).toFixed(3));
     setAModelCostMuls(acc.model_cost_multipliers_bps ?? {});
+    setAPoolMode(Boolean(acc.pool_mode));
+    setAPoolRetryCount(String(acc.pool_mode_retry_count ?? 3));
+    setAPoolRetryCodes((acc.pool_mode_retry_status_codes ?? [401, 403, 429]).join(', '));
+    setATempUnschedEnabled(Boolean(acc.temp_unschedulable_enabled));
+    setATempUnschedRules(acc.temp_unschedulable_rules ?? []);
+    setAAutoPause5h(acc.auto_pause_5h_threshold != null ? String(acc.auto_pause_5h_threshold) : '');
+    setAAutoPause7d(acc.auto_pause_7d_threshold != null ? String(acc.auto_pause_7d_threshold) : '');
+    const cRows = Object.entries(acc.compact_model_mapping ?? {}).map(([from, to]) => ({ from, to }));
+    setACompactMappings(cRows);
+    setAInterceptWarmup(Boolean(acc.intercept_warmup));
+    setABlockedBetas((acc.blocked_betas ?? []).join(', '));
+    setShowAdvancedRouting(
+      Boolean(
+        acc.pool_mode ||
+          acc.temp_unschedulable_enabled ||
+          (acc.temp_unschedulable_rules?.length ?? 0) > 0 ||
+          acc.auto_pause_5h_threshold != null ||
+          acc.auto_pause_7d_threshold != null ||
+          cRows.length > 0 ||
+          acc.intercept_warmup ||
+          (acc.blocked_betas?.length ?? 0) > 0,
+      ),
+    );
     setABoundGroupIds(
       acc.group_ids && acc.group_ids.length > 0 ? acc.group_ids : [acc.group_id],
     );
@@ -918,6 +1016,26 @@ export function ChannelsPage({
       upstream_models: aUpstreamModels,
       model_mapping: modelMapping,
       enabled: aEnabled,
+      pool_mode: aPoolMode,
+      pool_mode_retry_count: Math.max(1, Number(aPoolRetryCount) || 3),
+      pool_mode_retry_status_codes: aPoolRetryCodes
+        .split(/[\s,]+/)
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n >= 100 && n < 600),
+      temp_unschedulable_enabled: aTempUnschedEnabled,
+      temp_unschedulable_rules: aTempUnschedRules,
+      auto_pause_5h_threshold: aAutoPause5h.trim() ? Number(aAutoPause5h) : null,
+      auto_pause_7d_threshold: aAutoPause7d.trim() ? Number(aAutoPause7d) : null,
+      compact_model_mapping: Object.fromEntries(
+        aCompactMappings
+          .map((r) => [r.from.trim(), r.to.trim()])
+          .filter(([k, v]) => k && v),
+      ),
+      intercept_warmup: aInterceptWarmup,
+      blocked_betas: aBlockedBetas
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
     };
     if (cred) {
       payload.credential = cred;
@@ -1173,6 +1291,10 @@ export function ChannelsPage({
     setBalLimitPath(cfg.limit_path || '');
     setBalRemPath(cfg.remaining_path || '');
     setBalDivisor(String(cfg.unit_divisor ?? 1));
+    setBalIntervalSecs(String(cfg.interval_secs ?? 0));
+    setBalLowThreshold(
+      cfg.low_balance_threshold != null ? String(cfg.low_balance_threshold) : '',
+    );
     setBalResult(acc.last_balance ?? null);
   }
 
@@ -1187,6 +1309,10 @@ export function ChannelsPage({
     setBalLimitPath(cfg.limit_path || '');
     setBalRemPath(cfg.remaining_path || '');
     setBalDivisor(String(cfg.unit_divisor));
+    setBalIntervalSecs(String(cfg.interval_secs ?? 0));
+    setBalLowThreshold(
+      cfg.low_balance_threshold != null ? String(cfg.low_balance_threshold) : '',
+    );
   }
 
   function buildBalancePayload(): BalanceProbeConfig {
@@ -1198,7 +1324,61 @@ export function ChannelsPage({
       limit_path: balLimitPath.trim() || null,
       remaining_path: balRemPath.trim() || null,
       unit_divisor: Number(balDivisor) || 1,
+      template: balPreset,
+      interval_secs: Math.max(0, Number(balIntervalSecs) || 0),
+      low_balance_threshold: balLowThreshold.trim() ? Number(balLowThreshold) : null,
     };
+  }
+
+  async function handleBatchProbeBalances() {
+    setBatchProbingBalances(true);
+    try {
+      const res = await probeAllAccountBalances();
+      onNotify(
+        `批量刷新完成：成功 ${res.ok_count} 个，失败 ${res.err_count} 个`,
+        res.err_count > 0 && res.ok_count === 0 ? 'error' : 'success',
+      );
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setBatchProbingBalances(false);
+    }
+  }
+
+  async function handleClearStatus(accId: string) {
+    setClearingStatusId(accId);
+    try {
+      await clearAccountStatus(accId);
+      onNotify('已清除临时不可调度与限流冷却状态', 'success');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setClearingStatusId(null);
+    }
+  }
+
+  function openProxyModal(acc: AccountAdminRecord) {
+    setProxyTargetAcc(acc);
+    setProxyDraftId(acc.proxy_id || '');
+  }
+
+  async function handleSaveProxyQuick() {
+    if (!proxyTargetAcc) return;
+    setSavingProxy(true);
+    try {
+      await updateAccountProxy(proxyTargetAcc.id, {
+        proxy_id: proxyDraftId || null,
+      });
+      setProxyTargetAcc(null);
+      onNotify('渠道代理出站节点已更新', 'success');
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setSavingProxy(false);
+    }
   }
 
   async function handleTestBalance() {
@@ -1291,6 +1471,15 @@ export function ChannelsPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={batchProbingBalances}
+            onClick={() => void handleBatchProbeBalances()}
+            className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs leading-none"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${batchProbingBalances ? 'animate-spin' : ''}`} />
+            <span>{batchProbingBalances ? '刷新余额中...' : '批量刷新余额'}</span>
+          </button>
           <button
             type="button"
             onClick={() => setImportOpen(true)}
@@ -1488,26 +1677,44 @@ export function ChannelsPage({
                   const isProbing = probingId === acc.id;
                   const checked = selectedIds.includes(acc.id);
                   const spec = getPlatformSpec(acc.platform || 'custom');
+                  const effTempUnsched = Boolean(row.effective_temp_unschedulable);
+                  const effRateLimited = Boolean(row.effective_rate_limited);
+                  const effOverloaded = Boolean(row.effective_overloaded);
+                  const hasRecoverableBlock =
+                    effTempUnsched ||
+                    effRateLimited ||
+                    effOverloaded ||
+                    health.status === 'cooldown' ||
+                    health.status === 'auth_expired';
+                  const blockReason =
+                    row.temp_unschedulable_reason ||
+                    acc.temp_unschedulable_reason ||
+                    (effOverloaded ? '529 过载保护中' : effRateLimited ? '429 速率限制中' : '');
                   const statusInfo =
                     !isEnabled || health.status === 'disabled'
                       ? {
                           cls: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
                           text: '已停用',
                         }
-                      : health.status === 'healthy'
+                      : effTempUnsched || effRateLimited || effOverloaded
                         ? {
-                            cls: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-                            text: '在线',
+                            cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+                            text: effOverloaded ? '过载隔离' : effRateLimited ? '限流冷却' : '临时不可调度',
                           }
-                        : health.status === 'cooldown'
+                        : health.status === 'healthy'
                           ? {
-                              cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-                              text: health.reason || '冷却中',
+                              cls: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                              text: '在线',
                             }
-                          : {
-                              cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
-                              text: health.reason || health.status,
-                            };
+                          : health.status === 'cooldown'
+                            ? {
+                                cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+                                text: health.reason || '冷却中',
+                              }
+                            : {
+                                cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+                                text: health.reason || health.status,
+                              };
 
                   return (
                     <tr
@@ -1588,26 +1795,62 @@ export function ChannelsPage({
                         <div className="font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
                           并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
                         </div>
-                        <div className="mt-0.5 max-w-[130px] truncate text-[10px] text-neutral-400">
-                          {boundProxy
-                            ? `${boundProxy.country}·${boundProxy.name}`
-                            : acc.runtime.proxy.mode === 'direct'
-                              ? '直连出站'
-                              : acc.runtime.proxy.mode === 'static_proxy'
-                                ? acc.runtime.proxy.url
-                                : acc.runtime.proxy.mode}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openProxyModal(acc)}
+                          className="mt-0.5 inline-flex max-w-[140px] items-center gap-1 truncate text-[10px] text-neutral-400 transition hover:text-sky-500"
+                        >
+                          <Globe className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate">
+                            {boundProxy
+                              ? `${boundProxy.country}·${boundProxy.name}`
+                              : acc.runtime.proxy.mode === 'direct'
+                                ? '直连出站'
+                                : acc.runtime.proxy.mode === 'static_proxy'
+                                  ? acc.runtime.proxy.url
+                                  : acc.runtime.proxy.mode}
+                          </span>
+                        </button>
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 align-middle">
-                        <div className="font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
-                          {formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                        <div className="flex items-center gap-1.5 font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
+                          <span>{formatMultiplier(acc.cost_multiplier_bps ?? 10000)}</span>
+                          {acc.balance_probe && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await probeAccountBalance(acc.id);
+                                  onNotify(`渠道「${acc.name}」余额已刷新`, 'success');
+                                  onRefresh();
+                                } catch (e) {
+                                  onNotify(normalizeErrorMessage((e as Error).message), 'error');
+                                }
+                              }}
+                              className="rounded p-0.5 text-neutral-400 transition hover:bg-neutral-100 hover:text-emerald-600 dark:hover:bg-white/10"
+                            >
+                              <RefreshCw className="h-2.5 w-2.5" />
+                            </button>
+                          )}
                         </div>
-                        <div className="mt-0.5 font-mono-num text-[10px] text-amber-600 dark:text-amber-400">
+                        <div
+                          className={`mt-0.5 font-mono-num text-[10px] ${
+                            acc.last_balance_error
+                              ? 'text-rose-500'
+                              : acc.balance_probe?.low_balance_threshold != null &&
+                                  acc.last_balance?.remaining != null &&
+                                  acc.last_balance.remaining < acc.balance_probe.low_balance_threshold
+                                ? 'font-semibold text-rose-500'
+                                : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
                           {acc.last_balance?.remaining != null
                             ? `余 ${acc.last_balance.remaining.toFixed(2)}`
                             : acc.last_balance?.limit != null
                               ? `额 ${acc.last_balance.limit.toFixed(2)}`
-                              : `${acc.upstream_models?.length ?? 0} 模型`}
+                              : acc.last_balance_error
+                                ? '余额异常'
+                                : `${acc.upstream_models?.length ?? 0} 模型`}
                         </div>
                         <div className="mt-1">
                           <AccountUsageWindow
@@ -1641,7 +1884,7 @@ export function ChannelsPage({
                         </div>
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 align-middle">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Switch
                             size="sm"
                             checked={isEnabled}
@@ -1650,7 +1893,28 @@ export function ChannelsPage({
                           <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusInfo.cls}`}>
                             {statusInfo.text}
                           </span>
+                          {acc.pool_mode && (
+                            <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
+                              池模式
+                            </span>
+                          )}
+                          {hasRecoverableBlock && (
+                            <button
+                              type="button"
+                              disabled={clearingStatusId === acc.id}
+                              onClick={() => void handleClearStatus(acc.id)}
+                              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              恢复调度
+                            </button>
+                          )}
                         </div>
+                        {blockReason && (
+                          <div className="mt-1 max-w-[180px] truncate text-[10px] text-amber-600/90 dark:text-amber-400/80">
+                            {blockReason}
+                          </div>
+                        )}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right align-middle">
                         <div className="inline-flex items-center gap-1.5">
@@ -1857,6 +2121,17 @@ export function ChannelsPage({
               >
                 <Coins className="h-3.5 w-3.5 text-neutral-400" />
                 余额协议
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuState(null);
+                  openProxyModal(acc);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
+              >
+                <Globe className="h-3.5 w-3.5 text-sky-500" />
+                调整代理
               </button>
               <button
                 type="button"
@@ -2627,6 +2902,193 @@ export function ChannelsPage({
             </div>
 
             {/* Bound Routing Groups (ALWAYS AT BOTTOM!) */}
+            {/* Advanced Scheduling: Pool Mode, Temp Unschedulable & Protocol Policies */}
+            <div className="space-y-3 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 text-sky-500" />
+                  <div>
+                    <div className="font-semibold text-neutral-800 dark:text-neutral-100">
+                      调度策略、池模式与高级控制
+                    </div>
+                    <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                      池模式同号重试、自定义临时不可调度规则、5h/7d 自动暂停阈值、Warmup 拦截与 Beta 屏蔽
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedRouting((v) => !v)}
+                  className="btn-secondary h-7.5 px-2.5 text-[11px]"
+                >
+                  {showAdvancedRouting ? '收起' : '展开配置'}
+                </button>
+              </div>
+
+              {showAdvancedRouting && (
+                <div className="space-y-3 border-t border-neutral-200/70 pt-3 dark:border-white/8">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="surface-subtle space-y-2 rounded-lg p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-neutral-800 dark:text-neutral-100">启用池模式 (Pool Mode)</span>
+                        <Switch size="sm" checked={aPoolMode} onChange={setAPoolMode} />
+                      </div>
+                      {aPoolMode && (
+                        <div className="grid grid-cols-2 gap-2 pt-1">
+                          <div>
+                            <label className="mb-1 block text-[10px] text-neutral-500">同号重试次数</label>
+                            <input
+                              type="number"
+                              value={aPoolRetryCount}
+                              onChange={(e) => setAPoolRetryCount(e.target.value)}
+                              className="input-field font-mono-num h-8 text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10px] text-neutral-500">触发重试状态码</label>
+                            <input
+                              value={aPoolRetryCodes}
+                              onChange={(e) => setAPoolRetryCodes(e.target.value)}
+                              placeholder="401, 403, 429"
+                              className="input-field h-8 font-mono text-xs"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="surface-subtle space-y-2 rounded-lg p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-neutral-800 dark:text-neutral-100">拦截 Warmup 探测</span>
+                        <Switch size="sm" checked={aInterceptWarmup} onChange={setAInterceptWarmup} />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="mb-1 block text-[10px] text-neutral-500">5h 额度暂停阈值 (%)</label>
+                          <input
+                            type="number"
+                            value={aAutoPause5h}
+                            onChange={(e) => setAAutoPause5h(e.target.value)}
+                            placeholder="100"
+                            className="input-field font-mono-num h-8 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[10px] text-neutral-500">7d 额度暂停阈值 (%)</label>
+                          <input
+                            type="number"
+                            value={aAutoPause7d}
+                            onChange={(e) => setAAutoPause7d(e.target.value)}
+                            placeholder="100"
+                            className="input-field font-mono-num h-8 text-xs"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">
+                      屏蔽 Anthropic / Codex Beta 特性 (逗号分隔)
+                    </label>
+                    <input
+                      value={aBlockedBetas}
+                      onChange={(e) => setABlockedBetas(e.target.value)}
+                      placeholder="context-1m-2025-08-07, fine-grained-tool-streaming-2025-05-14"
+                      className="input-field h-8.5 font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="surface-subtle space-y-2 rounded-lg p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-neutral-800 dark:text-neutral-100">自定义临时不可调度规则</span>
+                      <div className="flex items-center gap-2">
+                        <Switch size="sm" checked={aTempUnschedEnabled} onChange={setATempUnschedEnabled} />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setATempUnschedRules((prev) => [
+                              ...prev,
+                              { error_code: 429, keywords: [], duration_minutes: 30, description: '' },
+                            ])
+                          }
+                          className="btn-secondary h-7 px-2 text-[11px]"
+                        >
+                          <Plus className="h-3 w-3" />
+                          添加规则
+                        </button>
+                      </div>
+                    </div>
+                    {aTempUnschedRules.map((rule, rIdx) => (
+                      <div key={rIdx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
+                        <input
+                          type="number"
+                          value={rule.error_code}
+                          onChange={(e) =>
+                            setATempUnschedRules((prev) =>
+                              prev.map((x, i) => (i === rIdx ? { ...x, error_code: Number(e.target.value) || 429 } : x)),
+                            )
+                          }
+                          placeholder="状态码"
+                          className="input-field font-mono-num h-8 text-xs sm:col-span-2"
+                        />
+                        <input
+                          value={rule.keywords.join(', ')}
+                          onChange={(e) =>
+                            setATempUnschedRules((prev) =>
+                              prev.map((x, i) =>
+                                i === rIdx
+                                  ? {
+                                      ...x,
+                                      keywords: e.target.value
+                                        .split(',')
+                                        .map((s) => s.trim())
+                                        .filter(Boolean),
+                                    }
+                                  : x,
+                              ),
+                            )
+                          }
+                          placeholder="关键词(逗号分隔)"
+                          className="input-field h-8 font-mono text-xs sm:col-span-4"
+                        />
+                        <input
+                          type="number"
+                          value={rule.duration_minutes}
+                          onChange={(e) =>
+                            setATempUnschedRules((prev) =>
+                              prev.map((x, i) =>
+                                i === rIdx ? { ...x, duration_minutes: Math.max(1, Number(e.target.value) || 30) } : x,
+                              ),
+                            )
+                          }
+                          placeholder="冷却分钟"
+                          className="input-field font-mono-num h-8 text-xs sm:col-span-2"
+                        />
+                        <input
+                          value={rule.description}
+                          onChange={(e) =>
+                            setATempUnschedRules((prev) =>
+                              prev.map((x, i) => (i === rIdx ? { ...x, description: e.target.value } : x)),
+                            )
+                          }
+                          placeholder="原因描述"
+                          className="input-field h-8 text-xs sm:col-span-3"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setATempUnschedRules((prev) => prev.filter((_, i) => i !== rIdx))}
+                          className="btn-secondary h-8 px-2 text-rose-500 sm:col-span-1"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="space-y-2 rounded-xl border border-neutral-200/80 p-3.5 dark:border-white/10">
               <div className="flex items-center justify-between">
                 <div>
@@ -2792,7 +3254,9 @@ export function ChannelsPage({
               value={balPreset}
               onChange={(v) => applyBalPreset(v as BalancePreset)}
               options={[
-                { value: 'general', label: '通用 OpenAI' },
+                { value: 'general', label: 'OpenAI' },
+                { value: 'deepseek', label: 'DeepSeek' },
+                { value: 'kimi', label: 'Kimi' },
                 { value: 'newapi', label: 'NewAPI' },
                 { value: 'sub2api', label: 'Sub2API' },
                 { value: 'custom', label: '自定义' },
@@ -2887,6 +3351,35 @@ export function ChannelsPage({
                 value={balDivisor}
                 onChange={(e) => setBalDivisor(e.target.value)}
                 placeholder="1"
+                className="input-field font-mono-num h-9 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+                自动轮询间隔 (秒，0=仅手动刷新)
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={balIntervalSecs}
+                onChange={(e) => setBalIntervalSecs(e.target.value)}
+                placeholder="300"
+                className="input-field font-mono-num h-9 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+                低余额自动临时隔离阈值 (剩余低于此值自动暂停)
+              </label>
+              <input
+                type="number"
+                step="any"
+                value={balLowThreshold}
+                onChange={(e) => setBalLowThreshold(e.target.value)}
+                placeholder="留空不自动隔离，例如 1.0"
                 className="input-field font-mono-num h-9 text-xs"
               />
             </div>
@@ -3741,6 +4234,49 @@ export function ChannelsPage({
               </div>
             );
           })()}
+      </Dialog>
+
+      {/* Quick Outbound Proxy Adjustment Modal (Platform + User Self-Added Accounts) */}
+      <Dialog
+        open={Boolean(proxyTargetAcc)}
+        onClose={() => setProxyTargetAcc(null)}
+        title={`调整出站代理 · ${proxyTargetAcc?.name ?? ''}`}
+        description="支持为平台渠道及用户「我的账号」自建上游分配或切换固定托管代理节点"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4 text-xs">
+          <div>
+            <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">选择托管代理节点</label>
+            <Select
+              value={proxyDraftId}
+              onChange={setProxyDraftId}
+              options={[
+                { value: '', label: '直连出站（不使用代理）' },
+                ...(proxiesState.pool_items ?? []).map((p) => ({
+                  value: p.id,
+                  label: `${p.country ? `[${p.country}] ` : ''}${p.name} (${p.server}:${p.port})`,
+                })),
+              ]}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setProxyTargetAcc(null)}
+              className="btn-secondary h-9 px-4 text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={savingProxy}
+              onClick={() => void handleSaveProxyQuick()}
+              className="btn-primary h-9 px-4 text-xs"
+            >
+              {savingProxy ? '保存中...' : '保存代理'}
+            </button>
+          </div>
+        </div>
       </Dialog>
     </div>
   );

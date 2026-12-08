@@ -31,8 +31,11 @@ import { Switch } from '../components/ui/Switch';
 import {
   clearRiskControlBlocks,
   checkAdminVersion,
+  createErrorPassthroughRule,
+  deleteErrorPassthroughRule,
   getAdminAffOverview,
   listAdminPaymentOrders,
+  listErrorPassthroughRules,
   listRiskControlBlocks,
   normalizeErrorMessage,
   refundAdminPaymentOrder,
@@ -40,6 +43,7 @@ import {
   testSmtpEmail,
   triggerUpstreamRateProbe,
   unblockRiskControlSession,
+  updateErrorPassthroughRule,
   updateGeneralSettings,
 } from '../lib/api';
 import { cnyToNano, formatCnyShort, nanoToCnyNumber } from '../lib/format';
@@ -49,6 +53,7 @@ import type {
   ApiEndpointConfig,
   CyberBlockedSession,
   EmailTemplateConfig,
+  ErrorPassthroughRule,
   PaymentProviderInstance,
   SettingsData,
   UpstreamProbeRuntimeStatus,
@@ -143,6 +148,7 @@ type SettingsSection =
   | 'payment'
   | 'security'
   | 'risk'
+  | 'passthrough'
   | 'upstream'
   | 'aff'
   | 'version';
@@ -189,6 +195,12 @@ const NAV_ITEMS: { key: SettingsSection; label: string; desc: string; icon: Reac
     label: '风控中心',
     desc: 'Cyber 会话自动屏蔽',
     icon: <ShieldAlert className="h-4 w-4" />,
+  },
+  {
+    key: 'passthrough',
+    label: '错误透传规则',
+    desc: '上游状态码与响应映射',
+    icon: <Code2 className="h-4 w-4" />,
   },
   {
     key: 'upstream',
@@ -240,7 +252,7 @@ export function SettingsPage({
   const [domainDraft, setDomainDraft] = useState('');
   const [emailAliasDedupEnabled, setEmailAliasDedupEnabled] = useState(true);
   const [defaultBalanceCny, setDefaultBalanceCny] = useState('0');
-  const [defaultConcurrency, setDefaultConcurrency] = useState('10');
+  const [defaultConcurrency, setDefaultConcurrency] = useState('5');
   const [defaultRpm, setDefaultRpm] = useState('0');
 
   const [smtpHost, setSmtpHost] = useState('');
@@ -316,6 +328,25 @@ export function SettingsPage({
   const [cyberBlocks, setCyberBlocks] = useState<CyberBlockedSession[]>([]);
   const [riskLoading, setRiskLoading] = useState(false);
 
+  // 5b. Error Passthrough Rules
+  const [passthroughRules, setPassthroughRules] = useState<ErrorPassthroughRule[]>([]);
+  const [passthroughLoading, setPassthroughLoading] = useState(false);
+  const [ruleModalOpen, setRuleModalOpen] = useState(false);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [rName, setRName] = useState('');
+  const [rEnabled, setREnabled] = useState(true);
+  const [rPriority, setRPriority] = useState('10');
+  const [rCodes, setRCodes] = useState('429, 503');
+  const [rKeywords, setRKeywords] = useState('');
+  const [rMatchMode, setRMatchMode] = useState<'any' | 'all'>('any');
+  const [rPlatforms, setRPlatforms] = useState('');
+  const [rPassthroughCode, setRPassthroughCode] = useState(true);
+  const [rResponseCode, setRResponseCode] = useState('502');
+  const [rPassthroughBody, setRPassthroughBody] = useState(true);
+  const [rCustomMsg, setRCustomMsg] = useState('');
+  const [rSkipMonitoring, setRSkipMonitoring] = useState(false);
+  const [savingRule, setSavingRule] = useState(false);
+
   // 6. Upstream Probe & Logs
   const [probeEnabled, setProbeEnabled] = useState(true);
   const [probeIntervalMins, setProbeIntervalMins] = useState('30');
@@ -358,7 +389,7 @@ export function SettingsPage({
     setEmailAllowedDomains(s.email_allowed_domains ?? ['gmail.com', 'qq.com', '163.com']);
     setEmailAliasDedupEnabled(s.email_alias_dedup_enabled ?? true);
     setDefaultBalanceCny(String(nanoToCnyNumber(s.default_user_balance_nano_cny ?? 0)));
-    setDefaultConcurrency(String(s.default_user_concurrency_limit ?? 10));
+    setDefaultConcurrency(String(s.default_user_concurrency_limit ?? 5));
     setDefaultRpm(String(s.default_user_rpm_limit ?? 0));
 
     if (s.smtp) {
@@ -503,9 +534,22 @@ export function SettingsPage({
     [onNotify],
   );
 
+  const loadPassthroughRules = useCallback(async () => {
+    setPassthroughLoading(true);
+    try {
+      setPassthroughRules(await listErrorPassthroughRules());
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setPassthroughLoading(false);
+    }
+  }, [onNotify]);
+
   useEffect(() => {
     if (section === 'risk') {
       void loadRiskBlocks();
+    } else if (section === 'passthrough') {
+      void loadPassthroughRules();
     } else if (section === 'aff' && !affOverview) {
       void loadAffOverview();
     } else if (section === 'payment') {
@@ -513,7 +557,96 @@ export function SettingsPage({
     } else if (section === 'version' && !versionInfo) {
       void loadVersionCheck(false);
     }
-  }, [section, affOverview, versionInfo, loadAffOverview, loadPaymentOrders, loadRiskBlocks, loadVersionCheck]);
+  }, [
+    section,
+    affOverview,
+    versionInfo,
+    loadAffOverview,
+    loadPassthroughRules,
+    loadPaymentOrders,
+    loadRiskBlocks,
+    loadVersionCheck,
+  ]);
+
+  function openNewRuleModal() {
+    setEditingRuleId(null);
+    setRName('');
+    setREnabled(true);
+    setRPriority('10');
+    setRCodes('429, 503');
+    setRKeywords('');
+    setRMatchMode('any');
+    setRPlatforms('');
+    setRPassthroughCode(true);
+    setRResponseCode('502');
+    setRPassthroughBody(true);
+    setRCustomMsg('');
+    setRSkipMonitoring(false);
+    setRuleModalOpen(true);
+  }
+
+  function openEditRuleModal(rule: ErrorPassthroughRule) {
+    setEditingRuleId(rule.id);
+    setRName(rule.name);
+    setREnabled(rule.enabled);
+    setRPriority(String(rule.priority));
+    setRCodes(rule.error_codes.join(', '));
+    setRKeywords(rule.keywords.join(', '));
+    setRMatchMode(rule.match_mode === 'all' ? 'all' : 'any');
+    setRPlatforms(rule.platforms.join(', '));
+    setRPassthroughCode(rule.passthrough_code);
+    setRResponseCode(String(rule.response_code ?? 502));
+    setRPassthroughBody(rule.passthrough_body);
+    setRCustomMsg(rule.custom_message ?? '');
+    setRSkipMonitoring(rule.skip_monitoring);
+    setRuleModalOpen(true);
+  }
+
+  async function handleSavePassthroughRule() {
+    if (!rName.trim()) {
+      onNotify('请填写规则名称', 'error');
+      return;
+    }
+    const payload: Omit<ErrorPassthroughRule, 'id'> = {
+      name: rName.trim(),
+      enabled: rEnabled,
+      priority: Number(rPriority) || 0,
+      error_codes: rCodes
+        .split(/[\s,]+/)
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n >= 100 && n < 600),
+      keywords: rKeywords
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      match_mode: rMatchMode,
+      platforms: rPlatforms
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      passthrough_code: rPassthroughCode,
+      response_code: rPassthroughCode ? null : Number(rResponseCode) || 502,
+      passthrough_body: rPassthroughBody,
+      custom_message: rPassthroughBody ? null : rCustomMsg.trim() || null,
+      skip_monitoring: rSkipMonitoring,
+    };
+    setSavingRule(true);
+    try {
+      if (editingRuleId) {
+        await updateErrorPassthroughRule(editingRuleId, payload);
+        onNotify('错误透传规则已更新', 'success');
+      } else {
+        await createErrorPassthroughRule(payload);
+        onNotify('错误透传规则已创建', 'success');
+      }
+      setRuleModalOpen(false);
+      await loadPassthroughRules();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setSavingRule(false);
+    }
+  }
 
   async function submitRefund() {
     if (!refundModal) return;
@@ -1060,7 +1193,7 @@ export function SettingsPage({
                         ),
                         default_user_concurrency_limit: Math.max(
                           1,
-                          Number(defaultConcurrency) || 10,
+                          Number(defaultConcurrency) || 5,
                         ),
                         default_user_rpm_limit: Math.max(0, Number(defaultRpm) || 0),
                         smtp: {
@@ -1442,7 +1575,7 @@ export function SettingsPage({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                    最大待支付订单数
+                    单用户最大待支付订单数
                   </label>
                   <input
                     type="number"
@@ -2276,6 +2409,247 @@ export function SettingsPage({
           </div>
         )}
 
+        {/* 5b. Error Passthrough Rules */}
+        {section === 'passthrough' && (
+          <div className="space-y-5">
+            <div className="surface-card space-y-4 rounded-2xl p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/70 pb-4 dark:border-white/8">
+                <div>
+                  <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+                    上游错误透传规则 (Error Passthrough Rules)
+                  </h3>
+                  <p className="mt-0.5 text-xs text-neutral-400">
+                    按优先级匹配上游状态码、平台与关键词，控制向客户端透传状态码/响应体或返回自定义提示，并支持跳过渠道可用性惩罚
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadPassthroughRules()}
+                    className="btn-secondary h-9 px-3 text-xs"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${passthroughLoading ? 'animate-spin' : ''}`} />
+                    刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openNewRuleModal}
+                    className="btn-primary h-9 px-4 text-xs"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    新增规则
+                  </button>
+                </div>
+              </div>
+
+              {passthroughRules.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-neutral-200 py-10 text-center text-xs text-neutral-400 dark:border-white/10">
+                  暂无错误透传规则，点击右上角「新增规则」添加。
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {passthroughRules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200/80 px-4 py-3 text-xs dark:border-white/10"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/10 dark:text-neutral-300">
+                            P{rule.priority}
+                          </span>
+                          <span className="font-semibold text-neutral-900 dark:text-neutral-50">
+                            {rule.name}
+                          </span>
+                          {rule.skip_monitoring && (
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                              跳过监控惩罚
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-neutral-500">
+                          <span>状态码: {rule.error_codes.length ? rule.error_codes.join(', ') : '全部'}</span>
+                          <span>·</span>
+                          <span>
+                            关键词 ({rule.match_mode === 'all' ? '全部命中' : '任一命中'}):{' '}
+                            {rule.keywords.length ? rule.keywords.join(', ') : '不限'}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            输出: {rule.passthrough_code ? '透传原状态码' : `HTTP ${rule.response_code ?? 502}`} /{' '}
+                            {rule.passthrough_body ? '透传原响应体' : rule.custom_message || '默认包装'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Switch
+                          size="sm"
+                          checked={rule.enabled}
+                          onChange={(next) => {
+                            void updateErrorPassthroughRule(rule.id, { ...rule, enabled: next }).then(() =>
+                              void loadPassthroughRules(),
+                            );
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => openEditRuleModal(rule)}
+                          className="btn-secondary h-8 px-2.5 text-[11px]"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void deleteErrorPassthroughRule(rule.id).then(() => {
+                              onNotify('已删除错误透传规则', 'info');
+                              void loadPassthroughRules();
+                            });
+                          }}
+                          className="btn-secondary h-8 px-2.5 text-[11px] text-rose-500"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <Dialog
+              open={ruleModalOpen}
+              onClose={() => setRuleModalOpen(false)}
+              title={editingRuleId ? '编辑错误透传规则' : '新增错误透传规则'}
+              maxWidthClass="max-w-lg"
+            >
+              <div className="space-y-3.5 text-xs">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">规则名称</label>
+                    <input
+                      value={rName}
+                      onChange={(e) => setRName(e.target.value)}
+                      placeholder="例如：透传上游 400 参数错误"
+                      className="input-field h-9 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">优先级 (越小越先)</label>
+                    <input
+                      type="number"
+                      value={rPriority}
+                      onChange={(e) => setRPriority(e.target.value)}
+                      className="input-field font-mono-num h-9 text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">
+                      匹配状态码 (逗号分隔，留空全部)
+                    </label>
+                    <input
+                      value={rCodes}
+                      onChange={(e) => setRCodes(e.target.value)}
+                      placeholder="400, 429"
+                      className="input-field h-9 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">
+                      匹配平台 (逗号分隔，留空全部)
+                    </label>
+                    <input
+                      value={rPlatforms}
+                      onChange={(e) => setRPlatforms(e.target.value)}
+                      placeholder="openai, anthropic"
+                      className="input-field h-9 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">
+                      关键词匹配 (逗号分隔)
+                    </label>
+                    <input
+                      value={rKeywords}
+                      onChange={(e) => setRKeywords(e.target.value)}
+                      placeholder="context_length_exceeded, content_policy"
+                      className="input-field h-9 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-neutral-500">匹配方式</label>
+                    <Select
+                      value={rMatchMode}
+                      onChange={(v) => setRMatchMode(v as 'any' | 'all')}
+                      options={[
+                        { value: 'any', label: '命中任一 (any)' },
+                        { value: 'all', label: '全部命中 (all)' },
+                      ]}
+                    />
+                  </div>
+                </div>
+                <div className="surface-subtle space-y-2.5 rounded-xl p-3">
+                  <div className="flex items-center justify-between">
+                    <span>启用该规则</span>
+                    <Switch size="sm" checked={rEnabled} onChange={setREnabled} />
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>透传上游 HTTP 状态码</span>
+                    <Switch size="sm" checked={rPassthroughCode} onChange={setRPassthroughCode} />
+                  </div>
+                  {!rPassthroughCode && (
+                    <input
+                      type="number"
+                      value={rResponseCode}
+                      onChange={(e) => setRResponseCode(e.target.value)}
+                      placeholder="自定义 HTTP 状态码 (例如 400)"
+                      className="input-field font-mono-num h-8.5 text-xs"
+                    />
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span>透传上游原始 JSON 错误体</span>
+                    <Switch size="sm" checked={rPassthroughBody} onChange={setRPassthroughBody} />
+                  </div>
+                  {!rPassthroughBody && (
+                    <input
+                      value={rCustomMsg}
+                      onChange={(e) => setRCustomMsg(e.target.value)}
+                      placeholder="自定义错误消息内容"
+                      className="input-field h-8.5 text-xs"
+                    />
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span>命中时跳过渠道监控扣分</span>
+                    <Switch size="sm" checked={rSkipMonitoring} onChange={setRSkipMonitoring} />
+                  </div>
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setRuleModalOpen(false)}
+                    className="btn-secondary h-9 px-4 text-xs"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingRule}
+                    onClick={() => void handleSavePassthroughRule()}
+                    className="btn-primary h-9 px-4 text-xs"
+                  >
+                    {savingRule ? '保存中...' : '保存规则'}
+                  </button>
+                </div>
+              </div>
+            </Dialog>
+          </div>
+        )}
+
         {/* 6. Upstream Multiplier Probe & Log Lifecycle */}
         {section === 'upstream' && (
           <div className="space-y-5">
@@ -2751,7 +3125,7 @@ export function SettingsPage({
                 <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
                   <div className="text-[11px] text-neutral-500">当前运行版本</div>
                   <div className="font-mono-num mt-1.5 text-lg font-semibold text-neutral-900 dark:text-white">
-                    v{versionInfo?.current_version || settings?.version || '0.1.1.1'}
+                    v{versionInfo?.current_version || settings?.version || '0.1.2.0'}
                   </div>
                 </div>
 
@@ -2759,7 +3133,7 @@ export function SettingsPage({
                   <div className="text-[11px] text-neutral-500">远端最新版本</div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <span className="font-mono-num text-lg font-semibold text-neutral-900 dark:text-white">
-                      v{versionInfo?.latest_version || settings?.version || '0.1.1.1'}
+                      v{versionInfo?.latest_version || settings?.version || '0.1.2.0'}
                     </span>
                     {versionInfo?.has_update ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">

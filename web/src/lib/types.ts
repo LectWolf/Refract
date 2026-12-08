@@ -37,6 +37,31 @@ export interface GroupConfig {
   enabled?: boolean;
   sort_order?: number;
   web_search_price_per_call_nano?: number | null;
+  model_routing?: Record<string, string[]>;
+  fallback_group_id?: string | null;
+}
+
+export interface TempUnschedulableRule {
+  error_code: number;
+  keywords: string[];
+  duration_minutes: number;
+  description: string;
+}
+
+export interface ErrorPassthroughRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  error_codes: number[];
+  keywords: string[];
+  match_mode: 'any' | 'all';
+  platforms: string[];
+  passthrough_code: boolean;
+  response_code?: number | null;
+  passthrough_body: boolean;
+  custom_message?: string | null;
+  skip_monitoring: boolean;
 }
 
 export type AccountRole = 'primary' | 'backup';
@@ -74,6 +99,9 @@ export interface BalanceProbeConfig {
   limit_path?: string | null;
   remaining_path?: string | null;
   unit_divisor: number;
+  template?: string | null;
+  interval_secs?: number;
+  low_balance_threshold?: number | null;
 }
 
 export interface BalanceProbeResult {
@@ -192,6 +220,23 @@ export interface AccountAdminRecord {
   oauth_quota?: OAuthQuotaSnapshot | null;
   enabled?: boolean;
   owner_tenant_id?: string | null;
+  pool_mode?: boolean;
+  pool_mode_retry_count?: number;
+  pool_mode_retry_status_codes?: number[];
+  temp_unschedulable_enabled?: boolean;
+  temp_unschedulable_rules?: TempUnschedulableRule[];
+  temp_unschedulable_until?: string | null;
+  temp_unschedulable_reason?: string | null;
+  rate_limit_reset_at?: string | null;
+  overload_until?: string | null;
+  model_rate_limits?: Record<string, string>;
+  auto_pause_5h_threshold?: number | null;
+  auto_pause_7d_threshold?: number | null;
+  compact_model_mapping?: Record<string, string>;
+  intercept_warmup?: boolean;
+  blocked_betas?: string[];
+  last_balance_checked_at?: string | null;
+  last_balance_error?: string | null;
   runtime: {
     endpoint: ProtocolEndpointConfig;
     capabilities: CapabilityFlags;
@@ -211,6 +256,15 @@ export interface AccountWithHealth {
   account: AccountAdminRecord;
   health: AccountHealth;
   active_concurrency?: number;
+  effective_temp_unschedulable?: boolean;
+  effective_rate_limited?: boolean;
+  effective_overloaded?: boolean;
+  temp_unschedulable_until?: string | null;
+  temp_unschedulable_reason?: string | null;
+  rate_limit_reset_at?: string | null;
+  overload_until?: string | null;
+  last_balance_checked_at?: string | null;
+  last_balance_error?: string | null;
   owner_tenant_id?: string | null;
   owner_username?: string | null;
   oauth_expires_at?: number | null;

@@ -71,7 +71,7 @@ export function LandingPage({
       badge: 'Anthropic Messages',
       code: `# 与前端控制台共享同一端口直接接入 Messages 协议
 export ANTHROPIC_BASE_URL="${origin}"
-export ANTHROPIC_AUTH_TOKEN="sk-refract-local-dev"
+export ANTHROPIC_AUTH_TOKEN="sk-your-api-key"
 claude`,
     },
     codex: {
@@ -79,7 +79,7 @@ claude`,
       badge: 'OpenAI Responses',
       code: `# Codex CLI 使用 /v1/responses 与 /v1/models
 export OPENAI_BASE_URL="${apiBaseV1}"
-export OPENAI_API_KEY="sk-refract-local-dev"
+export OPENAI_API_KEY="sk-your-api-key"
 codex`,
     },
     openai_py: {
@@ -89,7 +89,7 @@ codex`,
 
 client = OpenAI(
     base_url="${apiBaseV1}",
-    api_key="sk-refract-local-dev",
+    api_key="sk-your-api-key",
 )
 
 print([m.id for m in client.models.list().data])
@@ -105,7 +105,7 @@ resp = client.chat.completions.create(
 
 client = anthropic.Anthropic(
     base_url="${origin}",
-    api_key="sk-refract-local-dev",
+    api_key="sk-your-api-key",
 )
 
 msg = client.messages.create(
@@ -119,11 +119,11 @@ msg = client.messages.create(
       badge: '单端口探测',
       code: `# 1. 拉取当前已启用定价的模型列表
 curl ${apiBaseV1}/models \\
-  -H "Authorization: Bearer sk-refract-local-dev"
+  -H "Authorization: Bearer sk-your-api-key"
 
 # 2. 对话补全请求
 curl ${apiBaseV1}/chat/completions \\
-  -H "Authorization: Bearer sk-refract-local-dev" \\
+  -H "Authorization: Bearer sk-your-api-key" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"Hi"}]}'`,
     },

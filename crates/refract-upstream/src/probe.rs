@@ -23,6 +23,67 @@ pub struct BalanceProbeConfig {
     pub remaining_path: Option<String>,
     #[serde(default = "default_divisor")]
     pub unit_divisor: f64,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub low_balance_threshold: Option<f64>,
+}
+
+/// Built-in LinkSyncx-style upstream balance probe presets.
+pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
+    match template.trim().to_ascii_lowercase().as_str() {
+        "deepseek" => Some(BalanceProbeConfig {
+            url_template: "{{baseUrl}}/user/balance".to_string(),
+            method: "GET".to_string(),
+            extra_headers: Vec::new(),
+            used_path: None,
+            limit_path: None,
+            remaining_path: Some("balance_infos.0.total_balance".to_string()),
+            unit_divisor: 1.0,
+            template: Some("deepseek".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: Some(1.0),
+        }),
+        "kimi" | "moonshot" => Some(BalanceProbeConfig {
+            url_template: "{{baseUrl}}/v1/users/me/balance".to_string(),
+            method: "GET".to_string(),
+            extra_headers: Vec::new(),
+            used_path: None,
+            limit_path: None,
+            remaining_path: Some("data.available_balance".to_string()),
+            unit_divisor: 1.0,
+            template: Some("kimi".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: Some(1.0),
+        }),
+        "newapi" | "oneapi" => Some(BalanceProbeConfig {
+            url_template: "{{baseUrl}}/v1/dashboard/billing/subscription".to_string(),
+            method: "GET".to_string(),
+            extra_headers: Vec::new(),
+            used_path: None,
+            limit_path: Some("hard_limit_usd".to_string()),
+            remaining_path: Some("system_hard_limit_usd".to_string()),
+            unit_divisor: 1.0,
+            template: Some("newapi".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: Some(1.0),
+        }),
+        "sub2api" | "linksyncx" => Some(BalanceProbeConfig {
+            url_template: "{{baseUrl}}/api/v1/user/balance".to_string(),
+            method: "GET".to_string(),
+            extra_headers: Vec::new(),
+            used_path: Some("data.used".to_string()),
+            limit_path: Some("data.total".to_string()),
+            remaining_path: Some("data.balance".to_string()),
+            unit_divisor: 1.0,
+            template: Some("sub2api".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: Some(1.0),
+        }),
+        _ => None,
+    }
 }
 
 fn default_method() -> String {
@@ -306,6 +367,9 @@ mod tests {
             limit_path: Some("hard_limit".into()),
             remaining_path: None,
             unit_divisor: 100.0,
+            template: None,
+            interval_secs: 0,
+            low_balance_threshold: None,
         };
 
         let result = execute_balance_probe(

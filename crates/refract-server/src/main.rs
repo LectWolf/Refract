@@ -1,8 +1,8 @@
 use refract_server::{
-    AppState, DEFAULT_LOCAL_DEV_KEY, ServerConfig,
+    AppState, ServerConfig,
     background::{
-        spawn_failback_probe_loop, spawn_log_partition_maintenance_loop,
-        spawn_upstream_rate_probe_loop,
+        spawn_balance_probe_loop, spawn_failback_probe_loop,
+        spawn_log_partition_maintenance_loop, spawn_upstream_rate_probe_loop,
     },
     build_app,
 };
@@ -26,15 +26,13 @@ async fn main() {
         .expect("failed to initialize Refract server state");
 
     if state.pg.is_none() {
-        info!(
-            local_dev_key = DEFAULT_LOCAL_DEV_KEY,
-            "Running in local zero-dependency memory mode (no DATABASE_URL set)"
-        );
+        info!("Running in local zero-dependency memory mode (no DATABASE_URL set)");
     }
 
     spawn_failback_probe_loop(state.clone());
     spawn_log_partition_maintenance_loop(state.clone());
     spawn_upstream_rate_probe_loop(state.clone());
+    spawn_balance_probe_loop(state.clone());
 
     let app = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr)

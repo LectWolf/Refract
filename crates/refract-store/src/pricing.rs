@@ -237,7 +237,17 @@ impl ModelPriceRule {
     }
 
     pub fn matches_model(&self, model: &str) -> bool {
-        self.model_id.trim() == model || self.model_aliases.iter().any(|a| a.trim() == model)
+        let match_pat = |pat: &str| -> bool {
+            let p = pat.trim();
+            if p == "*" {
+                return true;
+            }
+            if let Some(prefix) = p.strip_suffix('*') {
+                return !prefix.is_empty() && model.starts_with(prefix);
+            }
+            p == model
+        };
+        match_pat(&self.model_id) || self.model_aliases.iter().any(|a| match_pat(a))
     }
 
     pub fn applies_to_user(&self) -> bool {
@@ -1120,5 +1130,30 @@ mod tests {
         assert_eq!(bd.web_search_calls, 2);
         assert_eq!(bd.web_search_nano_cny, cny_to_nano(0.10));
         assert_eq!(bd.total_nano_cny, cny_to_nano(6.10));
+    }
+
+    #[test]
+    fn supports_prefix_wildcard_model_matching() {
+        let rule = ModelPriceRule {
+            id: "gpt5-wildcard".into(),
+            model_id: "gpt-5*".into(),
+            name: "GPT 5 Wildcard".into(),
+            enabled: true,
+            mode: PricingMode::PerToken(TokenPriceCny::from_cny_per_million(
+                5.0, 0.5, 5.0, 5.0, 20.0, None,
+            )),
+            model_aliases: vec!["claude-opus-*".into()],
+            group_ids: vec![],
+            usage_scope: "both".into(),
+            account_ids: vec![],
+            time_windows: vec![],
+            context_tiers: vec![],
+            web_search_price_per_call_nano: None,
+            priority_tier_multiplier_bps: None,
+            flex_tier_multiplier_bps: None,
+        };
+        assert!(rule.matches_model("gpt-5.2"));
+        assert!(rule.matches_model("claude-opus-4-6"));
+        assert!(!rule.matches_model("gpt-4o"));
     }
 }

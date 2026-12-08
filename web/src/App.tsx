@@ -200,7 +200,24 @@ export function App() {
     return hasAuth ? readBootSnapshot() : null;
   }, []);
 
-  const [dark, setDark] = useState<boolean>(() => localStorage.getItem('refract_theme') === 'dark');
+  const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('refract_theme');
+    return saved === 'dark' || saved === 'light' ? saved : 'system';
+  });
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
+  );
+  const dark = themePref === 'system' ? systemDark : themePref === 'dark';
+  const toggleTheme = useCallback(() => {
+    setThemePref((prev) => {
+      const currentlyDark = prev === 'system' ? systemDark : prev === 'dark';
+      const next = currentlyDark ? 'light' : 'dark';
+      localStorage.setItem('refract_theme', next);
+      return next;
+    });
+  }, [systemDark]);
   const [authChecked, setAuthChecked] = useState<boolean>(() => Boolean(initialBoot?.user));
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => initialBoot?.user ?? null);
   const [hasTokenAccess, setHasTokenAccess] = useState<boolean>(() => Boolean(getAdminToken()));
@@ -251,9 +268,20 @@ export function App() {
   const viewKey = pathToView(path, isAdmin);
 
   useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-    localStorage.setItem('refract_theme', dark ? 'dark' : 'light');
-  }, [dark]);
+    document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+    if (themePref !== 'system') {
+      localStorage.setItem('refract_theme', themePref);
+    }
+  }, [dark, themePref]);
 
   useEffect(() => {
     setMobileNavOpen(false);
@@ -659,7 +687,7 @@ export function App() {
         group: '快捷操作',
         keywords: 'theme dark light',
         icon: dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />,
-        onSelect: () => setDark((d) => !d),
+        onSelect: toggleTheme,
       },
       {
         id: 'act-home',
@@ -670,7 +698,7 @@ export function App() {
         onSelect: () => navigate('/'),
       },
     ];
-  }, [visibleNavGroups, navigate, dark]);
+  }, [visibleNavGroups, navigate, dark, toggleTheme]);
 
   // Public Showcase & Docs Routes
   if (path === '/' || path === '/models' || path === '/docs') {
@@ -680,7 +708,7 @@ export function App() {
           path={path}
           navigate={navigate}
           dark={dark}
-          onToggleDark={() => setDark((d) => !d)}
+          onToggleDark={toggleTheme}
           currentUser={currentUser}
           hasAdminAccess={isAdmin}
         />
@@ -701,7 +729,7 @@ export function App() {
           path={path}
           navigate={navigate}
           dark={dark}
-          onToggleDark={() => setDark((d) => !d)}
+          onToggleDark={toggleTheme}
           site={siteSettings}
           onLoginSuccess={(user) => {
             setCurrentUser(user);
@@ -884,7 +912,7 @@ export function App() {
               rel="noreferrer"
               className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11px] font-medium text-neutral-500 transition hover:bg-neutral-200/50 hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/6 dark:hover:text-neutral-200"
             >
-              <span className="font-mono-num">v{settings?.version || '0.1.1.1'}</span>
+              <span className="font-mono-num">v{settings?.version || '0.1.2.0'}</span>
               <span className="inline-flex items-center gap-1">
                 GitHub
                 <ExternalLink className="h-3 w-3" />
@@ -952,7 +980,7 @@ export function App() {
               <Tooltip content="切换明暗主题">
                 <button
                   type="button"
-                  onClick={() => setDark((d) => !d)}
+                  onClick={toggleTheme}
                   className="btn-secondary h-9 w-9 p-0"
                 >
                   {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -1028,7 +1056,7 @@ export function App() {
                   <div className="flex items-center justify-between">
                     <span className="text-neutral-500 dark:text-neutral-400">账号总并发</span>
                     <span className="font-mono-num font-semibold text-neutral-800 dark:text-neutral-200">
-                      {currentUser?.concurrency_limit ?? 10} 并发
+                      {currentUser?.concurrency_limit ?? 5} 并发
                     </span>
                   </div>
                   {siteContactText && (
@@ -1086,7 +1114,7 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setDark((d) => !d)}
+                    onClick={toggleTheme}
                     className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
                   >
                     <span className="flex items-center gap-2">

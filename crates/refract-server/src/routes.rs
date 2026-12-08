@@ -1,12 +1,16 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
+    sync::Arc,
 };
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Path, Query, Request, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -14,6 +18,7 @@ use axum::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Local, Utc};
+use futures_util::StreamExt;
 use refract_ir::{
     CanonicalError, CapabilityFlags, ErrorKind, ExecutionPath, Protocol, ProtocolEndpointConfig,
     ProtocolProbeStatus,
@@ -27,8 +32,8 @@ use refract_store::{
     generate_redeem_code, hash_secret, nano_to_cny_string,
 };
 use refract_upstream::{
-    AccountCredential, AccountProxyConfig, BalanceProbeConfig, OAuthProvider, ProfileKind,
-    UpstreamAccountRuntime, execute_balance_probe, extract_openai_jwt_claims,
+    AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult, OAuthProvider,
+    ProfileKind, UpstreamAccountRuntime, execute_balance_probe, extract_openai_jwt_claims,
     probe_single_protocol,
 };
 use serde::{Deserialize, Serialize};
@@ -45,16 +50,18 @@ use crate::{
     payment,
     pipeline::{
         error_to_http_response, execute_chat_request_full, execute_image_internal,
-        execute_image_request_with_ip, extract_bearer_or_api_key, summarize_charge_event,
+        execute_image_internal_with_ip, execute_image_request_with_ip,
+        extract_bearer_or_api_key, summarize_charge_event,
     },
     state::{
         AccountAdminRecord, AccountRuntimeDto, AdminSiteSettingsView, AffTransferRecord,
-        AnnouncementRecord, ApiEndpointConfig, ApiKeyRecord, AppState, ClashSubscriptionRecord,
-        EmailTemplateConfig, EmailVerifyCodeEntry, ManagedProxyRecord, OAuthPkceSession,
+        AnnouncementRecord, ApiEndpointConfig, ApiKeyRecord, AppState, AsyncImageTaskRecord,
+        ClashSubscriptionRecord, EmailTemplateConfig, EmailVerifyCodeEntry, ErrorPassthroughRule,
+        ImageBatchItemState, ImageBatchRecord, ManagedProxyRecord, OAuthPkceSession,
         OAuthQuotaSnapshot, PanelRateLimitSettings, PaymentOrderRecord, PaymentProviderInstance,
         PublicSiteSettings, RectifierSettings, RedeemCodeRecord, RiskControlSettings,
-        StudioJobRecord, StudioJobRefImage, TenantRecord, UpstreamProbeAccountResult,
-        UpstreamProbeRuntimeStatus, UpstreamRateProbeSettings,
+        StudioJobRecord, StudioJobRefImage, TempUnschedulableRule, TenantRecord,
+        UpstreamProbeAccountResult, UpstreamProbeRuntimeStatus, UpstreamRateProbeSettings,
         credit_aff_commission_if_applicable, generate_aff_code, hash_password,
         is_email_domain_allowed, normalize_email_for_alias_dedup,
         resolve_user_group_multiplier_bps, user_can_access_group,
@@ -71,9 +78,35 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/aff/validate", get(public_validate_aff))
         // Data-plane LLM, Models & Image endpoints
         .route("/v1/models", get(handle_v1_models))
+        .route("/models", get(handle_v1_models))
         .route("/v1/models/{model_id}", get(handle_v1_model_detail))
+        .route("/models/{model_id}", get(handle_v1_model_detail))
         .route("/v1/chat/completions", post(handle_openai_chat))
-        .route("/v1/responses", post(handle_openai_responses))
+        .route("/chat/completions", post(handle_openai_chat))
+        .route(
+            "/v1/responses",
+            get(handle_openai_responses_ws).post(handle_openai_responses),
+        )
+        .route(
+            "/responses",
+            get(handle_openai_responses_ws).post(handle_openai_responses),
+        )
+        .route(
+            "/backend-api/codex/responses",
+            get(handle_openai_responses_ws).post(handle_openai_responses),
+        )
+        .route("/v1/responses/{response_id}", get(handle_get_response_by_id))
+        .route("/responses/{response_id}", get(handle_get_response_by_id))
+        .route("/v1/responses/input_tokens", post(handle_responses_input_tokens))
+        .route("/responses/input_tokens", post(handle_responses_input_tokens))
+        .route(
+            "/openai/v1/responses/input_tokens",
+            post(handle_responses_input_tokens),
+        )
+        .route(
+            "/backend-api/codex/responses/input_tokens",
+            post(handle_responses_input_tokens),
+        )
         .route("/v1/responses/compact", post(handle_openai_responses_compact))
         .route("/responses/compact", post(handle_openai_responses_compact))
         .route(
@@ -85,10 +118,22 @@ pub fn build_app(state: AppState) -> Router {
             post(handle_openai_responses_compact),
         )
         .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .route("/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .route("/v1/embeddings", post(handle_openai_embeddings))
+        .route("/embeddings", post(handle_openai_embeddings))
         .route("/v1beta/models", get(handle_gemini_models))
-        .route("/v1beta/models/{model_action}", post(handle_gemini))
+        .route(
+            "/v1beta/models/{model_action}",
+            get(handle_gemini_model_detail).post(handle_gemini),
+        )
         .route("/v1/images/generations", post(handle_openai_image))
+        .route("/v1/images/generations/async", post(handle_image_generation_async))
         .route("/v1/images/edits", post(handle_openai_image))
+        .route("/v1/images/edits/async", post(handle_image_edit_async))
+        .route("/v1/images/tasks/{task_id}", get(handle_get_image_task))
+        .route("/v1/images/batches", post(handle_create_image_batch))
+        .route("/v1/images/batches/{batch_id}", get(handle_get_image_batch))
         .route("/v1/alpha/search", post(handle_alpha_search))
         .route("/alpha/search", post(handle_alpha_search))
         // Auth & User Portal APIs
@@ -202,6 +247,18 @@ pub fn build_app(state: AppState) -> Router {
             "/admin/accounts/{id}/probe-usage",
             post(admin_probe_account_usage),
         )
+        .route(
+            "/admin/accounts/{id}/clear-status",
+            post(admin_clear_account_status),
+        )
+        .route(
+            "/admin/accounts/{id}/proxy",
+            put(admin_update_account_proxy),
+        )
+        .route(
+            "/admin/accounts/probe-balances",
+            post(admin_probe_all_account_balances),
+        )
         .route("/admin/accounts/{id}/test", post(admin_test_account_connection))
         .route("/admin/accounts/{id}/stats", get(admin_account_stats))
         .route("/admin/channel-monitor", get(admin_channel_monitor))
@@ -261,6 +318,14 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/admin/settings/log-retention",
             put(admin_set_log_retention),
+        )
+        .route(
+            "/admin/error-passthrough-rules",
+            get(admin_list_error_passthrough_rules).post(admin_create_error_passthrough_rule),
+        )
+        .route(
+            "/admin/error-passthrough-rules/{id}",
+            put(admin_update_error_passthrough_rule).delete(admin_delete_error_passthrough_rule),
         )
         .route("/admin/proxies", get(admin_list_proxies))
         .route("/admin/proxies/static", post(admin_add_static_proxy))
@@ -1081,11 +1146,21 @@ async fn authenticate_ingress(
 }
 
 fn extract_sticky_key(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-session-id")
-        .or_else(|| headers.get("x-refract-session"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+    for name in [
+        "x-refract-session",
+        "session_id",
+        "x-session-id",
+        "x-conversation-id",
+        "conversation_id",
+        "x-anthropic-session-id",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok())
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_string());
+        }
+    }
+    None
 }
 
 async fn handle_openai_chat(
@@ -1286,6 +1361,790 @@ async fn handle_alpha_search(
         None,
     )
     .await
+}
+
+fn estimate_tokens_from_json(raw: &Bytes) -> u64 {
+    if raw.is_empty() {
+        return 1;
+    }
+    let char_count = std::str::from_utf8(raw)
+        .map(|s| s.chars().count())
+        .unwrap_or(raw.len());
+    ((char_count as u64) / 4).max(1)
+}
+
+async fn authenticate_ingress_with_query(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    ingress: Protocol,
+) -> Result<refract_store::ApiKeySnapshot, Response> {
+    if let Some(raw_key) = extract_bearer_or_api_key(headers).or_else(|| {
+        query
+            .get("key")
+            .or_else(|| query.get("api_key"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }) {
+        state
+            .authenticate_api_key(&raw_key)
+            .await
+            .map_err(|e| error_to_http_response(&e, ingress))
+    } else {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥");
+        Err(error_to_http_response(&err, ingress))
+    }
+}
+
+async fn handle_openai_responses_ws(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let key_snap =
+        match authenticate_ingress_with_query(&state, &headers, &query, Protocol::OpenAiResponses)
+            .await
+        {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    let client_ip = extract_client_ip(&headers, peer);
+    ws.on_upgrade(move |socket| {
+        run_openai_responses_ws_loop(state, key_snap, headers, client_ip, socket)
+    })
+}
+
+async fn run_openai_responses_ws_loop(
+    state: AppState,
+    key_snap: refract_store::ApiKeySnapshot,
+    headers: HeaderMap,
+    client_ip: String,
+    mut socket: WebSocket,
+) {
+    while let Some(Ok(msg)) = socket.next().await {
+        match msg {
+            WsMessage::Text(txt) => {
+                let raw_val = match serde_json::from_str::<Value>(txt.as_str()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "type": "error",
+                                    "error": { "code": "invalid_json", "message": format!("Invalid JSON frame: {e}") }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
+                let mut payload = if raw_val.get("type").and_then(Value::as_str) == Some("response.create")
+                    && let Some(inner) = raw_val.get("response").and_then(Value::as_object)
+                {
+                    Value::Object(inner.clone())
+                } else {
+                    raw_val
+                };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("type");
+                    obj.insert("stream".to_string(), Value::Bool(true));
+                }
+                let req_bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+                let resp = execute_chat_request_full(
+                    state.clone(),
+                    key_snap.clone(),
+                    Protocol::OpenAiResponses,
+                    req_bytes,
+                    None,
+                    Some(true),
+                    extract_sticky_key(&headers),
+                    Some(client_ip.clone()),
+                    Some(&headers),
+                    None,
+                )
+                .await;
+
+                let is_ok = resp.status().is_success();
+                let mut stream = resp.into_body().into_data_stream();
+                let mut buf = String::new();
+                while let Some(chunk) = stream.next().await {
+                    let Ok(bytes) = chunk else {
+                        break;
+                    };
+                    let s = String::from_utf8_lossy(&bytes);
+                    buf.push_str(&s);
+                    if !is_ok {
+                        continue;
+                    }
+                    while let Some(pos) = buf.find('\n') {
+                        let line = buf[..pos].trim_end_matches('\r').to_string();
+                        buf.drain(..=pos);
+                        if let Some(data) = line.strip_prefix("data:") {
+                            let trimmed = data.trim();
+                            if trimmed.is_empty() || trimmed == "[DONE]" {
+                                continue;
+                            }
+                            if socket
+                                .send(WsMessage::Text(trimmed.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                if !is_ok && !buf.trim().is_empty() {
+                    let _ = socket.send(WsMessage::Text(buf.into())).await;
+                }
+            }
+            WsMessage::Close(_) => break,
+            WsMessage::Ping(v) => {
+                if socket.send(WsMessage::Pong(v)).await.is_err() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn handle_anthropic_count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap =
+        match authenticate_ingress(&state, &headers, Protocol::AnthropicMessages).await {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    let req_model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "claude-sonnet-4-5".to_string());
+
+    let candidates = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|a| {
+                a.enabled
+                    && a.owner_tenant_id.is_none()
+                    && (a.group_id == key_snap.group_id.to_string()
+                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
+                    && a.runtime
+                        .endpoint
+                        .enabled_protocols
+                        .contains(&Protocol::AnthropicMessages)
+                    && crate::state::account_supports_model(a, &req_model)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    for acc in candidates.into_iter().take(2) {
+        if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
+            let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
+            let url = format!("{base}/v1/messages/count_tokens");
+            let auth = state
+                .creds
+                .resolve_auth_headers(&acc.id, Protocol::AnthropicMessages, false)
+                .await
+                .unwrap_or_default();
+            let mut rb = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .body(body.clone())
+                .timeout(std::time::Duration::from_secs(15));
+            for (k, v) in auth {
+                rb = rb.header(k, v);
+            }
+            if let Ok(resp) = rb.send().await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<Value>().await
+            {
+                return Json(val).into_response();
+            }
+        }
+    }
+
+    Json(json!({ "input_tokens": estimate_tokens_from_json(&body) })).into_response()
+}
+
+async fn handle_responses_input_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap =
+        match authenticate_ingress(&state, &headers, Protocol::OpenAiResponses).await {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    let req_model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "gpt-4o".to_string());
+
+    let candidates = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|a| {
+                a.enabled
+                    && a.owner_tenant_id.is_none()
+                    && (a.group_id == key_snap.group_id.to_string()
+                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
+                    && a.runtime
+                        .endpoint
+                        .enabled_protocols
+                        .contains(&Protocol::OpenAiResponses)
+                    && crate::state::account_supports_model(a, &req_model)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    for acc in candidates.into_iter().take(2) {
+        if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
+            let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
+            let url = format!("{base}/v1/responses/input_tokens");
+            let auth = state
+                .creds
+                .resolve_auth_headers(&acc.id, Protocol::OpenAiResponses, false)
+                .await
+                .unwrap_or_default();
+            let mut rb = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body(body.clone())
+                .timeout(std::time::Duration::from_secs(15));
+            for (k, v) in auth {
+                rb = rb.header(k, v);
+            }
+            if let Ok(resp) = rb.send().await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<Value>().await
+            {
+                return Json(val).into_response();
+            }
+        }
+    }
+
+    Json(json!({
+        "object": "response.input_tokens",
+        "input_tokens": estimate_tokens_from_json(&body),
+    }))
+    .into_response()
+}
+
+async fn handle_get_response_by_id(
+    State(state): State<AppState>,
+    Path(response_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key_snap =
+        match authenticate_ingress(&state, &headers, Protocol::OpenAiResponses).await {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    let candidates = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|a| {
+                a.enabled
+                    && a.owner_tenant_id.is_none()
+                    && (a.group_id == key_snap.group_id.to_string()
+                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
+                    && a.runtime
+                        .endpoint
+                        .enabled_protocols
+                        .contains(&Protocol::OpenAiResponses)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    for acc in candidates.into_iter().take(3) {
+        if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
+            let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
+            let url = format!("{base}/v1/responses/{response_id}");
+            let auth = state
+                .creds
+                .resolve_auth_headers(&acc.id, Protocol::OpenAiResponses, false)
+                .await
+                .unwrap_or_default();
+            let mut rb = client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(15));
+            for (k, v) in auth {
+                rb = rb.header(k, v);
+            }
+            if let Ok(resp) = rb.send().await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<Value>().await
+            {
+                return Json(val).into_response();
+            }
+        }
+    }
+
+    let err = CanonicalError::new(
+        ErrorKind::BadRequest,
+        404,
+        format!("Response '{response_id}' not found"),
+    );
+    error_to_http_response(&err, Protocol::OpenAiResponses)
+}
+
+async fn handle_openai_embeddings(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiChat).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    let model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "text-embedding-3-small".to_string());
+
+    let mut candidates = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|a| {
+                a.enabled
+                    && a.owner_tenant_id.is_none()
+                    && (a.group_id == key_snap.group_id.to_string()
+                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
+                    && (a.runtime
+                        .endpoint
+                        .enabled_protocols
+                        .contains(&Protocol::OpenAiChat)
+                        || a.runtime
+                            .endpoint
+                            .enabled_protocols
+                            .contains(&Protocol::OpenAiResponses))
+                    && crate::state::account_supports_model(a, &model)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    candidates.sort_by_key(|a| a.priority);
+
+    let req_id = Uuid::now_v7();
+    let started = std::time::Instant::now();
+    for acc in candidates.into_iter().take(4) {
+        let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await else {
+            continue;
+        };
+        let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
+        let url = format!("{base}/v1/embeddings");
+        let auth = state
+            .creds
+            .resolve_auth_headers(&acc.id, Protocol::OpenAiChat, false)
+            .await
+            .unwrap_or_default();
+        let mut rb = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .timeout(std::time::Duration::from_secs(30));
+        for (k, v) in auth {
+            rb = rb.header(k, v);
+        }
+        let Ok(resp) = rb.send().await else {
+            continue;
+        };
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success()
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+        {
+            let prompt_tokens = val
+                .pointer("/usage/prompt_tokens")
+                .or_else(|| val.pointer("/usage/total_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| estimate_tokens_from_json(&body));
+            let usage = refract_ir::NormalizedUsage {
+                uncached_input_tokens: prompt_tokens,
+                ..Default::default()
+            };
+            let catalog = state.cache.pricing_snapshot().await;
+            let cost = catalog
+                .calculate_cost_for_group_with_search(
+                    &model,
+                    &usage,
+                    Some(&key_snap.group_id.to_string()),
+                    None,
+                    key_snap.group_multiplier_bps,
+                    key_snap.user_multiplier_bps,
+                )
+                .unwrap_or_default();
+            state
+                .enqueue_charge(RequestChargeEvent {
+                    request_id: req_id,
+                    tenant_id: key_snap.tenant_id,
+                    api_key_id: key_snap.api_key_id,
+                    api_key_name: key_snap.api_key_name.clone(),
+                    group_id: key_snap.group_id,
+                    account_id: Uuid::parse_str(&acc.id).ok(),
+                    model: model.clone(),
+                    ingress_protocol: Protocol::OpenAiChat,
+                    upstream_protocol: Protocol::OpenAiChat,
+                    execution_path: ExecutionPath::FastPath,
+                    status_code: 200,
+                    usage,
+                    metrics: refract_ir::RequestMetrics {
+                        ttft_ms: Some(started.elapsed().as_millis() as u64),
+                        total_duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                    cost,
+                    upstream_cost_nano_cny: 0,
+                    profit_nano_cny: 0,
+                    error_kind: None,
+                    request_mode: Some("embeddings".to_string()),
+                    reasoning_effort: None,
+                    upstream_status_code: None,
+                    upstream_error_message: None,
+                    upstream_error_detail: None,
+                    is_self_account: false,
+                    client_ip: Some(client_ip),
+                })
+                .await;
+            return Json(val).into_response();
+        }
+    }
+
+    let err = CanonicalError::new(
+        ErrorKind::UpstreamUnavailable,
+        503,
+        format!("暂无可用 Embedding 渠道处理模型 \"{model}\""),
+    );
+    error_to_http_response(&err, Protocol::OpenAiChat)
+}
+
+async fn handle_gemini_model_detail(
+    State(state): State<AppState>,
+    Path(model_action): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) =
+        authenticate_ingress_with_query(&state, &headers, &query, Protocol::GeminiGenAi).await
+    {
+        return resp;
+    }
+    let id = model_action
+        .split(':')
+        .next()
+        .unwrap_or(model_action.as_str())
+        .trim()
+        .to_string();
+    Json(json!({
+        "name": format!("models/{id}"),
+        "version": "001",
+        "displayName": id,
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
+    }))
+    .into_response()
+}
+
+async fn enqueue_async_image_task_inner(
+    state: AppState,
+    key_snap: refract_store::ApiKeySnapshot,
+    body: Bytes,
+    kind: &str,
+    client_ip: String,
+) -> AsyncImageTaskRecord {
+    let model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "gpt-image-1".to_string());
+    let task_id = format!("imgtask_{}", Uuid::now_v7().simple());
+    let rec = AsyncImageTaskRecord {
+        id: task_id.clone(),
+        tenant_id: key_snap.tenant_id,
+        api_key_id: key_snap.api_key_id,
+        group_id: key_snap.group_id.to_string(),
+        kind: kind.to_string(),
+        status: "queued".to_string(),
+        model,
+        created_at: Utc::now(),
+        started_at: None,
+        completed_at: None,
+        result: None,
+        error: None,
+    };
+    {
+        let mut guard = state.async_image_tasks.write().await;
+        guard.insert(task_id.clone(), rec.clone());
+    }
+    let state_bg = state.clone();
+    let tid = task_id.clone();
+    tokio::spawn(async move {
+        {
+            let mut guard = state_bg.async_image_tasks.write().await;
+            if let Some(t) = guard.get_mut(&tid) {
+                t.status = "in_progress".to_string();
+                t.started_at = Some(Utc::now());
+            }
+        }
+        let outcome = execute_image_internal_with_ip(
+            state_bg.clone(),
+            key_snap,
+            Protocol::OpenAiImage,
+            body,
+            Some(client_ip),
+        )
+        .await;
+        let mut guard = state_bg.async_image_tasks.write().await;
+        if let Some(t) = guard.get_mut(&tid) {
+            t.completed_at = Some(Utc::now());
+            match outcome {
+                Ok((bytes, _)) => {
+                    t.status = "completed".to_string();
+                    t.result = serde_json::from_slice::<Value>(&bytes).ok().or_else(|| {
+                        Some(json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }))
+                    });
+                }
+                Err(e) => {
+                    t.status = "failed".to_string();
+                    t.error = Some(json!({
+                        "code": e.upstream_code.unwrap_or_else(|| format!("{:?}", e.kind)),
+                        "message": e.message,
+                        "http_status": e.http_status,
+                    }));
+                }
+            }
+        }
+    });
+    rec
+}
+
+async fn handle_image_generation_async(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    let rec = enqueue_async_image_task_inner(state, key_snap, body, "generation", client_ip).await;
+    (StatusCode::ACCEPTED, Json(rec)).into_response()
+}
+
+async fn handle_image_edit_async(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let client_ip = extract_client_ip(&headers, peer);
+    let rec = enqueue_async_image_task_inner(state, key_snap, body, "edit", client_ip).await;
+    (StatusCode::ACCEPTED, Json(rec)).into_response()
+}
+
+async fn handle_get_image_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let guard = state.async_image_tasks.read().await;
+    let Some(task) = guard.get(&task_id) else {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::BadRequest, 404, "未找到生图异步任务"),
+            Protocol::OpenAiImage,
+        );
+    };
+    if task.tenant_id != key_snap.tenant_id {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权访问该生图任务"),
+            Protocol::OpenAiImage,
+        );
+    }
+    Json(task).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateImageBatchReq {
+    requests: Vec<Value>,
+    #[serde(default)]
+    metadata: Option<Value>,
+}
+
+async fn handle_create_image_batch(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    Json(req): Json<CreateImageBatchReq>,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if req.requests.is_empty() || req.requests.len() > 50 {
+        return error_to_http_response(
+            &CanonicalError::bad_request("批量生图 requests 数量必须在 1~50 之间"),
+            Protocol::OpenAiImage,
+        );
+    }
+    let client_ip = extract_client_ip(&headers, peer);
+    let batch_id = format!("imgbatch_{}", Uuid::now_v7().simple());
+    let total = req.requests.len();
+    let mut item_states = Vec::with_capacity(total);
+    let mut work_items = Vec::with_capacity(total);
+
+    for (idx, payload) in req.requests.into_iter().enumerate() {
+        let task_id = format!("imgtask_{}", Uuid::now_v7().simple());
+        let item_bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+        item_states.push(ImageBatchItemState {
+            index: idx,
+            task_id: task_id.clone(),
+            status: "queued".to_string(),
+            result: None,
+            error: None,
+        });
+        work_items.push((idx, task_id, item_bytes));
+    }
+
+    let batch = ImageBatchRecord {
+        id: batch_id.clone(),
+        tenant_id: key_snap.tenant_id,
+        api_key_id: key_snap.api_key_id,
+        status: "in_progress".to_string(),
+        total,
+        completed: 0,
+        failed: 0,
+        created_at: Utc::now(),
+        completed_at: None,
+        metadata: req.metadata,
+        items: item_states,
+    };
+    {
+        let mut guard = state.image_batches.write().await;
+        guard.insert(batch_id.clone(), batch.clone());
+    }
+
+    let state_bg = state.clone();
+    let bid = batch_id.clone();
+    tokio::spawn(async move {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(work_items.len());
+        for (idx, _tid, body_bytes) in work_items {
+            let permit = sem.clone().acquire_owned().await;
+            let st = state_bg.clone();
+            let ks = key_snap.clone();
+            let ip = client_ip.clone();
+            let bid_c = bid.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                {
+                    let mut g = st.image_batches.write().await;
+                    if let Some(b) = g.get_mut(&bid_c)
+                        && let Some(item) = b.items.get_mut(idx)
+                    {
+                        item.status = "in_progress".to_string();
+                    }
+                }
+                let res = execute_image_internal_with_ip(
+                    st.clone(),
+                    ks,
+                    Protocol::OpenAiImage,
+                    body_bytes,
+                    Some(ip),
+                )
+                .await;
+                let mut g = st.image_batches.write().await;
+                if let Some(b) = g.get_mut(&bid_c) {
+                    if let Some(item) = b.items.get_mut(idx) {
+                        match res {
+                            Ok((bytes, _)) => {
+                                item.status = "completed".to_string();
+                                item.result = serde_json::from_slice::<Value>(&bytes).ok();
+                                b.completed += 1;
+                            }
+                            Err(e) => {
+                                item.status = "failed".to_string();
+                                item.error = Some(json!({
+                                    "code": e.upstream_code.unwrap_or_else(|| format!("{:?}", e.kind)),
+                                    "message": e.message,
+                                }));
+                                b.failed += 1;
+                            }
+                        }
+                    }
+                    if b.completed + b.failed >= b.total {
+                        b.status = if b.failed == b.total {
+                            "failed".to_string()
+                        } else {
+                            "completed".to_string()
+                        };
+                        b.completed_at = Some(Utc::now());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    });
+
+    (StatusCode::ACCEPTED, Json(batch)).into_response()
+}
+
+async fn handle_get_image_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let guard = state.image_batches.read().await;
+    let Some(batch) = guard.get(&batch_id) else {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::BadRequest, 404, "未找到批量生图任务"),
+            Protocol::OpenAiImage,
+        );
+    };
+    if batch.tenant_id != key_snap.tenant_id {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "无权访问该批量生图任务"),
+            Protocol::OpenAiImage,
+        );
+    }
+    Json(batch).into_response()
 }
 
 // ---------- Auth & User Portal Handlers ----------
@@ -2141,7 +3000,7 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
         })
         .collect();
     let payment_enabled =
-        pay.enabled || pay.alipay_enabled || !active_providers.is_empty();
+        pay.enabled && (!active_providers.is_empty() || (pay.alipay_enabled && !pay.alipay_app_id.trim().is_empty()));
 
     let mut payment_orders: Vec<&PaymentOrderRecord> = guard
         .payment_orders
@@ -2409,14 +3268,18 @@ async fn user_create_key(
         .cloned();
     let (group_id, group_slug) = match matched_group {
         Some(g) => (
-            Uuid::parse_str(&g.id)
-                .unwrap_or_else(|_| Uuid::parse_str("01930000-0000-7000-8000-000000000001").unwrap()),
+            Uuid::parse_str(&g.id).unwrap_or_else(|_| Uuid::nil()),
             g.slug,
         ),
-        None => (
-            Uuid::parse_str("01930000-0000-7000-8000-000000000001").unwrap(),
-            "openai".to_string(),
-        ),
+        None if routing_mode == "self_only" || routing_mode == "auto_best_value" => {
+            (Uuid::nil(), "auto".to_string())
+        }
+        None => {
+            return error_to_http_response(
+                &CanonicalError::bad_request("管理员尚未创建可用路由分组"),
+                Protocol::OpenAiChat,
+            );
+        }
     };
 
     let expires_at = req
@@ -4048,9 +4911,9 @@ async fn user_create_payment_order(
         }
         let pay = &guard.site_settings.payment;
         let active_list = collect_payment_providers(pay, req.provider_type.as_deref());
-        if !(pay.enabled || pay.alipay_enabled || !active_list.is_empty()) || active_list.is_empty() {
+        if !pay.enabled || active_list.is_empty() {
             return error_to_http_response(
-                &CanonicalError::bad_request("管理员尚未启用线上支付或未配置可用支付渠道"),
+                &CanonicalError::bad_request("管理员已关闭在线支付或未配置可用支付渠道"),
                 Protocol::OpenAiChat,
             );
         }
@@ -4774,6 +5637,10 @@ struct UpsertGroupReq {
     enabled: bool,
     sort_order: Option<i32>,
     #[serde(default)]
+    model_routing: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    fallback_group_id: Option<String>,
+    #[serde(default)]
     web_search_price_per_call_nano: Option<i64>,
 }
 
@@ -4820,6 +5687,8 @@ async fn admin_upsert_group(
         enabled: req.enabled,
         sort_order: resolved_sort_order,
         web_search_price_per_call_nano: req.web_search_price_per_call_nano,
+        model_routing: req.model_routing,
+        fallback_group_id: req.fallback_group_id.filter(|s| !s.trim().is_empty()),
     };
     state.router.register_group(grp.clone());
     if let Some(pos) = guard.groups.iter().position(|g| g.id == grp.id) {
@@ -5005,11 +5874,26 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             ),
             _ => (None, None, None),
         };
+        let now_utc = Utc::now();
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
+        let effective_temp_unschedulable = acc
+            .temp_unschedulable_until
+            .is_some_and(|u| u > now_utc);
+        let effective_rate_limited = acc.rate_limit_reset_at.is_some_and(|u| u > now_utc);
+        let effective_overloaded = acc.overload_until.is_some_and(|u| u > now_utc);
         items.push(json!({
             "account": acc,
             "health": health_label,
             "active_concurrency": state.active_account_conc(&acc.id),
+            "effective_temp_unschedulable": effective_temp_unschedulable,
+            "effective_rate_limited": effective_rate_limited,
+            "effective_overloaded": effective_overloaded,
+            "temp_unschedulable_until": acc.temp_unschedulable_until,
+            "temp_unschedulable_reason": acc.temp_unschedulable_reason,
+            "rate_limit_reset_at": acc.rate_limit_reset_at,
+            "overload_until": acc.overload_until,
+            "last_balance_checked_at": acc.last_balance_checked_at,
+            "last_balance_error": acc.last_balance_error,
             "owner_tenant_id": acc.owner_tenant_id,
             "owner_username": owner_username,
             "oauth_expires_at": oauth_expires_at,
@@ -5126,6 +6010,34 @@ struct UpsertAccountReq {
     enabled: bool,
     #[serde(default)]
     probe_results: BTreeMap<Protocol, ProtocolProbeStatus>,
+    #[serde(default)]
+    pool_mode: bool,
+    #[serde(default = "default_req_pool_retry_count")]
+    pool_mode_retry_count: u32,
+    #[serde(default = "default_req_pool_retry_codes")]
+    pool_mode_retry_status_codes: Vec<u16>,
+    #[serde(default)]
+    temp_unschedulable_enabled: bool,
+    #[serde(default)]
+    temp_unschedulable_rules: Vec<TempUnschedulableRule>,
+    #[serde(default)]
+    auto_pause_5h_threshold: Option<f64>,
+    #[serde(default)]
+    auto_pause_7d_threshold: Option<f64>,
+    #[serde(default)]
+    compact_model_mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    intercept_warmup: bool,
+    #[serde(default)]
+    blocked_betas: Vec<String>,
+}
+
+fn default_req_pool_retry_count() -> u32 {
+    3
+}
+
+fn default_req_pool_retry_codes() -> Vec<u16> {
+    vec![401, 403, 429]
 }
 
 fn default_weight() -> u32 {
@@ -5277,6 +6189,40 @@ async fn admin_upsert_account(
         oauth_quota,
         enabled: req.enabled,
         owner_tenant_id,
+        pool_mode: req.pool_mode,
+        pool_mode_retry_count: req.pool_mode_retry_count.max(1),
+        pool_mode_retry_status_codes: if req.pool_mode_retry_status_codes.is_empty() {
+            vec![401, 403, 429]
+        } else {
+            req.pool_mode_retry_status_codes
+        },
+        temp_unschedulable_enabled: req.temp_unschedulable_enabled,
+        temp_unschedulable_rules: req.temp_unschedulable_rules,
+        temp_unschedulable_until: existing.as_ref().and_then(|e| e.temp_unschedulable_until),
+        temp_unschedulable_reason: existing
+            .as_ref()
+            .and_then(|e| e.temp_unschedulable_reason.clone()),
+        rate_limit_reset_at: existing.as_ref().and_then(|e| e.rate_limit_reset_at),
+        overload_until: existing.as_ref().and_then(|e| e.overload_until),
+        model_rate_limits: existing
+            .as_ref()
+            .map(|e| e.model_rate_limits.clone())
+            .unwrap_or_default(),
+        auto_pause_5h_threshold: req.auto_pause_5h_threshold,
+        auto_pause_7d_threshold: req.auto_pause_7d_threshold,
+        compact_model_mapping: req.compact_model_mapping,
+        intercept_warmup: req.intercept_warmup,
+        blocked_betas: req.blocked_betas,
+        last_balance_checked_at: existing.as_ref().and_then(|e| e.last_balance_checked_at),
+        last_balance_error: existing.as_ref().and_then(|e| e.last_balance_error.clone()),
+        openai_403_strikes: existing
+            .as_ref()
+            .map(|e| e.openai_403_strikes.clone())
+            .unwrap_or_default(),
+        pool_failure_timestamps: existing
+            .as_ref()
+            .map(|e| e.pool_failure_timestamps.clone())
+            .unwrap_or_default(),
         runtime: AccountRuntimeDto {
             endpoint,
             capabilities: req.capabilities,
@@ -5298,6 +6244,9 @@ async fn admin_upsert_account(
     guard.runtimes.insert(id.clone(), runtime);
     guard.accounts.insert(id.clone(), rec.clone());
     drop(guard);
+    if owner_tenant_id.is_none() {
+        state.sync_account_constraints_to_router(&rec);
+    }
     state.persist_site_state().await;
 
     if should_auto_probe {
@@ -5399,6 +6348,15 @@ async fn admin_duplicate_account(
     copy.name = format!("{} (副本)", copy.name);
     copy.enabled = false;
     copy.last_balance = None;
+    copy.temp_unschedulable_until = None;
+    copy.temp_unschedulable_reason = None;
+    copy.rate_limit_reset_at = None;
+    copy.overload_until = None;
+    copy.model_rate_limits.clear();
+    copy.last_balance_checked_at = None;
+    copy.last_balance_error = None;
+    copy.openai_403_strikes.clear();
+    copy.pool_failure_timestamps.clear();
     let runtime = UpstreamAccountRuntime {
         account_id: new_id.clone(),
         endpoint: copy.runtime.endpoint.clone(),
@@ -5638,6 +6596,29 @@ async fn admin_import_accounts(
             oauth_quota: item.oauth_quota,
             enabled: item.enabled,
             owner_tenant_id: None,
+            pool_mode: item.pool_mode,
+            pool_mode_retry_count: item.pool_mode_retry_count.max(1),
+            pool_mode_retry_status_codes: if item.pool_mode_retry_status_codes.is_empty() {
+                vec![401, 403, 429]
+            } else {
+                item.pool_mode_retry_status_codes
+            },
+            temp_unschedulable_enabled: item.temp_unschedulable_enabled,
+            temp_unschedulable_rules: item.temp_unschedulable_rules,
+            temp_unschedulable_until: None,
+            temp_unschedulable_reason: None,
+            rate_limit_reset_at: None,
+            overload_until: None,
+            model_rate_limits: BTreeMap::new(),
+            auto_pause_5h_threshold: item.auto_pause_5h_threshold,
+            auto_pause_7d_threshold: item.auto_pause_7d_threshold,
+            compact_model_mapping: item.compact_model_mapping,
+            intercept_warmup: item.intercept_warmup,
+            blocked_betas: item.blocked_betas,
+            last_balance_checked_at: None,
+            last_balance_error: None,
+            openai_403_strikes: Vec::new(),
+            pool_failure_timestamps: Vec::new(),
             runtime: AccountRuntimeDto {
                 endpoint,
                 capabilities,
@@ -7289,41 +8270,28 @@ async fn admin_set_account_balance_probe(
     Json(rec.clone()).into_response()
 }
 
-async fn admin_probe_account_balance(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    override_cfg: Option<Json<BalanceProbeConfig>>,
-) -> Response {
-    if let Err(r) = check_admin(&state, &headers).await {
-        return r;
-    }
+pub async fn probe_single_account_balance(
+    state: &AppState,
+    id: &str,
+    override_cfg: Option<BalanceProbeConfig>,
+) -> Result<BalanceProbeResult, CanonicalError> {
     let (runtime, saved_cfg) = {
         let guard = state.records.read().await;
-        let rt = guard.runtimes.get(&id).cloned();
+        let rt = guard.runtimes.get(id).cloned();
         let cfg = guard
             .accounts
-            .get(&id)
+            .get(id)
             .and_then(|a| a.balance_probe.clone());
         (rt, cfg)
     };
     let Some(runtime) = runtime else {
-        return error_to_http_response(
-            &CanonicalError::bad_request("未找到该上游账户"),
-            Protocol::OpenAiChat,
-        );
+        return Err(CanonicalError::bad_request("未找到该上游账户"));
     };
-    let Some(raw_cfg) = override_cfg.map(|c| c.0).or(saved_cfg) else {
-        return error_to_http_response(
-            &CanonicalError::bad_request("该账户尚未配置余额查询模板"),
-            Protocol::OpenAiChat,
-        );
+    let Some(raw_cfg) = override_cfg.or(saved_cfg) else {
+        return Err(CanonicalError::bad_request("该账户尚未配置余额查询模板"));
     };
-    let client = match state.clients.client_for(&runtime.proxy).await {
-        Ok(c) => c,
-        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
-    };
-    let (raw_api_key, raw_access_token) = match state.creds.get(&id).await {
+    let client = state.clients.client_for(&runtime.proxy).await?;
+    let (raw_api_key, raw_access_token) = match state.creds.get(id).await {
         Some(AccountCredential::ApiKey { key, .. }) => (Some(key), None),
         Some(AccountCredential::OAuth { state: st, .. }) => (None, Some(st.access_token)),
         None => (None, None),
@@ -7337,24 +8305,368 @@ async fn admin_probe_account_balance(
     let auth_headers = if cfg.extra_headers.is_empty() {
         state
             .creds
-            .resolve_auth_headers(&id, Protocol::OpenAiChat, false)
+            .resolve_auth_headers(id, Protocol::OpenAiChat, false)
             .await
             .unwrap_or_default()
     } else {
         Vec::new()
     };
 
+    let now = Utc::now();
     match execute_balance_probe(&client, &cfg, &runtime.endpoint.base_url, &auth_headers).await {
         Ok(res) => {
-            let mut guard = state.records.write().await;
-            if let Some(rec) = guard.accounts.get_mut(&id) {
-                rec.balance_probe = Some(raw_cfg);
-                rec.last_balance = Some(res.clone());
+            let mut updated_acc = None;
+            {
+                let mut guard = state.records.write().await;
+                if let Some(rec) = guard.accounts.get_mut(id) {
+                    if let Some(thresh) = raw_cfg.low_balance_threshold
+                        && let Some(rem) = res.remaining
+                    {
+                        if rem < thresh {
+                            let secs = raw_cfg.interval_secs.saturating_mul(2).max(600) as i64;
+                            rec.temp_unschedulable_until =
+                                Some(now + chrono::Duration::seconds(secs));
+                            rec.temp_unschedulable_reason =
+                                Some(format!("upstream_balance_low ({rem:.2} < {thresh:.2})"));
+                        } else if rec
+                            .temp_unschedulable_reason
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("upstream_balance_low"))
+                        {
+                            rec.temp_unschedulable_until = None;
+                            rec.temp_unschedulable_reason = None;
+                        }
+                    }
+                    rec.balance_probe = Some(raw_cfg);
+                    rec.last_balance = Some(res.clone());
+                    rec.last_balance_checked_at = Some(now);
+                    rec.last_balance_error = None;
+                    updated_acc = Some(rec.clone());
+                }
             }
-            Json(res).into_response()
+            if let Some(acc) = updated_acc
+                && acc.owner_tenant_id.is_none()
+            {
+                state.sync_account_constraints_to_router(&acc);
+            }
+            state.persist_site_state().await;
+            Ok(res)
         }
+        Err(e) => {
+            {
+                let mut guard = state.records.write().await;
+                if let Some(rec) = guard.accounts.get_mut(id) {
+                    rec.last_balance_checked_at = Some(now);
+                    rec.last_balance_error = Some(e.message.clone());
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn admin_probe_account_balance(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    override_cfg: Option<Json<BalanceProbeConfig>>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    match probe_single_account_balance(&state, &id, override_cfg.map(|c| c.0)).await {
+        Ok(res) => Json(res).into_response(),
         Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct ProbeAllBalancesReq {
+    #[serde(default)]
+    account_ids: Vec<String>,
+}
+
+async fn admin_probe_all_account_balances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Option<Json<ProbeAllBalancesReq>>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let filter: HashSet<String> = req
+        .map(|r| r.0.account_ids.into_iter().collect())
+        .unwrap_or_default();
+    let target_ids: Vec<String> = {
+        let guard = state.records.read().await;
+        guard
+            .accounts
+            .values()
+            .filter(|acc| acc.enabled && acc.balance_probe.is_some())
+            .filter(|acc| filter.is_empty() || filter.contains(&acc.id))
+            .map(|acc| acc.id.clone())
+            .collect()
+    };
+    let mut results = Vec::with_capacity(target_ids.len());
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for aid in target_ids {
+        match probe_single_account_balance(&state, &aid, None).await {
+            Ok(bal) => {
+                ok_count += 1;
+                results.push(json!({
+                    "account_id": aid,
+                    "ok": true,
+                    "balance": bal,
+                }));
+            }
+            Err(e) => {
+                err_count += 1;
+                results.push(json!({
+                    "account_id": aid,
+                    "ok": false,
+                    "error": e.message,
+                }));
+            }
+        }
+    }
+    Json(json!({
+        "probed": results.len(),
+        "ok_count": ok_count,
+        "err_count": err_count,
+        "results": results,
+    }))
+    .into_response()
+}
+
+async fn admin_clear_account_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let updated = {
+        let mut guard = state.records.write().await;
+        let Some(rec) = guard.accounts.get_mut(&id) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到该上游账户"),
+                Protocol::OpenAiChat,
+            );
+        };
+        rec.temp_unschedulable_until = None;
+        rec.temp_unschedulable_reason = None;
+        rec.rate_limit_reset_at = None;
+        rec.overload_until = None;
+        rec.model_rate_limits.clear();
+        rec.openai_403_strikes.clear();
+        rec.pool_failure_timestamps.clear();
+        rec.clone()
+    };
+    if updated.owner_tenant_id.is_none() {
+        state.router.clear_account_blocks(&id);
+        state.sync_account_constraints_to_router(&updated);
+    }
+    state.persist_site_state().await;
+    Json(json!({ "ok": true, "account_id": id })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateAccountProxyReq {
+    #[serde(default)]
+    proxy_id: Option<String>,
+    #[serde(default)]
+    proxy: Option<AccountProxyConfig>,
+}
+
+async fn admin_update_account_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateAccountProxyReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let clean_pid = req
+        .proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut guard = state.records.write().await;
+    let resolved_proxy = if let Some(ref pid) = clean_pid {
+        let Some(found) = guard.managed_proxies.iter().find(|p| &p.id == pid) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到指定的托管代理节点"),
+                Protocol::OpenAiChat,
+            );
+        };
+        resolve_proxy_config_for_record(found)
+    } else {
+        req.proxy.unwrap_or(AccountProxyConfig::Direct)
+    };
+    let Some(acc) = guard.accounts.get_mut(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该上游账户"),
+            Protocol::OpenAiChat,
+        );
+    };
+    acc.proxy_id = clean_pid.clone();
+    acc.runtime.proxy = resolved_proxy.clone();
+    if let Some(rt) = guard.runtimes.get_mut(&id) {
+        rt.proxy = resolved_proxy.clone();
+    }
+    drop(guard);
+    state.persist_site_state().await;
+    Json(json!({
+        "ok": true,
+        "account_id": id,
+        "proxy_id": clean_pid,
+        "proxy": resolved_proxy,
+    }))
+    .into_response()
+}
+
+async fn admin_list_error_passthrough_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let mut rules = guard.error_passthrough_rules.clone();
+    rules.sort_by_key(|r| r.priority);
+    Json(json!({ "items": rules })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertErrorPassthroughRuleReq {
+    name: String,
+    #[serde(default = "default_acc_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    error_codes: Vec<u16>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    match_mode: String,
+    #[serde(default)]
+    platforms: Vec<String>,
+    #[serde(default = "default_acc_enabled")]
+    passthrough_code: bool,
+    #[serde(default)]
+    response_code: Option<u16>,
+    #[serde(default = "default_acc_enabled")]
+    passthrough_body: bool,
+    #[serde(default)]
+    custom_message: Option<String>,
+    #[serde(default)]
+    skip_monitoring: bool,
+}
+
+async fn admin_create_error_passthrough_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertErrorPassthroughRuleReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let rule = ErrorPassthroughRule {
+        id: Uuid::now_v7().to_string(),
+        name: req.name.trim().to_string(),
+        enabled: req.enabled,
+        priority: req.priority,
+        error_codes: req.error_codes,
+        keywords: req
+            .keywords
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        match_mode: if req.match_mode == "all" {
+            "all".to_string()
+        } else {
+            "any".to_string()
+        },
+        platforms: req.platforms,
+        passthrough_code: req.passthrough_code,
+        response_code: req.response_code,
+        passthrough_body: req.passthrough_body,
+        custom_message: req.custom_message.filter(|s| !s.trim().is_empty()),
+        skip_monitoring: req.skip_monitoring,
+    };
+    {
+        let mut guard = state.records.write().await;
+        guard.error_passthrough_rules.push(rule.clone());
+    }
+    state.persist_site_state().await;
+    Json(rule).into_response()
+}
+
+async fn admin_update_error_passthrough_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertErrorPassthroughRuleReq>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let updated = {
+        let mut guard = state.records.write().await;
+        let Some(rule) = guard.error_passthrough_rules.iter_mut().find(|r| r.id == id) else {
+            return error_to_http_response(
+                &CanonicalError::bad_request("未找到该错误透传规则"),
+                Protocol::OpenAiChat,
+            );
+        };
+        rule.name = req.name.trim().to_string();
+        rule.enabled = req.enabled;
+        rule.priority = req.priority;
+        rule.error_codes = req.error_codes;
+        rule.keywords = req
+            .keywords
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        rule.match_mode = if req.match_mode == "all" {
+            "all".to_string()
+        } else {
+            "any".to_string()
+        };
+        rule.platforms = req.platforms;
+        rule.passthrough_code = req.passthrough_code;
+        rule.response_code = req.response_code;
+        rule.passthrough_body = req.passthrough_body;
+        rule.custom_message = req.custom_message.filter(|s| !s.trim().is_empty());
+        rule.skip_monitoring = req.skip_monitoring;
+        rule.clone()
+    };
+    state.persist_site_state().await;
+    Json(updated).into_response()
+}
+
+async fn admin_delete_error_passthrough_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    {
+        let mut guard = state.records.write().await;
+        guard.error_passthrough_rules.retain(|r| r.id != id);
+    }
+    state.persist_site_state().await;
+    Json(json!({ "deleted": id })).into_response()
 }
 
 async fn admin_list_prices(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -11174,46 +12486,55 @@ async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
                         .map(|p| p.clamp(0.0, 999.0).round() as u32);
                     let reset = win
                         .get("reset_at")
-                        .and_then(Value::as_i64)
-                        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_f64().map(|f| f as i64))
+                                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                                .or_else(|| {
+                                    v.as_str()
+                                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                        .map(|d| d.with_timezone(&Utc))
+                                })
+                        })
                         .or_else(|| {
                             win.get("reset_after_seconds")
-                                .and_then(Value::as_i64)
+                                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
                                 .map(|s| Utc::now() + chrono::Duration::seconds(s.max(0)))
                         });
                     (pct, reset)
                 };
+                let apply_wham_window =
+                    |quota: &mut OAuthQuotaSnapshot, win: &Value, is_primary_fallback: bool| {
+                        let (pct, reset) = parse_win(win);
+                        let secs = win
+                            .get("limit_window_seconds")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+                        let is_7d = match secs {
+                            Some(s) if s >= 86_400 => true,
+                            Some(s) if s > 0 && s <= 21_600 => false,
+                            _ => !is_primary_fallback,
+                        };
+                        if is_7d {
+                            if let Some(p) = pct {
+                                quota.window_7d_used_pct = Some(p);
+                            }
+                            if reset.is_some() {
+                                quota.window_7d_reset_at = reset;
+                            }
+                        } else {
+                            if let Some(p) = pct {
+                                quota.window_5h_used_pct = Some(p);
+                            }
+                            if reset.is_some() {
+                                quota.window_5h_reset_at = reset;
+                            }
+                        }
+                    };
                 if let Some(pri) = rate_limit.get("primary_window") {
-                    let (pct, reset) = parse_win(pri);
-                    let mins = pri
-                        .get("limit_window_seconds")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(18_000)
-                        / 60;
-                    if mins >= 1440 {
-                        if let Some(p) = pct {
-                            quota.window_7d_used_pct = Some(p);
-                        }
-                        if reset.is_some() {
-                            quota.window_7d_reset_at = reset;
-                        }
-                    } else {
-                        if let Some(p) = pct {
-                            quota.window_5h_used_pct = Some(p);
-                        }
-                        if reset.is_some() {
-                            quota.window_5h_reset_at = reset;
-                        }
-                    }
+                    apply_wham_window(&mut quota, pri, true);
                 }
                 if let Some(sec) = rate_limit.get("secondary_window") {
-                    let (pct, reset) = parse_win(sec);
-                    if let Some(p) = pct {
-                        quota.window_7d_used_pct = Some(p);
-                    }
-                    if reset.is_some() {
-                        quota.window_7d_reset_at = reset;
-                    }
+                    apply_wham_window(&mut quota, sec, false);
                 }
             }
         }
@@ -11222,11 +12543,19 @@ async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
         }
     }
 
-    {
+    let updated_rec = {
         let mut guard = state.records.write().await;
         if let Some(rec) = guard.accounts.get_mut(&id) {
             rec.oauth_quota = Some(quota.clone());
+            Some(rec.clone())
+        } else {
+            None
         }
+    };
+    if let Some(rec) = updated_rec
+        && rec.owner_tenant_id.is_none()
+    {
+        state.sync_account_constraints_to_router(&rec);
     }
     state.persist_site_state().await;
     Json(json!({ "ok": true, "oauth_quota": quota })).into_response()
@@ -11374,23 +12703,29 @@ async fn user_upsert_account(
         endpoint = endpoint.with_enabled_protocol(p);
     }
 
-    let resolved_proxy = {
+    let (resolved_proxy, resolved_proxy_id) = {
         let guard = state.records.read().await;
-        let pid = req
+        let requested_pid = req
             .proxy_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(ref p_id) = pid {
-            guard
+        if let Some(ref p_id) = requested_pid {
+            let rp = guard
                 .managed_proxies
                 .iter()
                 .find(|p| &p.id == p_id)
                 .map(resolve_proxy_config_for_record)
-                .unwrap_or_else(|| req.proxy.clone())
+                .unwrap_or_else(|| req.proxy.clone());
+            (rp, Some(p_id.clone()))
+        } else if let Some(ref prev) = existing
+            && matches!(req.proxy, AccountProxyConfig::Direct)
+            && (prev.proxy_id.is_some() || !matches!(prev.runtime.proxy, AccountProxyConfig::Direct))
+        {
+            (prev.runtime.proxy.clone(), prev.proxy_id.clone())
         } else {
-            req.proxy.clone()
+            (req.proxy.clone(), None)
         }
     };
 
@@ -11453,12 +12788,46 @@ async fn user_upsert_account(
         allowed_models: req.allowed_models,
         upstream_models,
         model_mapping: req.model_mapping,
-        proxy_id: req.proxy_id.filter(|s| !s.trim().is_empty()),
+        proxy_id: resolved_proxy_id,
         oauth_quota: req
             .oauth_quota
             .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone())),
         enabled: req.enabled,
         owner_tenant_id: Some(snap.tenant_id),
+        pool_mode: req.pool_mode,
+        pool_mode_retry_count: req.pool_mode_retry_count.max(1),
+        pool_mode_retry_status_codes: if req.pool_mode_retry_status_codes.is_empty() {
+            vec![401, 403, 429]
+        } else {
+            req.pool_mode_retry_status_codes
+        },
+        temp_unschedulable_enabled: req.temp_unschedulable_enabled,
+        temp_unschedulable_rules: req.temp_unschedulable_rules,
+        temp_unschedulable_until: existing.as_ref().and_then(|e| e.temp_unschedulable_until),
+        temp_unschedulable_reason: existing
+            .as_ref()
+            .and_then(|e| e.temp_unschedulable_reason.clone()),
+        rate_limit_reset_at: existing.as_ref().and_then(|e| e.rate_limit_reset_at),
+        overload_until: existing.as_ref().and_then(|e| e.overload_until),
+        model_rate_limits: existing
+            .as_ref()
+            .map(|e| e.model_rate_limits.clone())
+            .unwrap_or_default(),
+        auto_pause_5h_threshold: req.auto_pause_5h_threshold,
+        auto_pause_7d_threshold: req.auto_pause_7d_threshold,
+        compact_model_mapping: req.compact_model_mapping,
+        intercept_warmup: req.intercept_warmup,
+        blocked_betas: req.blocked_betas,
+        last_balance_checked_at: existing.as_ref().and_then(|e| e.last_balance_checked_at),
+        last_balance_error: existing.as_ref().and_then(|e| e.last_balance_error.clone()),
+        openai_403_strikes: existing
+            .as_ref()
+            .map(|e| e.openai_403_strikes.clone())
+            .unwrap_or_default(),
+        pool_failure_timestamps: existing
+            .as_ref()
+            .map(|e| e.pool_failure_timestamps.clone())
+            .unwrap_or_default(),
         runtime: AccountRuntimeDto {
             endpoint,
             capabilities: req.capabilities,
@@ -11741,5 +13110,187 @@ mod tests {
             super::extract_upstream_multiplier_from_json(&sample),
             Some(0.06)
         );
+    }
+
+    #[tokio::test]
+    async fn async_and_batch_image_routes_and_token_count_routes_work() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let app = super::build_app(state);
+
+        // 1. POST /v1/images/generations/async -> 202 Accepted + GET /v1/images/tasks/{id}
+        let req_async = Request::builder()
+            .method("POST")
+            .uri("/v1/images/generations/async")
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"model":"gpt-image-1","prompt":"neon city"}"#))
+            .unwrap();
+        let resp_async = app.clone().oneshot(req_async).await.unwrap();
+        assert_eq!(resp_async.status(), axum::http::StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp_async.into_body(), 16384).await.unwrap();
+        let task_val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let task_id = task_val["id"].as_str().unwrap().to_string();
+        assert!(task_id.starts_with("imgtask_"));
+
+        let req_task = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/images/tasks/{task_id}"))
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .body(Body::empty())
+            .unwrap();
+        let resp_task = app.clone().oneshot(req_task).await.unwrap();
+        assert_eq!(resp_task.status(), axum::http::StatusCode::OK);
+
+        // 2. POST /v1/images/batches -> 202 Accepted + GET /v1/images/batches/{id}
+        let req_batch = Request::builder()
+            .method("POST")
+            .uri("/v1/images/batches")
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"requests":[{"model":"gpt-image-1","prompt":"sunset"},{"model":"gpt-image-1","prompt":"mountain"}]}"#))
+            .unwrap();
+        let resp_batch = app.clone().oneshot(req_batch).await.unwrap();
+        assert_eq!(resp_batch.status(), axum::http::StatusCode::ACCEPTED);
+        let bbytes = axum::body::to_bytes(resp_batch.into_body(), 16384).await.unwrap();
+        let batch_val: serde_json::Value = serde_json::from_slice(&bbytes).unwrap();
+        let batch_id = batch_val["id"].as_str().unwrap().to_string();
+        assert!(batch_id.starts_with("imgbatch_"));
+        assert_eq!(batch_val["total"], 2);
+
+        let req_get_batch = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/images/batches/{batch_id}"))
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .body(Body::empty())
+            .unwrap();
+        let resp_get_batch = app.clone().oneshot(req_get_batch).await.unwrap();
+        assert_eq!(resp_get_batch.status(), axum::http::StatusCode::OK);
+
+        // 3. POST /v1/messages/count_tokens + /v1/responses/input_tokens + GET /v1beta/models/{id}
+        let req_ct = Request::builder()
+            .method("POST")
+            .uri("/v1/messages/count_tokens")
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .body(Body::from(r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello world"}]}"#))
+            .unwrap();
+        let resp_ct = app.clone().oneshot(req_ct).await.unwrap();
+        assert_eq!(resp_ct.status(), axum::http::StatusCode::OK);
+        let ct_val: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp_ct.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert!(ct_val["input_tokens"].as_u64().unwrap() >= 1);
+
+        let req_rt = Request::builder()
+            .method("POST")
+            .uri("/v1/responses/input_tokens")
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .body(Body::from(r#"{"model":"gpt-5.2","input":"hello responses"}"#))
+            .unwrap();
+        let resp_rt = app.clone().oneshot(req_rt).await.unwrap();
+        assert_eq!(resp_rt.status(), axum::http::StatusCode::OK);
+        let rt_val: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp_rt.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(rt_val["object"], "response.input_tokens");
+
+        let req_gm = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/v1beta/models/gemini-2.5-pro?key={}",
+                crate::state::DEFAULT_LOCAL_DEV_KEY
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let resp_gm = app.oneshot(req_gm).await.unwrap();
+        assert_eq!(resp_gm.status(), axum::http::StatusCode::OK);
+        let gm_val: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp_gm.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(gm_val["name"], "models/gemini-2.5-pro");
+    }
+
+    #[tokio::test]
+    async fn self_account_edit_preserves_admin_assigned_proxy() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let tenant_id = uuid::Uuid::parse_str("01930000-0000-7000-8000-000000000101").unwrap();
+        {
+            let mut guard = state.records.write().await;
+            guard.tenants.get_mut(&tenant_id).unwrap().allow_self_accounts = true;
+            guard.managed_proxies.push(crate::state::ManagedProxyRecord {
+                id: "proxy-jp-1".to_string(),
+                name: "JP Node".to_string(),
+                kind: "static".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: 7890,
+                protocol: "http".to_string(),
+                country: "JP".to_string(),
+                source_subscription_id: None,
+                proxy_url: Some("http://127.0.0.1:7890".to_string()),
+                username: None,
+                password: None,
+                enabled: true,
+                latency_ms: None,
+                last_ok: None,
+                last_error: None,
+                last_checked_at: None,
+                exit_ip: None,
+            });
+        }
+        let app = super::build_app(state.clone());
+
+        // User creates a BYO self-account
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/user/accounts")
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                r#"{"name":"MyBYO","platform":"openai","role":"primary","priority":1,"base_url":"https://api.openai.com","credential":{"kind":"api_key","key":"sk-byo-1"}}"#,
+            ))
+            .unwrap();
+        let create_resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), axum::http::StatusCode::OK);
+        let acc_val: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(create_resp.into_body(), 16384).await.unwrap())
+                .unwrap();
+        let acc_id = acc_val["id"].as_str().unwrap().to_string();
+
+        // Admin assigns proxy-jp-1 to the user's self-added account
+        let assign_req = Request::builder()
+            .method("PUT")
+            .uri(format!("/admin/accounts/{acc_id}/proxy"))
+            .header("Authorization", "Bearer adm-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"proxy_id":"proxy-jp-1"}"#))
+            .unwrap();
+        let assign_resp = app.clone().oneshot(assign_req).await.unwrap();
+        assert_eq!(assign_resp.status(), axum::http::StatusCode::OK);
+
+        // User subsequently edits the account name without passing proxy_id
+        let edit_req = Request::builder()
+            .method("POST")
+            .uri("/api/user/accounts")
+            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .header("Content-Type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"id":"{acc_id}","name":"MyBYO-Renamed","platform":"openai","role":"primary","priority":1,"base_url":"https://api.openai.com"}}"#
+            )))
+            .unwrap();
+        let edit_resp = app.oneshot(edit_req).await.unwrap();
+        assert_eq!(edit_resp.status(), axum::http::StatusCode::OK);
+
+        let guard = state.records.read().await;
+        let saved = guard.accounts.get(&acc_id).unwrap();
+        assert_eq!(saved.proxy_id.as_deref(), Some("proxy-jp-1"));
+        assert!(matches!(
+            saved.runtime.proxy,
+            refract_upstream::AccountProxyConfig::StaticProxy { .. }
+        ));
     }
 }
