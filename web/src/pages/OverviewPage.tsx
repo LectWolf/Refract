@@ -56,15 +56,15 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
           icon={<Wallet className="h-4 w-4 text-indigo-500" />}
         />
         <KpiCard
-          title="上游成本"
+          title="按量上游成本"
           value={overview ? `¥${Number(upstreamStr || 0).toFixed(4)}` : '¥0.0000'}
           sub={`缓存命中 ${overview ? formatPercent(overview.avg_cache_hit_rate) : '0.0%'} · 纳元 ${formatCny(upstreamNano, 4)}`}
           icon={<Coins className="h-4 w-4 text-amber-500" />}
         />
         <KpiCard
-          title="净毛利"
+          title="请求毛利"
           value={overview ? `¥${Number(profitStr || 0).toFixed(4)}` : '¥0.0000'}
-          sub={`精确毛利 ${formatCny(profitNano, 6)} · 异常 ${overview?.error_count ?? 0}`}
+          sub={`包月成本列于账单 · 异常 ${overview?.error_count ?? 0}`}
           badge={
             <span
               className={`font-mono-num rounded-full px-2 py-0.5 text-[11px] font-semibold ${

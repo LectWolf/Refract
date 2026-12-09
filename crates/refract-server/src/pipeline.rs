@@ -2715,6 +2715,7 @@ async fn execute_chat_request_inner(
             runtime,
             acc_enabled,
             cost_mult_bps,
+            monthly_cost,
             mapped_model,
             acc_has_explicit_mapping,
             acc_supports_model_flag,
@@ -2772,6 +2773,7 @@ async fn execute_chat_request_inner(
                 rt,
                 acc_rec.is_none_or(|a| a.enabled),
                 effective_cost_bps,
+                guard.subscription_cost_plans.contains_key(&decision.account_id),
                 mapped,
                 acc_has_mapping,
                 acc_supports,
@@ -2991,7 +2993,7 @@ async fn execute_chat_request_inner(
                                         )
                                         .unwrap_or_else(|_| CostBreakdown::default())
                                 };
-                                let upstream_cost_nano = if has_err {
+                                let upstream_cost_nano = if has_err || monthly_cost {
                                     0
                                 } else {
                                     catalog_c
@@ -3112,26 +3114,30 @@ async fn execute_chat_request_inner(
                                 eff_user_bps,
                             )
                             .unwrap_or_default();
-                        let upstream_cost_nano = catalog
-                            .calculate_upstream_cost(
-                                &upstream_model,
-                                &outcome.usage,
-                                Some(&decision.account_id),
-                                Some(&eff_group_str),
-                                cost_mult_bps,
-                            )
-                            .or_else(|| {
-                                catalog.calculate_upstream_cost(
-                                    &model,
+                        let upstream_cost_nano = if monthly_cost {
+                            0
+                        } else {
+                            catalog
+                                .calculate_upstream_cost(
+                                    &upstream_model,
                                     &outcome.usage,
                                     Some(&decision.account_id),
                                     Some(&eff_group_str),
                                     cost_mult_bps,
                                 )
-                            })
-                            .unwrap_or_else(|| {
-                                calc_upstream_cost_and_profit(&cost, cost_mult_bps).0
-                            });
+                                .or_else(|| {
+                                    catalog.calculate_upstream_cost(
+                                        &model,
+                                        &outcome.usage,
+                                        Some(&decision.account_id),
+                                        Some(&eff_group_str),
+                                        cost_mult_bps,
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    calc_upstream_cost_and_profit(&cost, cost_mult_bps).0
+                                })
+                        };
                         let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
                         if let Some(ref rl) = outcome.rate_limits {
@@ -3739,6 +3745,7 @@ pub async fn execute_image_internal_with_ip(
             runtime,
             acc_enabled,
             cost_mult_bps,
+            monthly_cost,
             mapped_model,
             acc_supports_model_flag,
             acc_allowed_models,
@@ -3759,6 +3766,7 @@ pub async fn execute_image_internal_with_ip(
                 rt,
                 acc_rec.is_none_or(|a| a.enabled),
                 effective_cost_bps,
+                guard.subscription_cost_plans.contains_key(&decision.account_id),
                 mapped,
                 acc_rec.is_none_or(|a| crate::state::account_supports_model(a, &model)),
                 acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
@@ -3828,24 +3836,28 @@ pub async fn execute_image_internal_with_ip(
                         eff_user_bps,
                     )
                     .unwrap_or_default();
-                let upstream_cost_nano = catalog
-                    .calculate_upstream_cost(
-                        &upstream_model_c,
-                        &outcome.usage,
-                        Some(&decision.account_id),
-                        Some(&eff_group_str),
-                        cost_mult_bps,
-                    )
-                    .or_else(|| {
-                        catalog.calculate_upstream_cost(
-                            &model,
+                let upstream_cost_nano = if monthly_cost {
+                    0
+                } else {
+                    catalog
+                        .calculate_upstream_cost(
+                            &upstream_model_c,
                             &outcome.usage,
                             Some(&decision.account_id),
                             Some(&eff_group_str),
                             cost_mult_bps,
                         )
-                    })
-                    .unwrap_or_else(|| calc_upstream_cost_and_profit(&cost, cost_mult_bps).0);
+                        .or_else(|| {
+                            catalog.calculate_upstream_cost(
+                                &model,
+                                &outcome.usage,
+                                Some(&decision.account_id),
+                                Some(&eff_group_str),
+                                cost_mult_bps,
+                            )
+                        })
+                        .unwrap_or_else(|| calc_upstream_cost_and_profit(&cost, cost_mult_bps).0)
+                };
                 let profit_nano = cost.total_nano_cny - upstream_cost_nano;
                 let path_label = match outcome.execution_path {
                     ExecutionPath::FastPath => "fast_path",

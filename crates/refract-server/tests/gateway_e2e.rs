@@ -135,6 +135,43 @@ async fn e2e_fast_billing_uses_the_request_tier() {
         assert_eq!(log["cost_nano_cny"], charged);
         assert_eq!(log["upstream_cost_nano_cny"], upstream);
     }
+
+    let now = chrono::Utc::now();
+    let settings = Request::put("/admin/accounts/acc_tier_e2e/cost-settings")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({
+            "mode": "monthly", "amount_nano_cny": 100_000_000_000_i64, "auto_renew": false,
+            "new_period": {"starts_at": now - chrono::Duration::days(1), "ends_at": now + chrono::Duration::days(29)}
+        }).to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(settings).await.unwrap().status(), StatusCode::OK);
+
+    for stream in [false, true] {
+        let request = post_json("/v1/chat/completions", DEFAULT_LOCAL_DEV_KEY, json!({
+            "model": "fast-configured", "stream": stream, "service_tier": "priority",
+            "messages": [{"role": "user", "content": "check monthly cost"}]
+        }));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(read_body_string(response).await.contains("chat_tier"));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let request = Request::get("/admin/logs")
+                .header("Authorization", "Bearer admin-secret")
+                .body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let logs: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+            let entries: Vec<_> = logs["items"].as_array().unwrap().iter()
+                .filter(|log| log["upstream_cost_nano_cny"] == 0).collect();
+            if entries.len() == 2 {
+                assert!(entries.iter().all(|log| log["model"] == "fast-configured" && log["cost_nano_cny"] == 22));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
     mock_task.abort();
 }
 

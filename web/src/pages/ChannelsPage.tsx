@@ -36,6 +36,7 @@ import {
 import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
 import { ProxySelect } from '../components/ProxySelect';
 import { ChannelTestModal } from '../components/ChannelTestModal';
+import { ChannelMonthlyCost } from '../components/ChannelMonthlyCost';
 import { ModelIcon } from '../components/ModelIcon';
 import {
   getPlatformSpec,
@@ -63,6 +64,7 @@ import {
   exportAccounts,
   fetchAccountModels,
   generateOAuthUrl,
+  getAccountCostSettings,
   getAccountStats,
   getAccountResetCredits,
   importAccounts,
@@ -75,6 +77,7 @@ import {
   refreshAccountOAuth,
   refreshOAuthToken,
   replaceAccountOAuth,
+  saveAccountCostSettings,
   setAccountBalanceProbe,
   startOpenDesignAuthorization,
   updateAccountProxy,
@@ -83,6 +86,7 @@ import {
 import { compareAccountNames, formatCnyShort, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import type {
   AccountAdminRecord,
+  AccountCostSettings,
   AccountUsageStats,
   AccountWithHealth,
   BalanceProbeConfig,
@@ -91,6 +95,7 @@ import type {
   ModelPriceRule,
   Protocol,
   ProxyPoolState,
+  SaveAccountCostSettings,
   TempUnschedulableRule,
 } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
@@ -450,13 +455,29 @@ export function ChannelsPage({
   const [importText, setImportText] = useState('');
   const [importSelectedIdxs, setImportSelectedIdxs] = useState<number[]>([]);
 
-  // Standalone Cost Multiplier Modal (moved out of Edit Modal)
   const [costTarget, setCostTarget] = useState<AccountWithHealth['account'] | null>(null);
+  const [costSettings, setCostSettings] = useState<AccountCostSettings | null>(null);
+  const [costMode, setCostMode] = useState('multiplier');
+  const [costLoadError, setCostLoadError] = useState('');
   const [costMulDraft, setCostMulDraft] = useState('1.000');
   const [costModelMulsDraft, setCostModelMulsDraft] = useState<Record<string, number>>({});
   const [costModelPick, setCostModelPick] = useState('');
   const [costModelRateDraft, setCostModelRateDraft] = useState('1.000');
   const [savingCostMul, setSavingCostMul] = useState(false);
+  const costAccountId = costTarget?.id;
+
+  useEffect(() => {
+    if (!costAccountId) return;
+    let active = true;
+    getAccountCostSettings(costAccountId).then((settings) => {
+      if (!active) return;
+      setCostSettings(settings);
+      setCostMode(settings.plan ? 'monthly' : 'multiplier');
+    }).catch((error: Error) => {
+      if (active) setCostLoadError(normalizeErrorMessage(error.message));
+    });
+    return () => { active = false; };
+  }, [costAccountId]);
 
   // Standalone Balance Protocol Modal
   const [balTarget, setBalTarget] = useState<AccountWithHealth['account'] | null>(null);
@@ -925,6 +946,8 @@ export function ChannelsPage({
         ...Object.keys(acc.model_mapping ?? {}),
       ]),
     ).filter((m) => m && m !== '*');
+    setCostSettings(null);
+    setCostLoadError('');
     setCostTarget(acc);
     setCostMulDraft(((acc.cost_multiplier_bps ?? 10000) / 10000).toFixed(3));
     setCostModelMulsDraft(acc.model_cost_multipliers_bps ?? {});
@@ -932,43 +955,12 @@ export function ChannelsPage({
     setCostModelRateDraft('1.000');
   }
 
-  async function handleSaveCostModal() {
+  async function handleSaveCostModal(settings: SaveAccountCostSettings) {
     if (!costTarget) return;
     setSavingCostMul(true);
     try {
-      await upsertAccount({
-        id: costTarget.id,
-        group_id: costTarget.group_id,
-        group_ids: (
-          costTarget.group_ids && costTarget.group_ids.length > 0
-            ? costTarget.group_ids
-            : costTarget.group_id
-              ? [costTarget.group_id]
-              : []
-        ).filter(Boolean),
-        name: costTarget.name,
-        note: costTarget.note ?? '',
-        platform: costTarget.platform,
-        account_type: costTarget.account_type,
-        extra_meta: costTarget.extra_meta ?? {},
-        role: costTarget.role,
-        priority: costTarget.priority,
-        weight: costTarget.weight,
-        concurrency_limit: costTarget.concurrency_limit ?? null,
-        responses_websocket: Boolean(costTarget.responses_websocket),
-        base_url: costTarget.runtime.endpoint.base_url,
-        protocol_overrides: costTarget.runtime.endpoint.overrides ?? {},
-        enabled_protocols: costTarget.runtime.endpoint.enabled_protocols ?? [],
-        proxy_id: costTarget.proxy_id ?? null,
-        cost_multiplier_bps: Math.max(0, Math.round((Number(costMulDraft) || 0) * 10000)),
-        declared_multiplier_bps: costTarget.declared_multiplier_bps ?? null,
-        model_cost_multipliers_bps: costModelMulsDraft,
-        allowed_models: costTarget.allowed_models ?? [],
-        upstream_models: costTarget.upstream_models ?? [],
-        model_mapping: costTarget.model_mapping ?? {},
-        enabled: costTarget.enabled !== false,
-      });
-      onNotify(`已更新渠道「${costTarget.name}」上游成本倍率`, 'success');
+      await saveAccountCostSettings(costTarget.id, settings);
+      onNotify(`已保存渠道「${costTarget.name}」的成本设置`, 'success');
       setCostTarget(null);
       onRefresh();
     } catch (e) {
@@ -2100,7 +2092,7 @@ export function ChannelsPage({
                       </td>
                       <td className="min-w-[220px] whitespace-normal px-3 py-3 align-middle">
                         <div className="flex items-center gap-1.5 font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
-                          <span>{formatMultiplier(acc.cost_multiplier_bps ?? 10000)}</span>
+                          <span>{row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}</span>
                           {acc.balance_probe && (
                             <button
                               type="button"
@@ -2257,7 +2249,7 @@ export function ChannelsPage({
                       并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
                     </span>
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
-                      {formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                      {row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
                     </span>
                     {boundGroups.slice(0, 2).map((group) => (
                       <ChannelGroupBadge key={group.id} group={group} />
@@ -2412,7 +2404,7 @@ export function ChannelsPage({
                 <Globe className="h-3.5 w-3.5 text-sky-500" />
                 调整代理
               </button>
-              <button
+              {!isUserOwnedChannel(item) && <button
                 type="button"
                 onClick={() => {
                   setMoreMenuState(null);
@@ -2421,8 +2413,8 @@ export function ChannelsPage({
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
               >
                 <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-                成本倍率设置
-              </button>
+                成本设置
+              </button>}
               <button
                 type="button"
                 onClick={async () => {
@@ -3745,15 +3737,27 @@ export function ChannelsPage({
         </div>
       </Dialog>
 
-      {/* Standalone Upstream Cost Multiplier Dialog */}
       <Dialog
         open={Boolean(costTarget)}
-        onClose={() => setCostTarget(null)}
-        title={costTarget ? `上游成本倍率 · ${costTarget.name}` : '上游成本倍率'}
-        description="单独维护该渠道的默认上游成本倍率及分模型成本覆写倍率"
+        onClose={() => { if (!savingCostMul) setCostTarget(null); }}
+        title={costTarget ? `成本设置 · ${costTarget.name}` : '成本设置'}
         maxWidthClass="max-w-lg"
       >
-        {costTarget &&
+        {costLoadError && <p role="alert" className="text-xs text-rose-500">{costLoadError}</p>}
+        {!costSettings && !costLoadError && <Loader2 className="mx-auto my-5 h-5 w-5 animate-spin text-neutral-400" />}
+        {costSettings && (
+          <SegmentedControl
+            className="mb-4"
+            size="sm"
+            value={costMode}
+            onChange={(mode) => { if (!savingCostMul) setCostMode(mode); }}
+            options={[{ value: 'multiplier', label: '按倍率' }, { value: 'monthly', label: '包月成本' }]}
+          />
+        )}
+        {costSettings && costMode === 'monthly' && (
+          <ChannelMonthlyCost settings={costSettings} saving={savingCostMul} onSave={handleSaveCostModal} onClose={() => setCostTarget(null)} />
+        )}
+        {costTarget && costSettings && costMode === 'multiplier' &&
           (() => {
             const costModels = Array.from(
               new Set([
@@ -3886,7 +3890,11 @@ export function ChannelsPage({
                   <button
                     type="button"
                     disabled={savingCostMul}
-                    onClick={() => void handleSaveCostModal()}
+                    onClick={() => void handleSaveCostModal({
+                      mode: 'multiplier',
+                      cost_multiplier_bps: Math.max(0, Math.round((Number(costMulDraft) || 0) * 10000)),
+                      model_cost_multipliers_bps: costModelMulsDraft,
+                    })}
                     className="btn-primary h-9 px-5 text-xs"
                   >
                     {savingCostMul ? '保存中...' : '保存倍率'}
@@ -4334,7 +4342,7 @@ export function ChannelsPage({
                   </div>
                   <div className="flex flex-wrap gap-3 text-[11px]">
                     <span className="font-mono-num rounded-md bg-neutral-100 px-2.5 py-1 dark:bg-white/8">
-                      默认成本倍率：{formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                      {detailItem.monthly_cost ? '包月成本' : `默认成本倍率 ${formatMultiplier(acc.cost_multiplier_bps ?? 10000)}`}
                     </span>
                     {acc.declared_multiplier_bps != null && (
                       <span className="font-mono-num rounded-md bg-sky-500/10 px-2.5 py-1 text-sky-700 dark:text-sky-300">

@@ -1250,6 +1250,8 @@ struct SitePersistBlob {
     #[serde(default)]
     subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
     #[serde(default)]
+    subscription_cost_plans: HashMap<String, crate::subscription_cost::SubscriptionCostPlan>,
+    #[serde(default)]
     tenant_allow_self_accounts: HashMap<Uuid, bool>,
     #[serde(default)]
     groups: Vec<GroupConfig>,
@@ -1463,6 +1465,7 @@ pub struct LocalRuntimeRecords {
     pub aff_transfers: Vec<AffTransferRecord>,
     pub payment_orders: Vec<PaymentOrderRecord>,
     pub(crate) subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
+    pub(crate) subscription_cost_plans: HashMap<String, crate::subscription_cost::SubscriptionCostPlan>,
     pub error_passthrough_rules: Vec<ErrorPassthroughRule>,
 }
 
@@ -1494,6 +1497,7 @@ impl Default for LocalRuntimeRecords {
             aff_transfers: Vec::new(),
             payment_orders: Vec::new(),
             subscription_costs: Vec::new(),
+            subscription_cost_plans: HashMap::new(),
             error_passthrough_rules: Vec::new(),
         }
     }
@@ -1706,6 +1710,7 @@ impl AppState {
             records.aff_transfers = blob.aff_transfers;
             records.payment_orders = blob.payment_orders;
             records.subscription_costs = blob.subscription_costs;
+            records.subscription_cost_plans = blob.subscription_cost_plans;
             if let Some(days) = blob.log_retention_days {
                 records.log_retention_days = days.max(1);
             }
@@ -1896,6 +1901,7 @@ impl AppState {
             tenant_aff,
             payment_orders: guard.payment_orders.clone(),
             subscription_costs: guard.subscription_costs.clone(),
+            subscription_cost_plans: guard.subscription_cost_plans.clone(),
             tenant_allow_self_accounts,
             groups: guard.groups.clone(),
             deleted_groups: guard.deleted_groups.clone(),

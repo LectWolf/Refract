@@ -15,6 +15,7 @@ interface BillInput {
   total_credits: number;
   used_credits: number;
   sync_monthly: boolean;
+  time_prorated?: boolean;
   note: string;
 }
 
@@ -23,6 +24,7 @@ interface Bill extends BillInput {
   account_name: string;
   account_deleted: boolean;
   settled: boolean;
+  settled_at?: string | null;
   used_nano_cny: number;
   idle_nano_cny: number;
   remaining_nano_cny: number;
@@ -64,11 +66,11 @@ export function SubscriptionCosts() {
     setSaving(true);
     setError('');
     try {
-      const { id, account_id, amount_nano_cny, total_credits, used_credits, sync_monthly, close, note } = draft;
+      const { id, account_id, amount_nano_cny, total_credits, used_credits, sync_monthly, time_prorated, close, note } = draft;
       if (!account_id || !draft.starts_at || !draft.ends_at) throw new Error('请选择渠道并填写完整账期');
       await saveSubscriptionCost({
           id, account_id, starts_at: toTimestamp(draft.starts_at), ends_at: toTimestamp(draft.ends_at),
-          amount_nano_cny, total_credits, used_credits, sync_monthly, close, note,
+          amount_nano_cny, total_credits, used_credits, sync_monthly, time_prorated, close, note,
       });
       setDraft(null);
       await read();
@@ -88,7 +90,7 @@ export function SubscriptionCosts() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold"><Receipt className="h-4 w-4" />订阅成本账单</h3>
-          <p className="mt-1 text-xs text-neutral-500">按账期核算实际采购支出。用量日志中的上游成本仍为单次请求估算。</p>
+          <p className="mt-1 text-xs text-neutral-500">按账期核算包月采购支出。可在渠道的成本设置里开启自动续期记账。</p>
         </div>
         <button type="button" onClick={() => edit()} disabled={!ledger} className="btn-secondary h-8 px-3 text-xs"><Plus className="h-4 w-4" />录入账单</button>
       </div>
@@ -100,15 +102,17 @@ export function SubscriptionCosts() {
       </div>
       {ledger?.items.length ? <div className="overflow-x-auto">
         <table className="w-full whitespace-nowrap text-left text-xs">
-          <thead className="text-neutral-500"><tr>{['渠道 / 账期（北京时间）', '实付', '积分用量', '已用成本', '闲置成本', '剩余待摊', '状态', '操作'].map((title) => <th className="px-2 py-2 font-medium" key={title}>{title}</th>)}</tr></thead>
+          <thead className="text-neutral-500"><tr>{['渠道 / 账期（北京时间）', '实付', '摊销依据', '已用成本', '闲置成本', '剩余待摊', '状态', '操作'].map((title) => <th className="px-2 py-2 font-medium" key={title}>{title}</th>)}</tr></thead>
           <tbody className="divide-y divide-neutral-200 dark:divide-white/8">{ledger.items.map((bill) => <tr key={bill.id}>
             <td className="px-2 py-2"><div className="font-medium">{bill.account_name}{bill.account_deleted && ' · 已删除'}</div><div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.starts_at))} 至 {formatTime.format(new Date(bill.ends_at))}</div></td>
             <td className="px-2">{formatCnyShort(bill.amount_nano_cny)}</td>
-            <td className="px-2">{Number(bill.used_credits.toFixed(4))} / {bill.total_credits}</td>
+            <td className="px-2">{bill.time_prorated ? '按时间' : `${Number(bill.used_credits.toFixed(4))} / ${Number(bill.total_credits.toFixed(4))} 积分`}</td>
             <td className="px-2">{formatCnyShort(bill.used_nano_cny)}</td>
             <td className="px-2">{formatCnyShort(bill.idle_nano_cny)}</td>
             <td className="px-2">{formatCnyShort(bill.remaining_nano_cny)}</td>
-            <td className="px-2">{bill.settled ? '已结算' : new Date(bill.starts_at).getTime() > Date.now() ? '待开始' : '账期中'}</td>
+            <td className="px-2">{bill.settled ? '已结算' : new Date(bill.starts_at).getTime() > Date.now() ? '待开始' : '账期中'}
+              {bill.settled_at && <div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.settled_at))}</div>}
+            </td>
             <td className="px-2"><button type="button" className="btn-secondary h-7 px-2 text-xs" onClick={() => edit(bill)}>核对</button></td>
           </tr>)}</tbody>
         </table>
@@ -123,11 +127,13 @@ export function SubscriptionCosts() {
             <label className="space-y-1 text-neutral-500">账期开始（北京时间）<FormInput type="datetime-local" required value={draft.starts_at} onChange={(e) => setDraft({ ...draft, starts_at: e.target.value })} /></label>
             <label className="space-y-1 text-neutral-500">账期结束（北京时间）<FormInput type="datetime-local" required value={draft.ends_at} onChange={(e) => setDraft({ ...draft, ends_at: e.target.value })} /></label>
             <label className="space-y-1 text-neutral-500">实付金额（元）<FormInput type="number" min="0.01" step="0.01" required value={draft.amount_nano_cny ? nanoToCnyNumber(draft.amount_nano_cny) : ''} onChange={(e) => setDraft({ ...draft, amount_nano_cny: cnyToNano(Number(e.target.value)) })} /></label>
-            <label className="space-y-1 text-neutral-500">账期总积分<FormInput type="number" min="0.0001" step="any" required value={draft.total_credits || ''} onChange={(e) => setDraft({ ...draft, total_credits: Number(e.target.value) })} /></label>
-            <label className="space-y-1 text-neutral-500">已用积分<FormInput type="number" min="0" max={draft.total_credits} step="any" required value={draft.used_credits} onChange={(e) => setDraft({ ...draft, used_credits: Number(e.target.value) })} /></label>
+            {!draft.time_prorated && <>
+              <label className="space-y-1 text-neutral-500">账期总积分<FormInput type="number" min="0.0001" step="any" required value={draft.total_credits || ''} onChange={(e) => setDraft({ ...draft, total_credits: Number(e.target.value) })} /></label>
+              <label className="space-y-1 text-neutral-500">已用积分<FormInput type="number" min="0" max={draft.total_credits} step="any" required value={draft.used_credits} onChange={(e) => setDraft({ ...draft, used_credits: Number(e.target.value) })} /></label>
+            </>}
             <label className="space-y-1 text-neutral-500">备注<FormInput maxLength={500} value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} /></label>
           </div>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={draft.sync_monthly} onChange={(e) => setDraft({ ...draft, sync_monthly: e.target.checked })} />与上游同账期的月额度自动同步</label>
+          {!draft.time_prorated && <label className="flex items-center gap-2"><input type="checkbox" checked={draft.sync_monthly} onChange={(e) => setDraft({ ...draft, sync_monthly: e.target.checked })} />与上游同账期的月额度自动同步</label>}
           {!ledger?.items.find((item) => item.id === draft.id)?.settled && <label className="flex items-center gap-2"><input type="checkbox" checked={draft.close} onChange={(e) => setDraft({ ...draft, close: e.target.checked })} />立即结算，将剩余待摊金额计入闲置成本</label>}
           {error && <p role="alert" className="text-rose-500">{error}</p>}
           <div className="flex justify-end"><button type="submit" disabled={saving} className="btn-primary h-8 px-3 text-xs">{saving ? '保存中…' : '保存账单'}</button></div>

@@ -235,6 +235,7 @@ pub fn build_app(state: AppState) -> Router {
         // Admin Console APIs
         .route("/admin/overview", get(admin_overview))
         .route("/admin/subscription-costs", get(admin_list_subscription_costs).post(admin_save_subscription_cost))
+        .route("/admin/accounts/{id}/cost-settings", get(admin_account_cost_settings).put(admin_save_account_cost_settings))
         .route("/admin/groups", get(admin_list_groups).post(admin_upsert_group))
         .route("/admin/groups/reorder", post(admin_reorder_groups))
         .route("/admin/groups/{id}", delete(admin_delete_group))
@@ -6204,6 +6205,8 @@ struct SaveSubscriptionCostReq {
     #[serde(default)]
     sync_monthly: bool,
     #[serde(default)]
+    time_prorated: bool,
+    #[serde(default)]
     close: bool,
     #[serde(default)]
     note: String,
@@ -6214,7 +6217,7 @@ async fn admin_save_subscription_cost(
 ) -> Response {
     if let Err(response) = check_admin(&state, &headers).await { return response; }
     let bad = |message: &str| error_to_http_response(&CanonicalError::bad_request(message), Protocol::OpenAiChat);
-    if req.starts_at >= req.ends_at || !(1..=9_000_000_000_000_000).contains(&req.amount_nano_cny)
+    if req.starts_at >= req.ends_at || !crate::subscription_cost::valid_amount(req.amount_nano_cny)
         || !req.total_credits.is_finite() || req.total_credits <= 0.0
         || !req.used_credits.is_finite() || !(0.0..=req.total_credits).contains(&req.used_credits)
         || req.note.chars().count() > 500
@@ -6231,14 +6234,14 @@ async fn admin_save_subscription_cost(
         return bad("未找到该平台渠道");
     };
     if guard.subscription_costs.iter().any(|bill| Some(bill.id) != req.id && bill.account_id == req.account_id
-        && req.starts_at < bill.ends_at && req.ends_at > bill.starts_at)
+        && req.starts_at < bill.coverage_end() && req.ends_at > bill.starts_at)
     { return bad("该渠道已有重叠账期"); }
     let account_deleted = !guard.accounts.contains_key(&req.account_id);
     let mut bill = crate::subscription_cost::SubscriptionCost {
         id: req.id.unwrap_or_else(Uuid::now_v7), account_id: req.account_id,
         account_name: name, starts_at: req.starts_at, ends_at: req.ends_at,
         amount_nano_cny: req.amount_nano_cny, total_credits: req.total_credits, used_credits: req.used_credits,
-        sync_monthly: req.sync_monthly, note: req.note.trim().to_string(),
+        sync_monthly: req.sync_monthly && !req.time_prorated, time_prorated: req.time_prorated, note: req.note.trim().to_string(),
         closed_at: existing.and_then(|bill| bill.closed_at).or_else(|| (req.close || account_deleted).then_some(now)),
     };
     if let Some(balance) = account.filter(|a| a.last_balance_checked_at.is_some_and(|at| at >= bill.starts_at))
@@ -6250,6 +6253,89 @@ async fn admin_save_subscription_cost(
     drop(guard);
     state.persist_site_state().await;
     Json(result).into_response()
+}
+
+fn parse_subscription_expiry(value: Option<&str>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value?).ok().map(|date| date.with_timezone(&Utc))
+}
+
+async fn admin_account_cost_settings(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    let oauth_expires = match state.creds.get(&id).await {
+        Some(AccountCredential::OAuth { state: tok, provider: OAuthProvider::ChatGptCodex }) =>
+            parse_subscription_expiry(tok.subscription_expires_at.as_deref()),
+        _ => None,
+    };
+    let guard = state.records.read().await;
+    let Some(account) = guard.accounts.get(&id).filter(|a| a.owner_tenant_id.is_none()) else {
+        return error_to_http_response(&CanonicalError::bad_request("未找到该平台渠道"), Protocol::OpenAiChat);
+    };
+    let now = Utc::now();
+    let latest = guard.subscription_costs.iter().filter(|bill| bill.account_id == id)
+        .max_by_key(|bill| bill.ends_at).map(|bill| bill.view(now, false));
+    let observation = crate::subscription_cost::observed_period(account.last_balance.as_ref(), oauth_expires)
+        .filter(|(_, end)| *end > now)
+        .map(|(start, end)| json!({"starts_at": start.or_else(|| end.checked_sub_months(chrono::Months::new(1))), "ends_at": end}));
+    Json(json!({"plan": guard.subscription_cost_plans.get(&id), "latest": latest, "detected_period": observation})).into_response()
+}
+
+#[derive(Deserialize)]
+struct AccountCostPeriod {
+    starts_at: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum SaveAccountCostSettings {
+    Multiplier { cost_multiplier_bps: u32, model_cost_multipliers_bps: std::collections::BTreeMap<String, u32> },
+    Monthly { amount_nano_cny: i64, auto_renew: bool, new_period: Option<AccountCostPeriod> },
+}
+
+async fn admin_save_account_cost_settings(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+    Json(req): Json<SaveAccountCostSettings>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    let bad = |message: &str| error_to_http_response(&CanonicalError::bad_request(message), Protocol::OpenAiChat);
+    let mut guard = state.records.write().await;
+    let Some(account) = guard.accounts.get_mut(&id).filter(|a| a.owner_tenant_id.is_none()) else {
+        return bad("未找到该平台渠道");
+    };
+    match req {
+        SaveAccountCostSettings::Multiplier { cost_multiplier_bps, model_cost_multipliers_bps } => {
+            account.cost_multiplier_bps = cost_multiplier_bps;
+            account.model_cost_multipliers_bps = model_cost_multipliers_bps;
+            guard.subscription_cost_plans.remove(&id);
+        }
+        SaveAccountCostSettings::Monthly { amount_nano_cny, auto_renew, new_period } => {
+            if !crate::subscription_cost::valid_amount(amount_nano_cny) { return bad("请输入有效的月实付金额"); }
+            let name = account.name.clone();
+            let balance = account.last_balance.clone();
+            let bills = &mut guard.subscription_costs;
+            if let Some(period) = new_period {
+                if period.starts_at >= period.ends_at { return bad("账期结束时间必须晚于开始时间"); }
+                let existing = bills.iter().find(|bill| bill.account_id == id &&
+                    ((period.starts_at == bill.starts_at && period.ends_at == bill.ends_at)
+                        || (period.starts_at < bill.coverage_end() && period.ends_at > bill.starts_at)));
+                if let Some(bill) = existing {
+                    if bill.starts_at != period.starts_at || bill.ends_at != period.ends_at || bill.amount_nano_cny != amount_nano_cny {
+                        return bad("该渠道已有重叠账期，请在订阅成本账单中核对");
+                    }
+                } else {
+                    bills.push(crate::subscription_cost::new_period(&id, &name, period.starts_at, period.ends_at, amount_nano_cny, balance.as_ref()));
+                }
+            } else if !bills.iter().any(|bill| bill.account_id == id) {
+                return bad("请录入首期已支付的账期");
+            }
+            guard.subscription_cost_plans.insert(id, crate::subscription_cost::SubscriptionCostPlan { amount_nano_cny, auto_renew });
+        }
+    }
+    drop(guard);
+    state.persist_site_state().await;
+    Json(json!({"ok": true})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -6943,6 +7029,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             "last_balance_checked_at": acc.last_balance_checked_at,
             "last_balance_error": acc.last_balance_error,
             "managed_command_code_balance": acc.manages_command_code_balance(),
+            "monthly_cost": guard.subscription_cost_plans.contains_key(&acc.id),
             "owner_tenant_id": acc.owner_tenant_id,
             "owner_username": owner_username,
             "oauth_expires_at": oauth_expires_at,
@@ -7354,8 +7441,12 @@ async fn admin_delete_account(
     let mut guard = state.records.write().await;
     if let Some(acc) = guard.accounts.remove(&id) {
         guard.deleted_accounts.insert(id.clone(), acc);
+        let now = Utc::now();
         for bill in guard.subscription_costs.iter_mut().filter(|bill| bill.account_id == id) {
-            bill.closed_at.get_or_insert_with(Utc::now);
+            bill.close(now);
+        }
+        if let Some(plan) = guard.subscription_cost_plans.get_mut(&id) {
+            plan.auto_renew = false;
         }
     }
     guard.runtimes.remove(&id);
@@ -10034,9 +10125,9 @@ pub async fn probe_single_account_balance(
                     rec.last_balance_checked_at = Some(now);
                     rec.last_balance_error = None;
                     updated_acc = Some(rec.clone());
-                    for bill in guard.subscription_costs.iter_mut().filter(|bill| bill.account_id == id) {
-                        bill.account_usage(&res, now);
-                    }
+                    let name = rec.name.clone();
+                    let plan = guard.subscription_cost_plans.get(id).cloned();
+                    crate::subscription_cost::sync_periods(&mut guard.subscription_costs, id, &name, plan.as_ref(), Some(&res), None, now);
                 }
             }
             if let Some(acc) = updated_acc
@@ -14956,7 +15047,13 @@ pub async fn probe_account_usage_for_id(state: &AppState, id: &str) -> Result<Va
         }
         if let Some(rec) = guard.accounts.get_mut(id) {
             rec.oauth_quota = Some(normalized.clone());
-            Some(rec.clone())
+            let updated = rec.clone();
+            if provider == OAuthProvider::ChatGptCodex {
+                let plan = guard.subscription_cost_plans.get(id).cloned();
+                let expires = parse_subscription_expiry(tok.subscription_expires_at.as_deref());
+                crate::subscription_cost::sync_periods(&mut guard.subscription_costs, id, &updated.name, plan.as_ref(), None, expires, now);
+            }
+            Some(updated)
         } else {
             None
         }

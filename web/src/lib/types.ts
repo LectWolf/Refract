@@ -6,6 +6,29 @@ export type Protocol =
   | 'open_ai_image'
   | 'gemini_image';
 
+export interface SubscriptionCostPeriod {
+  starts_at: string;
+  ends_at: string;
+}
+
+export interface AccountCostSettings {
+  plan: { amount_nano_cny: number; auto_renew: boolean } | null;
+  latest: (SubscriptionCostPeriod & {
+    amount_nano_cny: number;
+    used_nano_cny: number;
+    idle_nano_cny: number;
+    remaining_nano_cny: number;
+    time_prorated: boolean;
+    settled: boolean;
+    settled_at: string | null;
+  }) | null;
+  detected_period: SubscriptionCostPeriod | null;
+}
+
+export type SaveAccountCostSettings =
+  | { mode: 'multiplier'; cost_multiplier_bps: number; model_cost_multipliers_bps: Record<string, number> }
+  | { mode: 'monthly'; amount_nano_cny: number; auto_renew: boolean; new_period?: SubscriptionCostPeriod };
+
 export type GroupCategory =
   | 'open_ai'
   | 'claude'
@@ -277,6 +300,7 @@ export interface AccountQuotaWindowStats {
 }
 
 export interface AccountWithHealth {
+  monthly_cost?: boolean;
   account: AccountAdminRecord;
   health: AccountHealth;
   active_concurrency?: number;

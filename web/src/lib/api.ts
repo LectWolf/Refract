@@ -1,5 +1,6 @@
 import type {
   AccountAdminRecord,
+  AccountCostSettings,
   AccountProxyConfig,
   AccountTestResult,
   AccountUsageStats,
@@ -34,6 +35,7 @@ import type {
   RectifierSettings,
   RedeemCodeRecord,
   RiskControlSettings,
+  SaveAccountCostSettings,
   SelfAccountStatsRange,
   SelfAccountUsageStats,
   SettingsData,
@@ -548,6 +550,14 @@ export function listSubscriptionCosts<T>(): Promise<T> {
 
 export function saveSubscriptionCost(payload: object): Promise<unknown> {
   return apiFetch('/admin/subscription-costs', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export function getAccountCostSettings(id: string): Promise<AccountCostSettings> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/cost-settings`);
+}
+
+export function saveAccountCostSettings(id: string, payload: SaveAccountCostSettings): Promise<{ ok: boolean }> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/cost-settings`, { method: 'PUT', body: JSON.stringify(payload) });
 }
 
 export async function listGroups(): Promise<GroupConfig[]> {
