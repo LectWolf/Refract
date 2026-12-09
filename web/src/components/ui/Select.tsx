@@ -27,7 +27,7 @@ interface SelectProps {
   menuMinWidth?: number;
   emptyText?: string;
   className?: string;
-  filterGroups?: { value: string; label: string }[];
+  filterGroups?: SelectOption[];
 }
 
 export function Select({
@@ -50,9 +50,11 @@ export function Select({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [filterGroup, setFilterGroup] = useState('');
+  const [filterOpen, setFilterOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const filterTriggerRef = useRef<HTMLButtonElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number; width: number }>({
     top: -9999,
     left: -9999,
@@ -60,6 +62,7 @@ export function Select({
   });
 
   const selected = options.find((o) => o.value === value);
+  const selectedGroup = filterGroups?.find((group) => group.value === filterGroup);
   const trimmedQuery = query.trim();
   const canUseCustom =
     Boolean(searchable && allowCustom && trimmedQuery) &&
@@ -77,11 +80,13 @@ export function Select({
     );
   }, [options, query, searchable, filterGroup]);
 
+  const visibleOptions = filterOpen ? filterGroups ?? [] : filteredOptions;
+
   const updatePos = useCallback(() => {
     const tr = triggerRef.current;
     if (!tr) return;
     const rect = tr.getBoundingClientRect();
-    const estHeight = Math.min(filteredOptions.length * 40 + (searchable ? 58 : 16), 310);
+    const estHeight = Math.min(visibleOptions.length * 40 + (searchable ? 58 : 16), 310);
     const spaceBelow = window.innerHeight - rect.bottom;
     const openUp = spaceBelow < estHeight && rect.top > estHeight;
     const top = openUp ? Math.max(8, rect.top - estHeight - 6) : rect.bottom + 6;
@@ -89,12 +94,13 @@ export function Select({
     const width = Math.min(Math.max(rect.width, minW), window.innerWidth - 16);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     setPos({ top, left, width });
-  }, [filteredOptions.length, fitWidth, menuMinWidth, searchable]);
+  }, [visibleOptions.length, fitWidth, menuMinWidth, searchable]);
 
   useEffect(() => {
     if (!open) {
       setQuery('');
       setFilterGroup('');
+      setFilterOpen(false);
       return;
     }
     if (searchable) {
@@ -157,7 +163,7 @@ export function Select({
               {prefix}
             </span>
           )}
-          {selected?.icon}
+          {selected?.icon && <span aria-hidden="true" className="inline-flex shrink-0">{selected.icon}</span>}
           <span className="truncate">
             {selected ? selected.label : value ? value : <span className="text-neutral-400">{placeholder}</span>}
           </span>
@@ -175,6 +181,13 @@ export function Select({
             {open && (
               <motion.div
                 ref={menuRef}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape' && filterOpen) {
+                    event.stopPropagation();
+                    setFilterOpen(false);
+                    filterTriggerRef.current?.focus();
+                  }
+                }}
                 initial={{ opacity: 0, y: -4, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: -4, scale: 0.98 }}
@@ -189,16 +202,19 @@ export function Select({
                 className="flex max-h-80 flex-col overflow-hidden rounded-xl border border-neutral-200/90 bg-white/98 shadow-xl shadow-black/10 backdrop-blur-xl dark:border-white/10 dark:bg-[#16161A]/98 dark:shadow-black/60"
               >
                 {searchable && (
-                  <div className="shrink-0 border-b border-neutral-200/80 bg-white/98 p-2 dark:border-white/10 dark:bg-[#16161A]/98">
-                    <div className="relative">
+                  <div className="flex shrink-0 items-center gap-2 border-b border-neutral-200/80 bg-white/98 p-2 dark:border-white/10 dark:bg-[#16161A]/98">
+                    <div className="relative min-w-0 flex-1">
                       <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
                       <FormInput
                         ref={searchInputRef}
                         type="text"
                         value={query}
-                        onChange={(e) => setQuery(e.target.value)}
+                        onChange={(e) => {
+                          setQuery(e.target.value);
+                          setFilterOpen(false);
+                        }}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && canUseCustom) {
+                          if (e.key === 'Enter' && canUseCustom && !filterOpen) {
                             e.preventDefault();
                             onChange(trimmedQuery);
                             setOpen(false);
@@ -208,17 +224,24 @@ export function Select({
                         className="h-8 w-full rounded-lg border border-neutral-200 bg-neutral-50 pl-8 pr-2.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-emerald-500/60 focus:outline-none dark:border-white/10 dark:bg-[#101015] dark:text-white"
                       />
                     </div>
-                    {filterGroups && filterGroups.length > 0 && (
-                      <select aria-label="筛选国家或地区" value={filterGroup} onChange={(event) => setFilterGroup(event.target.value)}
-                        className="input-field mt-2 h-8 text-xs">
-                        <option value="">全部国家或地区</option>
-                        {filterGroups.map((group) => <option key={group.value} value={group.value}>{group.label}</option>)}
-                      </select>
+                    {selectedGroup && (
+                      <button
+                        ref={filterTriggerRef}
+                        type="button"
+                        aria-label={`筛选国家或地区：${selectedGroup.label}`}
+                        aria-expanded={filterOpen}
+                        onClick={() => setFilterOpen((current) => !current)}
+                        className="flex h-8 max-w-[48%] shrink-0 items-center gap-1.5 rounded-lg border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-700 hover:bg-neutral-100 focus:border-emerald-500/60 focus:outline-none dark:border-white/10 dark:bg-[#101015] dark:text-neutral-200 dark:hover:bg-white/8"
+                      >
+                        {selectedGroup.icon && <span aria-hidden="true" className="inline-flex shrink-0">{selectedGroup.icon}</span>}
+                        <span className="truncate">{selectedGroup.label}</span>
+                        <ChevronDown className={`ml-auto h-3.5 w-3.5 shrink-0 text-neutral-400 transition-transform ${filterOpen ? 'rotate-180' : ''}`} />
+                      </button>
                     )}
                   </div>
                 )}
-                <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-1.5">
-                {canUseCustom && (
+                <div key={filterOpen ? 'groups' : 'options'} className="min-h-0 flex-1 space-y-1 overflow-y-auto p-1.5">
+                {!filterOpen && canUseCustom && (
                   <button
                     type="button"
                     onClick={() => {
@@ -231,19 +254,26 @@ export function Select({
                     <span className="shrink-0 text-[10px] opacity-80">Enter</span>
                   </button>
                 )}
-                {filteredOptions.length === 0 && !canUseCustom ? (
+                {visibleOptions.length === 0 && !canUseCustom ? (
                   <div className="px-3 py-4 text-center text-xs text-neutral-400">
                     {emptyText}
                   </div>
-                ) : filteredOptions.map((opt) => {
-                  const active = opt.value === value;
+                ) : visibleOptions.map((opt) => {
+                  const active = opt.value === (filterOpen ? filterGroup : value);
                   return (
                     <button
                       key={opt.value}
                       type="button"
+                      aria-pressed={filterOpen ? active : undefined}
                       onClick={() => {
-                        onChange(opt.value);
-                        setOpen(false);
+                        if (filterOpen) {
+                          setFilterGroup(opt.value);
+                          setFilterOpen(false);
+                          filterTriggerRef.current?.focus();
+                        } else {
+                          onChange(opt.value);
+                          setOpen(false);
+                        }
                       }}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs transition ${
                         active
@@ -252,7 +282,7 @@ export function Select({
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
-                        {opt.icon && <span className="shrink-0">{opt.icon}</span>}
+                        {opt.icon && <span aria-hidden="true" className="shrink-0">{opt.icon}</span>}
                         <div className="min-w-0">
                           <div className="break-all font-medium leading-snug">{opt.label}</div>
                           {opt.desc && (

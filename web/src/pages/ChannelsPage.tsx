@@ -118,6 +118,15 @@ function isUserOwnedChannel({ account, owner_tenant_id }: AccountWithHealth) {
   return Boolean(owner_tenant_id ?? account.owner_tenant_id);
 }
 
+function ChannelGroupBadge({ group }: { group: GroupConfig }) {
+  return (
+    <span className="inline-flex items-center gap-1 rounded-md border border-neutral-200/80 px-1.5 py-0.5 text-[10px] text-neutral-700 dark:border-white/10 dark:text-neutral-200">
+      <PlatformIcon platform={group.category} size={11} />
+      {group.name}
+    </span>
+  );
+}
+
 function ChannelGroupOverflow({ groups }: { groups: GroupConfig[] }) {
   const hiddenGroups = groups.slice(2);
   if (!hiddenGroups.length) return null;
@@ -126,11 +135,10 @@ function ChannelGroupOverflow({ groups }: { groups: GroupConfig[] }) {
     <Tooltip
       className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300"
       content={
-        <ul className="space-y-1">
+        <ul className="flex flex-wrap gap-1">
           {hiddenGroups.map((group) => (
-            <li key={group.id} className="flex items-start gap-1.5">
-              <span className="mt-0.5 shrink-0"><PlatformIcon platform={group.category} size={12} /></span>
-              <span>{group.name}</span>
+            <li key={group.id} className="min-w-0">
+              <ChannelGroupBadge group={group} />
             </li>
           ))}
         </ul>
@@ -2062,14 +2070,8 @@ export function ChannelsPage({
                           {boundGroups.length === 0 ? (
                             <span className="text-[11px] text-neutral-400">未分组</span>
                           ) : (
-                            boundGroups.slice(0, 2).map((g) => (
-                              <span
-                                key={g.id}
-                                className="inline-flex items-center gap-1 rounded-md border border-neutral-200/80 px-1.5 py-0.5 text-[10px] text-neutral-700 dark:border-white/10 dark:text-neutral-200"
-                              >
-                                <PlatformIcon platform={g.category} size={11} />
-                                {g.name}
-                              </span>
+                            boundGroups.slice(0, 2).map((group) => (
+                              <ChannelGroupBadge key={group.id} group={group} />
                             ))
                           )}
                           <ChannelGroupOverflow groups={boundGroups} />
@@ -2257,14 +2259,8 @@ export function ChannelsPage({
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
                       {formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
                     </span>
-                    {boundGroups.slice(0, 2).map((g) => (
-                      <span
-                        key={g.id}
-                        className="inline-flex items-center gap-1 rounded border border-neutral-200/80 px-1.5 py-0.5 dark:border-white/10"
-                      >
-                        <PlatformIcon platform={g.category} size={10} />
-                        {g.name}
-                      </span>
+                    {boundGroups.slice(0, 2).map((group) => (
+                      <ChannelGroupBadge key={group.id} group={group} />
                     ))}
                     <ChannelGroupOverflow groups={boundGroups} />
                   </div>
