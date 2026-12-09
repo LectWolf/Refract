@@ -906,6 +906,60 @@ async fn clear_account_transient_strikes(state: &AppState, account_id: &str) {
     }
 }
 
+fn apply_temporary_account_rule(
+    account: &mut crate::state::AccountAdminRecord,
+    error: &CanonicalError,
+    message: &str,
+    raw: &str,
+    now: DateTime<Utc>,
+    keyword_only: bool,
+) -> bool {
+    if !account.temp_unschedulable_enabled {
+        return false;
+    }
+    let matched = account.temp_unschedulable_rules.iter().find(|rule| {
+        if keyword_only && rule.keywords.is_empty() {
+            return false;
+        }
+        if rule.error_code != 0 && rule.error_code != error.http_status {
+            return false;
+        }
+        (rule.error_code != 0 && rule.keywords.is_empty())
+            || rule.keywords.iter().any(|keyword| {
+                let keyword = keyword.trim().to_ascii_lowercase();
+                !keyword.is_empty() && (message.contains(&keyword) || raw.contains(&keyword))
+            })
+    });
+    let Some(rule) = matched else { return false; };
+    let minutes = i64::from(rule.duration_minutes.max(1));
+    let until = now + chrono::Duration::minutes(minutes);
+    if account.temp_unschedulable_until.is_none_or(|current| until >= current) {
+        account.temp_unschedulable_until = Some(until);
+        account.temp_unschedulable_reason = Some(if rule.description.trim().is_empty() {
+            format!("规则命中 HTTP {} ({}m)", error.http_status, minutes)
+        } else {
+            rule.description.clone()
+        });
+    }
+    true
+}
+
+async fn apply_stream_account_rule(state: &AppState, account_id: &str, error: &CanonicalError) {
+    let message = error.message.to_ascii_lowercase();
+    let updated = {
+        let mut guard = state.records.write().await;
+        let Some(account) = guard.accounts.get_mut(account_id) else { return; };
+        if !apply_temporary_account_rule(account, error, &message, "", Utc::now(), true) {
+            return;
+        }
+        account.clone()
+    };
+    if updated.owner_tenant_id.is_none() {
+        state.sync_account_constraints_to_router(&updated);
+    }
+    state.persist_site_state().await;
+}
+
 /// Applies LinkSyncx-parity upstream error semantics (pool rolling breaker, temp_unschedulable rules,
 /// 403 3-strike + HTML/CF-1010 immunity, 401 1st-strike refresh window escalation, 429 exact reset, 529 overload).
 /// Returns `true` if the failure was handled via constraint isolation (without permanent AuthExpired disabling).
@@ -939,7 +993,10 @@ async fn handle_upstream_account_failure(
         let mut refresh_oauth = false;
         let mut handled_by_constraint = false;
 
-        if acc.pool_mode {
+        if apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, acc.pool_mode) {
+            persist = true;
+            handled_by_constraint = true;
+        } else if acc.pool_mode {
             acc.pool_failure_timestamps
                 .retain(|ts| (now - *ts).num_seconds() <= 60);
             acc.pool_failure_timestamps.push(now);
@@ -950,26 +1007,6 @@ async fn handle_upstream_account_failure(
                 persist = true;
             }
             handled_by_constraint = true;
-        } else if acc.temp_unschedulable_enabled {
-            let matched = acc.temp_unschedulable_rules.iter().find(|r| {
-                r.error_code == err.http_status
-                    && (r.keywords.is_empty()
-                        || r.keywords.iter().any(|kw| {
-                            let k = kw.trim().to_ascii_lowercase();
-                            !k.is_empty() && (body_lower.contains(&k) || msg_lower.contains(&k))
-                        }))
-            });
-            if let Some(rule) = matched.cloned() {
-                let mins = i64::from(rule.duration_minutes.max(1));
-                acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(mins));
-                acc.temp_unschedulable_reason = Some(if rule.description.trim().is_empty() {
-                    format!("规则命中 HTTP {} ({}m)", rule.error_code, mins)
-                } else {
-                    rule.description.clone()
-                });
-                persist = true;
-                handled_by_constraint = true;
-            }
         }
 
         if !acc.pool_mode && !handled_by_constraint {
@@ -1949,6 +1986,7 @@ async fn try_self_accounts_chat(
         let mut acc_conc_guard = Some(conc_guard);
 
         let runtime = UpstreamAccountRuntime {
+            public_only: acc.owner_tenant_id.is_some(),
             account_id: acc.id.clone(),
             endpoint: acc.runtime.endpoint.clone(),
             capabilities: acc.runtime.capabilities.clone(),
@@ -2043,7 +2081,9 @@ async fn try_self_accounts_chat(
                                 if let Some(ref rl) = report.rate_limits {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
-                                if !has_err {
+                                if let Some(error) = err_ref {
+                                    apply_stream_account_rule(&state_c, &acc_id_str, error).await;
+                                } else {
                                     clear_account_transient_strikes(&state_c, &acc_id_str).await;
                                 }
                                 state_c
@@ -3144,7 +3184,9 @@ async fn execute_chat_request_inner(
                                 if let Some(ref rl) = report.rate_limits {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
-                                if !has_err {
+                                if let Some(error) = err_ref {
+                                    apply_stream_account_rule(&state_c, &acc_id_str, error).await;
+                                } else {
                                     clear_account_transient_strikes(&state_c, &acc_id_str).await;
                                 }
                                 state_c
@@ -3640,6 +3682,7 @@ async fn try_self_accounts_image(
             continue;
         };
         let runtime = UpstreamAccountRuntime {
+            public_only: acc.owner_tenant_id.is_some(),
             account_id: acc.id.clone(),
             endpoint: acc.runtime.endpoint.clone(),
             capabilities: acc.runtime.capabilities.clone(),
@@ -4522,6 +4565,41 @@ mod tests {
                 assert!(a.temp_unschedulable_reason.as_deref().unwrap_or("").contains("pool_mode"));
             }
         }
+
+        // A keyword-only overload rule handles both HTTP and streamed failures, including pool mode.
+        for id in ["acc_std", "acc_pool"] {
+            let mut guard = state.records.write().await;
+            let account = guard.accounts.get_mut(id).unwrap();
+            account.temp_unschedulable_until = None;
+            account.temp_unschedulable_rules.push(crate::state::TempUnschedulableRule {
+                error_code: 0,
+                keywords: vec!["servers are currently overloaded".into()],
+                duration_minutes: 5,
+                description: "OAuth upstream overload".into(),
+            });
+        }
+        let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "generic unavailable");
+        apply_stream_account_rule(&state, "acc_pool", &unavailable).await;
+        assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
+
+        let message = "Our servers are currently overloaded. Please try again later.";
+        let http = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
+        let sse = CanonicalError::new(ErrorKind::UpstreamUnavailable, 500, message);
+        let start = Utc::now();
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &http).await.0);
+        assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
+        apply_stream_account_rule(&state, "acc_pool", &sse).await;
+        let guard = state.records.read().await;
+        for id in ["acc_std", "acc_pool"] {
+            let account = &guard.accounts[id];
+            let until = account.temp_unschedulable_until.unwrap();
+            assert_eq!(account.temp_unschedulable_reason.as_deref(), Some("OAuth upstream overload"));
+            assert!(until >= start + chrono::Duration::minutes(5));
+            assert!(until <= Utc::now() + chrono::Duration::minutes(5));
+            assert!(!self_account_available(account, "gpt-4o", start));
+            assert!(self_account_available(account, "gpt-4o", until + chrono::Duration::seconds(1)));
+        }
+
     }
 
     #[test]

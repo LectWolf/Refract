@@ -34,10 +34,24 @@ pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, CanonicalErro
 #[derive(Debug, Clone)]
 pub struct UpstreamAccountRuntime {
     pub account_id: String,
+    pub public_only: bool,
     pub endpoint: ProtocolEndpointConfig,
     pub capabilities: CapabilityFlags,
     pub proxy: AccountProxyConfig,
     pub profile: ProfileKind,
+}
+
+impl UpstreamAccountRuntime {
+    pub async fn client(&self, clients: &HttpClientPool) -> Result<reqwest::Client, CanonicalError> {
+        if self.public_only {
+            for url in std::iter::once(&self.endpoint.base_url).chain(self.endpoint.overrides.values()) {
+                crate::proxy::validate_public_url(url)?;
+            }
+            clients.client_for_public().await
+        } else {
+            clients.client_for(&self.proxy).await
+        }
+    }
 }
 
 /// Passive 5h/7d rate-limit snapshot extracted from Anthropic / OpenAI Codex response headers.
@@ -583,7 +597,10 @@ impl UpstreamDriver {
         extra_headers: Vec<(String, String)>,
         timeout: Duration,
     ) -> Result<reqwest::Response, CanonicalError> {
-        let client = self.clients.client_for(&account.proxy).await?;
+        if account.public_only {
+            crate::proxy::validate_public_url(url)?;
+        }
+        let client = account.client(&self.clients).await?;
         let is_codex = is_codex_backend_url(url);
         let is_compact = url.trim_end_matches('/').ends_with("/compact");
         let parsed_body = serde_json::from_slice::<Value>(&body).ok();

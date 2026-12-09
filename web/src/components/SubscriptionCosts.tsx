@@ -99,17 +99,17 @@ export function SubscriptionCosts() {
           <div className="rounded-xl bg-neutral-100 px-3 py-2.5 dark:bg-white/5" key={label}><span className="text-neutral-500">{label}</span><div className="font-mono-num mt-1 font-semibold">{formatCnyShort(value)}</div></div>,
         )}
       </div>
-      {ledger?.items.length ? <div className="overflow-x-auto">
-        <table className="w-full whitespace-nowrap text-left text-xs">
+      {ledger?.items.length ? <div className="md:overflow-x-auto">
+        <table className="responsive-records w-full whitespace-nowrap text-left text-xs">
           <thead className="text-neutral-500"><tr>{['渠道 / 账期（北京时间）', '实付', '摊销依据', '已用成本', '闲置成本', '剩余待摊', '状态', '操作'].map((title) => <th className="px-2 py-2 font-medium" key={title}>{title}</th>)}</tr></thead>
           <tbody className="divide-y divide-neutral-200 dark:divide-white/8">{ledger.items.map((bill) => <tr key={bill.id}>
-            <td className="px-2 py-2"><div className="font-medium">{bill.account_name}{bill.account_deleted && ' · 已删除'}</div><div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.starts_at))} 至 {formatTime.format(new Date(bill.ends_at))}</div></td>
-            <td className="px-2">{formatCnyShort(bill.amount_nano_cny)}</td>
-            <td className="px-2">{bill.time_prorated ? '按时间' : `${Number(bill.used_credits.toFixed(4))} / ${Number(bill.total_credits.toFixed(4))} 积分`}</td>
-            <td className="px-2">{formatCnyShort(bill.used_nano_cny)}</td>
-            <td className="px-2">{formatCnyShort(bill.idle_nano_cny)}</td>
-            <td className="px-2">{formatCnyShort(bill.remaining_nano_cny)}</td>
-            <td className="px-2">{bill.settled ? '已结算' : new Date(bill.starts_at).getTime() > Date.now() ? '待开始' : '账期中'}
+            <td data-mobile-label="渠道 / 账期（北京时间）" data-mobile-wide className="px-2 py-2"><div className="font-medium">{bill.account_name}{bill.account_deleted && ' · 已删除'}</div><div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.starts_at))} 至 {formatTime.format(new Date(bill.ends_at))}</div></td>
+            <td data-mobile-label="实付" className="px-2">{formatCnyShort(bill.amount_nano_cny)}</td>
+            <td data-mobile-label="摊销依据" className="px-2">{bill.time_prorated ? '按时间' : `${Number(bill.used_credits.toFixed(4))} / ${Number(bill.total_credits.toFixed(4))} 积分`}</td>
+            <td data-mobile-label="已用成本" className="px-2">{formatCnyShort(bill.used_nano_cny)}</td>
+            <td data-mobile-label="闲置成本" className="px-2">{formatCnyShort(bill.idle_nano_cny)}</td>
+            <td data-mobile-label="剩余待摊" className="px-2">{formatCnyShort(bill.remaining_nano_cny)}</td>
+            <td data-mobile-label="状态" className="px-2">{bill.settled ? '已结算' : new Date(bill.starts_at).getTime() > Date.now() ? '待开始' : '账期中'}
               {bill.settled_at && <div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.settled_at))}</div>}
             </td>
             <td className="px-2"><button type="button" className="btn-secondary h-7 px-2 text-xs" onClick={() => edit(bill)}>核对</button></td>

@@ -105,9 +105,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Once healthy, open `http://localhost:5173`. Default seeded admin credentials (override via environment variables before first boot):
-- **Email**: `admin@refract.dev`
-- **Password**: `refract123456`
+Once healthy, open `http://localhost:5173` and sign in with `REFRACT_DEFAULT_ADMIN_EMAIL` and the password set before the first boot.
 
 To upgrade an existing Docker Compose deployment:
 
@@ -153,10 +151,11 @@ See [deploy/openresty/refract.conf.example](deploy/openresty/refract.conf.exampl
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `REFRACT_LISTEN_ADDR` | `127.0.0.1:5173` | HTTP listen address (`0.0.0.0:5173` in containers) |
-| `REFRACT_ADMIN_TOKEN` | `refract-local-admin` | Bearer admin API token |
+| `REFRACT_ADMIN_TOKEN` | `refract-local-admin` in local development | Bearer admin API token. Set a unique secret of at least 24 characters for production. |
 | `REFRACT_DEFAULT_ADMIN_USERNAME` | `Admin` | Initial seeded admin display name |
 | `REFRACT_DEFAULT_ADMIN_EMAIL` | `admin@refract.dev` | Initial seeded admin login email |
-| `REFRACT_DEFAULT_ADMIN_PASSWORD` | `refract123456` | Initial seeded admin password |
+| `REFRACT_DEFAULT_ADMIN_PASSWORD` | `refract123456` in local development | Initial admin password. Production requires at least 12 characters to enable password login for the seeded admin. |
+| `REFRACT_TRUSTED_PROXY_IPS` | *(unset)* | Comma-separated IP addresses of trusted reverse proxy connections. Loopback is trusted by default. |
 | `DATABASE_URL` | *(unset)* | PostgreSQL connection URI; falls back to local file persistence if unset |
 | `REDIS_URL` | *(unset)* | Redis connection URI; falls back to in-memory state if unset |
 | `PG_MAX_CONNECTIONS` | `10` | Maximum PostgreSQL connection pool size |

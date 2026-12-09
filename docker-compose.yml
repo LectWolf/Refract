@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-refract}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-refract_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-refract}
     volumes:
       - pg_data:/var/lib/postgresql/data
@@ -44,11 +44,12 @@ services:
       - "${REFRACT_PORT:-5173}:5173"
     environment:
       REFRACT_LISTEN_ADDR: 0.0.0.0:5173
-      REFRACT_ADMIN_TOKEN: ${REFRACT_ADMIN_TOKEN:-refract-change-me}
+      REFRACT_ADMIN_TOKEN: ${REFRACT_ADMIN_TOKEN:?set REFRACT_ADMIN_TOKEN in .env}
       REFRACT_DEFAULT_ADMIN_USERNAME: ${REFRACT_DEFAULT_ADMIN_USERNAME:-Admin}
       REFRACT_DEFAULT_ADMIN_EMAIL: ${REFRACT_DEFAULT_ADMIN_EMAIL:-admin@refract.dev}
-      REFRACT_DEFAULT_ADMIN_PASSWORD: ${REFRACT_DEFAULT_ADMIN_PASSWORD:-refract123456}
-      DATABASE_URL: postgres://${POSTGRES_USER:-refract}:${POSTGRES_PASSWORD:-refract_change_me}@postgres:5432/${POSTGRES_DB:-refract}
+      REFRACT_DEFAULT_ADMIN_PASSWORD: ${REFRACT_DEFAULT_ADMIN_PASSWORD:-}
+      REFRACT_TRUSTED_PROXY_IPS: ${REFRACT_TRUSTED_PROXY_IPS:-}
+      DATABASE_URL: postgres://${POSTGRES_USER:-refract}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-refract}
       REDIS_URL: redis://redis:6379
       PG_MAX_CONNECTIONS: ${PG_MAX_CONNECTIONS:-16}
       REFRACT_WEB_DIR: /app/web/dist

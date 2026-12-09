@@ -32,7 +32,7 @@ pub fn spawn_failback_probe_loop(state: AppState) {
                 let Some(rt) = runtime else {
                     continue;
                 };
-                let Ok(client) = state.clients.client_for(&rt.proxy).await else {
+                let Ok(client) = rt.client(&state.clients).await else {
                     continue;
                 };
                 let probe_proto = rt

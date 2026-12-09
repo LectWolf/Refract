@@ -122,13 +122,13 @@ export function GroupPicker({
         {selected ? (
           <div className="flex min-w-0 items-center gap-2">
             <span
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ${getPlatformSpec(selected.category).badgeCls}`}
+              className={`inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium [&>svg]:shrink-0 ${getPlatformSpec(selected.category).badgeCls}`}
             >
               <PlatformIcon platform={selected.category} size={14} />
               <span className="truncate">{selected.name}</span>
               {(selected.effective_multiplier_bps ?? selected.rate_multiplier_bps) !==
               selected.rate_multiplier_bps ? (
-                <span className="inline-flex items-center gap-1 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/12">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/12">
                   <span className="line-through opacity-55">
                     {formatRate(selected.rate_multiplier_bps)}
                   </span>
@@ -137,7 +137,7 @@ export function GroupPicker({
                   </span>
                 </span>
               ) : (
-                <span className="rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/12">
+                <span className="shrink-0 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/12">
                   {formatRate(selected.rate_multiplier_bps)}
                 </span>
               )}
@@ -236,10 +236,10 @@ export function GroupPicker({
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span
-                              className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-xs font-semibold ${spec.badgeCls}`}
+                              className={`inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-0.5 text-xs font-semibold [&>svg]:shrink-0 ${spec.badgeCls}`}
                             >
                               <PlatformIcon platform={g.category} size={13} />
-                              <span>{g.name}</span>
+                              <span className="wrap-anywhere">{g.name}</span>
                             </span>
                             <span
                               className={`shrink-0 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold ${

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ use refract_upstream::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
@@ -159,6 +159,7 @@ pub struct ImageBatchRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthPkceSession {
+    pub owner_tenant_id: Option<Uuid>,
     pub session_id: String,
     pub platform: String,
     pub mode: String,
@@ -372,6 +373,17 @@ pub struct AccountAdminRecord {
 }
 
 impl AccountAdminRecord {
+    pub fn upstream_runtime(&self) -> UpstreamAccountRuntime {
+        UpstreamAccountRuntime {
+            account_id: self.id.clone(),
+            public_only: self.owner_tenant_id.is_some(),
+            endpoint: self.runtime.endpoint.clone(),
+            capabilities: self.runtime.capabilities.clone(),
+            proxy: self.runtime.proxy.clone(),
+            profile: self.runtime.profile,
+        }
+    }
+
     pub fn manages_command_code_balance(&self) -> bool {
         self.credential_kind == "api_key"
             && refract_upstream::is_command_code_endpoint(&self.runtime.endpoint.base_url)
@@ -1268,6 +1280,8 @@ struct SitePersistBlob {
     #[serde(default)]
     tenant_password_hashes: HashMap<Uuid, String>,
     #[serde(default)]
+    revoked_sessions: HashMap<String, i64>,
+    #[serde(default)]
     api_keys: HashMap<String, ApiKeyRecord>,
     #[serde(default)]
     pricing_rules: Vec<refract_store::ModelPriceRule>,
@@ -1302,6 +1316,8 @@ pub struct TenantRecord {
     pub email: Option<String>,
     #[serde(skip_serializing, default)]
     pub password_hash: String,
+    #[serde(default)]
+    pub session_revision: u64,
     pub role: String,
     pub balance_nano_cny: i64,
     pub rate_multiplier_bps: u32,
@@ -1349,10 +1365,35 @@ pub struct SessionInfo {
     pub username: String,
     pub email: Option<String>,
     pub role: String,
+    pub session_revision: u64,
 }
 
-pub fn hash_password(raw: &str) -> String {
+pub(crate) fn use_provider_oauth_endpoint(credential: &mut AccountCredential) {
+    if let AccountCredential::OAuth { provider, state } = credential {
+        state.token_url = match provider {
+            refract_upstream::OAuthProvider::ChatGptCodex => "https://auth.openai.com/oauth/token",
+            refract_upstream::OAuthProvider::Claude => "https://platform.claude.com/v1/oauth/token",
+            refract_upstream::OAuthProvider::Gemini => "https://oauth2.googleapis.com/token",
+        }.to_string();
+    }
+}
+
+fn legacy_password_digest(raw: &str) -> String {
     hash_secret(&format!("refract:pw:v1:{raw}"))
+}
+
+const PASSWORD_HASH_PREFIX: &str = "bcrypt-sha256:";
+
+fn encode_password(password: &str) -> Result<String, CanonicalError> {
+    bcrypt::hash(legacy_password_digest(password), 12)
+        .map(|hash| format!("{PASSWORD_HASH_PREFIX}{hash}"))
+        .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "无法保存密码"))
+}
+
+pub(crate) async fn hash_password(password: &str) -> Result<String, CanonicalError> {
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || encode_password(&password)).await
+        .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "无法保存密码"))?
 }
 
 pub(crate) fn is_legacy_bcrypt(hash: &str) -> bool {
@@ -1446,8 +1487,7 @@ pub struct LocalRuntimeRecords {
     pub tenants: HashMap<Uuid, TenantRecord>,
     pub api_keys: HashMap<String, ApiKeyRecord>,
     pub redeem_codes: HashMap<String, RedeemCodeRecord>,
-    pub sessions: HashMap<String, SessionInfo>,
-    pub revoked_sessions: HashSet<String>,
+    pub revoked_sessions: HashMap<String, i64>,
     pub channel_stats: HashMap<String, ChannelMonitorStats>,
     pub studio_jobs: HashMap<String, StudioJobRecord>,
     pub deleted_groups: HashMap<String, GroupConfig>,
@@ -1478,8 +1518,7 @@ impl Default for LocalRuntimeRecords {
             tenants: HashMap::new(),
             api_keys: HashMap::new(),
             redeem_codes: HashMap::new(),
-            sessions: HashMap::new(),
-            revoked_sessions: HashSet::new(),
+            revoked_sessions: HashMap::new(),
             channel_stats: HashMap::new(),
             studio_jobs: HashMap::new(),
             deleted_groups: HashMap::new(),
@@ -1521,6 +1560,7 @@ pub struct AppState {
     pub admin_token: String,
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
+    site_persist_lock: Arc<Mutex<()>>,
     pub account_inflight: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
@@ -1578,6 +1618,7 @@ impl AppState {
             admin_token: admin_token.into(),
             web_dir: None,
             site_state_path: None,
+            site_persist_lock: Arc::new(Mutex::new(())),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1651,6 +1692,12 @@ impl AppState {
             records.log_retention_days = store.get_log_retention_days().await?;
         }
         seed_local_dev_tenant(&mut records, false);
+        if cfg.database_url.is_none() && cfg.admin_token == "refract-local-admin"
+            && let Some(tenant) = records.tenants.values_mut().find(|tenant| tenant.role == "admin")
+            && tenant.password_hash.is_empty()
+        {
+            tenant.password_hash = legacy_password_digest("refract123456");
+        }
 
         let site_state_path = cfg
             .local_logs_path
@@ -1728,10 +1775,13 @@ impl AppState {
                 }
             }
             records.api_keys = blob.api_keys;
+            records.revoked_sessions = blob.revoked_sessions;
+            records.revoked_sessions.retain(|_, expires| *expires > Utc::now().timestamp());
             if !blob.accounts.is_empty() {
                 records.accounts = blob.accounts;
                 for acc in records.accounts.values() {
                     let rt = UpstreamAccountRuntime {
+                        public_only: acc.owner_tenant_id.is_some(),
                         account_id: acc.id.clone(),
                         endpoint: acc.runtime.endpoint.clone(),
                         capabilities: acc.runtime.capabilities.clone(),
@@ -1772,7 +1822,12 @@ impl AppState {
                 }
             }
             records.deleted_accounts = blob.deleted_accounts;
-            for (aid, cred) in blob.account_credentials {
+            for (aid, mut cred) in blob.account_credentials {
+                if records.accounts.get(&aid).or_else(|| records.deleted_accounts.get(&aid))
+                    .is_some_and(|account| account.owner_tenant_id.is_some())
+                {
+                    use_provider_oauth_endpoint(&mut cred);
+                }
                 creds.upsert(aid, cred).await;
             }
             if !blob.pricing_rules.is_empty() {
@@ -1838,6 +1893,7 @@ impl AppState {
             admin_token: cfg.admin_token.clone(),
             web_dir: cfg.web_dir.clone(),
             site_state_path,
+            site_persist_lock: Arc::new(Mutex::new(())),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1863,6 +1919,7 @@ impl AppState {
         if self.pg.is_none() && self.site_state_path.is_none() {
             return;
         }
+        let _persist = self.site_persist_lock.lock().await;
         let account_credentials = self.creds.snapshot_all().await;
         let pricing_rules = self.cache.pricing_snapshot().await.list_rules();
         let guard = self.records.read().await;
@@ -1910,6 +1967,7 @@ impl AppState {
             account_credentials,
             tenants: guard.tenants.clone(),
             tenant_password_hashes,
+            revoked_sessions: guard.revoked_sessions.clone(),
             api_keys: guard.api_keys.clone(),
             pricing_rules,
             redeem_codes: guard.redeem_codes.clone(),
@@ -2137,7 +2195,6 @@ impl AppState {
     ) -> Result<(String, TenantRecord, Option<String>), CanonicalError> {
         let ident = identifier.trim();
         let ident_lower = ident.to_ascii_lowercase();
-        let pw_hash = hash_password(password);
 
         let invalid = || CanonicalError::new(ErrorKind::Unauthorized, 401, "用户名/邮箱或密码错误");
         let matched = self.records.read().await
@@ -2153,25 +2210,28 @@ impl AppState {
             })
             .cloned()
             .ok_or_else(invalid)?;
-        let legacy = is_legacy_bcrypt(&matched.password_hash);
-        if legacy {
-            if password.len() > 72 { return Err(invalid()); }
-            let hash = matched.password_hash.clone();
-            let password = password.to_owned();
-            if !tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
-                .await.unwrap_or(false)
-            {
-                return Err(invalid());
+        let stored_hash = matched.password_hash.clone();
+        let pw_digest = legacy_password_digest(password);
+        let password = password.to_owned();
+        let upgrade = tokio::task::spawn_blocking(move || {
+            if let Some(hash) = stored_hash.strip_prefix(PASSWORD_HASH_PREFIX) {
+                return bcrypt::verify(&pw_digest, hash).unwrap_or(false).then_some(None);
             }
-        } else if matched.password_hash != pw_hash {
-            return Err(invalid());
-        }
+            let valid = if is_legacy_bcrypt(&stored_hash) {
+                password.len() <= 72 && bcrypt::verify(&password, &stored_hash).unwrap_or(false)
+            } else {
+                stored_hash == pw_digest
+            };
+            if !valid { return None; }
+            encode_password(&password).ok().map(Some)
+        }).await.ok().flatten().ok_or_else(invalid)?;
 
         let mut guard = self.records.write().await;
         let tenant = guard.tenants.get_mut(&matched.id)
-            .filter(|tenant| tenant.active && (tenant.password_hash == matched.password_hash || tenant.password_hash == pw_hash))
+            .filter(|tenant| tenant.active && tenant.password_hash == matched.password_hash)
             .ok_or_else(invalid)?;
-        if legacy { tenant.password_hash = pw_hash; }
+        let upgraded = upgrade.is_some();
+        if let Some(hash) = upgrade { tenant.password_hash = hash; }
         let matched = tenant.clone();
 
         let ttl_secs = if remember_me {
@@ -2184,9 +2244,9 @@ impl AppState {
             username: matched.username.clone(),
             email: matched.email.clone(),
             role: matched.role.clone(),
+            session_revision: matched.session_revision,
         };
-        let token = sign_session_token(&self.admin_token, &info, ttl_secs);
-        guard.sessions.insert(token.clone(), info);
+        let token = sign_session_token(&self.admin_token, &info, ttl_secs, remember_me);
         let local_key_hash = hash_secret(DEFAULT_LOCAL_DEV_KEY);
         let default_key = if guard.api_keys.contains_key(&local_key_hash) {
             Some(DEFAULT_LOCAL_DEV_KEY.to_string())
@@ -2194,66 +2254,49 @@ impl AppState {
             None
         };
         drop(guard);
-        if legacy { self.persist_site_state().await; }
+        if upgraded { self.persist_site_state().await; }
         Ok((token, matched, default_key))
     }
 
     pub async fn verify_session(&self, token: &str) -> Option<SessionInfo> {
-        {
-            let guard = self.records.read().await;
-            if guard.revoked_sessions.contains(token) {
-                return None;
-            }
-            if let Some(info) = guard.sessions.get(token) {
-                return Some(info.clone());
-            }
-        }
-
         let claims = verify_signed_session_token(&self.admin_token, token)?;
-        let mut guard = self.records.write().await;
-        if guard.revoked_sessions.contains(token) {
+        let guard = self.records.read().await;
+        if guard.revoked_sessions.contains_key(&hash_secret(token)) {
             return None;
         }
-        let tenant = guard.tenants.get(&claims.tenant_id).cloned().or_else(|| {
-            guard
-                .tenants
-                .values()
-                .find(|t| {
-                    t.active
-                        && (t.username == claims.username
-                            || (claims.email.is_some() && t.email == claims.email))
-                })
-                .cloned()
+        let tenant = guard.tenants.get(&claims.tenant_id).filter(|tenant| {
+            tenant.active && tenant.session_revision == claims.session_revision
         })?;
-        if !tenant.active {
-            return None;
-        }
-        let info = SessionInfo {
+        Some(SessionInfo {
             tenant_id: tenant.id,
             username: tenant.username.clone(),
             email: tenant.email.clone(),
             role: tenant.role.clone(),
-        };
-        guard.sessions.insert(token.to_string(), info.clone());
-        Some(info)
+            session_revision: tenant.session_revision,
+        })
     }
 
     pub fn maybe_renew_session(&self, token: &str, info: &SessionInfo) -> Option<String> {
         let claims = verify_signed_session_token(&self.admin_token, token)?;
         let now = Utc::now().timestamp();
         let remaining = claims.exp - now;
-        // Sliding renewal when less than 90 days remain on a 180-day session
-        if remaining < 90 * 86_400 {
-            Some(sign_session_token(&self.admin_token, info, 180 * 86_400))
+        // Tokens issued before this field existed keep their original expiration.
+        if claims.remember_me && remaining < 90 * 86_400 {
+            Some(sign_session_token(&self.admin_token, info, 180 * 86_400, true))
         } else {
             None
         }
     }
 
     pub async fn logout_session(&self, token: &str) {
-        let mut guard = self.records.write().await;
-        guard.sessions.remove(token);
-        guard.revoked_sessions.insert(token.to_string());
+        if let Some(claims) = verify_signed_session_token(&self.admin_token, token) {
+            let mut guard = self.records.write().await;
+            let now = Utc::now().timestamp();
+            guard.revoked_sessions.retain(|_, expires| *expires > now);
+            guard.revoked_sessions.insert(hash_secret(token), claims.exp);
+            drop(guard);
+            self.persist_site_state().await;
+        }
     }
 
     pub async fn is_admin_token(&self, token: &str) -> bool {
@@ -2495,6 +2538,7 @@ impl AppState {
             codes.remove(&key);
         }
 
+        let password_hash = hash_password(password).await?;
         let mut guard = self.records.write().await;
         let uname_lower = uname.to_ascii_lowercase();
         let email_lower = clean_email.as_deref().map(str::to_ascii_lowercase);
@@ -2544,7 +2588,8 @@ impl AppState {
             id: tenant_id,
             username: uname.to_string(),
             email: clean_email.clone(),
-            password_hash: hash_password(password),
+            password_hash,
+            session_revision: 0,
             role: "user".to_string(),
             balance_nano_cny: def_balance,
             rate_multiplier_bps: 10000,
@@ -2614,9 +2659,9 @@ impl AppState {
             username: user.username.clone(),
             email: user.email.clone(),
             role: user.role.clone(),
+            session_revision: user.session_revision,
         };
-        let token = sign_session_token(&self.admin_token, &info, 180 * 86_400);
-        guard.sessions.insert(token.clone(), info);
+        let token = sign_session_token(&self.admin_token, &info, 180 * 86_400, true);
         drop(guard);
         self.persist_site_state().await;
         Ok((token, user, raw_key))
@@ -3149,18 +3194,21 @@ fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords, dev_fixture: bool) {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin@refract.dev".to_string());
-    let default_password = std::env::var("REFRACT_DEFAULT_ADMIN_PASSWORD")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "refract123456".to_string());
+    let configured_password = std::env::var("REFRACT_DEFAULT_ADMIN_PASSWORD").ok();
+    let password_hash = if dev_fixture {
+        legacy_password_digest(configured_password.as_deref().unwrap_or("refract123456"))
+    } else {
+        configured_password.as_deref().filter(|value| value.len() >= 12 && *value != "refract123456")
+            .and_then(|password| encode_password(password).ok()).unwrap_or_default()
+    };
     records.tenants.insert(
         tenant_id,
         TenantRecord {
             id: tenant_id,
             username: default_username,
             email: Some(default_email),
-            password_hash: hash_password(&default_password),
+            password_hash,
+            session_revision: 0,
             role: "admin".to_string(),
             balance_nano_cny: if dev_fixture { 100 * NANO_PER_CNY } else { 0 },
             rate_multiplier_bps: 10000,
@@ -3223,6 +3271,12 @@ struct SignedSessionClaims {
     email: Option<String>,
     role: String,
     exp: i64,
+    #[serde(default)]
+    session_revision: u64,
+    #[serde(default)]
+    remember_me: bool,
+    #[serde(default)]
+    nonce: Uuid,
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -3282,13 +3336,16 @@ fn session_signing_key(admin_token: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn sign_session_token(admin_token: &str, info: &SessionInfo, ttl_secs: i64) -> String {
+fn sign_session_token(admin_token: &str, info: &SessionInfo, ttl_secs: i64, remember_me: bool) -> String {
     let claims = SignedSessionClaims {
         tenant_id: info.tenant_id,
         username: info.username.clone(),
         email: info.email.clone(),
         role: info.role.clone(),
         exp: Utc::now().timestamp() + ttl_secs,
+        session_revision: info.session_revision,
+        remember_me,
+        nonce: Uuid::now_v7(),
     };
     let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
     let payload_hex = to_hex(&payload_bytes);
@@ -3346,8 +3403,6 @@ mod tests {
         assert_eq!(user.balance_nano_cny, 0);
         assert!(default_key.is_none());
 
-        // Simulate server restart clearing in-memory sessions cache
-        state.records.write().await.sessions.clear();
         let recovered = state.verify_session(&token).await;
         assert!(recovered.is_some());
         assert_eq!(recovered.unwrap().tenant_id, user.id);
@@ -3556,6 +3611,7 @@ mod tests {
             username: "u1".to_string(),
             email: None,
             password_hash: String::new(),
+            session_revision: 0,
             role: "user".to_string(),
             balance_nano_cny: 0,
             rate_multiplier_bps: 10_000,
@@ -3605,6 +3661,7 @@ mod tests {
                 username: "inviter".into(),
                 email: None,
                 password_hash: String::new(),
+                session_revision: 0,
                 role: "user".into(),
                 balance_nano_cny: 0,
                 rate_multiplier_bps: 10_000,
@@ -3630,6 +3687,7 @@ mod tests {
                 username: "invitee".into(),
                 email: None,
                 password_hash: String::new(),
+                session_revision: 0,
                 role: "user".into(),
                 balance_nano_cny: 0,
                 rate_multiplier_bps: 10_000,
@@ -3725,13 +3783,15 @@ mod tests {
         assert!(state.login_with_password("migrated@example.com", "wrong password", false).await.is_err());
         assert_eq!(state.records.read().await.tenants[&id].password_hash, hash);
         assert!(state.login_with_password("migrated@example.com", "old account password", false).await.is_ok());
-        assert_eq!(state.records.read().await.tenants[&id].password_hash, hash_password("old account password"));
+        let guard = state.records.read().await;
+        let upgraded = guard.tenants[&id].password_hash.strip_prefix(PASSWORD_HASH_PREFIX).unwrap();
+        assert!(bcrypt::verify(legacy_password_digest("old account password"), upgraded).unwrap());
     }
 
     #[test]
     fn site_persist_blob_roundtrips_without_tenant_password_hash() {
         let mut records = LocalRuntimeRecords::default();
-        seed_local_dev_tenant(&mut records, false);
+        seed_local_dev_tenant(&mut records, true);
         let tenant = records.tenants.values().next().unwrap().clone();
         assert!(!tenant.password_hash.is_empty());
 

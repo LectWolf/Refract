@@ -58,7 +58,7 @@ export function Dialog({
           >
             {!hideHeader && (
               <div className="mb-4 flex shrink-0 items-start justify-between gap-4">
-                <div>
+                <div className="min-w-0 wrap-anywhere">
                   <h4 className="text-base font-semibold text-neutral-900 dark:text-neutral-50">
                     {title}
                   </h4>
@@ -71,7 +71,7 @@ export function Dialog({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-lg p-1.5 text-neutral-400 transition hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-white/10 dark:hover:text-neutral-100"
+                  className="shrink-0 rounded-lg p-1.5 text-neutral-400 transition hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-white/10 dark:hover:text-neutral-100"
                 >
                   <X className="h-4 w-4" />
                 </button>

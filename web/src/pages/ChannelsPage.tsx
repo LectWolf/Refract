@@ -1196,7 +1196,10 @@ export function ChannelsPage({
         .map((s) => Number(s.trim()))
         .filter((n) => Number.isFinite(n) && n >= 100 && n < 600),
       temp_unschedulable_enabled: aTempUnschedEnabled,
-      temp_unschedulable_rules: aTempUnschedRules,
+      temp_unschedulable_rules: aTempUnschedRules.map((rule) => ({
+        ...rule,
+        keywords: rule.keywords.map((value) => value.trim()).filter(Boolean),
+      })),
       auto_pause_5h_threshold: aAutoPause5h.trim() ? Number(aAutoPause5h) : null,
       auto_pause_7d_threshold: aAutoPause7d.trim() ? Number(aAutoPause7d) : null,
       compact_model_mapping: Object.fromEntries(
@@ -3285,7 +3288,7 @@ export function ChannelsPage({
                           onClick={() =>
                             setATempUnschedRules((prev) => [
                               ...prev,
-                              { error_code: 429, keywords: [], duration_minutes: 30, description: '' },
+                              { error_code: 429, keywords: [], duration_minutes: 5, description: '' },
                             ])
                           }
                           className="btn-secondary h-7 px-2 text-[11px]"
@@ -3295,31 +3298,34 @@ export function ChannelsPage({
                         </button>
                       </div>
                     </div>
+                    {aTempUnschedRules.length > 0 && (
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400">状态码填 0 时，按关键词匹配任意状态码</p>
+                    )}
                     {aTempUnschedRules.map((rule, rIdx) => (
                       <div key={rIdx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
                         <FormInput
                           type="number"
+                          min={0}
+                          max={599}
+                          aria-label="HTTP 状态码"
                           value={rule.error_code}
                           onChange={(e) =>
                             setATempUnschedRules((prev) =>
-                              prev.map((x, i) => (i === rIdx ? { ...x, error_code: Number(e.target.value) || 429 } : x)),
+                              prev.map((x, i) => (i === rIdx ? { ...x, error_code: Number(e.target.value) } : x)),
                             )
                           }
                           placeholder="状态码"
                           className="input-field font-mono-num h-8 text-xs sm:col-span-2"
                         />
                         <FormInput
-                          value={rule.keywords.join(', ')}
+                          value={rule.keywords.join(',')}
                           onChange={(e) =>
                             setATempUnschedRules((prev) =>
                               prev.map((x, i) =>
                                 i === rIdx
                                   ? {
                                       ...x,
-                                      keywords: e.target.value
-                                        .split(',')
-                                        .map((s) => s.trim())
-                                        .filter(Boolean),
+                                      keywords: e.target.value.split(','),
                                     }
                                   : x,
                               ),

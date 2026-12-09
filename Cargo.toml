@@ -33,10 +33,10 @@ refract-router = { path = "crates/refract-router" }
 refract-store = { path = "crates/refract-store" }
 refract-upstream = { path = "crates/refract-upstream" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "socks", "rustls-tls", "http2", "charset"] }
-rsa = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = { version = "0.10", features = ["oid"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "uuid", "chrono", "migrate", "macros"] }
 thiserror = "2"

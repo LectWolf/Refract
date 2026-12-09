@@ -923,8 +923,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
             尚未导入 Clash 订阅，点击右上角「导入 Clash 订阅」开始添加。
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+          <div className="md:overflow-x-auto">
+            <table className="responsive-records w-full text-left text-xs">
               <thead className="border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] uppercase tracking-wider text-neutral-400 dark:border-white/8 dark:bg-[#141417]">
                 <tr>
                   <th className="whitespace-nowrap px-5 py-3 font-medium">订阅名称 / 来源</th>
@@ -947,7 +947,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                       key={sub.id}
                       className="transition-colors hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]"
                     >
-                      <td className="max-w-[260px] px-5 py-3.5 align-middle">
+                      <td data-mobile-label="订阅名称 / 来源" data-mobile-wide className="md:max-w-[260px] px-5 py-3.5 align-middle">
                         <div className="flex items-center gap-2">
                           <Rss className="h-3.5 w-3.5 shrink-0 text-sky-500" />
                           <span className="truncate font-semibold text-neutral-900 dark:text-neutral-50">
@@ -958,7 +958,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                           {sub.url || 'YAML / 节点文本导入'}
                         </div>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-3.5 align-middle">
+                      <td data-mobile-label="节点统计" className="whitespace-nowrap px-3 py-3.5 align-middle">
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono-num font-semibold text-neutral-900 dark:text-neutral-100">
                             {sub.node_count} 可用
@@ -975,10 +975,10 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                           </div>
                         ) : null}
                       </td>
-                      <td className="w-52 px-3 py-3.5 align-middle">
+                      <td data-mobile-label="流量配额" className="md:w-52 px-3 py-3.5 align-middle">
                         {pct !== null ? (
                           <div className="space-y-1">
-                            <div className="flex justify-between font-mono text-[10px] text-neutral-500 dark:text-neutral-300">
+                            <div className="flex flex-wrap justify-between gap-x-1 font-mono text-[10px] text-neutral-500 dark:text-neutral-300">
                               <span>
                                 {formatBytes(used)} / {formatBytes(total)}
                               </span>
@@ -999,14 +999,14 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                           <span className="text-neutral-400">-</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-3.5 align-middle text-[11px] text-neutral-500 dark:text-neutral-400">
+                      <td data-mobile-label="到期与同步" data-mobile-wide className="whitespace-nowrap px-3 py-3.5 align-middle text-[11px] text-neutral-500 dark:text-neutral-400">
                         <div>{sub.expire_at ? `到期 ${sub.expire_at.slice(0, 10)}` : '无到期信息'}</div>
                         <div className="mt-0.5 text-[10px] text-neutral-400">
                           同步于 {new Date(sub.updated_at).toLocaleString()}
                         </div>
                       </td>
-                      <td className="whitespace-nowrap px-5 py-3.5 text-right align-middle">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td data-mobile-wide className="whitespace-nowrap px-5 py-3.5 text-right align-middle">
+                        <div className="inline-flex flex-wrap items-center gap-1.5 md:flex-nowrap">
                           <Tooltip content="配置订阅过滤关键词">
                             <button
                               type="button"

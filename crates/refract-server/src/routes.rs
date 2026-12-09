@@ -450,7 +450,24 @@ fn clean_forwarded_ip_token(raw: &str) -> Option<String> {
 }
 
 fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    for hdr in ["cf-connecting-ip", "true-client-ip", "x-real-ip"] {
+    static TRUSTED_PROXIES: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    let trusted_proxies = TRUSTED_PROXIES.get_or_init(|| {
+        std::env::var("REFRACT_TRUSTED_PROXY_IPS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|value| value.trim().parse().ok())
+            .collect()
+    });
+    let trust_forwarded = peer.is_some_and(|addr| {
+        let ip = addr.ip().to_canonical();
+        ip.is_loopback() || trusted_proxies.contains(&ip)
+    });
+    if !trust_forwarded {
+        return peer
+            .map(|addr| addr.ip().to_string())
+            .unwrap_or_else(|| "local".to_string());
+    }
+    for hdr in ["x-real-ip", "cf-connecting-ip", "true-client-ip"] {
         if let Some(raw) = headers.get(hdr).and_then(|v| v.to_str().ok())
             && let Some(ip) = clean_forwarded_ip_token(raw)
         {
@@ -2326,7 +2343,7 @@ async fn handle_anthropic_count_tokens(
     };
 
     for acc in candidates.into_iter().take(2) {
-        if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
+        if let Ok(client) = acc.upstream_runtime().client(&state.clients).await {
             let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
             let url = format!("{base}/v1/messages/count_tokens");
             let auth = state
@@ -2381,7 +2398,7 @@ async fn handle_responses_input_tokens(
     };
 
     for acc in candidates.into_iter().take(2) {
-        if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
+        if let Ok(client) = acc.upstream_runtime().client(&state.clients).await {
             let responses_url =
                 acc.runtime
                     .endpoint
@@ -2438,7 +2455,7 @@ async fn handle_get_response_by_id(
     };
 
     for acc in candidates.into_iter().take(3) {
-        if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
+        if let Ok(client) = acc.upstream_runtime().client(&state.clients).await {
             let responses_url =
                 acc.runtime
                     .endpoint
@@ -2523,7 +2540,7 @@ async fn handle_openai_embeddings(
     let req_id = Uuid::now_v7();
     let started = std::time::Instant::now();
     for acc in candidates.into_iter().take(4) {
-        let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await else {
+        let Ok(client) = acc.upstream_runtime().client(&state.clients).await else {
             continue;
         };
         let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
@@ -3285,6 +3302,10 @@ async fn auth_forgot_password_reset(
         codes.remove(&canon_key);
     }
 
+    let password_hash = match hash_password(new_pw).await {
+        Ok(hash) => hash,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+    };
     let updated = {
         let mut guard = state.records.write().await;
         let alias_dedup = guard.site_settings.email_alias_dedup_enabled;
@@ -3303,8 +3324,8 @@ async fn auth_forgot_password_reset(
         if let Some(tid) = target_id
             && let Some(t) = guard.tenants.get_mut(&tid)
         {
-            t.password_hash = hash_password(new_pw);
-            guard.sessions.retain(|_, s| s.tenant_id != tid);
+            t.password_hash = password_hash;
+            t.session_revision = t.session_revision.saturating_add(1);
             true
         } else {
             false
@@ -3652,9 +3673,24 @@ async fn studio_create_job(
     Json(job).into_response()
 }
 
+async fn resolve_console_snapshot(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<refract_store::ApiKeySnapshot, Response> {
+    resolve_user_identity(state, headers, false).await
+}
+
 async fn resolve_user_snapshot(
     state: &AppState,
     headers: &HeaderMap,
+) -> Result<refract_store::ApiKeySnapshot, Response> {
+    resolve_user_identity(state, headers, true).await
+}
+
+async fn resolve_user_identity(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_api_key: bool,
 ) -> Result<refract_store::ApiKeySnapshot, Response> {
     let Some(raw) = extract_bearer_or_api_key(headers) else {
         let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少身份凭据，请重新登录");
@@ -3707,6 +3743,10 @@ async fn resolve_user_snapshot(
         }
     }
 
+    if !allow_api_key {
+        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "此操作需要控制台登录");
+        return Err(error_to_http_response(&err, Protocol::OpenAiChat));
+    }
     state
         .authenticate_api_key(&raw)
         .await
@@ -3813,7 +3853,7 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4019,7 +4059,7 @@ async fn user_create_key(
     headers: HeaderMap,
     Json(req): Json<UserCreateKeyReq>,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4187,7 +4227,7 @@ async fn user_update_key(
     headers: HeaderMap,
     Json(req): Json<UserUpdateKeyReq>,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4328,7 +4368,7 @@ async fn user_delete_key(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4358,7 +4398,7 @@ async fn user_restore_key(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4388,7 +4428,7 @@ async fn user_toggle_key(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -5534,7 +5574,7 @@ async fn user_redeem(
     headers: HeaderMap,
     Json(req): Json<RedeemReq>,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -5780,7 +5820,7 @@ async fn user_create_payment_order(
     headers: HeaderMap,
     Json(req): Json<CreatePaymentOrderReq>,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -5980,6 +6020,7 @@ async fn user_get_payment_order(
         let client = reqwest::Client::new();
         if let Ok(q) = payment::alipay_trade_query(&client, &provider, &out_trade_no).await
             && (q.trade_status == "TRADE_SUCCESS" || q.trade_status == "TRADE_FINISHED")
+            && payment_amount_matches(q.total_amount.as_deref(), order.amount_nano_cny)
             && let Ok(updated) =
                 settle_payment_order_paid(&state, &out_trade_no, q.trade_no.as_deref()).await
         {
@@ -5995,7 +6036,7 @@ async fn user_cancel_payment_order(
     Path(out_trade_no): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -6053,6 +6094,29 @@ async fn user_cancel_payment_order(
     Json(json!({ "order": order })).into_response()
 }
 
+fn payment_amount_matches(raw: Option<&str>, expected_nano: i64) -> bool {
+    let Some(raw) = raw.map(str::trim) else {
+        return false;
+    };
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.len() > 9 {
+        return false;
+    }
+    let fractional_nano = fraction.parse::<i64>().unwrap_or(0) * 10_i64.pow(9 - fraction.len() as u32);
+    whole.parse::<i64>().ok()
+        .and_then(|whole| whole.checked_mul(NANO_PER_CNY))
+        .and_then(|whole| whole.checked_add(fractional_nano))
+        == Some(expected_nano)
+        && expected_nano > 0
+}
+
 async fn alipay_notify(
     State(state): State<AppState>,
     axum::Form(params): axum::Form<BTreeMap<String, String>>,
@@ -6079,7 +6143,7 @@ async fn alipay_notify(
     let (Some(order), Some(provider)) = (order_opt, provider_opt) else {
         return (StatusCode::BAD_REQUEST, "fail").into_response();
     };
-    if provider.public_key.trim().is_empty() {
+    if provider.provider_type != "alipay" || provider.public_key.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "fail").into_response();
     }
     match payment::verify_alipay_notify_params(&params, &provider.public_key) {
@@ -6089,13 +6153,7 @@ async fn alipay_notify(
     if trade_status != "TRADE_SUCCESS" && trade_status != "TRADE_FINISHED" {
         return (StatusCode::OK, "success").into_response();
     }
-    if let Some(total_amount_str) = params.get("total_amount")
-        && let (Ok(cb_amt), Ok(ord_amt)) = (
-            total_amount_str.trim().parse::<f64>(),
-            order.amount_cny.trim().parse::<f64>(),
-        )
-        && (cb_amt - ord_amt).abs() > 0.011
-    {
+    if !payment_amount_matches(params.get("total_amount").map(String::as_str), order.amount_nano_cny) {
         return (StatusCode::BAD_REQUEST, "fail").into_response();
     }
 
@@ -6130,20 +6188,14 @@ async fn handle_epay_notify_params(
     let (Some(order), Some(provider)) = (order_opt, provider_opt) else {
         return (StatusCode::BAD_REQUEST, "fail").into_response();
     };
-    if provider.merchant_key.trim().is_empty() || !payment::verify_epay_md5(&params, &provider.merchant_key)
+    if provider.provider_type != "epay" || provider.merchant_key.trim().is_empty() || !payment::verify_epay_md5(&params, &provider.merchant_key)
     {
         return (StatusCode::BAD_REQUEST, "fail").into_response();
     }
     if trade_status != "TRADE_SUCCESS" {
         return (StatusCode::OK, "success").into_response();
     }
-    if let Some(money_str) = params.get("money")
-        && let (Ok(cb_amt), Ok(ord_amt)) = (
-            money_str.trim().parse::<f64>(),
-            order.amount_cny.trim().parse::<f64>(),
-        )
-        && (cb_amt - ord_amt).abs() > 0.011
-    {
+    if !payment_amount_matches(params.get("money").map(String::as_str), order.amount_nano_cny) {
         return (StatusCode::BAD_REQUEST, "fail").into_response();
     }
     match settle_payment_order_paid(&state, out_trade_no, trade_no).await {
@@ -7427,6 +7479,7 @@ async fn admin_upsert_account(
     }
 
     let runtime = UpstreamAccountRuntime {
+        public_only: false,
         account_id: id.clone(),
         endpoint: endpoint.clone(),
         capabilities: req.capabilities.clone(),
@@ -7603,6 +7656,7 @@ async fn admin_restore_account(
         );
     };
     let runtime = UpstreamAccountRuntime {
+        public_only: acc.owner_tenant_id.is_some(),
         account_id: acc.id.clone(),
         endpoint: acc.runtime.endpoint.clone(),
         capabilities: acc.runtime.capabilities.clone(),
@@ -7667,6 +7721,7 @@ async fn admin_duplicate_account(
     copy.openai_403_strikes.clear();
     copy.pool_failure_timestamps.clear();
     let runtime = UpstreamAccountRuntime {
+        public_only: copy.owner_tenant_id.is_some(),
         account_id: new_id.clone(),
         endpoint: copy.runtime.endpoint.clone(),
         capabilities: copy.runtime.capabilities.clone(),
@@ -7869,6 +7924,7 @@ async fn admin_import_accounts(
         };
         state.router.upsert_account(slot);
         let runtime = UpstreamAccountRuntime {
+            public_only: false,
             account_id: id.clone(),
             endpoint: endpoint.clone(),
             capabilities: capabilities.clone(),
@@ -8373,7 +8429,7 @@ async fn run_single_channel_check(state: &AppState, id: &str) -> Result<Value, C
     let (Some(runtime), Some(acc)) = (runtime, acc) else {
         return Err(CanonicalError::bad_request("未找到该渠道账户"));
     };
-    let client = state.clients.client_for(&runtime.proxy).await?;
+    let client = runtime.client(&state.clients).await?;
     let proto_order = [
         Protocol::OpenAiResponses,
         Protocol::OpenAiChat,
@@ -8751,7 +8807,7 @@ async fn probe_account_protocols_internal(
     let (Some(runtime), Some(acc)) = (runtime, acc) else {
         return Err(CanonicalError::bad_request("未找到该上游账户"));
     };
-    let client = state.clients.client_for(&runtime.proxy).await?;
+    let client = runtime.client(&state.clients).await?;
 
     let has_img_cap = account_has_image_capability(&acc, &groups)
         || override_model
@@ -8949,7 +9005,7 @@ async fn run_auto_probe_for_account(state: AppState, id: String, fetch_models_fi
             }
             None => (None, None),
         };
-        if let Ok(client) = state.clients.client_for(&runtime.proxy).await
+        if let Ok(client) = runtime.client(&state.clients).await
             && let Ok((models, _)) =
                 fetch_models_from_upstream(&client, &runtime.endpoint.base_url, tok.as_deref(), acct_id.as_deref()).await
             && !models.is_empty()
@@ -9026,7 +9082,7 @@ async fn test_account_connection_inner(
             Protocol::OpenAiChat,
         );
     };
-    let client = match state.clients.client_for(&runtime.proxy).await {
+    let client = match runtime.client(&state.clients).await {
         Ok(c) => c,
         Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
     };
@@ -9559,6 +9615,7 @@ async fn admin_test_account_connection(
 async fn fetch_account_models_inner(
     state: AppState,
     req: FetchAccountModelsReq,
+    public_only: bool,
 ) -> Response {
     let (stored_runtime, stored_proxy_cfg) = if let Some(aid) = req.account_id.as_deref() {
         let guard = state.records.read().await;
@@ -9594,6 +9651,10 @@ async fn fetch_account_models_inner(
         );
     }
 
+    let public_only = public_only || stored_runtime.as_ref().is_some_and(|rt| rt.public_only);
+    if public_only && let Err(error) = refract_upstream::proxy::validate_public_url(&base_url) {
+        return error_to_http_response(&error, Protocol::OpenAiChat);
+    }
     let (token, stored_chatgpt_account_id) = if let Some(k) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         (Some(k.to_string()), None)
     } else if let Some(aid) = req.account_id.as_deref() {
@@ -9628,7 +9689,11 @@ async fn fetch_account_models_inner(
     let proxy_cfg = stored_proxy_cfg
         .or_else(|| stored_runtime.as_ref().map(|r| r.proxy.clone()))
         .unwrap_or_default();
-    let client = match state.clients.client_for(&proxy_cfg).await {
+    let client = match if public_only {
+        state.clients.client_for_public().await
+    } else {
+        state.clients.client_for(&proxy_cfg).await
+    } {
         Ok(c) => c,
         Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
     };
@@ -10187,7 +10252,7 @@ pub async fn probe_single_account_balance(
         Some(config) => resolve_balance_probe_config(config, saved_cfg.as_ref())?,
         None => configured_cfg.ok_or_else(|| CanonicalError::bad_request("该账户尚未配置余额查询模板"))?,
     };
-    let client = state.clients.client_for(&runtime.proxy).await?;
+    let client = runtime.client(&state.clients).await?;
     let (raw_api_key, raw_access_token) = match state.creds.get(id).await {
         Some(AccountCredential::ApiKey { key, .. }) => (Some(key), None),
         Some(AccountCredential::OAuth { state: st, .. }) => (None, Some(st.access_token)),
@@ -10199,6 +10264,11 @@ pub async fn probe_single_account_balance(
         raw_api_key.as_deref(),
         raw_access_token.as_deref(),
     );
+    if runtime.public_only && !matches!(cfg.template.as_deref(), Some("command_code" | "open_design")) {
+        refract_upstream::proxy::validate_public_url(&refract_upstream::probe::render_probe_url(
+            &cfg.url_template, runtime.endpoint.base_url.trim_end_matches('/'),
+        ))?;
+    }
     let auth_headers = if cfg.template.as_deref() == Some("command_code") {
         let key = raw_api_key
             .as_deref()
@@ -10835,8 +10905,13 @@ async fn admin_create_tenant(
             );
         }
         hash
+    } else if let Some(password) = req.password.as_deref().filter(|value| !value.trim().is_empty()) {
+        match hash_password(password).await {
+            Ok(hash) => hash,
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        }
     } else {
-        hash_password(req.password.as_deref().unwrap_or("123456"))
+        String::new()
     };
     let role = match req.role.as_deref() {
         Some("admin") => "admin".to_string(),
@@ -10848,6 +10923,7 @@ async fn admin_create_tenant(
         username: req.username,
         email: req.email.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         password_hash,
+        session_revision: 0,
         role,
         balance_nano_cny: req.balance_nano_cny.unwrap_or(0),
         rate_multiplier_bps: req.rate_multiplier_bps.unwrap_or(10000),
@@ -10908,6 +10984,14 @@ async fn admin_update_tenant(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
+    let password_hash = if let Some(password) = req.password.as_deref().map(str::trim).filter(|value| value.len() >= 6) {
+        match hash_password(password).await {
+            Ok(hash) => Some(hash),
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        }
+    } else {
+        None
+    };
     let mut guard = state.records.write().await;
     let Some(t) = guard.tenants.get_mut(&id) else {
         return error_to_http_response(
@@ -10928,10 +11012,9 @@ async fn admin_update_tenant(
         let clean = e.trim().to_string();
         t.email = if clean.is_empty() { None } else { Some(clean) };
     }
-    if let Some(pw) = req.password
-        && pw.trim().len() >= 6
-    {
-        t.password_hash = hash_password(pw.trim());
+    if let Some(hash) = password_hash {
+        t.password_hash = hash;
+        t.session_revision = t.session_revision.saturating_add(1);
     }
     if let Some(r) = req.role {
         t.role = if r == "admin" {
@@ -12049,7 +12132,7 @@ pub async fn probe_all_upstream_rates(state: &AppState) -> UpstreamProbeRuntimeS
             });
             continue;
         }
-        let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await else {
+        let Ok(client) = acc.upstream_runtime().client(&state.clients).await else {
             results.push(UpstreamProbeAccountResult {
                 account_id: acc.id,
                 account_name: acc.name,
@@ -12364,7 +12447,7 @@ async fn user_get_aff(State(state): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 async fn user_transfer_aff(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let snap = match resolve_user_snapshot(&state, &headers).await {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -13872,20 +13955,23 @@ async fn admin_fetch_account_models(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
-    fetch_account_models_inner(state, req).await
+    fetch_account_models_inner(state, req, false).await
 }
 
 async fn oauth_generate_url_inner(
     state: AppState,
     req: OAuthGenerateUrlReq,
+    owner_tenant_id: Option<Uuid>,
 ) -> Response {
     let plat = req.platform.trim().to_ascii_lowercase();
     let mode = req.mode.unwrap_or_else(|| "oauth".to_string());
-    let u1 = Uuid::now_v7();
-    let u2 = Uuid::now_v7();
     let mut verifier_bytes = [0u8; 32];
-    verifier_bytes[..16].copy_from_slice(u1.as_bytes());
-    verifier_bytes[16..].copy_from_slice(u2.as_bytes());
+    if getrandom::getrandom(&mut verifier_bytes).is_err() {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::Internal, 500, "无法生成 OAuth 授权会话"),
+            Protocol::OpenAiChat,
+        );
+    }
     let code_verifier = base64url_encode(&verifier_bytes);
     let challenge_digest = Sha256::digest(code_verifier.as_bytes());
     let code_challenge = base64url_encode(&challenge_digest);
@@ -13955,6 +14041,7 @@ async fn oauth_generate_url_inner(
     }
 
     let sess = OAuthPkceSession {
+        owner_tenant_id,
         session_id: session_id.clone(),
         platform: plat,
         mode,
@@ -13966,11 +14053,12 @@ async fn oauth_generate_url_inner(
         proxy_id: req.proxy_id.filter(|s| !s.trim().is_empty()),
         created_at: Utc::now(),
     };
-    state
-        .oauth_sessions
-        .lock()
-        .expect("oauth_sessions lock")
-        .insert(session_id.clone(), sess);
+    {
+        let mut sessions = state.oauth_sessions.lock().expect("oauth_sessions lock");
+        let cutoff = Utc::now() - chrono::Duration::minutes(10);
+        sessions.retain(|_, session| session.created_at > cutoff);
+        sessions.insert(session_id.clone(), sess);
+    }
 
     Json(json!({
         "session_id": session_id,
@@ -14053,12 +14141,13 @@ async fn admin_oauth_generate_url(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
-    oauth_generate_url_inner(state, req).await
+    oauth_generate_url_inner(state, req, None).await
 }
 
 async fn oauth_exchange_inner(
     state: AppState,
     req: OAuthExchangeReq,
+    owner_tenant_id: Option<Uuid>,
 ) -> Response {
     let sess = {
         state
@@ -14066,6 +14155,8 @@ async fn oauth_exchange_inner(
             .lock()
             .expect("oauth_sessions lock")
             .get(&req.session_id)
+            .filter(|session| session.owner_tenant_id == owner_tenant_id
+                && session.created_at > Utc::now() - chrono::Duration::minutes(10))
             .cloned()
     };
     let Some(sess) = sess else {
@@ -14082,7 +14173,13 @@ async fn oauth_exchange_inner(
             Protocol::OpenAiChat,
         );
     };
-    let effective_state = maybe_state.unwrap_or_else(|| sess.state.clone());
+    if maybe_state.as_deref().is_some_and(|value| value != sess.state) {
+        return error_to_http_response(
+            &CanonicalError::bad_request("OAuth 回调状态不匹配，请重新授权"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let effective_state = sess.state.clone();
 
     let proxy_cfg = if let Some(ref pid) = sess.proxy_id {
         let guard = state.records.read().await;
@@ -14095,7 +14192,11 @@ async fn oauth_exchange_inner(
     } else {
         AccountProxyConfig::Direct
     };
-    let client = match state.clients.client_for(&proxy_cfg).await {
+    let client = match if owner_tenant_id.is_some() {
+        state.clients.client_for_public().await
+    } else {
+        state.clients.client_for(&proxy_cfg).await
+    } {
         Ok(c) => c,
         Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
     };
@@ -14241,6 +14342,7 @@ async fn oauth_exchange_inner(
         _ => "https://chatgpt.com/backend-api/codex",
     };
 
+    state.oauth_sessions.lock().expect("oauth_sessions lock").remove(&req.session_id);
     Json(json!({
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -14505,6 +14607,7 @@ struct OAuthRefreshTokenExchangeReq {
 async fn oauth_refresh_token_inner(
     state: AppState,
     req: OAuthRefreshTokenExchangeReq,
+    public_only: bool,
 ) -> Response {
     let rt = req.refresh_token.trim();
     if rt.is_empty() {
@@ -14544,6 +14647,7 @@ async fn oauth_refresh_token_inner(
     let tok_url = req
         .token_url
         .as_deref()
+        .filter(|_| !public_only)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_token_url)
@@ -14560,7 +14664,11 @@ async fn oauth_refresh_token_inner(
     } else {
         AccountProxyConfig::Direct
     };
-    let client = match state.clients.client_for(&proxy_cfg).await {
+    let client = match if public_only {
+        state.clients.client_for_public().await
+    } else {
+        state.clients.client_for(&proxy_cfg).await
+    } {
         Ok(c) => c,
         Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
     };
@@ -14712,7 +14820,7 @@ async fn admin_oauth_refresh_token(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
-    oauth_refresh_token_inner(state, req).await
+    oauth_refresh_token_inner(state, req, false).await
 }
 
 async fn refresh_account_oauth_inner(state: AppState, id: String) -> Response {
@@ -15229,14 +15337,14 @@ async fn admin_oauth_exchange(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
-    oauth_exchange_inner(state, req).await
+    oauth_exchange_inner(state, req, None).await
 }
 
 async fn require_self_account_user(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(refract_store::ApiKeySnapshot, TenantRecord), Response> {
-    let snap = resolve_user_snapshot(state, headers).await?;
+    let snap = resolve_console_snapshot(state, headers).await?;
     let guard = state.records.read().await;
     let Some(tenant) = guard.tenants.get(&snap.tenant_id).cloned() else {
         return Err(error_to_http_response(
@@ -15291,6 +15399,9 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let now_utc = Utc::now();
         let mut acc_view = acc.clone();
+        if acc_view.proxy_id.is_some() {
+            acc_view.runtime.proxy = AccountProxyConfig::Direct;
+        }
         acc_view.balance_probe = acc.balance_probe_config();
         acc_view.oauth_quota = acc_view
             .oauth_quota
@@ -15340,13 +15451,13 @@ async fn user_upsert_account(
             Protocol::OpenAiChat,
         );
     }
+    let updating = req.id.is_some();
     let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let existing = {
         let guard = state.records.read().await;
         guard.accounts.get(&id).cloned()
     };
-    if let Some(ref prev) = existing
-        && prev.owner_tenant_id != Some(snap.tenant_id)
+    if updating && existing.as_ref().is_none_or(|prev| prev.owner_tenant_id != Some(snap.tenant_id))
     {
         return error_to_http_response(
             &CanonicalError::new(ErrorKind::Forbidden, 403, "无权操作其他账号"),
@@ -15367,6 +15478,11 @@ async fn user_upsert_account(
         endpoint = endpoint.with_enabled_protocol(p);
     }
 
+    for url in std::iter::once(&endpoint.base_url).chain(endpoint.overrides.values()) {
+        if let Err(error) = refract_upstream::proxy::validate_public_url(url) {
+            return error_to_http_response(&error, Protocol::OpenAiChat);
+        }
+    }
     let (resolved_proxy, resolved_proxy_id) = {
         let guard = state.records.read().await;
         let requested_pid = req
@@ -15393,14 +15509,16 @@ async fn user_upsert_account(
         }
     };
 
-    let cred_supplied = req.credential.is_some();
-    let cred_kind = if let Some(cred) = req.credential {
-        let kind = match &cred {
+    let mut credential = req.credential;
+    if let Some(cred) = &mut credential {
+        crate::state::use_provider_oauth_endpoint(cred);
+    }
+    let cred_supplied = credential.is_some();
+    let cred_kind = if let Some(cred) = &credential {
+        match cred {
             AccountCredential::ApiKey { .. } => "api_key".to_string(),
             AccountCredential::OAuth { provider, .. } => format!("oauth:{provider:?}"),
-        };
-        state.creds.upsert(id.clone(), cred).await;
-        kind
+        }
     } else if let Some(prev) = &existing {
         prev.credential_kind.clone()
     } else {
@@ -15411,6 +15529,7 @@ async fn user_upsert_account(
     };
 
     let runtime = UpstreamAccountRuntime {
+        public_only: true,
         account_id: id.clone(),
         endpoint: endpoint.clone(),
         capabilities: req.capabilities.clone(),
@@ -15520,6 +15639,20 @@ async fn user_upsert_account(
 
     {
         let mut guard = state.records.write().await;
+        let valid_owner = if updating {
+            guard.accounts.get(&id).is_some_and(|account| account.owner_tenant_id == Some(snap.tenant_id))
+        } else {
+            !guard.accounts.contains_key(&id) && !guard.deleted_accounts.contains_key(&id)
+        };
+        if !valid_owner || !guard.tenants.get(&snap.tenant_id).is_some_and(|tenant| tenant.active && tenant.allow_self_accounts) {
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::Forbidden, 403, "无权操作该自建账号"),
+                Protocol::OpenAiChat,
+            );
+        }
+        if let Some(credential) = credential {
+            state.creds.upsert(id.clone(), credential).await;
+        }
         guard.runtimes.insert(id.clone(), runtime);
         guard.accounts.insert(id.clone(), rec.clone());
     }
@@ -15531,7 +15664,11 @@ async fn user_upsert_account(
             run_auto_probe_for_account(bg_state, bg_id, need_fetch_models).await;
         });
     }
-    Json(rec).into_response()
+    let mut view = rec;
+    if view.proxy_id.is_some() {
+        view.runtime.proxy = AccountProxyConfig::Direct;
+    }
+    Json(view).into_response()
 }
 
 async fn user_delete_account(
@@ -15619,7 +15756,7 @@ async fn user_fetch_account_models(
             );
         }
     }
-    fetch_account_models_inner(state, req).await
+    fetch_account_models_inner(state, req, true).await
 }
 
 async fn user_oauth_generate_url(
@@ -15627,10 +15764,11 @@ async fn user_oauth_generate_url(
     headers: HeaderMap,
     Json(req): Json<OAuthGenerateUrlReq>,
 ) -> Response {
-    if let Err(r) = require_self_account_user(&state, &headers).await {
-        return r;
-    }
-    oauth_generate_url_inner(state, req).await
+    let (_, tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    oauth_generate_url_inner(state, req, Some(tenant.id)).await
 }
 
 async fn user_oauth_exchange(
@@ -15638,10 +15776,11 @@ async fn user_oauth_exchange(
     headers: HeaderMap,
     Json(req): Json<OAuthExchangeReq>,
 ) -> Response {
-    if let Err(r) = require_self_account_user(&state, &headers).await {
-        return r;
-    }
-    oauth_exchange_inner(state, req).await
+    let (_, tenant) = match require_self_account_user(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    oauth_exchange_inner(state, req, Some(tenant.id)).await
 }
 
 async fn user_oauth_refresh_token(
@@ -15652,7 +15791,7 @@ async fn user_oauth_refresh_token(
     if let Err(r) = require_self_account_user(&state, &headers).await {
         return r;
     }
-    oauth_refresh_token_inner(state, req).await
+    oauth_refresh_token_inner(state, req, true).await
 }
 
 async fn user_refresh_account_oauth(
@@ -15707,6 +15846,37 @@ async fn user_probe_account_usage(
 
 #[cfg(test)]
 mod tests {
+    async fn console_auth(state: &crate::state::AppState) -> String {
+        let (token, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
+        format!("Bearer {token}")
+    }
+
+    #[test]
+    fn payment_amount_matches_exact_nano_value() {
+        let amount = 50_010_000_000;
+        assert!(super::payment_amount_matches(Some("50.01"), amount));
+        assert!(super::payment_amount_matches(Some("50.0100000000"), amount));
+        for value in [None, Some("50"), Some("50.0100000001"), Some("5e1"), Some("-50.01")] {
+            assert!(!super::payment_amount_matches(value, amount));
+        }
+    }
+
+    #[tokio::test]
+    async fn inference_key_cannot_list_console_credentials() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+        let state = crate::state::AppState::new_local("test-admin");
+        let app = super::build_app(state.clone());
+        for (token, status) in [
+            (format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY), StatusCode::UNAUTHORIZED),
+            (console_auth(&state).await, StatusCode::OK),
+        ] {
+            let response = app.clone().oneshot(Request::builder().uri("/api/user/keys")
+                .header("Authorization", token).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+
     #[test]
     fn heatmap_uses_actual_bounds_and_includes_the_end_of_the_range() {
         let utc = |value: &str| chrono::DateTime::parse_from_rfc3339(value).unwrap().to_utc();
@@ -16015,7 +16185,7 @@ mod tests {
         let create_req = Request::builder()
             .method("POST")
             .uri("/api/user/accounts")
-            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .header("Authorization", console_auth(&state).await)
             .header("Content-Type", "application/json")
             .body(Body::from(
                 r#"{"name":"MyBYO","note":"  Team subscription  ","platform":"openai","role":"primary","priority":1,"base_url":"https://api.openai.com","credential":{"kind":"api_key","key":"sk-byo-1"}}"#,
@@ -16044,7 +16214,7 @@ mod tests {
         let edit_req = Request::builder()
             .method("POST")
             .uri("/api/user/accounts")
-            .header("Authorization", format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY))
+            .header("Authorization", console_auth(&state).await)
             .header("Content-Type", "application/json")
             .body(Body::from(format!(
                 r#"{{"id":"{acc_id}","name":"MyBYO-Renamed","platform":"openai","role":"primary","priority":2,"concurrency_limit":3,"base_url":"https://api.openai.com"}}"#
@@ -16113,10 +16283,16 @@ mod tests {
         let state = crate::state::AppState::new_local("adm-secret");
         let key = crate::state::DEFAULT_LOCAL_DEV_KEY;
         let snap = state.authenticate_api_key(key).await.unwrap();
+        let console = console_auth(&state).await;
         let app = super::build_app(state.clone());
         let request = |method: &str, uri: &str, body: Body| {
+            let authorization = if uri.starts_with("/api/user/accounts") {
+                console.clone()
+            } else {
+                format!("Bearer {key}")
+            };
             Request::builder().method(method).uri(uri)
-                .header("Authorization", format!("Bearer {key}"))
+                .header("Authorization", authorization)
                 .header("Content-Type", "application/json")
                 .body(body).unwrap()
         };
@@ -16242,7 +16418,7 @@ mod tests {
             .uri("/api/user/accounts")
             .header(
                 "Authorization",
-                format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                console_auth(&state).await,
             )
             .header("Content-Type", "application/json")
             .body(Body::from(
@@ -16460,7 +16636,7 @@ mod tests {
                     .uri("/api/user/redeem")
                     .header(
                         "Authorization",
-                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                        console_auth(&state).await,
                     )
                     .header("Content-Type", "application/json")
                     .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))

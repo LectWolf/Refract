@@ -16,6 +16,15 @@ async fn main() {
     fmt().with_env_filter(filter).init();
 
     let mut cfg = ServerConfig::from_env();
+    let local_listener = cfg.listen_addr.parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback());
+    if !local_listener || cfg.database_url.is_some() {
+        assert!(
+            cfg.admin_token.len() >= 24
+                && !matches!(cfg.admin_token.as_str(), "refract-local-admin" | "refract-change-me"),
+            "set REFRACT_ADMIN_TOKEN to a unique secret of at least 24 characters"
+        );
+    }
     if cfg.database_url.is_none()
         && cfg.local_logs_path.is_none()
         && std::env::var("REFRACT_LOCAL_LOGS_PATH").ok().as_deref() != Some("none")

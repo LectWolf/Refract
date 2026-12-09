@@ -416,10 +416,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
       </div>
 
       {(catalog?.groups?.length ?? 0) > 0 && (
-        <div className="mb-6 flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
-            按分组查看可用模型与最终价:
-          </span>
+        <div role="group" aria-label="模型分组" className="mb-6 flex flex-wrap items-center gap-2">
           {catalog!.groups.map((g) => {
             const active = selectedGroupSlug === g.slug;
             const mul = g.rate_multiplier_bps / 10000;
@@ -429,16 +426,17 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                 key={g.slug}
                 type="button"
                 onClick={() => setSelectedGroupSlug(g.slug)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                aria-pressed={active}
+                className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
                   active
                     ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                     : 'border-neutral-200/80 bg-white text-neutral-600 hover:border-neutral-300 dark:border-white/10 dark:bg-white/[0.03] dark:text-neutral-300'
                 }`}
               >
                 <PlatformIcon platform={g.category} size={12} />
-                <span>{g.name}</span>
-                <span className="font-mono-num text-[10px] opacity-80">
-                  {Number(mul.toFixed(2))}x
+                <span className="min-w-0 wrap-anywhere">{g.name}</span>
+                <span className="font-mono-num shrink-0 text-[10px] opacity-80">
+                  {mul === 0 ? '免费' : `${Number(mul.toFixed(2))}x`}
                 </span>
                 <span
                   className={`rounded px-1 text-[10px] ${
@@ -493,7 +491,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                       {[item.model_id, ...(item.rule.model_aliases ?? [])].filter((id) => !activeGroup || activeGroup.available_models?.includes(id)).map((alias) => (
                         <span
                           key={alias}
-                          className="font-mono-num rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400"
+                          className="font-mono-num min-w-0 max-w-full rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] wrap-anywhere text-neutral-500 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400"
                         >
                           {alias}
                         </span>

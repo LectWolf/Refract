@@ -1,29 +1,47 @@
-# OpenResty / Nginx zero-buffering reverse proxy reference for Refract
+# Put the upstream and map in the http context, shared by all Refract sites.
+# On 1Panel, update the server address in conf.d/00-refract-gateway.conf during a rollout.
 upstream refract_backend {
     server 127.0.0.1:8080;
-    keepalive 64;
+    keepalive 16;
+    keepalive_timeout 30s;
+    keepalive_requests 1000;
+}
+
+map $http_upgrade $refract_ws_connection {
+    default "";
+    ~*^websocket$ upgrade;
 }
 
 server {
     listen 80;
     server_name api.example.com;
 
-    client_max_body_size 50m;
+    client_max_body_size 64m;
+
+    # On a Cloudflare-proxied server only, include set_real_ip_from directives for
+    # the current ranges from https://www.cloudflare.com/ips/ and set:
+    # real_ip_header CF-Connecting-IP;
 
     location / {
         proxy_pass http://refract_backend;
         proxy_http_version 1.1;
-        proxy_set_header Connection "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $refract_ws_connection;
+        proxy_socket_keepalive on;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header True-Client-IP "";
+        proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Port $server_port;
 
-        # Critical for SSE TTFT and zero-copy streaming
         proxy_buffering off;
         proxy_request_buffering off;
-        chunked_transfer_encoding on;
-        proxy_read_timeout 600s;
-        proxy_send_timeout 600s;
+        proxy_cache off;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }

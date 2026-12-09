@@ -50,6 +50,7 @@ async fn interrupted_stream_fails_over_only_before_output() {
         .await;
     let driver = UpstreamDriver::new(Arc::new(HttpClientPool::default()), credentials);
     let runtime = UpstreamAccountRuntime {
+        public_only: false,
         account_id: "stream-test".into(),
         endpoint: ProtocolEndpointConfig::new(format!("http://{addr}"))
             .with_enabled_protocol(Protocol::OpenAiChat),
@@ -124,6 +125,7 @@ async fn driver_maps_503_api_error_for_pre_first_byte_failover() {
         .await;
     let driver = UpstreamDriver::new(Arc::new(HttpClientPool::default()), creds);
     let runtime = UpstreamAccountRuntime {
+        public_only: false,
         account_id: "acc_pri".into(),
         endpoint: ProtocolEndpointConfig::new(format!("http://{addr}"))
             .with_enabled_protocol(Protocol::AnthropicMessages),
@@ -202,6 +204,7 @@ async fn driver_executes_fast_path_and_cross_protocol_ir_path_streams() {
         .await;
     let driver = UpstreamDriver::new(Arc::new(HttpClientPool::default()), creds);
     let runtime = UpstreamAccountRuntime {
+        public_only: false,
         account_id: "acc_1".into(),
         endpoint: ProtocolEndpointConfig::new(format!("http://{addr}"))
             .with_enabled_protocol(Protocol::OpenAiChat),

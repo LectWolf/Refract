@@ -5,14 +5,14 @@ use chrono::Utc;
 use md5::{Digest as _, Md5};
 use reqwest::Client;
 use rsa::{
-    RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey,
     pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey},
     pkcs1v15::{Signature, SigningKey, VerifyingKey},
     pkcs8::{DecodePrivateKey, DecodePublicKey},
-    signature::{RandomizedSigner, SignatureEncoding, Verifier},
+    signature::{Signer, SignatureEncoding, Verifier},
 };
 use serde_json::Value;
-use sha2::Sha256;
+use sha2_rsa::Sha256;
 
 use crate::state::PaymentProviderInstance;
 
@@ -26,6 +26,7 @@ pub struct PrecreateOrderResult {
 pub struct TradeQueryResult {
     pub trade_status: String,
     pub trade_no: Option<String>,
+    pub total_amount: Option<String>,
 }
 
 fn decode_pem_or_raw_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -44,17 +45,17 @@ fn decode_pem_or_raw_base64(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("密钥 Base64 解码失败: {e}"))
 }
 
-fn parse_rsa_private_key(input: &str) -> Result<RsaPrivateKey, String> {
+fn parse_rsa_private_key(input: &str) -> Result<PrivateKey, String> {
     let der = decode_pem_or_raw_base64(input)?;
-    RsaPrivateKey::from_pkcs8_der(&der)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_der(&der))
+    PrivateKey::from_pkcs8_der(&der)
+        .or_else(|_| PrivateKey::from_pkcs1_der(&der))
         .map_err(|e| format!("解析应用私钥失败（请确认是 PKCS8 或 PKCS1 RSA 私钥）: {e}"))
 }
 
-fn parse_rsa_public_key(input: &str) -> Result<RsaPublicKey, String> {
+fn parse_rsa_public_key(input: &str) -> Result<PublicKey, String> {
     let der = decode_pem_or_raw_base64(input)?;
-    RsaPublicKey::from_public_key_der(&der)
-        .or_else(|_| RsaPublicKey::from_pkcs1_der(&der))
+    PublicKey::from_public_key_der(&der)
+        .or_else(|_| PublicKey::from_pkcs1_der(&der))
         .map_err(|e| format!("解析支付宝公钥失败: {e}"))
 }
 
@@ -67,8 +68,7 @@ pub fn build_alipay_sign_string(params: &BTreeMap<String, String>) -> String {
 pub fn sign_alipay_rsa2(content: &str, private_key_str: &str) -> Result<String, String> {
     let key = parse_rsa_private_key(private_key_str)?;
     let signing_key = SigningKey::<Sha256>::new(key);
-    let mut rng = rand_core_compat::OsRng;
-    let sig: Signature = signing_key.sign_with_rng(&mut rng, content.as_bytes());
+    let sig = signing_key.try_sign(content.as_bytes()).map_err(|e| format!("支付宝签名失败: {e}"))?;
     Ok(B64.encode(sig.to_bytes()))
 }
 
@@ -253,6 +253,7 @@ pub async fn alipay_trade_query(
             .get("trade_no")
             .and_then(Value::as_str)
             .map(str::to_string),
+        total_amount: inner.get("total_amount").and_then(Value::as_str).map(str::to_string),
     })
 }
 
@@ -386,41 +387,6 @@ pub async fn epay_create_order(
     Ok(PrecreateOrderResult { qr_code, pay_url })
 }
 
-mod rand_core_compat {
-    use rsa::rand_core::{CryptoRng, Error, RngCore};
-
-    #[derive(Default)]
-    pub struct OsRng;
-
-    impl RngCore for OsRng {
-        fn next_u32(&mut self) -> u32 {
-            let mut b = [0u8; 4];
-            self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            let mut b = [0u8; 8];
-            self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
-        }
-
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            let _ = self.try_fill_bytes(dest);
-        }
-
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Error> {
-            getrandom::getrandom(dest).map_err(|e| {
-                let code = std::num::NonZeroU32::new(e.raw_os_error().unwrap_or(1) as u32)
-                    .unwrap_or(std::num::NonZeroU32::MIN);
-                Error::from(code)
-            })
-        }
-    }
-
-    impl CryptoRng for OsRng {}
-}
-
 #[cfg(test)]
 mod tests {
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
@@ -429,8 +395,8 @@ mod tests {
 
     #[test]
     fn alipay_rsa2_sign_and_verify_roundtrip_and_epay_md5_work() {
-        let mut rng = rand_core_compat::OsRng;
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let mut rng = getrandom_rsa::SysRng;
+        let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
         let pub_key = priv_key.to_public_key();
         let priv_pem = priv_key
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)

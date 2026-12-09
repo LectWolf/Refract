@@ -108,20 +108,18 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
 
       {/* Invite Link Copy Card */}
       <div className="surface-card rounded-2xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 sm:gap-x-3">
+            <div className="col-span-2 text-xs font-medium text-neutral-500 dark:text-neutral-400">
               你的专属邀请链接（邀请码：<span className="font-mono-num font-semibold text-neutral-800 dark:text-neutral-100">{data?.aff_code || '-'}</span>）
             </div>
-            <div className="font-mono-num mt-1.5 truncate rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3.5 py-2.5 text-xs text-neutral-800 dark:border-white/10 dark:bg-[#141417] dark:text-neutral-200">
+            <div title={inviteUrl} className="font-mono-num h-10 truncate rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 text-xs leading-[38px] text-neutral-800 dark:border-white/10 dark:bg-[#141417] dark:text-neutral-200">
               {inviteUrl || '正在生成...'}
             </div>
-          </div>
           <button
             type="button"
             disabled={!inviteUrl}
             onClick={copyInviteLink}
-            className="btn-secondary mt-5 h-10 px-4 text-xs"
+            className="btn-secondary h-10 justify-center px-2.5 text-xs whitespace-nowrap sm:px-4"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? '已复制链接' : '复制邀请链接'}
@@ -182,9 +180,11 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
 
       {/* Sub-records */}
       <div className="surface-card overflow-hidden rounded-2xl">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/80 px-5 py-3.5 dark:border-white/8">
+        <div className="border-b border-neutral-200/80 px-2.5 py-3.5 sm:px-5 dark:border-white/8">
           <SegmentedControl
             size="sm"
+            fullWidth
+            className="sm:w-auto [&_button]:px-1.5 sm:[&_button]:px-2.5"
             value={tab}
             onChange={(v) => setTab(v as typeof tab)}
             options={[
@@ -203,8 +203,8 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
           ) : (
             <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {data!.invites.map((inv) => (
-                <div key={inv.id} className="flex items-center justify-between px-5 py-3 text-xs">
-                  <div>
+                <div key={inv.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-3 text-xs">
+                  <div className="min-w-0 wrap-anywhere">
                     <div className="font-medium text-neutral-900 dark:text-neutral-100">
                       {inv.invitee_username}
                     </div>
@@ -225,8 +225,8 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
           ) : (
             <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {data!.commissions.map((c) => (
-                <div key={c.id} className="flex items-center justify-between px-5 py-3 text-xs">
-                  <div>
+                <div key={c.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-3 text-xs">
+                  <div className="min-w-0 wrap-anywhere">
                     <div className="font-medium text-neutral-900 dark:text-neutral-100">
                       来自 {c.invitee_username} 的充值返利
                     </div>
@@ -252,7 +252,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
         ) : (
           <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
             {data!.transfers.map((tr) => (
-              <div key={tr.id} className="flex items-center justify-between px-5 py-3 text-xs">
+              <div key={tr.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-3 text-xs">
                 <div>
                   <div className="font-medium text-neutral-900 dark:text-neutral-100">
                     返利提取至消费余额

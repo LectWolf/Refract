@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 
 use refract_ir::{CanonicalError, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,56 @@ pub struct HttpClientPool {
     mihomo: Option<MihomoConfig>,
     clients: Arc<RwLock<HashMap<String, reqwest::Client>>>,
     clash_nodes: std::sync::RwLock<Option<HashMap<String, String>>>,
+    public_client: tokio::sync::OnceCell<reqwest::Client>,
+}
+
+fn is_public_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+                && !ip.is_documentation() && a != 0 && a < 224
+                && !(a == 100 && (64..=127).contains(&b))
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            (a & 0xe000) == 0x2000 && a != 0x2002
+                && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
+        }
+    }
+}
+
+pub fn validate_public_url(raw: &str) -> Result<(), CanonicalError> {
+    let valid = reqwest::Url::parse(raw).ok().is_some_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(|host| {
+                let host = host.trim_matches(['[', ']']);
+                host.parse::<IpAddr>().map_or_else(
+                    |_| host.trim_end_matches('.').contains('.'),
+                    is_public_address,
+                )
+            })
+    });
+    if valid { Ok(()) } else { Err(CanonicalError::bad_request("自建账号须使用公网 HTTP 或 HTTPS 地址")) }
+}
+
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?
+                .filter(|addr| is_public_address(addr.ip()))
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                return Err(std::io::Error::other("upstream host has no public addresses").into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 impl Default for HttpClientPool {
@@ -193,7 +243,22 @@ impl HttpClientPool {
             mihomo,
             clients: Arc::new(RwLock::new(HashMap::new())),
             clash_nodes: Default::default(),
+            public_client: Default::default(),
         }
+    }
+
+    pub async fn client_for_public(&self) -> Result<reqwest::Client, CanonicalError> {
+        self.public_client.get_or_try_init(|| async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(PublicDns))
+                .connect_timeout(Duration::from_secs(15))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "无法初始化自建账号 HTTP 客户端"))
+        }).await.cloned()
     }
 
     pub async fn set_managed_clash_nodes(&self, nodes: HashMap<String, String>) {

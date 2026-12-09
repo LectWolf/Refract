@@ -94,7 +94,7 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
       </div>
       <ol className="list-inside list-decimal space-y-1 text-neutral-700 dark:text-neutral-300">
         {steps.map((s, idx) => (
-          <li key={idx} className="leading-relaxed">
+          <li key={idx} className="wrap-anywhere leading-relaxed">
             {s}
           </li>
         ))}
@@ -111,7 +111,7 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
         <button
           type="button"
           onClick={() => copyText(id, content)}
-          className="inline-flex h-7 items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2.5 text-[11px] font-medium text-neutral-700 transition hover:bg-neutral-100 dark:border-white/10 dark:bg-white/6 dark:text-neutral-200 dark:hover:bg-white/12"
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2.5 text-[11px] font-medium text-neutral-700 transition hover:bg-neutral-100 dark:border-white/10 dark:bg-white/6 dark:text-neutral-200 dark:hover:bg-white/12"
         >
           {copiedId === id ? (
             <>
@@ -126,7 +126,7 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
           )}
         </button>
       </div>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+      <pre className="whitespace-pre-wrap wrap-anywhere font-mono text-[11px] leading-relaxed text-neutral-800 dark:text-neutral-200">
         {content}
       </pre>
     </div>
@@ -152,24 +152,24 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
         <div className="space-y-4">
           <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 dark:border-white/10 dark:bg-white/[0.03]">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2">
-                <Terminal className="h-4 w-4 text-emerald-500" />
-                <span className="font-medium text-neutral-700 dark:text-neutral-200">
+              <div className="flex min-w-0 items-center gap-2">
+                <Terminal className="h-4 w-4 shrink-0 text-emerald-500" />
+                <span className="shrink-0 font-medium text-neutral-700 dark:text-neutral-200">
                   绑定路由：
                 </span>
-                <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                <span className="min-w-0 rounded-md bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] wrap-anywhere text-emerald-700 dark:text-emerald-300">
                   {keyItem.routing_mode === 'auto_best_value' ? '智能路由' : keyItem.group_slug}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-[11px] text-neutral-500">
+              <div className="flex min-w-0 max-w-full items-center gap-2">
+                <span className="min-w-0 font-mono text-[11px] wrap-anywhere text-neutral-500">
                   {keyItem.raw_key ? keyItem.raw_key : `${keyItem.key_prefix}***`}
                 </span>
                 {keyItem.raw_key && (
                   <button
                     type="button"
                     onClick={() => copyText('raw-key', keyItem.raw_key!)}
-                    className="inline-flex h-6 items-center gap-1 rounded border border-neutral-200 bg-white px-2 text-[10px] font-medium text-neutral-700 hover:bg-neutral-100 dark:border-white/10 dark:bg-white/6 dark:text-neutral-200"
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-neutral-200 bg-white px-2 text-[10px] font-medium text-neutral-700 hover:bg-neutral-100 dark:border-white/10 dark:bg-white/6 dark:text-neutral-200"
                   >
                     {copiedId === 'raw-key' ? (
                       <>

@@ -403,10 +403,11 @@ curl ${apiBaseV1}/chat/completions \\
 
               </div>
 
-              <div className="mt-4 overflow-x-auto">
+              <div className="mt-4">
                 <SegmentedControl
                   layoutId="landing-sdk-seg"
                   size="sm"
+                  className="max-w-full flex-wrap"
                   value={sdkTab}
                   onChange={(v) => setSdkTab(v as SdkTab)}
                   options={(Object.keys(sdkSnippets) as SdkTab[]).map((tab) => ({
@@ -441,7 +442,7 @@ curl ${apiBaseV1}/chat/completions \\
                     )}
                   </button>
                 </div>
-                <pre className="font-mono-num overflow-x-auto text-xs leading-relaxed text-neutral-200">
+                <pre className="font-mono-num whitespace-pre-wrap wrap-anywhere text-xs leading-relaxed text-neutral-200">
                   {sdkSnippets[sdkTab].code}
                 </pre>
               </div>

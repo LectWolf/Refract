@@ -948,7 +948,7 @@ export function SettingsPage({
   );
 
   return (
-    <div className={`grid grid-cols-1 items-start gap-5 ${operationsView ? "" : "lg:grid-cols-[224px_minmax(0,1fr)]"}`}>
+    <div className={`grid min-w-0 grid-cols-1 items-start gap-5 ${operationsView ? "" : "lg:grid-cols-[224px_minmax(0,1fr)]"}`}>
       {/* Left Sticky Settings Navigation */}
       {!operationsView && <aside className="surface-card rounded-2xl p-2 lg:sticky lg:top-20">
         <div className="px-2.5 pt-1.5 pb-2 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
@@ -2060,8 +2060,8 @@ export function SettingsPage({
                   暂无在线支付订单记录
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="md:overflow-x-auto">
+                  <table className="responsive-records w-full text-left text-xs">
                     <thead className="border-b border-neutral-200/70 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417]">
                       <tr>
                         <th className="px-5 py-2.5 font-medium">订单号 / 网关号</th>
@@ -2079,7 +2079,7 @@ export function SettingsPage({
                         const canRefund = ord.status === 'paid' || ord.status === 'refund_failed';
                         return (
                           <tr key={ord.id} className="hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]">
-                            <td className="px-5 py-2.5">
+                            <td data-mobile-label="订单号 / 网关号" data-mobile-wide className="px-5 py-2.5">
                               <div className="font-mono-num text-[11px] font-semibold text-neutral-800 dark:text-neutral-100">
                                 {ord.out_trade_no}
                               </div>
@@ -2089,19 +2089,19 @@ export function SettingsPage({
                                 </div>
                               )}
                             </td>
-                            <td className="px-3 py-2.5">
+                            <td data-mobile-label="用户" className="px-3 py-2.5">
                               <div className="text-neutral-800 dark:text-neutral-100">{ord.username}</div>
                               <div className="text-[10px] text-neutral-400">
                                 余额 {formatCnyShort(entry.current_balance_nano_cny)}
                               </div>
                             </td>
-                            <td className="px-3 py-2.5 text-neutral-600 dark:text-neutral-300">
+                            <td data-mobile-label="服务商" className="px-3 py-2.5 text-neutral-600 dark:text-neutral-300">
                               {ord.provider_name}
                             </td>
-                            <td className="font-mono-num px-3 py-2.5 text-right font-semibold text-emerald-600 dark:text-emerald-400">
+                            <td data-mobile-label="金额" className="font-mono-num px-3 py-2.5 text-right font-semibold text-emerald-600 dark:text-emerald-400">
                               ¥{ord.amount_cny}
                             </td>
-                            <td className="px-3 py-2.5">
+                            <td data-mobile-label="状态" className="px-3 py-2.5">
                               <span
                                 className={`inline-flex rounded-md px-2 py-0.5 text-[10px] font-medium ${
                                   ord.status === 'paid'
@@ -2116,11 +2116,11 @@ export function SettingsPage({
                                 {paymentStatusLabel(ord.status)}
                               </span>
                             </td>
-                            <td className="font-mono-num px-3 py-2.5 text-[11px] text-neutral-400">
+                            <td data-mobile-label="创建时间" className="font-mono-num px-3 py-2.5 text-[11px] text-neutral-400">
                               {new Date(ord.created_at).toLocaleString('zh-CN', { hour12: false })}
                             </td>
                             <td className="px-5 py-2.5 text-right">
-                              <div className="flex justify-end gap-2 whitespace-nowrap">
+                              <div className="flex flex-wrap justify-end gap-2 md:flex-nowrap md:whitespace-nowrap">
                                 <button type="button" onClick={() => setOrderDetails(entry)} className="btn-secondary h-7 px-2.5 text-[11px]">查看</button>
                                 <button
                                   type="button"
@@ -3101,8 +3101,8 @@ export function SettingsPage({
               </div>
 
               {affAuditTab === 'invites' && (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="md:overflow-x-auto">
+                  <table className="responsive-records w-full text-left text-xs">
                     <thead className="border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417]">
                       <tr>
                         <th className="px-5 py-3 font-medium">邀请人</th>
@@ -3121,17 +3121,17 @@ export function SettingsPage({
                       ) : (
                         (affOverview?.invites ?? []).map((inv) => (
                           <tr key={inv.id}>
-                            <td className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
+                            <td data-mobile-label="邀请人" className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
                               {inv.inviter_username || inv.inviter_id}
                             </td>
-                            <td className="px-4 py-3 text-neutral-700 dark:text-neutral-200">
+                            <td data-mobile-label="受邀新用户" className="px-4 py-3 text-neutral-700 dark:text-neutral-200">
                               {inv.invitee_username}
                               {inv.invitee_email ? ` (${inv.invitee_email})` : ''}
                             </td>
-                            <td className="font-mono-num px-4 py-3 text-neutral-500">
+                            <td data-mobile-label="使用邀请码" className="font-mono-num px-4 py-3 text-neutral-500">
                               {inv.aff_code}
                             </td>
-                            <td className="font-mono-num px-5 py-3 text-right text-neutral-400">
+                            <td data-mobile-label="绑定时间" className="font-mono-num px-5 py-3 text-right text-neutral-400">
                               {new Date(inv.created_at).toLocaleString('zh-CN')}
                             </td>
                           </tr>
@@ -3143,8 +3143,8 @@ export function SettingsPage({
               )}
 
               {affAuditTab === 'commissions' && (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="md:overflow-x-auto">
+                  <table className="responsive-records w-full text-left text-xs">
                     <thead className="border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417]">
                       <tr>
                         <th className="px-5 py-3 font-medium">受益邀请人</th>
@@ -3165,24 +3165,24 @@ export function SettingsPage({
                       ) : (
                         (affOverview?.commissions ?? []).map((c) => (
                           <tr key={c.id}>
-                            <td className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
+                            <td data-mobile-label="受益邀请人" className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
                               {c.inviter_username || c.inviter_id}
                             </td>
-                            <td className="px-4 py-3 text-neutral-700 dark:text-neutral-200">
+                            <td data-mobile-label="充值用户" className="px-4 py-3 text-neutral-700 dark:text-neutral-200">
                               {c.invitee_username}
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-mobile-label="来源" className="px-4 py-3">
                               <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                                 {c.source_kind === 'redeem' ? '兑换码充值' : '账户充值'}
                               </span>
                             </td>
-                            <td className="font-mono-num px-4 py-3 text-right text-neutral-600 dark:text-neutral-300">
+                            <td data-mobile-label="充值金额" className="font-mono-num px-4 py-3 text-right text-neutral-600 dark:text-neutral-300">
                               {formatCnyShort(c.recharge_nano_cny)}
                             </td>
-                            <td className="font-mono-num px-4 py-3 text-right font-semibold text-emerald-600 dark:text-emerald-400">
+                            <td data-mobile-label="发放返利" className="font-mono-num px-4 py-3 text-right font-semibold text-emerald-600 dark:text-emerald-400">
                               +{formatCnyShort(c.commission_nano_cny)}
                             </td>
-                            <td className="font-mono-num px-5 py-3 text-right text-neutral-400">
+                            <td data-mobile-label="时间" className="font-mono-num px-5 py-3 text-right text-neutral-400">
                               {new Date(c.created_at).toLocaleString('zh-CN')}
                             </td>
                           </tr>
@@ -3194,8 +3194,8 @@ export function SettingsPage({
               )}
 
               {affAuditTab === 'transfers' && (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="md:overflow-x-auto">
+                  <table className="responsive-records w-full text-left text-xs">
                     <thead className="border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417]">
                       <tr>
                         <th className="px-5 py-3 font-medium">提取用户</th>
@@ -3214,17 +3214,17 @@ export function SettingsPage({
                       ) : (
                         (affOverview?.transfers ?? []).map((t) => (
                           <tr key={t.id}>
-                            <td className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
+                            <td data-mobile-label="提取用户" data-mobile-wide className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
                               {t.username || t.tenant_id}
                               {t.email ? ` (${t.email})` : ''}
                             </td>
-                            <td className="font-mono-num px-4 py-3 text-right font-semibold text-emerald-600 dark:text-emerald-400">
+                            <td data-mobile-label="转入账户金额" className="font-mono-num px-4 py-3 text-right font-semibold text-emerald-600 dark:text-emerald-400">
                               {formatCnyShort(t.amount_nano_cny)}
                             </td>
-                            <td className="font-mono-num px-4 py-3 text-right text-neutral-600 dark:text-neutral-300">
+                            <td data-mobile-label="转入后账户余额" className="font-mono-num px-4 py-3 text-right text-neutral-600 dark:text-neutral-300">
                               {formatCnyShort(t.balance_after_nano_cny)}
                             </td>
-                            <td className="font-mono-num px-5 py-3 text-right text-neutral-400">
+                            <td data-mobile-label="提取时间" data-mobile-wide className="font-mono-num px-5 py-3 text-right text-neutral-400">
                               {new Date(t.created_at).toLocaleString('zh-CN')}
                             </td>
                           </tr>
@@ -3344,7 +3344,7 @@ export function SettingsPage({
                 <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
                   Docker Compose 一键升级命令
                 </div>
-                <pre className="font-mono-num overflow-x-auto rounded-lg bg-neutral-900 px-3.5 py-2.5 text-[11.5px] text-neutral-100 dark:bg-black/40">
+                <pre className="font-mono-num rounded-lg bg-neutral-900 px-3.5 py-2.5 text-[11.5px] whitespace-pre-wrap wrap-anywhere text-neutral-100 dark:bg-black/40">
                   docker compose pull &amp;&amp; docker compose up -d
                 </pre>
               </div>
@@ -3660,7 +3660,7 @@ export function SettingsPage({
                 />
               </div>
               <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3.5 py-2.5 text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417]">
-                异步通知与回跳域名自动复用主 API 端点：<code className="font-mono-num text-emerald-500">{autoNotifyUrl}</code>
+                异步通知与回跳域名自动复用主 API 端点：<code className="font-mono-num wrap-anywhere text-emerald-500">{autoNotifyUrl}</code>
               </div>
             </div>
           ) : (

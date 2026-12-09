@@ -637,16 +637,16 @@ export function ApiKeysPage({ onNotify }: Props) {
               onClick={() => copyText(`ep-${ep.id}`, ep.url, `接口地址 (${ep.name})`)}
               className="group inline-flex h-8 w-fit max-w-full items-center gap-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 text-xs transition hover:border-emerald-500/45 hover:bg-emerald-500/[0.04] dark:border-white/10 dark:bg-[#141417] dark:hover:border-emerald-500/45"
             >
-              <span className="font-medium text-neutral-600 dark:text-neutral-300">
+              <span className="min-w-0 max-w-[40%] truncate font-medium whitespace-nowrap text-neutral-600 dark:text-neutral-300" title={ep.isDefault ? 'API 端点' : ep.name}>
                 {ep.isDefault ? 'API 端点' : ep.name}
               </span>
               {ep.isDefault && (
-                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-emerald-700 dark:text-emerald-300">
                   默认
                 </span>
               )}
               <span className="text-neutral-300 dark:text-neutral-600">|</span>
-              <span className="font-mono-num truncate font-semibold text-neutral-900 dark:text-neutral-100">
+              <span className="font-mono-num min-w-0 truncate font-semibold text-neutral-900 dark:text-neutral-100" title={ep.url}>
                 {ep.url}
               </span>
               {ep.description && (
@@ -994,8 +994,9 @@ export function ApiKeysPage({ onNotify }: Props) {
               value={routingMode}
               onChange={(v) => setRoutingMode(v as typeof routingMode)}
               fullWidth
+              className={allowSelfAccounts ? 'flex-wrap sm:flex-nowrap [&>button]:basis-[calc(50%-0.125rem)] sm:[&>button]:basis-0' : ''}
               options={[
-                { value: 'fixed_group', label: '指定固定分组' },
+                { value: 'fixed_group', label: '固定分组' },
                 { value: 'auto_best_value', label: '智能路由' },
                 ...(allowSelfAccounts
                   ? [
@@ -1056,7 +1057,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                               : [...prev, sa.account.id],
                           )
                         }
-                        className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                        className={`max-w-full wrap-anywhere rounded-lg border px-2.5 py-1 text-[11px] transition ${
                           active
                             ? 'border-cyan-500 bg-cyan-500/15 font-medium text-cyan-700 dark:text-cyan-300'
                             : 'border-neutral-200/80 bg-white text-neutral-600 dark:border-white/10 dark:bg-white/5 dark:text-neutral-300'
@@ -1202,7 +1203,7 @@ export function ApiKeysPage({ onNotify }: Props) {
             return (
               <div className="space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="relative flex-1 min-w-[200px]">
+                  <div className="relative min-w-0 flex-[1_1_12rem]">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
                     <FormInput
                       value={modelsSearch}
@@ -1221,8 +1222,8 @@ export function ApiKeysPage({ onNotify }: Props) {
                     当前路由配置下暂无匹配的可用模型
                   </div>
                 ) : (
-                  <div className="max-h-[55dvh] overflow-auto rounded-xl border border-neutral-200/80 dark:border-white/8">
-                    <table className="w-full text-left text-xs">
+                  <div className="md:max-h-[55dvh] md:overflow-auto rounded-xl border border-neutral-200/80 dark:border-white/8">
+                    <table className="responsive-records w-full text-left text-xs">
                       <thead className="sticky top-0 border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417] dark:text-neutral-400">
                         <tr>
                           <th className="px-3.5 py-2.5 font-medium">模型 ID</th>
@@ -1239,15 +1240,15 @@ export function ApiKeysPage({ onNotify }: Props) {
                               key={`${row.groupSlug}:${row.modelId}`}
                               className="hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]"
                             >
-                              <td className="px-3.5 py-2.5">
+                              <td data-mobile-wide className="px-3.5 py-2.5">
                                 <div className="flex items-center gap-2">
                                   <ModelIcon model={row.modelId} size={14} />
-                                  <span className="font-mono-num font-medium text-neutral-900 dark:text-neutral-100">
+                                  <span className="font-mono-num min-w-0 wrap-anywhere font-medium text-neutral-900 dark:text-neutral-100">
                                     {row.modelId}
                                   </span>
                                 </div>
                               </td>
-                              <td className="px-3 py-2.5">
+                              <td data-mobile-label="命中渠道 / 倍率" data-mobile-wide className="px-3 py-2.5">
                                 {row.isSelfFree ? (
                                   <span className="inline-flex w-fit items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                                     {modelsModalKey.routing_mode === 'self_first' ? '优先自建' : '自建账号'}
@@ -1263,7 +1264,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                                   </div>
                                 )}
                               </td>
-                              <td className="px-3.5 py-2.5">
+                              <td data-mobile-label="实际计费单价" data-mobile-wide className="px-3.5 py-2.5">
                                 {row.isSelfFree ? (
                                   <span className="inline-flex items-center rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                                     不计费 (自建)
