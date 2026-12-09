@@ -118,6 +118,29 @@ function isUserOwnedChannel({ account, owner_tenant_id }: AccountWithHealth) {
   return Boolean(owner_tenant_id ?? account.owner_tenant_id);
 }
 
+function ChannelGroupOverflow({ groups }: { groups: GroupConfig[] }) {
+  const hiddenGroups = groups.slice(2);
+  if (!hiddenGroups.length) return null;
+
+  return (
+    <Tooltip
+      className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300"
+      content={
+        <ul className="space-y-1">
+          {hiddenGroups.map((group) => (
+            <li key={group.id} className="flex items-start gap-1.5">
+              <span className="mt-0.5 shrink-0"><PlatformIcon platform={group.category} size={12} /></span>
+              <span>{group.name}</span>
+            </li>
+          ))}
+        </ul>
+      }
+    >
+      +{hiddenGroups.length}
+    </Tooltip>
+  );
+}
+
 function formatBalanceAmount(amount: number, currency?: string) {
   const magnitude = Math.abs(amount);
   const number = magnitude !== 0 && magnitude < 0.005 ? String(magnitude) : magnitude.toFixed(2);
@@ -2049,11 +2072,7 @@ export function ChannelsPage({
                               </span>
                             ))
                           )}
-                          {boundGroups.length > 2 && (
-                            <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8">
-                              +{boundGroups.length - 2}
-                            </span>
-                          )}
+                          <ChannelGroupOverflow groups={boundGroups} />
                         </div>
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 align-middle">
@@ -2247,6 +2266,7 @@ export function ChannelsPage({
                         {g.name}
                       </span>
                     ))}
+                    <ChannelGroupOverflow groups={boundGroups} />
                   </div>
 
                   <ChannelBalance account={acc} />
