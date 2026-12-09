@@ -165,7 +165,7 @@ export function GroupsPage({
     let hasWildcard = false;
     for (const a of accounts) {
       if (!(a.account.enabled ?? true)) continue;
-      const gids = a.account.group_ids?.length ? a.account.group_ids : [a.account.group_id];
+      const gids = (a.account.group_ids?.length ? a.account.group_ids : a.account.group_id ? [a.account.group_id] : []).filter(Boolean);
       if (!gids.includes(grp.id)) continue;
       const info = collectAccountAvailableModels(a);
       for (const m of info.models) candidates.add(m);
@@ -199,7 +199,7 @@ export function GroupsPage({
     if (editingGroupId) {
       const boundAccs = accounts.filter((a) => {
         if (!(a.account.enabled ?? true)) return false;
-        const gids = a.account.group_ids?.length ? a.account.group_ids : [a.account.group_id];
+        const gids = (a.account.group_ids?.length ? a.account.group_ids : a.account.group_id ? [a.account.group_id] : []).filter(Boolean);
         return gids.includes(editingGroupId);
       });
       let hasWildcard = false;

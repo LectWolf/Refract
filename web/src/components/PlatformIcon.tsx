@@ -173,7 +173,18 @@ export function resolvePlatformKey(
   if (s === 'image' || s === '生图' || s === 'img' || s.includes('gpt-image') || s.includes('dalle') || s.includes('生图')) {
     return 'image';
   }
-  if (s === 'open_ai' || s === 'openai' || s.includes('openai')) return 'openai';
+  if (
+    s === 'open_ai' ||
+    s === 'openai' ||
+    s.includes('openai') ||
+    s === 'gpt' ||
+    s.startsWith('gpt-') ||
+    s.startsWith('gpt_') ||
+    s.includes('chatgpt') ||
+    s.includes('codex')
+  ) {
+    return 'openai';
+  }
   if (s === 'claude' || s === 'anthropic' || s.includes('anthropic') || s.includes('claude')) return 'anthropic';
   if (s === 'gemini' || s.includes('gemini')) return 'gemini';
   if (s === 'kimi' || s === 'moonshot') return 'kimi';
@@ -181,6 +192,33 @@ export function resolvePlatformKey(
   if (s === 'deep_seek' || s === 'deepseek') return 'deepseek';
   if (s === 'minimax') return 'minimax';
   return 'custom';
+}
+
+const PLATFORM_PILL_CLASSES: Record<PlatformKey, string> = {
+  openai:
+    'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300',
+  anthropic:
+    'border-orange-500/30 bg-orange-500/10 text-orange-700 dark:border-orange-400/25 dark:bg-orange-500/15 dark:text-orange-300',
+  gemini:
+    'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/25 dark:bg-sky-500/15 dark:text-sky-300',
+  deepseek:
+    'border-teal-500/30 bg-teal-500/10 text-teal-700 dark:border-teal-400/25 dark:bg-teal-500/15 dark:text-teal-300',
+  kimi:
+    'border-pink-500/30 bg-pink-500/10 text-pink-700 dark:border-pink-400/25 dark:bg-pink-500/15 dark:text-pink-300',
+  zhipu:
+    'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/25 dark:bg-indigo-500/15 dark:text-indigo-300',
+  minimax:
+    'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:border-rose-400/25 dark:bg-rose-500/15 dark:text-rose-300',
+  image:
+    'border-violet-500/30 bg-violet-500/10 text-violet-700 dark:border-violet-400/25 dark:bg-violet-500/15 dark:text-violet-300',
+  custom:
+    'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:border-cyan-400/25 dark:bg-cyan-500/15 dark:text-cyan-300',
+};
+
+export function getPlatformPillClass(
+  platform: string | GroupCategory | undefined | null,
+): string {
+  return PLATFORM_PILL_CLASSES[resolvePlatformKey(platform)];
 }
 
 export function getPlatformSpec(platform: string | GroupCategory | undefined | null): PlatformSpec {

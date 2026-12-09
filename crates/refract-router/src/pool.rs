@@ -172,7 +172,11 @@ pub struct AccountSlot {
 
 impl AccountSlot {
     pub fn belongs_to_group(&self, gid: &str) -> bool {
-        self.group_id == gid || self.group_ids.iter().any(|g| g == gid)
+        if gid.is_empty() {
+            return false;
+        }
+        (!self.group_id.is_empty() && self.group_id == gid)
+            || self.group_ids.iter().any(|g| g == gid)
     }
 
     pub fn is_routable(&self, now: Instant) -> bool {

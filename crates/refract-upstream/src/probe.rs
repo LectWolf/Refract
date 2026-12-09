@@ -7,8 +7,10 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use uuid::Uuid;
+
 use crate::profile::{
-    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, is_codex_backend_url,
+    CODEX_ORIGINATOR, current_codex_client_version, current_codex_user_agent, is_codex_backend_url,
 };
 
 /// Template-driven upstream balance/usage probe (e.g. `{{baseUrl}}/v1/usage`).
@@ -349,14 +351,17 @@ async fn send_protocol_probe_request(
             .header("User-Agent", "claude-cli/2.1.0 (external, cli)")
             .header("Accept", "application/json");
     } else if codex_headers {
+        let ver = current_codex_client_version();
+        let ua = current_codex_user_agent();
         req = req
             .header("Originator", CODEX_ORIGINATOR)
-            .header("User-Agent", CODEX_USER_AGENT)
-            .header("Version", CODEX_CLIENT_VERSION);
+            .header("User-Agent", ua)
+            .header("Version", ver);
         if protocol == Protocol::OpenAiResponses {
             req = req
                 .header("Accept", "text/event-stream")
-                .header("OpenAI-Beta", "responses=experimental");
+                .header("OpenAI-Beta", "responses=experimental")
+                .header("X-Codex-Window-ID", Uuid::now_v7().to_string());
         } else {
             req = req.header("Accept", "application/json");
         }

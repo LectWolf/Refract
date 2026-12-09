@@ -16,8 +16,10 @@ use refract_store::{
     RequestChargeEvent, hash_secret, spawn_ledger_worker,
 };
 use refract_upstream::{
-    AccountCredential, BalanceProbeConfig, BalanceProbeResult, CredentialManager, HttpClientPool,
-    HttpOAuthRefresher, MihomoController, UpstreamAccountRuntime, UpstreamDriver,
+    AccountCredential, BalanceProbeConfig, BalanceProbeResult, CODEX_UPSTREAM_MIN_VERSION,
+    CredentialManager, DEFAULT_CODEX_CLIENT_VERSION, HttpClientPool, HttpOAuthRefresher,
+    MihomoController, UpstreamAccountRuntime, UpstreamDriver, compare_codex_versions,
+    normalize_codex_client_version, set_codex_client_version,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -787,6 +789,14 @@ pub struct SiteSettings {
     pub risk_control: RiskControlSettings,
     #[serde(default)]
     pub upstream_rate_probe: UpstreamRateProbeSettings,
+    #[serde(default)]
+    pub openai_codex_client_version: String,
+    #[serde(default)]
+    pub openai_codex_client_version_synced: String,
+    #[serde(default = "default_true")]
+    pub openai_codex_version_auto_sync_enabled: bool,
+    #[serde(default)]
+    pub openai_codex_version_synced_at: Option<DateTime<Utc>>,
 }
 
 impl Default for SiteSettings {
@@ -815,8 +825,31 @@ impl Default for SiteSettings {
             rectifier: RectifierSettings::default(),
             risk_control: RiskControlSettings::default(),
             upstream_rate_probe: UpstreamRateProbeSettings::default(),
+            openai_codex_client_version: String::new(),
+            openai_codex_client_version_synced: String::new(),
+            openai_codex_version_auto_sync_enabled: true,
+            openai_codex_version_synced_at: None,
         }
     }
+}
+
+pub fn effective_codex_client_version(settings: &SiteSettings) -> String {
+    if let Some(v) = normalize_codex_client_version(&settings.openai_codex_client_version)
+        && compare_codex_versions(&v, CODEX_UPSTREAM_MIN_VERSION) != std::cmp::Ordering::Less
+    {
+        return v;
+    }
+    if let Some(v) = normalize_codex_client_version(&settings.openai_codex_client_version_synced)
+        && compare_codex_versions(&v, CODEX_UPSTREAM_MIN_VERSION) != std::cmp::Ordering::Less
+    {
+        return v;
+    }
+    DEFAULT_CODEX_CLIENT_VERSION.to_string()
+}
+
+pub fn sync_runtime_codex_version(settings: &SiteSettings) {
+    let eff = effective_codex_client_version(settings);
+    set_codex_client_version(Some(&eff));
 }
 
 /// Safe public site metadata returned on unauthenticated `/api/public/catalog`.
@@ -903,6 +936,11 @@ pub struct AdminSiteSettingsView {
     pub rectifier: RectifierSettings,
     pub risk_control: RiskControlSettings,
     pub upstream_rate_probe: UpstreamRateProbeSettings,
+    pub openai_codex_client_version: String,
+    pub openai_codex_client_version_synced: String,
+    pub openai_codex_client_version_effective: String,
+    pub openai_codex_version_auto_sync_enabled: bool,
+    pub openai_codex_version_synced_at: Option<DateTime<Utc>>,
 }
 
 impl From<&SiteSettings> for AdminSiteSettingsView {
@@ -962,6 +1000,11 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
             rectifier: s.rectifier.clone(),
             risk_control: s.risk_control.clone(),
             upstream_rate_probe: s.upstream_rate_probe.clone(),
+            openai_codex_client_version: s.openai_codex_client_version.clone(),
+            openai_codex_client_version_synced: s.openai_codex_client_version_synced.clone(),
+            openai_codex_client_version_effective: effective_codex_client_version(s),
+            openai_codex_version_auto_sync_enabled: s.openai_codex_version_auto_sync_enabled,
+            openai_codex_version_synced_at: s.openai_codex_version_synced_at,
         }
     }
 }
@@ -1454,6 +1497,7 @@ impl AppState {
         let mut records = LocalRuntimeRecords::default();
         seed_default_groups(&router, &mut records);
         seed_local_dev_tenant(&mut records, true);
+        sync_runtime_codex_version(&records.site_settings);
 
         Self {
             router,
@@ -1628,7 +1672,11 @@ impl AppState {
                     records.runtimes.insert(acc.id.clone(), rt);
                     if acc.owner_tenant_id.is_none() {
                         let (_, gids) = if acc.group_ids.is_empty() {
-                            (acc.group_id.clone(), vec![acc.group_id.clone()])
+                            if acc.group_id.trim().is_empty() {
+                                (String::new(), Vec::new())
+                            } else {
+                                (acc.group_id.clone(), vec![acc.group_id.clone()])
+                            }
                         } else {
                             (acc.group_id.clone(), acc.group_ids.clone())
                         };
@@ -1687,6 +1735,7 @@ impl AppState {
                 }
             }
         }
+        sync_runtime_codex_version(&records.site_settings);
 
         let built = Self {
             router,
@@ -3575,5 +3624,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&state_path).unwrap(), sentinel);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_persist_blob_without_codex_version_fields_deserializes_with_defaults() {
+        let legacy_json = serde_json::json!({
+            "site_settings": {
+                "site_name": "Prod Site",
+                "site_subtitle": "Gateway"
+            }
+        });
+        let blob: SitePersistBlob = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(blob.site_settings.site_name, "Prod Site");
+        assert!(blob.site_settings.openai_codex_version_auto_sync_enabled);
+        assert!(blob.site_settings.openai_codex_client_version.is_empty());
+        assert!(blob.site_settings.openai_codex_client_version_synced.is_empty());
+        assert_eq!(
+            effective_codex_client_version(&blob.site_settings),
+            DEFAULT_CODEX_CLIENT_VERSION
+        );
     }
 }

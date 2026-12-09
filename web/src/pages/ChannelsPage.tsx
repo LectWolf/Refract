@@ -525,7 +525,7 @@ export function ChannelsPage({
         return false;
       }
       if (groupFilter !== 'all') {
-        const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+        const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
         if (!gids.includes(groupFilter)) return false;
       }
       const isEnabled = acc.enabled ?? true;
@@ -760,7 +760,7 @@ export function ChannelsPage({
       ),
     );
     setABoundGroupIds(
-      acc.group_ids && acc.group_ids.length > 0 ? acc.group_ids : [acc.group_id],
+      (acc.group_ids && acc.group_ids.length > 0 ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean),
     );
     setModalOpen(true);
   }
@@ -787,10 +787,13 @@ export function ChannelsPage({
       await upsertAccount({
         id: costTarget.id,
         group_id: costTarget.group_id,
-        group_ids:
+        group_ids: (
           costTarget.group_ids && costTarget.group_ids.length > 0
             ? costTarget.group_ids
-            : [costTarget.group_id],
+            : costTarget.group_id
+              ? [costTarget.group_id]
+              : []
+        ).filter(Boolean),
         name: costTarget.name,
         note: costTarget.note ?? '',
         platform: costTarget.platform,
@@ -975,10 +978,6 @@ export function ChannelsPage({
       onNotify('请填写账号名称和上游基准 URL', 'error');
       return;
     }
-    if (aBoundGroupIds.length === 0) {
-      onNotify('请在底部至少绑定一个路由分组', 'error');
-      return;
-    }
 
     let cred: ReturnType<typeof buildCredentialPayload> = null;
     try {
@@ -1014,7 +1013,7 @@ export function ChannelsPage({
 
     const payload: Record<string, unknown> = {
       id: editingAccId ?? undefined,
-      group_id: aBoundGroupIds[0],
+      group_id: aBoundGroupIds[0] ?? '',
       group_ids: aBoundGroupIds,
       name: aName.trim(),
       note: aNote.trim(),
@@ -1083,10 +1082,6 @@ export function ChannelsPage({
   async function handleStep1Next() {
     if (!aName.trim() || !aBaseUrl.trim()) {
       onNotify('请先填写账号名称与基准 URL', 'error');
-      return;
-    }
-    if (aBoundGroupIds.length === 0) {
-      onNotify('请在底部至少绑定一个路由分组', 'error');
       return;
     }
     setStep(2);
@@ -1692,7 +1687,7 @@ export function ChannelsPage({
                     owner_tenant_id,
                     owner_username,
                   } = row;
-                  const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+                  const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
                   const isUserOwned = Boolean(owner_tenant_id ?? acc.owner_tenant_id);
                   const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
                   const isEnabled = acc.enabled ?? true;
@@ -1986,7 +1981,7 @@ export function ChannelsPage({
           {/* Mobile Compact Cards */}
           <div className="divide-y divide-neutral-200/70 md:hidden dark:divide-white/8">
             {pagedAccounts.map(({ account: acc, health, active_concurrency }) => {
-              const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+              const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
               const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
               const isEnabled = acc.enabled ?? true;
               const isProbing = probingId === acc.id;
@@ -3119,7 +3114,7 @@ export function ChannelsPage({
                 <div>
                   <div className="font-semibold text-neutral-800 dark:text-neutral-100">绑定路由分组</div>
                   <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                    支持将该渠道同时加入多个对外分组；点击下方分组卡片多选
+                    可选，不选择则暂不加入任何对外分组；支持同时多选多个分组
                   </div>
                 </div>
                 <Switch size="sm" checked={aEnabled} onChange={setAEnabled} label={aEnabled ? '启用渠道' : '暂停渠道'} />
@@ -3786,7 +3781,7 @@ export function ChannelsPage({
             const isEnabled = acc.enabled ?? true;
             const spec = getPlatformSpec(acc.platform || 'openai');
             const typeSpec = spec.accountTypes.find((t) => t.id === acc.account_type);
-            const gids = acc.group_ids?.length ? acc.group_ids : [acc.group_id];
+            const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
             const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
             const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
             const perModelEntries = Object.entries(acc.model_cost_multipliers_bps || {});

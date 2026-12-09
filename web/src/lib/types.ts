@@ -706,6 +706,19 @@ export interface SiteSettings {
   rectifier?: RectifierSettings;
   risk_control?: RiskControlSettings;
   upstream_rate_probe?: UpstreamRateProbeSettings;
+  openai_codex_client_version?: string;
+  openai_codex_client_version_synced?: string;
+  openai_codex_client_version_effective?: string;
+  openai_codex_version_auto_sync_enabled?: boolean;
+  openai_codex_version_synced_at?: string | null;
+}
+
+export interface CodexVersionSyncResult {
+  synced: boolean;
+  previous: string;
+  version: string;
+  effective: string;
+  synced_at?: string | null;
 }
 
 export interface AnnouncementRecord {

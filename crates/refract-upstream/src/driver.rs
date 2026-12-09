@@ -17,13 +17,13 @@ use refract_ir::{
     UsageUpdateMode,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::{
     auth::{AccountCredential, CredentialManager},
     profile::{
-        CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, ProfileKind,
-        apply_profile_headers, is_codex_backend_url,
+        ProfileKind, apply_profile_headers, enforce_codex_outbound_headers, is_codex_backend_url,
     },
     proxy::{AccountProxyConfig, HttpClientPool},
 };
@@ -533,8 +533,18 @@ impl UpstreamDriver {
     ) -> Result<reqwest::Response, CanonicalError> {
         let client = self.clients.client_for(&account.proxy).await?;
         let is_codex = is_codex_backend_url(url);
-        let effective_body = if is_codex && upstream_protocol == Protocol::OpenAiResponses {
-            if let Ok(mut val) = serde_json::from_slice::<Value>(&body)
+        let is_compact = url.trim_end_matches('/').ends_with("/compact");
+        let parsed_body = serde_json::from_slice::<Value>(&body).ok();
+        let prompt_cache_key = parsed_body
+            .as_ref()
+            .and_then(|v| v.get("prompt_cache_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let effective_body = if is_codex && upstream_protocol == Protocol::OpenAiResponses && !is_compact {
+            if let Some(mut val) = parsed_body
                 && let Some(obj) = val.as_object_mut()
             {
                 let mut changed = false;
@@ -580,23 +590,48 @@ impl UpstreamDriver {
             }
             apply_profile_headers(account.profile, upstream_protocol, &mut headers);
             if is_codex {
-                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
-                    headers.push(("user-agent".to_string(), CODEX_USER_AGENT.to_string()));
+                if upstream_protocol == Protocol::OpenAiResponses {
+                    let isolate_id = |raw: &str| -> String {
+                        let mut hasher = Sha256::new();
+                        hasher.update(account.account_id.as_bytes());
+                        hasher.update(b":");
+                        hasher.update(raw.as_bytes());
+                        let digest = hasher.finalize();
+                        format!(
+                            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                            digest[0], digest[1], digest[2], digest[3],
+                            digest[4], digest[5],
+                            (digest[6] & 0x0f) | 0x40, digest[7],
+                            (digest[8] & 0x3f) | 0x80, digest[9],
+                            digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
+                        )
+                    };
+                    let mut has_session = false;
+                    let mut has_conv = false;
+                    for (k, v) in &mut headers {
+                        if k.eq_ignore_ascii_case("session_id") && !v.trim().is_empty() {
+                            *v = isolate_id(v.trim());
+                            has_session = true;
+                        } else if k.eq_ignore_ascii_case("conversation_id") && !v.trim().is_empty() {
+                            *v = isolate_id(v.trim());
+                            has_conv = true;
+                        }
+                    }
+                    if let Some(ref pck) = prompt_cache_key {
+                        let isolated = isolate_id(pck);
+                        if !has_session {
+                            headers.push(("session_id".to_string(), isolated.clone()));
+                        }
+                        if !has_conv {
+                            headers.push(("conversation_id".to_string(), isolated));
+                        }
+                    }
                 }
-                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("originator")) {
-                    headers.push(("originator".to_string(), CODEX_ORIGINATOR.to_string()));
-                }
-                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("version")) {
-                    headers.push(("version".to_string(), CODEX_CLIENT_VERSION.to_string()));
-                }
-                if upstream_protocol == Protocol::OpenAiResponses
-                    && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("openai-beta"))
-                {
-                    headers.push((
-                        "openai-beta".to_string(),
-                        "responses=experimental".to_string(),
-                    ));
-                }
+                enforce_codex_outbound_headers(
+                    &mut headers,
+                    is_compact,
+                    upstream_protocol == Protocol::OpenAiResponses,
+                );
             }
 
             let mut req = client

@@ -41,6 +41,7 @@ import {
   normalizeErrorMessage,
   refundAdminPaymentOrder,
   setLogRetention,
+  syncCodexClientVersion,
   testSmtpEmail,
   triggerUpstreamRateProbe,
   unblockRiskControlSession,
@@ -354,6 +355,12 @@ export function SettingsPage({
   const [probeMaxMul, setProbeMaxMul] = useState('100');
   const [probeStatus, setProbeStatus] = useState<UpstreamProbeRuntimeStatus | null>(null);
   const [probingNow, setProbingNow] = useState(false);
+  const [codexVersionOverride, setCodexVersionOverride] = useState('');
+  const [codexVersionSynced, setCodexVersionSynced] = useState('');
+  const [codexVersionEffective, setCodexVersionEffective] = useState('0.175.0');
+  const [codexAutoSyncEnabled, setCodexAutoSyncEnabled] = useState(true);
+  const [codexVersionSyncedAt, setCodexVersionSyncedAt] = useState<string | null>(null);
+  const [syncingCodexVersion, setSyncingCodexVersion] = useState(false);
   const [days, setDays] = useState('30');
 
   // 7. AFF
@@ -482,6 +489,12 @@ export function SettingsPage({
       setProbeIntervalMins(String(s.upstream_rate_probe.interval_minutes ?? 30));
       setProbeMaxMul(String(s.upstream_rate_probe.max_auto_multiplier ?? 100));
     }
+
+    setCodexVersionOverride(s.openai_codex_client_version ?? '');
+    setCodexVersionSynced(s.openai_codex_client_version_synced ?? '');
+    setCodexVersionEffective(s.openai_codex_client_version_effective || '0.175.0');
+    setCodexAutoSyncEnabled(s.openai_codex_version_auto_sync_enabled ?? true);
+    setCodexVersionSyncedAt(s.openai_codex_version_synced_at ?? null);
 
     setAffEnabled(s.aff_enabled ?? true);
     setAffRatePct(String(Number(((s.aff_rate_bps ?? 1000) / 100).toFixed(2))));
@@ -830,6 +843,28 @@ export function SettingsPage({
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
       setProbingNow(false);
+    }
+  }
+
+  async function handleSyncCodexVersionNow() {
+    setSyncingCodexVersion(true);
+    try {
+      const res = await syncCodexClientVersion();
+      setCodexVersionSynced(res.site.openai_codex_client_version_synced ?? res.result.version);
+      setCodexVersionEffective(res.site.openai_codex_client_version_effective || res.result.effective);
+      setCodexVersionSyncedAt(res.site.openai_codex_version_synced_at ?? res.result.synced_at ?? null);
+      onNotify(
+        res.result.synced
+          ? `Codex 客户端版本已同步至 ${res.result.version}（当前生效：${res.result.effective}）`
+          : `Codex 客户端版本已是最新（同步值：${res.result.version}，当前生效：${res.result.effective}）`,
+        'success',
+      );
+      onSiteSettingsChanged?.();
+      onRefresh();
+    } catch (e) {
+      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setSyncingCodexVersion(false);
     }
   }
 
@@ -2760,6 +2795,84 @@ export function SettingsPage({
               )}
             </div>
 
+            {/* Codex Client Version Auto-Sync */}
+            <div className="surface-card space-y-5 rounded-2xl p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/70 pb-4 dark:border-white/8">
+                <div>
+                  <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+                    ChatGPT Codex 客户端版本与自动同步
+                  </h3>
+                  <p className="mt-0.5 text-xs text-neutral-400">
+                    拉取 Codex 模型清单、协议探测与上游推理共用的客户端版本；每 6 小时自动跟随 GitHub openai/codex 最新稳定版
+                  </p>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <Switch
+                    size="sm"
+                    checked={codexAutoSyncEnabled}
+                    onChange={setCodexAutoSyncEnabled}
+                    label={codexAutoSyncEnabled ? '自动同步已开启' : '已关闭'}
+                  />
+                  <button
+                    type="button"
+                    disabled={syncingCodexVersion}
+                    onClick={() => void handleSyncCodexVersionNow()}
+                    className="btn-secondary h-9 px-3.5 text-xs"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncingCodexVersion ? 'animate-spin' : ''}`} />
+                    {syncingCodexVersion ? '同步中...' : '立即同步版本'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void savePartialSettings(
+                        {
+                          openai_codex_client_version: codexVersionOverride.trim(),
+                          openai_codex_version_auto_sync_enabled: codexAutoSyncEnabled,
+                        },
+                        'Codex 客户端版本配置已保存',
+                      )
+                    }
+                    className="btn-primary h-9 px-4 text-xs"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    保存版本配置
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                    管理员固定版本号（可选覆写，留空则跟随自动同步）
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="留空自动跟随（示例：0.175.0）"
+                    value={codexVersionOverride}
+                    onChange={(e) => setCodexVersionOverride(e.target.value)}
+                    className="input-field font-mono-num h-9.5 text-xs"
+                  />
+                </div>
+                <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3.5 py-2.5 text-xs dark:border-white/8 dark:bg-[#141417]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-neutral-500">当前出站生效版本</span>
+                    <span className="font-mono-num rounded bg-emerald-500/12 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                      {codexVersionEffective}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500">
+                    <span>自动同步值：{codexVersionSynced || '尚未同步'}</span>
+                    <span>
+                      最近同步：
+                      {codexVersionSyncedAt ? new Date(codexVersionSyncedAt).toLocaleString('zh-CN') : '-'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             {/* Log Retention */}
             <div className="surface-card space-y-4 rounded-2xl p-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
@@ -3126,7 +3239,7 @@ export function SettingsPage({
                 <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
                   <div className="text-[11px] text-neutral-500">当前运行版本</div>
                   <div className="font-mono-num mt-1.5 text-lg font-semibold text-neutral-900 dark:text-white">
-                    v{versionInfo?.current_version || settings?.version || '0.1.2.2'}
+                    v{versionInfo?.current_version || settings?.version || '0.1.2.3'}
                   </div>
                 </div>
 
@@ -3134,7 +3247,7 @@ export function SettingsPage({
                   <div className="text-[11px] text-neutral-500">远端最新版本</div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <span className="font-mono-num text-lg font-semibold text-neutral-900 dark:text-white">
-                      v{versionInfo?.latest_version || settings?.version || '0.1.2.2'}
+                      v{versionInfo?.latest_version || settings?.version || '0.1.2.3'}
                     </span>
                     {versionInfo?.has_update ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">

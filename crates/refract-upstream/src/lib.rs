@@ -18,8 +18,11 @@ pub use probe::{
     extract_json_number, probe_single_protocol, render_probe_url,
 };
 pub use profile::{
-    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, ProfileKind,
-    apply_profile_headers, is_codex_backend_url,
+    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_UPSTREAM_MIN_VERSION, CODEX_USER_AGENT,
+    CODEX_USER_AGENT_SUFFIX, DEFAULT_CODEX_CLIENT_VERSION, ProfileKind, apply_profile_headers,
+    build_codex_user_agent, compare_codex_versions, current_codex_client_version,
+    current_codex_user_agent, enforce_codex_outbound_headers, is_codex_backend_url,
+    normalize_codex_client_version, set_codex_client_version,
 };
 pub use proxy::{AccountProxyConfig, HttpClientPool, MihomoConfig, MihomoController};
 pub use singleflight::Singleflight;

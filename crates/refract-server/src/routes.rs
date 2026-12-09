@@ -33,9 +33,11 @@ use refract_store::{
 };
 use refract_upstream::{
     AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult,
-    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, OAuthProvider, ProfileKind,
-    UpstreamAccountRuntime, execute_balance_probe, extract_openai_jwt_claims,
-    extract_openai_jwt_org_id, is_codex_backend_url, probe_single_protocol,
+    CODEX_ORIGINATOR, CODEX_UPSTREAM_MIN_VERSION, OAuthProvider, ProfileKind,
+    UpstreamAccountRuntime, compare_codex_versions, current_codex_client_version,
+    current_codex_user_agent, execute_balance_probe, extract_openai_jwt_claims,
+    extract_openai_jwt_org_id, is_codex_backend_url, normalize_codex_client_version,
+    probe_single_protocol,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -299,6 +301,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/settings", get(admin_get_settings))
         .route("/admin/system/version-check", get(admin_check_version))
         .route("/admin/settings/general", put(admin_set_general_settings))
+        .route(
+            "/admin/settings/codex-version/sync",
+            post(admin_sync_codex_version),
+        )
         .route("/admin/settings/test-email", post(admin_test_smtp_email))
         .route(
             "/admin/settings/upstream-probe-status",
@@ -654,7 +660,8 @@ fn compute_group_available_models(
         if !acc.enabled {
             continue;
         }
-        let in_group = acc.group_id == grp.id || acc.group_ids.iter().any(|g| g == &grp.id);
+        let in_group = !grp.id.is_empty()
+            && (acc.group_id == grp.id || acc.group_ids.iter().any(|g| g == &grp.id));
         if !in_group {
             continue;
         }
@@ -946,7 +953,11 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
                 continue;
             }
             let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
-                vec![acc.group_id.as_str()]
+                if acc.group_id.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![acc.group_id.as_str()]
+                }
             } else {
                 acc.group_ids.iter().map(String::as_str).collect()
             };
@@ -3267,8 +3278,12 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             let mut acc_total = 0usize;
             let mut acc_healthy = 0usize;
             for acc in guard.accounts.values().filter(|a| a.owner_tenant_id.is_none()) {
-                let gids = if acc.group_ids.is_empty() {
-                    vec![acc.group_id.as_str()]
+                let gids: Vec<&str> = if acc.group_ids.is_empty() {
+                    if acc.group_id.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![acc.group_id.as_str()]
+                    }
                 } else {
                     acc.group_ids.iter().map(String::as_str).collect()
                 };
@@ -6070,13 +6085,7 @@ fn normalize_account_groups(group_id: Option<String>, group_ids: Vec<String>) ->
             normalized.push(clean);
         }
     }
-    let primary = normalized
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "01930000-0000-7000-8000-000000000001".to_string());
-    if normalized.is_empty() {
-        normalized.push(primary.clone());
-    }
+    let primary = normalized.first().cloned().unwrap_or_default();
     (primary, normalized)
 }
 
@@ -7011,8 +7020,12 @@ async fn user_group_status_monitor(
             let mut acc_total = 0usize;
             let mut acc_healthy = 0usize;
             for acc in guard.accounts.values().filter(|a| a.owner_tenant_id.is_none()) {
-                let gids = if acc.group_ids.is_empty() {
-                    vec![acc.group_id.as_str()]
+                let gids: Vec<&str> = if acc.group_ids.is_empty() {
+                    if acc.group_id.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![acc.group_id.as_str()]
+                    }
                 } else {
                     acc.group_ids.iter().map(String::as_str).collect()
                 };
@@ -7289,7 +7302,11 @@ fn account_has_image_capability(acc: &AccountAdminRecord, groups: &[GroupConfig]
         return true;
     }
     let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
-        vec![acc.group_id.as_str()]
+        if acc.group_id.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![acc.group_id.as_str()]
+        }
     } else {
         acc.group_ids.iter().map(String::as_str).collect()
     };
@@ -7424,7 +7441,11 @@ fn is_pure_image_account(
         return true;
     }
     let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
-        vec![acc.group_id.as_str()]
+        if acc.group_id.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![acc.group_id.as_str()]
+        }
     } else {
         acc.group_ids.iter().map(String::as_str).collect()
     };
@@ -7581,8 +7602,10 @@ async fn fetch_models_from_upstream(
 ) -> Result<(Vec<String>, Value), CanonicalError> {
     let trimmed = base_url.trim_end_matches('/');
     let is_codex = is_codex_backend_url(trimmed);
+    let codex_version = current_codex_client_version();
+    let codex_ua = current_codex_user_agent();
     let models_url = if is_codex {
-        format!("{trimmed}/models?client_version={CODEX_CLIENT_VERSION}")
+        format!("{trimmed}/models?client_version={codex_version}")
     } else if trimmed.ends_with("/v1") {
         format!("{trimmed}/models")
     } else {
@@ -7599,8 +7622,8 @@ async fn fetch_models_from_upstream(
         http_req = http_req
             .header("Accept", "application/json")
             .header("Originator", CODEX_ORIGINATOR)
-            .header("User-Agent", CODEX_USER_AGENT)
-            .header("Version", CODEX_CLIENT_VERSION);
+            .header("User-Agent", &codex_ua)
+            .header("Version", &codex_version);
         if let Some(aid) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
             http_req = http_req.header("ChatGPT-Account-Id", aid);
         }
@@ -7687,10 +7710,13 @@ async fn run_auto_probe_for_account(state: AppState, id: String, fetch_models_fi
                 fetch_models_from_upstream(&client, &runtime.endpoint.base_url, tok.as_deref(), acct_id.as_deref()).await
             && !models.is_empty()
         {
-            let mut guard = state.records.write().await;
-            if let Some(rec) = guard.accounts.get_mut(&id) {
-                rec.upstream_models = models;
+            {
+                let mut guard = state.records.write().await;
+                if let Some(rec) = guard.accounts.get_mut(&id) {
+                    rec.upstream_models = models;
+                }
             }
+            state.persist_site_state().await;
         }
     }
 
@@ -8024,23 +8050,24 @@ async fn run_single_account_test(
     };
 
     let ua = if proto == Protocol::OpenAiResponses || is_codex {
-        CODEX_USER_AGENT
+        current_codex_user_agent()
     } else {
-        "Refract-Gateway/1.0"
+        "Refract-Gateway/1.0".to_string()
     };
     let mut builder = client
         .post(&url)
         .timeout(std::time::Duration::from_secs(if proto == Protocol::OpenAiImage { 60 } else { 25 }))
-        .header("User-Agent", ua)
+        .header("User-Agent", &ua)
         .json(&payload);
     if is_codex || proto == Protocol::OpenAiResponses {
         builder = builder
             .header("Originator", CODEX_ORIGINATOR)
-            .header("Version", CODEX_CLIENT_VERSION);
+            .header("Version", current_codex_client_version());
         if proto == Protocol::OpenAiResponses {
             builder = builder
                 .header("Accept", "text/event-stream")
-                .header("OpenAI-Beta", "responses=experimental");
+                .header("OpenAI-Beta", "responses=experimental")
+                .header("X-Codex-Window-ID", Uuid::now_v7().to_string());
         }
     }
     if proto == Protocol::AnthropicMessages {
@@ -8328,12 +8355,20 @@ async fn fetch_account_models_inner(
     }
 
     if let Some(aid) = req.account_id.as_deref() {
-        let mut guard = state.records.write().await;
-        if let Some(rec) = guard.accounts.get_mut(aid) {
-            rec.upstream_models = models.clone();
-            if declared_bps.is_some() {
-                rec.declared_multiplier_bps = declared_bps;
+        let persisted = {
+            let mut guard = state.records.write().await;
+            if let Some(rec) = guard.accounts.get_mut(aid) {
+                rec.upstream_models = models.clone();
+                if declared_bps.is_some() {
+                    rec.declared_multiplier_bps = declared_bps;
+                }
+                true
+            } else {
+                false
             }
+        };
+        if persisted {
+            state.persist_site_state().await;
         }
     }
 
@@ -9796,6 +9831,8 @@ struct UpdateGeneralSettingsReq {
     rectifier: Option<RectifierSettings>,
     risk_control: Option<RiskControlSettings>,
     upstream_rate_probe: Option<UpstreamRateProbeSettings>,
+    openai_codex_client_version: Option<String>,
+    openai_codex_version_auto_sync_enabled: Option<bool>,
 }
 
 async fn admin_set_general_settings(
@@ -10085,10 +10122,59 @@ async fn admin_set_general_settings(
             probe.max_auto_multiplier = probe.max_auto_multiplier.clamp(0.1, 100.0);
             s.upstream_rate_probe = probe;
         }
+        if let Some(ver) = req.openai_codex_client_version {
+            let trimmed = ver.trim().to_string();
+            if trimmed.is_empty() {
+                s.openai_codex_client_version.clear();
+            } else {
+                let Some(norm) = normalize_codex_client_version(&trimmed) else {
+                    return error_to_http_response(
+                        &CanonicalError::bad_request(
+                            "Codex 客户端版本号格式无效（示例：0.175.0）",
+                        ),
+                        Protocol::OpenAiChat,
+                    );
+                };
+                if compare_codex_versions(&norm, CODEX_UPSTREAM_MIN_VERSION)
+                    == std::cmp::Ordering::Less
+                {
+                    return error_to_http_response(
+                        &CanonicalError::bad_request(format!(
+                            "Codex 客户端版本号不能低于最低要求 {CODEX_UPSTREAM_MIN_VERSION}"
+                        )),
+                        Protocol::OpenAiChat,
+                    );
+                }
+                s.openai_codex_client_version = norm;
+            }
+        }
+        if let Some(auto_sync) = req.openai_codex_version_auto_sync_enabled {
+            s.openai_codex_version_auto_sync_enabled = auto_sync;
+        }
+        crate::state::sync_runtime_codex_version(s);
         AdminSiteSettingsView::from(&*s)
     };
     state.persist_site_state().await;
     Json(json!({ "site": updated })).into_response()
+}
+
+async fn admin_sync_codex_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    match crate::background::sync_openai_codex_client_version_once(&state, true).await {
+        Ok(result) => {
+            let site = {
+                let guard = state.records.read().await;
+                AdminSiteSettingsView::from(&guard.site_settings)
+            };
+            Json(json!({ "result": result, "site": site })).into_response()
+        }
+        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+    }
 }
 
 #[derive(Deserialize)]
@@ -12319,10 +12405,15 @@ async fn oauth_exchange_inner(
             ("client_id", sess.client_id.as_str()),
             ("code_verifier", sess.code_verifier.as_str()),
         ];
-        client
+        let mut req = client
             .post(&sess.token_url)
-            .header("Accept", "application/json")
-            .form(&form_body)
+            .header("Accept", "application/json");
+        if !matches!(sess.platform.as_str(), "gemini" | "antigravity") {
+            req = req
+                .header("User-Agent", current_codex_user_agent())
+                .header("Originator", CODEX_ORIGINATOR);
+        }
+        req.form(&form_body)
             .timeout(std::time::Duration::from_secs(20))
             .send()
             .await
@@ -12552,7 +12643,7 @@ async fn enrich_openai_oauth_metadata(
         .header("Origin", "https://chatgpt.com")
         .header("Referer", "https://chatgpt.com/")
         .header("Accept", "application/json")
-        .header("User-Agent", CODEX_USER_AGENT)
+        .header("User-Agent", current_codex_user_agent())
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
@@ -12649,7 +12740,7 @@ async fn enrich_openai_oauth_metadata(
                 .header("Origin", "https://chatgpt.com")
                 .header("Referer", "https://chatgpt.com/")
                 .header("Accept", "application/json")
-                .header("User-Agent", CODEX_USER_AGENT)
+                .header("User-Agent", current_codex_user_agent())
                 .timeout(std::time::Duration::from_secs(12))
                 .send()
                 .await
@@ -12768,17 +12859,22 @@ async fn oauth_refresh_token_inner(
                 .await
         }
         _ => {
-            client
+            let mut req = client
                 .post(&tok_url)
-                .header("Accept", "application/json")
-                .form(&[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", rt),
-                    ("client_id", cid.as_str()),
-                ])
-                .timeout(std::time::Duration::from_secs(20))
-                .send()
-                .await
+                .header("Accept", "application/json");
+            if provider == OAuthProvider::ChatGptCodex {
+                req = req
+                    .header("User-Agent", current_codex_user_agent())
+                    .header("Originator", CODEX_ORIGINATOR);
+            }
+            req.form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt),
+                ("client_id", cid.as_str()),
+            ])
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
         }
     };
     let resp = match resp {
@@ -13102,7 +13198,7 @@ pub async fn probe_account_usage_for_id(state: &AppState, id: &str) -> Result<Va
             let mut req_builder = client
                 .get("https://chatgpt.com/backend-api/wham/usage")
                 .header("Authorization", format!("Bearer {}", tok.access_token))
-                .header("User-Agent", CODEX_USER_AGENT)
+                .header("User-Agent", current_codex_user_agent())
                 .header("Originator", "Codex Desktop")
                 .header("OpenAI-Beta", "codex-1")
                 .header("Accept", "application/json")
@@ -14005,5 +14101,24 @@ mod tests {
             saved.runtime.proxy,
             refract_upstream::AccountProxyConfig::StaticProxy { .. }
         ));
+    }
+
+    #[test]
+    fn normalize_account_groups_allows_empty_unbound_channel() {
+        let (primary, ids) = super::normalize_account_groups(None, Vec::new());
+        assert!(primary.is_empty());
+        assert!(ids.is_empty());
+
+        let (primary2, ids2) =
+            super::normalize_account_groups(Some("  ".to_string()), vec!["".to_string()]);
+        assert!(primary2.is_empty());
+        assert!(ids2.is_empty());
+
+        let (primary3, ids3) = super::normalize_account_groups(
+            Some("grp-1".to_string()),
+            vec!["grp-1".to_string(), "grp-2".to_string()],
+        );
+        assert_eq!(primary3, "grp-1");
+        assert_eq!(ids3, vec!["grp-1", "grp-2"]);
     }
 }

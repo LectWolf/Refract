@@ -1045,12 +1045,23 @@ export async function updateGeneralSettings(
       rectifier?: RectifierSettings;
       risk_control?: RiskControlSettings;
       upstream_rate_probe?: UpstreamRateProbeSettings;
+      openai_codex_client_version?: string;
+      openai_codex_version_auto_sync_enabled?: boolean;
     }
   >,
 ): Promise<{ site: SiteSettings }> {
   return apiFetch('/admin/settings/general', {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function syncCodexClientVersion(): Promise<{
+  result: import('./types').CodexVersionSyncResult;
+  site: SiteSettings;
+}> {
+  return apiFetch('/admin/settings/codex-version/sync', {
+    method: 'POST',
   });
 }
 

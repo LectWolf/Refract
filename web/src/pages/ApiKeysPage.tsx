@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { GroupPicker } from '../components/GroupPicker';
 import { ModelIcon } from '../components/ModelIcon';
+import { PlatformIcon, getPlatformPillClass } from '../components/PlatformIcon';
 import { UseKeyModal } from '../components/UseKeyModal';
 import { Dialog } from '../components/ui/Dialog';
 import { Pagination } from '../components/ui/Pagination';
@@ -320,7 +321,12 @@ export function ApiKeysPage({ onNotify }: Props) {
         </>
       );
     }
-    const grp = k.group_slug ? groupBySlug.get(k.group_slug) : undefined;
+    const grp =
+      (k.group_slug ? groupBySlug.get(k.group_slug) : undefined) ??
+      groups.find((g) => g.id === k.group_id);
+    const displayName = grp?.name || k.group_slug;
+    const platformHint = grp?.category ?? k.group_slug;
+    const pillCls = getPlatformPillClass(platformHint);
     const origBps = grp?.rate_multiplier_bps ?? 10000;
     const effBps = grp?.effective_multiplier_bps ?? origBps;
     const origMul = Number((origBps / 10000).toFixed(2));
@@ -333,19 +339,22 @@ export function ApiKeysPage({ onNotify }: Props) {
             优先自建
           </span>
         )}
-        <span className={`font-mono-num inline-flex items-center gap-1.5 rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 ${textCls} dark:border-white/10 dark:bg-white/5`}>
-          <span>{mode === 'self_first' ? '回退' : '分组'}: {k.group_slug}</span>
+        <span className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 ${textCls} font-medium ${pillCls}`}>
+          <PlatformIcon platform={platformHint} size={12} />
+          <span className="truncate max-w-[140px]">
+            {mode === 'self_first' ? `回退 · ${displayName}` : displayName}
+          </span>
           {grp && (
-            <span className="inline-flex items-center gap-1 border-l border-neutral-200/80 pl-1.5 text-[10px] dark:border-white/10">
+            <span className="font-mono-num inline-flex items-center gap-1 border-l border-current/20 pl-1.5 text-[10px]">
               {discounted ? (
                 <>
-                  <span className="text-neutral-400 line-through">{origMul}x</span>
-                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  <span className="opacity-60 line-through">{origMul}x</span>
+                  <span className="font-semibold">
                     {effMul}x
                   </span>
                 </>
               ) : (
-                <span className="text-neutral-500 dark:text-neutral-400">{effMul}x</span>
+                <span className="opacity-85">{effMul}x</span>
               )}
             </span>
           )}

@@ -231,12 +231,16 @@ impl OAuthRefresher for HttpOAuthRefresher {
                 if let Some(cid) = &current.client_id {
                     form.push(("client_id", cid.clone()));
                 }
-                self.client
+                let mut req = self
+                    .client
                     .post(&current.token_url)
-                    .header("Accept", "application/json")
-                    .form(&form)
-                    .send()
-                    .await
+                    .header("Accept", "application/json");
+                if provider == OAuthProvider::ChatGptCodex {
+                    req = req
+                        .header("User-Agent", crate::profile::current_codex_user_agent())
+                        .header("Originator", crate::profile::CODEX_ORIGINATOR);
+                }
+                req.form(&form).send().await
             }
         }
         .map_err(|e| {
