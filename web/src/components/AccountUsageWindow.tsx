@@ -16,6 +16,7 @@ interface Props {
   oauthExpiresAt?: number | null;
   oauthEmail?: string | null;
   oauthPlanType?: string | null;
+  oauthSubscriptionExpiresAt?: string | null;
   compact?: boolean;
   onProbeUsage?: () => Promise<void>;
   onRefreshOAuth?: () => Promise<void>;
@@ -28,13 +29,13 @@ function formatCompactTokens(n: number): string {
 }
 
 function formatResetCountdown(resetsAt: string | null | undefined, utilization: number, nowMs: number): string {
-  if (utilization <= 0 && !resetsAt) return '现在';
+  if (utilization <= 0) return '未开始';
   if (!resetsAt) return '-';
   const target = new Date(resetsAt).getTime();
   if (!Number.isFinite(target)) return '-';
   const diffMs = target - nowMs;
   if (diffMs <= 0) {
-    return utilization > 0 ? '待刷新' : '现在';
+    return '待刷新';
   }
   const diffHours = Math.floor(diffMs / 3_600_000);
   const diffMins = Math.floor((diffMs % 3_600_000) / 60_000);
@@ -70,6 +71,31 @@ function formatExpirySummary(epochSecs: number, nowMs: number): { label: string;
         ? `${hours}h ${mins % 60}m`
         : `${Math.max(1, mins)}m`;
   return { label, expired: false, soon: mins <= 15, fullDate };
+}
+
+function formatSubscriptionExpiry(isoStr: string, nowMs: number): { dateStr: string; countdown: string; expired: boolean; soon: boolean; fullDate: string } | null {
+  const targetMs = new Date(isoStr).getTime();
+  if (!Number.isFinite(targetMs)) return null;
+  const d = new Date(targetMs);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const dateStr = `${yyyy}-${mm}-${dd}`;
+  const fullDate = d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) {
+    return { dateStr, countdown: '已过期', expired: true, soon: true, fullDate };
+  }
+  const days = Math.floor(diffMs / 86_400_000);
+  const hours = Math.floor((diffMs % 86_400_000) / 3_600_000);
+  const countdown = days >= 1 ? `${days}d ${hours}h` : `${Math.max(1, hours)}h`;
+  return { dateStr, countdown, expired: false, soon: days <= 3, fullDate };
 }
 
 function WindowRow({
@@ -126,9 +152,17 @@ function WindowRow({
         <span className={`font-mono-num w-8 shrink-0 text-right text-[10px] font-semibold ${pctColor}`}>
           {pct > 999 ? '>999%' : `${pct}%`}
         </span>
-        <span className="font-mono-num shrink-0 text-[10px] text-neutral-400">
-          {resetLabel}
-        </span>
+        {pct <= 0 ? (
+          <Tooltip content="当前窗口尚未开始使用，首次真实请求后才开始计算倒计时">
+            <span className="font-mono-num shrink-0 cursor-help text-[10px] text-neutral-400">
+              {resetLabel}
+            </span>
+          </Tooltip>
+        ) : (
+          <span className="font-mono-num shrink-0 text-[10px] text-neutral-400">
+            {resetLabel}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -142,6 +176,7 @@ export function AccountUsageWindow({
   oauthExpiresAt,
   oauthEmail,
   oauthPlanType,
+  oauthSubscriptionExpiresAt,
   compact = false,
   onProbeUsage,
   onRefreshOAuth,
@@ -150,33 +185,59 @@ export function AccountUsageWindow({
   const [probing, setProbing] = useState(false);
   const [refreshingToken, setRefreshingToken] = useState(false);
 
+  const has5h = Boolean(quota?.window_5h_absent) || quota?.window_5h_used_pct != null || Boolean(quota?.window_5h_reset_at) || Boolean(window5hStats && window5hStats.requests > 0);
+  const has7d = quota?.window_7d_used_pct != null || Boolean(quota?.window_7d_reset_at) || Boolean(window7dStats && window7dStats.requests > 0);
+  const hasActiveClock =
+    Boolean((quota?.window_5h_used_pct ?? 0) > 0 && quota?.window_5h_reset_at) ||
+    Boolean((quota?.window_7d_used_pct ?? 0) > 0 && quota?.window_7d_reset_at) ||
+    Boolean(oauthExpiresAt) ||
+    Boolean(oauthSubscriptionExpiresAt);
+
   useEffect(() => {
+    if (!hasActiveClock) return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(id);
-  }, []);
-
-  const has5h = quota?.window_5h_used_pct != null || Boolean(quota?.window_5h_reset_at) || Boolean(window5hStats && window5hStats.requests > 0);
-  const has7d = quota?.window_7d_used_pct != null || Boolean(quota?.window_7d_reset_at) || Boolean(window7dStats && window7dStats.requests > 0);
+  }, [hasActiveClock]);
 
   if (!isOAuth && !has5h && !has7d) {
     return null;
   }
 
   const expiry = oauthExpiresAt ? formatExpirySummary(oauthExpiresAt, nowMs) : null;
+  const subExpiry = oauthSubscriptionExpiresAt ? formatSubscriptionExpiry(oauthSubscriptionExpiresAt, nowMs) : null;
+  const updatedTimeLabel = (() => {
+    if (!quota?.updated_at) return null;
+    const d = new Date(quota.updated_at);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  })();
 
   return (
-    <div className={compact ? 'space-y-1' : 'space-y-1.5 rounded-xl border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]'}>
+    <div className={compact ? 'space-y-1.5' : 'space-y-1.5 rounded-xl border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]'}>
       {(has5h || has7d) && (
         <div className="space-y-1">
-          {has5h && (
-            <WindowRow
-              label="5h"
-              tone="indigo"
-              utilization={quota?.window_5h_used_pct}
-              resetsAt={quota?.window_5h_reset_at}
-              stats={window5hStats}
-              nowMs={nowMs}
-            />
+          {quota?.window_5h_absent ? (
+            <div
+              className="flex items-center gap-1.5"
+              title="当前订阅档位上游未启用 5 小时滚动窗口限制"
+            >
+              <span className="w-7 shrink-0 rounded bg-indigo-500/12 px-1 text-center text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                5h
+              </span>
+              <span className="text-[10px] text-neutral-400">无 5h 限制</span>
+            </div>
+          ) : (
+            has5h && (
+              <WindowRow
+                label="5h"
+                tone="indigo"
+                utilization={quota?.window_5h_used_pct}
+                resetsAt={quota?.window_5h_reset_at}
+                stats={window5hStats}
+                nowMs={nowMs}
+              />
+            )
           )}
           {has7d && (
             <WindowRow
@@ -192,32 +253,56 @@ export function AccountUsageWindow({
       )}
 
       {isOAuth && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-          {oauthPlanType && (
-            <span className="rounded bg-violet-500/12 px-1.5 py-0.5 font-medium uppercase text-violet-600 dark:text-violet-300">
-              {oauthPlanType}
-            </span>
+        <div className="space-y-1 text-[10px]">
+          {(oauthPlanType || oauthEmail) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {oauthPlanType && (
+                <span className="shrink-0 rounded bg-violet-500/12 px-1.5 py-0.5 font-medium uppercase text-violet-600 dark:text-violet-300">
+                  {oauthPlanType}
+                </span>
+              )}
+              {oauthEmail && (
+                <span className="break-all font-medium text-neutral-600 dark:text-neutral-300">
+                  {oauthEmail}
+                </span>
+              )}
+            </div>
           )}
-          {oauthEmail && (
-            <span className="max-w-[130px] truncate text-neutral-500 dark:text-neutral-400">
-              {oauthEmail}
-            </span>
-          )}
-          {expiry && (
-            <Tooltip content={`令牌过期时间：${expiry.fullDate}`}>
-              <span
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono-num ${
-                  expiry.expired
-                    ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-                    : expiry.soon
-                      ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
-                      : 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-300'
-                }`}
-              >
-                <Clock className="h-2.5 w-2.5" />
-                到期 {expiry.label}
-              </span>
-            </Tooltip>
+          {(subExpiry || expiry) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {subExpiry && (
+                <Tooltip content={`ChatGPT 订阅到期时间：${subExpiry.fullDate}`}>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono-num ${
+                      subExpiry.expired
+                        ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                        : subExpiry.soon
+                          ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                          : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    <Clock className="h-2.5 w-2.5 shrink-0" />
+                    订阅到期 {subExpiry.dateStr} ({subExpiry.countdown})
+                  </span>
+                </Tooltip>
+              )}
+              {expiry && (
+                <Tooltip content={`OAuth 访问令牌过期时间：${expiry.fullDate}`}>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono-num ${
+                      expiry.expired
+                        ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                        : expiry.soon
+                          ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                          : 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-300'
+                    }`}
+                  >
+                    <Clock className="h-2.5 w-2.5 shrink-0" />
+                    令牌 {expiry.label}
+                  </span>
+                </Tooltip>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -225,22 +310,30 @@ export function AccountUsageWindow({
       {(onProbeUsage || (isOAuth && onRefreshOAuth)) && (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {isOAuth && onProbeUsage && (
-            <button
-              type="button"
-              disabled={probing}
-              onClick={async () => {
-                setProbing(true);
-                try {
-                  await onProbeUsage();
-                } finally {
-                  setProbing(false);
-                }
-              }}
-              className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50 dark:text-sky-400"
+            <Tooltip
+              content={
+                updatedTimeLabel
+                  ? `主动查询 5h/7d 窗口额度（后台每 5 分钟自动查询）· 上次更新 ${updatedTimeLabel}`
+                  : '主动查询 5h/7d 窗口额度（后台每 5 分钟自动查询）'
+              }
             >
-              <RefreshCw className={`h-2.5 w-2.5 ${probing ? 'animate-spin' : ''}`} />
-              查询额度
-            </button>
+              <button
+                type="button"
+                disabled={probing}
+                onClick={async () => {
+                  setProbing(true);
+                  try {
+                    await onProbeUsage();
+                  } finally {
+                    setProbing(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50 dark:text-sky-400"
+              >
+                <RefreshCw className={`h-2.5 w-2.5 ${probing ? 'animate-spin' : ''}`} />
+                查询额度
+              </button>
+            </Tooltip>
           )}
           {isOAuth && onRefreshOAuth && (
             <button

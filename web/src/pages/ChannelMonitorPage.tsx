@@ -297,7 +297,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
                   {sec.items.map((grp) => {
                     const spec = getPlatformSpec(grp.category);
                     const hasRequests = grp.total_requests > 0;
@@ -333,8 +333,6 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                           ? { text: '离线', cls: 'bg-rose-500/12 text-rose-500', dot: 'status-dot-rose' }
                           : { text: '待接入', cls: 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-300', dot: 'status-dot-zinc' };
 
-                    const rateOverridden = grp.effective_multiplier_bps !== grp.rate_multiplier_bps;
-
                     return (
                       <div
                         key={grp.id}
@@ -357,18 +355,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                                   </span>
                                   <span className="font-mono-num inline-flex items-center gap-1 rounded-md bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                                     <span>倍率</span>
-                                    {rateOverridden ? (
-                                      <>
-                                        <span className="text-neutral-400 line-through">
-                                          {formatRateBadge(grp.rate_multiplier_bps)}
-                                        </span>
-                                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                          {formatRateBadge(grp.effective_multiplier_bps)}
-                                        </span>
-                                      </>
-                                    ) : (
-                                      <span>{formatRateBadge(grp.effective_multiplier_bps)}</span>
-                                    )}
+                                    <span className="font-semibold text-neutral-800 dark:text-neutral-100">
+                                      {formatRateBadge(grp.effective_multiplier_bps)}
+                                    </span>
                                   </span>
                                 </div>
                               </div>
@@ -384,27 +373,27 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
 
                           {/* Metric Tiles: 缓存率 / 成功率 / 首 TOKEN */}
                           <div className="mt-4 grid grid-cols-3 gap-2">
-                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-3 py-2.5 dark:border-white/8 dark:bg-white/[0.025]">
-                              <div className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-2.5 text-center sm:text-left dark:border-white/[0.08] dark:bg-white/[0.03]">
+                              <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
                                 缓存率
                               </div>
-                              <div className="font-mono-num mt-1 text-base font-bold text-neutral-900 dark:text-white">
+                              <div className="font-mono-num mt-1 whitespace-nowrap text-base font-bold tabular-nums text-neutral-900 dark:text-white">
                                 {cacheDisplay}
                               </div>
                             </div>
-                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-3 py-2.5 dark:border-white/8 dark:bg-white/[0.025]">
-                              <div className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-2.5 text-center sm:text-left dark:border-white/[0.08] dark:bg-white/[0.03]">
+                              <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
                                 成功率
                               </div>
-                              <div className={`font-mono-num mt-1 text-base font-bold ${successColor}`}>
+                              <div className={`font-mono-num mt-1 whitespace-nowrap text-base font-bold tabular-nums ${successColor}`}>
                                 {successDisplay}
                               </div>
                             </div>
-                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-3 py-2.5 dark:border-white/8 dark:bg-white/[0.025]">
-                              <div className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-2.5 text-center sm:text-left dark:border-white/[0.08] dark:bg-white/[0.03]">
+                              <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
                                 首 TOKEN
                               </div>
-                              <div className="font-mono-num mt-1 text-base font-bold text-neutral-900 dark:text-white">
+                              <div className="font-mono-num mt-1 whitespace-nowrap text-base font-bold tabular-nums text-neutral-900 dark:text-white">
                                 {ttftDisplay}
                               </div>
                             </div>
@@ -419,12 +408,12 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                               {hasRequests ? '实时统计' : '待采样'}
                             </span>
                           </div>
-                          <div className="flex h-7 items-end gap-1">
+                          <div className="flex h-8 items-end gap-1">
                             {grp.buckets.map((b, idx) => {
                               const rate = b.success_rate ?? 0;
                               const barCls =
                                 b.total === 0
-                                  ? 'h-1.5 bg-neutral-200 dark:bg-white/12'
+                                  ? 'h-1.5 bg-neutral-200 dark:bg-white/15'
                                   : rate >= 95
                                     ? 'bg-emerald-500 hover:bg-emerald-400'
                                     : rate >= 80
@@ -485,6 +474,25 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
             <div className="divide-y divide-neutral-200/70 dark:divide-white/8">
               {nodeItems.map((item) => {
                 const okHealth = item.enabled && item.health === 'healthy';
+                const healthBadge = !item.enabled
+                  ? { label: '已禁用', cls: 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-400' }
+                  : item.health === 'healthy'
+                    ? { label: '健康', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' }
+                    : item.health === 'cooldown'
+                      ? { label: '冷却中', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' }
+                      : item.health === 'probing_failback'
+                        ? { label: '探测恢复', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' }
+                        : item.health === 'auth_expired'
+                          ? { label: '认证过期', cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300' }
+                          : { label: item.health, cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300' };
+                const checkedAtText = item.last_checked_at
+                  ? new Date(item.last_checked_at).toLocaleTimeString('zh-CN', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                      hour12: false,
+                    })
+                  : null;
                 const barColor =
                   item.availability_pct >= 98
                     ? 'bg-emerald-500'
@@ -506,6 +514,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                         <span className={okHealth ? 'status-dot-green' : 'status-dot-rose'} />
                         <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
                           {item.name}
+                        </span>
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${healthBadge.cls}`}>
+                          {healthBadge.label}
                         </span>
                         {groupsDisplay.map((gname) => (
                           <span
@@ -532,9 +543,12 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                         </div>
                       )}
                       {item.last_error && (
-                        <div className="flex items-center gap-1 text-[11px] text-rose-500">
-                          <AlertCircle className="h-3 w-3 shrink-0" />
-                          <span className="truncate">{item.last_error}</span>
+                        <div
+                          className="flex items-start gap-1 text-[11px] text-rose-500"
+                          title={item.last_error}
+                        >
+                          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
+                          <span className="line-clamp-2 break-all">{item.last_error}</span>
                         </div>
                       )}
                     </div>
@@ -554,9 +568,11 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                       </span>
                     </div>
 
-                    <div className="w-40 shrink-0 space-y-1.5">
+                    <div className="w-44 shrink-0 space-y-1.5">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-neutral-500 dark:text-neutral-400">可用率</span>
+                        <span className="text-neutral-500 dark:text-neutral-400">
+                          可用率{checkedAtText ? ` · ${checkedAtText}` : ''}
+                        </span>
                         <span className="font-mono-num font-semibold text-neutral-900 dark:text-neutral-100">
                           {item.availability_pct.toFixed(1)}%
                         </span>

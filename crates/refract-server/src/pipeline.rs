@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use refract_codec::DecodeContext;
 use refract_ir::{
-    CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, NormalizedUsage, Protocol,
-    RequestMetrics, RetryDisposition,
+    CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, ImageBillingDetail, NormalizedUsage,
+    Protocol, RequestMetrics, RetryDisposition,
 };
 use refract_router::RouteRequest;
 use refract_store::{
@@ -24,6 +24,224 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::state::AppState;
+
+#[derive(Debug, Clone, Default)]
+struct ImageRequestBillingMeta {
+    reference_image_count: u32,
+    size: Option<String>,
+    quality: Option<String>,
+}
+
+fn count_multipart_reference_images(raw_body: &[u8]) -> u32 {
+    let mut count = 0u32;
+    let mut line_start = 0usize;
+    while line_start < raw_body.len() {
+        let rel_end = raw_body[line_start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(raw_body.len() - line_start);
+        let line_slice = &raw_body[line_start..line_start + rel_end];
+        line_start += rel_end + 1;
+        if line_slice.len() > 1024 {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(line_slice) else {
+            continue;
+        };
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("content-disposition:") || !lower.contains("form-data") {
+            continue;
+        }
+        if let Some(pos) = lower.find("name=") {
+            let rest = lower[pos + 5..].trim_start();
+            let raw_name = if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split('"').next().unwrap_or("")
+            } else if let Some(quoted) = rest.strip_prefix('\'') {
+                quoted.split('\'').next().unwrap_or("")
+            } else {
+                rest.split([';', '\r', '\n', ' ']).next().unwrap_or("")
+            };
+            let normalized = raw_name.trim_end_matches("[]").trim();
+            if matches!(
+                normalized,
+                "image"
+                    | "images"
+                    | "input_image"
+                    | "input_images"
+                    | "reference_image"
+                    | "reference_images"
+            ) {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn is_gemini_image_part(part: &Value) -> bool {
+    let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
+    if let Some(obj) = inline.and_then(Value::as_object) {
+        let mime = obj
+            .get("mimeType")
+            .or_else(|| obj.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/");
+        return mime.to_ascii_lowercase().starts_with("image/");
+    }
+    let file = part.get("fileData").or_else(|| part.get("file_data"));
+    if let Some(obj) = file.and_then(Value::as_object) {
+        let mime = obj
+            .get("mimeType")
+            .or_else(|| obj.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/");
+        return mime.to_ascii_lowercase().starts_with("image/");
+    }
+    false
+}
+
+fn is_chat_or_responses_image_part(part: &Value) -> bool {
+    let ty = part
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ty.as_str(), "image_url" | "input_image") {
+        return true;
+    }
+    if ty == "image" {
+        return part.get("source").is_some()
+            || part.get("image_url").is_some()
+            || part.get("url").is_some()
+            || part.get("data").is_some();
+    }
+    false
+}
+
+/// Counts reference input images for img2img / image-edit requests across OpenAI Images
+/// (JSON + multipart), Gemini `generateContent`, OpenAI Chat/Responses, and Anthropic formats.
+pub fn extract_reference_image_count(raw_body: &Bytes, content_type: Option<&str>) -> u32 {
+    if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+        let mut best = 0u32;
+        for key in [
+            "image",
+            "images",
+            "input_image",
+            "input_images",
+            "reference_image",
+            "reference_images",
+        ] {
+            match val.get(key) {
+                Some(Value::Array(arr)) => {
+                    let c = arr.iter().filter(|v| !v.is_null()).count() as u32;
+                    best = best.max(c);
+                }
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    best = best.max(1);
+                }
+                Some(Value::Object(_)) => {
+                    best = best.max(1);
+                }
+                _ => {}
+            }
+        }
+        if best > 0 {
+            return best;
+        }
+
+        if let Some(contents) = val.get("contents").and_then(Value::as_array) {
+            let mut gem_count = 0u32;
+            for item in contents {
+                if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+                    gem_count = gem_count
+                        .saturating_add(parts.iter().filter(|p| is_gemini_image_part(p)).count() as u32);
+                }
+            }
+            if gem_count > 0 {
+                return gem_count;
+            }
+        }
+
+        let mut msg_img_count = 0u32;
+        for arr_key in ["messages", "input"] {
+            if let Some(items) = val.get(arr_key).and_then(Value::as_array) {
+                for item in items {
+                    if is_chat_or_responses_image_part(item) {
+                        msg_img_count = msg_img_count.saturating_add(1);
+                    }
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        msg_img_count = msg_img_count.saturating_add(
+                            parts
+                                .iter()
+                                .filter(|p| is_chat_or_responses_image_part(p))
+                                .count() as u32,
+                        );
+                    }
+                }
+            }
+        }
+        return msg_img_count;
+    }
+
+    let looks_multipart = content_type
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"))
+        || raw_body.trim_ascii_start().starts_with(b"--");
+    if looks_multipart {
+        return count_multipart_reference_images(raw_body);
+    }
+
+    0
+}
+
+fn extract_image_request_meta(
+    raw_body: &Bytes,
+    content_type: Option<&str>,
+) -> ImageRequestBillingMeta {
+    let reference_image_count = extract_reference_image_count(raw_body, content_type);
+    let (size, quality) = if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+        (
+            val.get("size")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            val.get("quality")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        )
+    } else {
+        (None, None)
+    };
+    ImageRequestBillingMeta {
+        reference_image_count,
+        size,
+        quality,
+    }
+}
+
+fn attach_image_request_billing_meta(
+    usage: &mut NormalizedUsage,
+    meta: &ImageRequestBillingMeta,
+) {
+    if let Some(detail) = usage.image_billing.as_mut() {
+        detail.reference_image_count = detail.reference_image_count.max(meta.reference_image_count);
+        if detail.size.is_none() {
+            detail.size = meta.size.clone();
+        }
+        if detail.quality.is_none() {
+            detail.quality = meta.quality.clone();
+        }
+    } else if usage.image_count > 0 {
+        usage.image_billing = Some(ImageBillingDetail {
+            size: meta.size.clone(),
+            quality: meta.quality.clone(),
+            count: usage.image_count,
+            reference_image_count: meta.reference_image_count,
+        });
+    }
+}
 
 /// Detects thinking-block signature errors (e.g. "Invalid `signature` in `thinking` block").
 pub fn is_thinking_signature_error(err_msg: &str, custom_patterns: &[String]) -> bool {
@@ -229,7 +447,7 @@ pub fn derive_cyber_session_keys(
     out
 }
 
-fn check_key_policies(key_snap: &ApiKeySnapshot, model: &str) -> Result<(), CanonicalError> {
+pub fn check_key_policies(key_snap: &ApiKeySnapshot, model: &str) -> Result<(), CanonicalError> {
     if let Some(exp) = key_snap.expires_at
         && exp <= Utc::now()
     {
@@ -1547,6 +1765,7 @@ async fn try_self_accounts_chat(
         Protocol::AnthropicMessages,
         Protocol::GeminiGenAi,
     ];
+    let req_img_meta = extract_image_request_meta(raw_body, None);
     let mut candidates = {
         let guard = state.records.read().await;
         guard
@@ -1652,12 +1871,17 @@ async fn try_self_accounts_chat(
                         let request_mode_c = request_mode.to_string();
                         let reasoning_effort_c = reasoning_effort.map(str::to_string);
                         let client_ip_c = client_ip.map(str::to_string);
+                        let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
 
                         tokio::spawn(async move {
                             let _keep_acc_conc = taken_conc_guard;
-                            if let Ok(report) = audit_rx.await {
+                            if let Ok(mut report) = audit_rx.await {
+                                attach_image_request_billing_meta(
+                                    &mut report.usage,
+                                    &req_img_meta_c,
+                                );
                                 let has_err = report.terminal_error.is_some();
                                 let err_ref = report.terminal_error.as_ref();
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
@@ -1751,7 +1975,8 @@ async fn try_self_accounts_chat(
                     .send_chat_non_stream(&runtime, call, &decode_ctx)
                     .await
                 {
-                    Ok(outcome) => {
+                    Ok(mut outcome) => {
+                        attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
                             ExecutionPath::IrPath => "ir_path",
@@ -2256,6 +2481,10 @@ pub async fn execute_chat_request_full(
 
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
+    let content_type_hdr = client_headers
+        .and_then(|h| h.get(header::CONTENT_TYPE))
+        .and_then(|v| v.to_str().ok());
+    let req_img_meta = extract_image_request_meta(&raw_body, content_type_hdr);
     let sticky_key = extract_sticky_key_8_tier(
         key_snap.api_key_id,
         eff_group_id,
@@ -2562,12 +2791,17 @@ pub async fn execute_chat_request_full(
                         let request_mode_c = request_mode.clone();
                         let reasoning_effort_c = reasoning_effort.clone();
                         let client_ip_c = client_ip.clone();
+                        let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
 
                         tokio::spawn(async move {
                             let _keep_acc_conc = taken_conc_guard;
-                            if let Ok(report) = audit_rx.await {
+                            if let Ok(mut report) = audit_rx.await {
+                                attach_image_request_billing_meta(
+                                    &mut report.usage,
+                                    &req_img_meta_c,
+                                );
                                 let has_err = report.terminal_error.is_some();
                                 let err_ref = report.terminal_error.as_ref();
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
@@ -2702,7 +2936,8 @@ pub async fn execute_chat_request_full(
                     .send_chat_non_stream(&runtime, call, &decode_ctx)
                     .await
                 {
-                    Ok(outcome) => {
+                    Ok(mut outcome) => {
+                        attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
                             ExecutionPath::IrPath => "ir_path",
@@ -3140,8 +3375,10 @@ async fn try_self_accounts_image(
             path_suffix: None,
         };
         let call_started = Instant::now();
+        let req_img_meta = extract_image_request_meta(raw_body, None);
         match state.driver.send_image(&runtime, call).await {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
                 let path_label = match outcome.execution_path {
                     ExecutionPath::FastPath => "fast_path",
                     ExecutionPath::IrPath => "ir_path",
@@ -3228,6 +3465,7 @@ pub async fn execute_image_internal_with_ip(
     check_key_policies(&key_snap, &model)?;
 
     let request_id = Uuid::now_v7();
+    let req_img_meta = extract_image_request_meta(&raw_body, None);
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     if is_self_routing {
@@ -3410,7 +3648,8 @@ pub async fn execute_image_internal_with_ip(
         let upstream_model_c = upstream_model.clone();
         let eff_group_str = eff_group_id.to_string();
         match state.driver.send_image(&runtime, call).await {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
                 let cost = catalog
                     .calculate_cost_for_group_with_search(
                         &model,
@@ -3588,12 +3827,18 @@ fn is_explicit_zero_price(mode: &PricingMode) -> bool {
                 && tp.reasoning_per_m_nano.unwrap_or(0) == 0
         }
         PricingMode::PerImage(ip) => {
-            ip.default_per_image_nano == 0 && ip.tier_overrides.values().all(|&v| v == 0)
+            ip.default_per_image_nano == 0
+                && ip.tier_overrides.values().all(|&v| v == 0)
+                && ip.ref_image_overrides.values().all(|&v| v == 0)
+                && ip.extra_per_ref_image_nano == 0
         }
         PricingMode::Hybrid { token, image } => {
             token.input_per_m_nano == 0
                 && token.output_per_m_nano == 0
                 && image.default_per_image_nano == 0
+                && image.tier_overrides.values().all(|&v| v == 0)
+                && image.ref_image_overrides.values().all(|&v| v == 0)
+                && image.extra_per_ref_image_nano == 0
         }
     }
 }
@@ -3939,5 +4184,34 @@ mod tests {
                 assert!(a.temp_unschedulable_reason.as_deref().unwrap_or("").contains("pool_mode"));
             }
         }
+    }
+
+    #[test]
+    fn extracts_reference_image_count_across_formats() {
+        let single_json = Bytes::from_static(br#"{"model":"gpt-image-1","image":"data:image/png;base64,AAA"}"#);
+        assert_eq!(extract_reference_image_count(&single_json, None), 1);
+
+        let multi_json = Bytes::from_static(
+            br#"{"model":"gpt-image-1","image":["https://a/1.png","https://a/2.png","https://a/3.png"]}"#,
+        );
+        assert_eq!(extract_reference_image_count(&multi_json, None), 3);
+
+        let multipart = Bytes::from_static(
+            b"--BOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--BOUND\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"1.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--BOUND\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"2.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA2\r\n--BOUND--\r\n",
+        );
+        assert_eq!(
+            extract_reference_image_count(&multipart, Some("multipart/form-data; boundary=BOUND")),
+            2
+        );
+
+        let gemini = Bytes::from_static(
+            br#"{"contents":[{"role":"user","parts":[{"text":"edit"},{"inlineData":{"mimeType":"image/png","data":"AA"}},{"inlineData":{"mimeType":"image/jpeg","data":"BB"}}]}]}"#,
+        );
+        assert_eq!(extract_reference_image_count(&gemini, None), 2);
+
+        let responses = Bytes::from_static(
+            br#"{"model":"gpt-5.4","input":[{"role":"user","content":[{"type":"input_text","text":"combine"},{"type":"input_image","image_url":"data:image/png;base64,AA"},{"type":"input_image","image_url":"data:image/png;base64,BB"}]}]}"#,
+        );
+        assert_eq!(extract_reference_image_count(&responses, None), 2);
     }
 }

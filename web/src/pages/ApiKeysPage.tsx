@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Check,
   ChevronDown,
   Coins,
   Copy,
+  DatabaseZap,
   Globe,
+  Image as ImageIcon,
   Info,
   KeyRound,
   Pencil,
@@ -172,10 +176,10 @@ export function ApiKeysPage({ onNotify }: Props) {
   }
 
   function getModelsForKey(keyItem: UserApiKeyItem) {
-    const isAuto = keyItem.routing_mode === 'auto_best_value';
-    const targetGroups = isAuto
-      ? groups
-      : groups.filter((g) => g.slug === keyItem.group_slug || g.id === keyItem.group_id);
+    const mode = keyItem.routing_mode || 'fixed_group';
+    const isAuto = mode === 'auto_best_value';
+    const isSelfOnly = mode === 'self_only';
+    const isSelfFirst = mode === 'self_first';
 
     const bestMap = new Map<
       string,
@@ -186,25 +190,95 @@ export function ApiKeysPage({ onNotify }: Props) {
         origBps: number;
         effBps: number;
         rule?: ModelPriceRule;
+        isSelfFree?: boolean;
       }
     >();
 
-    for (const g of targetGroups) {
-      const origBps = g.rate_multiplier_bps ?? 10000;
-      const effBps = g.effective_multiplier_bps ?? origBps;
-      const models = g.available_models ?? [];
-      for (const modelId of models) {
-        if (!modelId || modelId === '*') continue;
-        const prev = bestMap.get(modelId);
-        if (!prev || effBps < prev.effBps) {
-          bestMap.set(modelId, {
-            modelId,
-            groupName: g.name,
-            groupSlug: g.slug,
-            origBps,
-            effBps,
-            rule: findPriceRule(modelId),
-          });
+    if (isSelfOnly || isSelfFirst) {
+      const saFilter = keyItem.self_account_ids ?? [];
+      const matchedSelf = selfAccounts.filter(
+        (sa) =>
+          (sa.account.enabled ?? true) &&
+          (saFilter.length === 0 || saFilter.includes(sa.account.id)),
+      );
+      let selfWildcard = false;
+      for (const sa of matchedSelf) {
+        const acc = sa.account;
+        const label = isSelfOnly ? `自建 · ${acc.name}` : `自建优先 · ${acc.name}`;
+        const accAllowed = (acc.allowed_models ?? []).map((m) => m.trim()).filter(Boolean);
+        const hasAllowedList = accAllowed.length > 0 && !accAllowed.includes('*');
+        if (!hasAllowedList && (acc.upstream_models ?? []).length === 0) {
+          selfWildcard = true;
+        }
+        const modelSet = new Set<string>();
+        for (const k of Object.keys(acc.model_mapping ?? {})) {
+          if (k.trim() && k.trim() !== '*') modelSet.add(k.trim());
+        }
+        if (hasAllowedList) {
+          for (const m of accAllowed) modelSet.add(m);
+        } else {
+          for (const m of acc.upstream_models ?? []) {
+            if (m.trim() && m.trim() !== '*') modelSet.add(m.trim());
+          }
+        }
+        for (const modelId of modelSet) {
+          if (!bestMap.has(modelId)) {
+            bestMap.set(modelId, {
+              modelId,
+              groupName: label,
+              groupSlug: 'self',
+              origBps: 0,
+              effBps: 0,
+              rule: findPriceRule(modelId),
+              isSelfFree: true,
+            });
+          }
+        }
+      }
+      if (isSelfOnly && bestMap.size === 0 && selfWildcard) {
+        for (const r of pricingRules) {
+          if (!r.enabled) continue;
+          for (const id of [r.model_id, ...(r.model_aliases ?? [])]) {
+            const clean = id.trim();
+            if (clean && !bestMap.has(clean)) {
+              bestMap.set(clean, {
+                modelId: clean,
+                groupName: '自建 · 通配符模式',
+                groupSlug: 'self',
+                origBps: 0,
+                effBps: 0,
+                rule: r,
+                isSelfFree: true,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (!isSelfOnly) {
+      const targetGroups = isAuto
+        ? groups
+        : groups.filter((g) => g.slug === keyItem.group_slug || g.id === keyItem.group_id);
+
+      for (const g of targetGroups) {
+        const origBps = g.rate_multiplier_bps ?? 10000;
+        const effBps = g.effective_multiplier_bps ?? origBps;
+        const models = g.available_models ?? [];
+        for (const modelId of models) {
+          if (!modelId || modelId === '*') continue;
+          const prev = bestMap.get(modelId);
+          if (!prev || (!prev.isSelfFree && effBps < prev.effBps)) {
+            bestMap.set(modelId, {
+              modelId,
+              groupName: g.name,
+              groupSlug: g.slug,
+              origBps,
+              effBps,
+              rule: findPriceRule(modelId),
+              isSelfFree: false,
+            });
+          }
         }
       }
     }
@@ -215,6 +289,69 @@ export function ApiKeysPage({ onNotify }: Props) {
     return Array.from(bestMap.values())
       .filter((row) => !hasKeyRestriction || keyAllow.includes(row.modelId))
       .sort((a, b) => a.modelId.localeCompare(b.modelId));
+  }
+
+  function renderKeyRoutingBadges(k: UserApiKeyItem, compact = false) {
+    const mode = k.routing_mode || 'fixed_group';
+    const textCls = compact ? 'text-[10px]' : 'text-[11px]';
+    if (mode === 'auto_best_value') {
+      return (
+        <span className={`rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 ${textCls} font-medium text-emerald-700 dark:text-emerald-300`}>
+          智能路由 · 全模型
+        </span>
+      );
+    }
+    if (mode === 'self_only') {
+      const boundNames = (k.self_account_ids ?? [])
+        .map((id) => selfAccounts.find((sa) => sa.account.id === id)?.account.name)
+        .filter((n): n is string => Boolean(n));
+      return (
+        <>
+          <span className={`rounded-md border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 ${textCls} font-medium text-cyan-700 dark:text-cyan-300`}>
+            仅用自建 · 免扣费
+          </span>
+          <span className="rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 text-[10px] text-neutral-600 dark:border-white/10 dark:bg-white/5 dark:text-neutral-300">
+            {boundNames.length > 0
+              ? `账号: ${boundNames.join('、')}`
+              : k.self_account_ids?.length
+                ? `限 ${k.self_account_ids.length} 个自建账号`
+                : '全部自建账号'}
+          </span>
+        </>
+      );
+    }
+    const grp = k.group_slug ? groupBySlug.get(k.group_slug) : undefined;
+    const origBps = grp?.rate_multiplier_bps ?? 10000;
+    const effBps = grp?.effective_multiplier_bps ?? origBps;
+    const origMul = Number((origBps / 10000).toFixed(2));
+    const effMul = Number((effBps / 10000).toFixed(2));
+    const discounted = effBps !== origBps;
+    return (
+      <>
+        {mode === 'self_first' && (
+          <span className={`rounded-md border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 ${textCls} font-medium text-cyan-700 dark:text-cyan-300`}>
+            优先自建
+          </span>
+        )}
+        <span className={`font-mono-num inline-flex items-center gap-1.5 rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 ${textCls} dark:border-white/10 dark:bg-white/5`}>
+          <span>{mode === 'self_first' ? '回退' : '分组'}: {k.group_slug}</span>
+          {grp && (
+            <span className="inline-flex items-center gap-1 border-l border-neutral-200/80 pl-1.5 text-[10px] dark:border-white/10">
+              {discounted ? (
+                <>
+                  <span className="text-neutral-400 line-through">{origMul}x</span>
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    {effMul}x
+                  </span>
+                </>
+              ) : (
+                <span className="text-neutral-500 dark:text-neutral-400">{effMul}x</span>
+              )}
+            </span>
+          )}
+        </span>
+      </>
+    );
   }
 
   function openCreateModal() {
@@ -454,7 +591,6 @@ export function ApiKeysPage({ onNotify }: Props) {
                 </tr>
               ) : (
                 pagedKeys.map((k) => {
-                  const isAuto = k.routing_mode === 'auto_best_value';
                   const isPendingDel = pendingDeleteId === k.id;
                   const copyVal = k.raw_key || k.key_prefix;
                   return (
@@ -501,39 +637,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                       </td>
                       <td className="px-4 py-4">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {isAuto ? (
-                            <span className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                              智能路由 · 全模型
-                            </span>
-                          ) : (
-                            (() => {
-                              const grp = k.group_slug ? groupBySlug.get(k.group_slug) : undefined;
-                              const origBps = grp?.rate_multiplier_bps ?? 10000;
-                              const effBps = grp?.effective_multiplier_bps ?? origBps;
-                              const origMul = Number((origBps / 10000).toFixed(2));
-                              const effMul = Number((effBps / 10000).toFixed(2));
-                              const discounted = effBps !== origBps;
-                              return (
-                                <span className="font-mono-num inline-flex items-center gap-1.5 rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-white/5">
-                                  <span>分组: {k.group_slug}</span>
-                                  {grp && (
-                                    <span className="inline-flex items-center gap-1 border-l border-neutral-200/80 pl-1.5 text-[10px] dark:border-white/10">
-                                      {discounted ? (
-                                        <>
-                                          <span className="text-neutral-400 line-through">{origMul}x</span>
-                                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                            {effMul}x
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <span className="text-neutral-500 dark:text-neutral-400">{effMul}x</span>
-                                      )}
-                                    </span>
-                                  )}
-                                </span>
-                              );
-                            })()
-                          )}
+                          {renderKeyRoutingBadges(k)}
                           {k.rpm_limit && (
                             <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8 dark:text-neutral-400">
                               {k.rpm_limit} RPM
@@ -627,7 +731,6 @@ export function ApiKeysPage({ onNotify }: Props) {
             </div>
           ) : (
             pagedKeys.map((k) => {
-              const isAuto = k.routing_mode === 'auto_best_value';
               const isPendingDel = pendingDeleteId === k.id;
               const copyVal = k.raw_key || k.key_prefix;
               return (
@@ -669,39 +772,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {isAuto ? (
-                      <span className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                        智能路由 · 全模型
-                      </span>
-                    ) : (
-                      (() => {
-                        const grp = k.group_slug ? groupBySlug.get(k.group_slug) : undefined;
-                        const origBps = grp?.rate_multiplier_bps ?? 10000;
-                        const effBps = grp?.effective_multiplier_bps ?? origBps;
-                        const origMul = Number((origBps / 10000).toFixed(2));
-                        const effMul = Number((effBps / 10000).toFixed(2));
-                        const discounted = effBps !== origBps;
-                        return (
-                          <span className="font-mono-num inline-flex items-center gap-1.5 rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 text-[10px] dark:border-white/10 dark:bg-white/5">
-                            <span>分组: {k.group_slug}</span>
-                            {grp && (
-                              <span className="inline-flex items-center gap-1 border-l border-neutral-200/80 pl-1.5 dark:border-white/10">
-                                {discounted ? (
-                                  <>
-                                    <span className="text-neutral-400 line-through">{origMul}x</span>
-                                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                      {effMul}x
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span className="text-neutral-500 dark:text-neutral-400">{effMul}x</span>
-                                )}
-                              </span>
-                            )}
-                          </span>
-                        );
-                      })()
-                    )}
+                    {renderKeyRoutingBadges(k, true)}
                     {k.rpm_limit && (
                       <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8 dark:text-neutral-400">
                         {k.rpm_limit} RPM
@@ -809,18 +880,6 @@ export function ApiKeysPage({ onNotify }: Props) {
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-              分组
-            </label>
-            <GroupPicker
-              value={keyGroup}
-              onChange={setKeyGroup}
-              groups={groups}
-              disabled={routingMode === 'auto_best_value' || routingMode === 'self_only'}
-            />
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
               路由调度策略
             </label>
             <SegmentedControl
@@ -845,10 +904,23 @@ export function ApiKeysPage({ onNotify }: Props) {
                 : routingMode === 'self_only'
                   ? '仅用自建账号模式：只通过您在「我的账号」中绑定的私有渠道发起调用，平台余额 0 扣费。'
                   : routingMode === 'self_first'
-                    ? '优先自建模式：优先使用您的自建账号（免扣费）；当无匹配模型或首字前失败时，自动回退上方所选平台分组（按常规计费）。'
-                    : '将密钥所有请求固定路由到上方所选分组。'}
+                    ? '优先自建模式：优先使用您的自建账号（免扣费）；当无匹配模型或首字前失败时，自动回退下方所选平台分组（按常规计费）。'
+                    : '将密钥所有请求固定路由到下方所选分组。'}
             </p>
           </div>
+
+          {routingMode !== 'self_only' && routingMode !== 'auto_best_value' && (
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                {routingMode === 'self_first' ? '回退分组（自建不可用时回退）' : '分组'}
+              </label>
+              <GroupPicker
+                value={keyGroup}
+                onChange={setKeyGroup}
+                groups={groups}
+              />
+            </div>
+          )}
 
           {allowSelfAccounts && (routingMode === 'self_only' || routingMode === 'self_first') && (
             <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.04] p-3">
@@ -993,7 +1065,11 @@ export function ApiKeysPage({ onNotify }: Props) {
           modelsModalKey
             ? modelsModalKey.routing_mode === 'auto_best_value'
               ? '智能路由模式 · 按全部可用分组中综合倍率最优节点展示折后单价'
-              : `固定分组路由 · ${groupBySlug.get(modelsModalKey.group_slug)?.name || modelsModalKey.group_slug}`
+              : modelsModalKey.routing_mode === 'self_only'
+                ? '仅用自建模式 · 由您绑定的私有自建账号提供服务，平台余额 ¥0.00 免扣费'
+                : modelsModalKey.routing_mode === 'self_first'
+                  ? `优先自建模式 · 自建账号模型免扣费；回退分组：${groupBySlug.get(modelsModalKey.group_slug)?.name || modelsModalKey.group_slug}`
+                  : `固定分组路由 · ${groupBySlug.get(modelsModalKey.group_slug)?.name || modelsModalKey.group_slug}`
             : undefined
         }
         maxWidthClass="max-w-3xl"
@@ -1037,15 +1113,13 @@ export function ApiKeysPage({ onNotify }: Props) {
                       <thead className="sticky top-0 border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417] dark:text-neutral-400">
                         <tr>
                           <th className="px-3.5 py-2.5 font-medium">模型 ID</th>
-                          <th className="px-3 py-2.5 font-medium">命中最优分组 / 倍率</th>
-                          <th className="px-3.5 py-2.5 font-medium">实际计费单价（原价对比）</th>
+                          <th className="px-3 py-2.5 font-medium">命中渠道 / 倍率</th>
+                          <th className="px-3.5 py-2.5 font-medium">实际计费单价</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
                         {filtered.map((row) => {
-                          const origRatio = row.origBps / 10000;
                           const effRatio = row.effBps / 10000;
-                          const hasDiscount = row.effBps !== row.origBps || row.effBps < 10000;
                           const rule = row.rule;
                           return (
                             <tr
@@ -1061,96 +1135,120 @@ export function ApiKeysPage({ onNotify }: Props) {
                                 </div>
                               </td>
                               <td className="px-3 py-2.5">
-                                <div className="inline-flex w-fit items-center gap-1.5 rounded-md bg-neutral-100 px-2 py-0.5 text-[11px] dark:bg-white/8">
-                                  <span className="font-medium text-neutral-700 dark:text-neutral-200">
-                                    {row.groupName}
+                                {row.isSelfFree ? (
+                                  <span className="inline-flex w-fit items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                                    自建账号
                                   </span>
-                                  <span className="font-mono-num text-[10px]">
-                                    {row.effBps !== row.origBps ? (
-                                      <>
-                                        <span className="text-neutral-400 line-through">
-                                          {formatMultiplier(row.origBps)}
-                                        </span>{' '}
-                                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                          {formatMultiplier(row.effBps)}
-                                        </span>
-                                      </>
-                                    ) : (
-                                      <span className="text-neutral-500 dark:text-neutral-300">
-                                        {formatMultiplier(row.effBps)}
-                                      </span>
-                                    )}
-                                  </span>
-                                </div>
+                                ) : (
+                                  <div className="inline-flex w-fit items-center gap-1.5 rounded-md bg-neutral-100 px-2 py-0.5 text-[11px] dark:bg-white/8">
+                                    <span className="font-medium text-neutral-700 dark:text-neutral-200">
+                                      {row.groupName}
+                                    </span>
+                                    <span className="font-mono-num text-[10px] font-semibold text-neutral-600 dark:text-neutral-300">
+                                      {formatMultiplier(row.effBps)}
+                                    </span>
+                                  </div>
+                                )}
                               </td>
                               <td className="px-3.5 py-2.5">
-                                {!rule ? (
+                                {row.isSelfFree ? (
+                                  <span className="inline-flex items-center rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                                    不计费 (自建)
+                                  </span>
+                                ) : !rule ? (
                                   <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8 dark:text-neutral-400">
                                     未配置定价
                                   </span>
                                 ) : rule.mode.mode === 'per_token' ? (
-                                  <div className="font-mono-num space-y-0.5 text-[11px]">
-                                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                                      <span>
-                                        入{' '}
+                                  <div className="font-mono-num flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                                    <Tooltip content="输入单价 (元 / 1M Tokens)">
+                                      <span className="inline-flex items-center gap-1">
+                                        <ArrowDownToLine className="h-3.5 w-3.5 text-emerald-500" />
                                         <strong className="text-emerald-600 dark:text-emerald-400">
                                           {formatCnyShort(Math.round(rule.mode.input_per_m_nano * effRatio))}
                                         </strong>
-                                        {hasDiscount && (
-                                          <span className="ml-1 text-[10px] text-neutral-400 line-through">
-                                            {formatCnyShort(rule.mode.input_per_m_nano)}
-                                          </span>
-                                        )}
                                       </span>
-                                      <span>
-                                        缓{' '}
+                                    </Tooltip>
+                                    <Tooltip content="输出单价 (元 / 1M Tokens)">
+                                      <span className="inline-flex items-center gap-1">
+                                        <ArrowUpFromLine className="h-3.5 w-3.5 text-neutral-500 dark:text-neutral-300" />
+                                        <strong className="text-neutral-900 dark:text-white">
+                                          {formatCnyShort(Math.round(rule.mode.output_per_m_nano * effRatio))}
+                                        </strong>
+                                      </span>
+                                    </Tooltip>
+                                    <Tooltip content="缓存读取单价 (元 / 1M Tokens)">
+                                      <span className="inline-flex items-center gap-1">
+                                        <DatabaseZap className="h-3.5 w-3.5 text-sky-500" />
                                         <strong className="text-sky-600 dark:text-sky-400">
                                           {formatCnyShort(
                                             Math.round(rule.mode.cache_read_per_m_nano * effRatio),
                                           )}
                                         </strong>
                                       </span>
-                                      <span>
-                                        出{' '}
-                                        <strong className="text-neutral-900 dark:text-white">
-                                          {formatCnyShort(Math.round(rule.mode.output_per_m_nano * effRatio))}
-                                        </strong>
-                                        {hasDiscount && (
-                                          <span className="ml-1 text-[10px] text-neutral-400 line-through">
-                                            {formatCnyShort(rule.mode.output_per_m_nano)}
-                                          </span>
-                                        )}
-                                        <span className="text-neutral-400"> /M</span>
-                                      </span>
-                                    </div>
-                                    {row.origBps !== 10000 && row.effBps !== row.origBps && (
-                                      <div className="text-[10px] text-neutral-400">
-                                        分组原价：入 {formatCnyShort(Math.round(rule.mode.input_per_m_nano * origRatio))} · 出{' '}
-                                        {formatCnyShort(Math.round(rule.mode.output_per_m_nano * origRatio))} /M
-                                      </div>
-                                    )}
+                                    </Tooltip>
+                                    <span className="text-[10px] text-neutral-400">/M</span>
                                   </div>
                                 ) : rule.mode.mode === 'per_image' ? (
-                                  <div className="font-mono-num flex flex-wrap gap-1.5">
-                                    {sortResolutionTiers(rule.mode.tier_overrides).map((t) => (
-                                      <span
-                                        key={t.key}
-                                        className="inline-flex items-center gap-1 rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] dark:border-white/10 dark:bg-white/5"
-                                      >
-                                        <span className="font-semibold text-neutral-700 dark:text-neutral-200">
-                                          {t.label}
-                                        </span>
-                                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                          {formatCnyShort(Math.round(t.nano * effRatio))}
-                                        </span>
-                                        {hasDiscount && (
-                                          <span className="text-neutral-400 line-through">
-                                            {formatCnyShort(t.nano)}
+                                  (() => {
+                                    const imgTiers = sortResolutionTiers(rule.mode.tier_overrides);
+                                    const refEntries = Object.entries(
+                                      rule.mode.ref_image_overrides ?? {},
+                                    )
+                                      .map(([k, v]) => ({ count: Number(k), nano: v }))
+                                      .filter((x) => Number.isFinite(x.count) && x.count > 0)
+                                      .sort((a, b) => a.count - b.count);
+                                    const extraRefNano = rule.mode.extra_per_ref_image_nano ?? 0;
+                                    return (
+                                      <div className="font-mono-num flex flex-wrap items-center gap-1.5">
+                                        {imgTiers.length > 0 ? (
+                                          imgTiers.map((t) => (
+                                            <span
+                                              key={t.key}
+                                              className="inline-flex items-center gap-1 rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] dark:border-white/10 dark:bg-white/5"
+                                            >
+                                              <span className="font-semibold text-neutral-700 dark:text-neutral-200">
+                                                {t.label}
+                                              </span>
+                                              <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                                {formatCnyShort(Math.round(t.nano * effRatio))}
+                                              </span>
+                                            </span>
+                                          ))
+                                        ) : (
+                                          <span className="inline-flex items-center gap-1 rounded border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-white/5">
+                                            <ImageIcon className="h-3 w-3 text-emerald-500" />
+                                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                              {formatCnyShort(
+                                                Math.round(rule.mode.default_per_image_nano * effRatio),
+                                              )}
+                                            </span>
+                                            <span className="text-[10px] text-neutral-400">/ 张</span>
                                           </span>
                                         )}
-                                      </span>
-                                    ))}
-                                  </div>
+                                        {refEntries.map((r) => (
+                                          <span
+                                            key={`ref-${r.count}`}
+                                            className="inline-flex items-center gap-1 rounded border border-violet-500/25 bg-violet-500/8 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300"
+                                            title={`传入 ${r.count} 张参考图时的单张生图定价`}
+                                          >
+                                            <span>{r.count}参考图</span>
+                                            <span className="font-semibold">
+                                              {formatCnyShort(Math.round(r.nano * effRatio))}
+                                            </span>
+                                          </span>
+                                        ))}
+                                        {extraRefNano > 0 && (
+                                          <span
+                                            className="inline-flex items-center gap-0.5 rounded border border-violet-500/25 bg-violet-500/8 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300"
+                                            title="图生图每张参考图加价"
+                                          >
+                                            参考图 +{formatCnyShort(Math.round(extraRefNano * effRatio))}/张
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })()
                                 ) : (
                                   <span className="text-neutral-500">混合计费</span>
                                 )}

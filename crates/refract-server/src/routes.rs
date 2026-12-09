@@ -28,13 +28,14 @@ use refract_router::{
     GroupVisibility,
 };
 use refract_store::{
-    ModelPriceRule, NANO_PER_CNY, PricingMode, RequestChargeEvent, generate_api_key_hex64,
-    generate_redeem_code, hash_secret, nano_to_cny_string,
+    ApiKeySnapshot, ModelPriceRule, NANO_PER_CNY, PricingMode, RequestChargeEvent,
+    generate_api_key_hex64, generate_redeem_code, hash_secret, nano_to_cny_string,
 };
 use refract_upstream::{
-    AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult, OAuthProvider,
-    ProfileKind, UpstreamAccountRuntime, execute_balance_probe, extract_openai_jwt_claims,
-    probe_single_protocol,
+    AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult,
+    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, OAuthProvider, ProfileKind,
+    UpstreamAccountRuntime, execute_balance_probe, extract_openai_jwt_claims,
+    extract_openai_jwt_org_id, is_codex_backend_url, probe_single_protocol,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,8 +50,8 @@ use uuid::Uuid;
 use crate::{
     payment,
     pipeline::{
-        error_to_http_response, execute_chat_request_full, execute_image_internal,
-        execute_image_internal_with_ip, execute_image_request_with_ip,
+        check_key_policies, error_to_http_response, execute_chat_request_full,
+        execute_image_internal, execute_image_internal_with_ip, execute_image_request_with_ip,
         extract_bearer_or_api_key, summarize_charge_event,
     },
     state::{
@@ -797,6 +798,60 @@ async fn authenticate_v1_read(state: &AppState, headers: &HeaderMap) -> Result<(
         .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))
 }
 
+fn collect_account_advertised_models(acc: &AccountAdminRecord) -> (HashSet<String>, bool) {
+    let mut ids = HashSet::new();
+    let mut wildcard = false;
+    for k in acc.model_mapping.keys() {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && trimmed != "*" {
+            ids.insert(trimmed.to_string());
+        }
+    }
+    if !acc.allowed_models.is_empty() {
+        for m in &acc.allowed_models {
+            let trimmed = m.trim();
+            if trimmed == "*" {
+                wildcard = true;
+            } else if !trimmed.is_empty() {
+                ids.insert(trimmed.to_string());
+            }
+        }
+    } else if !acc.upstream_models.is_empty() {
+        for m in &acc.upstream_models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && trimmed != "*" {
+                ids.insert(trimmed.to_string());
+            }
+        }
+    } else {
+        wildcard = true;
+    }
+    (ids, wildcard)
+}
+
+fn collect_self_account_models(
+    accounts: &HashMap<String, AccountAdminRecord>,
+    snap: &ApiKeySnapshot,
+) -> (HashSet<String>, bool, usize) {
+    let mut ids = HashSet::new();
+    let mut wildcard = false;
+    let mut matched_count = 0usize;
+    for acc in accounts.values() {
+        if !acc.enabled || acc.owner_tenant_id != Some(snap.tenant_id) {
+            continue;
+        }
+        if !snap.self_account_ids.is_empty() && !snap.self_account_ids.iter().any(|id| id == &acc.id)
+        {
+            continue;
+        }
+        matched_count += 1;
+        let (acc_ids, acc_wild) = collect_account_advertised_models(acc);
+        ids.extend(acc_ids);
+        wildcard |= acc_wild;
+    }
+    (ids, wildcard, matched_count)
+}
+
 async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authenticate_v1_read(&state, &headers).await {
         return resp;
@@ -807,8 +862,59 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
         None => None,
     };
 
+    let catalog = state.cache.pricing_snapshot().await;
+    let mut data: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let key_whitelist: Option<HashSet<String>> = key_snap.as_ref().and_then(|snap| {
+        if snap.allowed_models.is_empty() || snap.allowed_models.iter().any(|m| m == "*") {
+            None
+        } else {
+            Some(snap.allowed_models.iter().cloned().collect())
+        }
+    });
+
+    if let Some(ref snap) = key_snap
+        && snap.allow_self_accounts
+        && snap.routing_mode == "self_only"
+    {
+        let (mut self_ids, self_wild, _) = {
+            let guard = state.records.read().await;
+            collect_self_account_models(&guard.accounts, snap)
+        };
+        if self_wild {
+            for r in catalog.list_rules() {
+                if r.enabled {
+                    for id in r.all_model_ids() {
+                        self_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(ref wl) = key_whitelist {
+            self_ids.retain(|id| wl.contains(id));
+        }
+        let mut sorted: Vec<String> = self_ids.into_iter().collect();
+        sorted.sort();
+        for id in sorted {
+            if seen.insert(id.clone()) {
+                data.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 1735689600u64,
+                    "owned_by": infer_vendor(&id),
+                }));
+            }
+        }
+        return Json(json!({
+            "object": "list",
+            "data": data,
+        }))
+        .into_response();
+    }
+
     // Determine models actually routable through accessible enabled accounts (fallback to all priced models only if no enabled accounts exist).
-    let (restrict_set, has_enabled_accounts) = {
+    let (restrict_set, has_enabled_accounts, self_extra_ids) = {
         let guard = state.records.read().await;
         let accessible_group_ids: HashSet<String> = match &key_snap {
             Some(snap) if snap.routing_mode != "auto_best_value" => {
@@ -836,7 +942,7 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
         let mut enabled_acc_count = 0usize;
 
         for acc in guard.accounts.values() {
-            if !acc.enabled {
+            if !acc.enabled || acc.owner_tenant_id.is_some() {
                 continue;
             }
             let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
@@ -849,38 +955,29 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
                 continue;
             }
             enabled_acc_count += 1;
-
-            for k in acc.model_mapping.keys() {
-                routable_ids.insert(k.clone());
-            }
-            if !acc.allowed_models.is_empty() {
-                for m in &acc.allowed_models {
-                    if m == "*" {
-                        wildcard_routable = true;
-                    } else {
-                        routable_ids.insert(m.clone());
-                    }
-                }
-            } else if !acc.upstream_models.is_empty() {
-                for m in &acc.upstream_models {
-                    routable_ids.insert(m.clone());
-                }
-            } else {
-                wildcard_routable = true;
-            }
+            let (acc_ids, acc_wild) = collect_account_advertised_models(acc);
+            routable_ids.extend(acc_ids);
+            wildcard_routable |= acc_wild;
         }
 
-        if let Some(snap) = &key_snap
-            && !snap.allowed_models.is_empty()
-            && !snap.allowed_models.iter().any(|m| m == "*")
+        let mut self_extra: HashSet<String> = HashSet::new();
+        if let Some(ref snap) = key_snap
+            && snap.allow_self_accounts
+            && snap.routing_mode == "self_first"
         {
-            let key_set: HashSet<String> = snap.allowed_models.iter().cloned().collect();
+            let (s_ids, s_wild, _) = collect_self_account_models(&guard.accounts, snap);
+            self_extra = s_ids;
+            wildcard_routable |= s_wild;
+        }
+
+        if let Some(ref key_set) = key_whitelist {
             if wildcard_routable {
-                routable_ids = key_set;
+                routable_ids = key_set.clone();
                 wildcard_routable = false;
             } else {
                 routable_ids.retain(|id| key_set.contains(id));
             }
+            self_extra.retain(|id| key_set.contains(id));
         }
 
         (
@@ -890,19 +987,23 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
                 Some(routable_ids)
             },
             enabled_acc_count > 0,
+            self_extra,
         )
     };
-
-    let catalog = state.cache.pricing_snapshot().await;
-    let mut data: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
 
     for r in catalog.list_rules() {
         if !r.enabled {
             continue;
         }
         for id in r.all_model_ids() {
-            if let Some(ref set) = restrict_set
+            if let Some(ref wl) = key_whitelist
+                && !wl.contains(id)
+            {
+                continue;
+            }
+            let in_self = self_extra_ids.contains(id);
+            if !in_self
+                && let Some(ref set) = restrict_set
                 && !set.contains(id)
             {
                 continue;
@@ -917,6 +1018,22 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
                 "created": 1735689600u64,
                 "owned_by": vendor,
             }));
+        }
+    }
+
+    // Add self_first models that don't need admin pricing
+    if !self_extra_ids.is_empty() {
+        let mut sorted_self: Vec<&String> = self_extra_ids.iter().collect();
+        sorted_self.sort();
+        for id in sorted_self {
+            if seen.insert(id.clone()) {
+                data.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 1735689600u64,
+                    "owned_by": infer_vendor(id),
+                }));
+            }
         }
     }
 
@@ -950,6 +1067,33 @@ async fn handle_v1_model_detail(
 ) -> Response {
     if let Err(resp) = authenticate_v1_read(&state, &headers).await {
         return resp;
+    }
+    let key_snap = match extract_bearer_or_api_key(&headers) {
+        Some(raw) => state.authenticate_api_key(&raw).await.ok(),
+        None => None,
+    };
+    if let Some(ref snap) = key_snap
+        && snap.allow_self_accounts
+        && (snap.routing_mode == "self_only" || snap.routing_mode == "self_first")
+        && check_key_policies(snap, &model_id).is_ok()
+    {
+        let guard = state.records.read().await;
+        let supported_by_self = guard.accounts.values().any(|a| {
+            a.enabled
+                && a.owner_tenant_id == Some(snap.tenant_id)
+                && (snap.self_account_ids.is_empty()
+                    || snap.self_account_ids.iter().any(|id| id == &a.id))
+                && crate::state::account_supports_model(a, &model_id)
+        });
+        if supported_by_self {
+            return Json(json!({
+                "id": model_id,
+                "object": "model",
+                "created": 1735689600u64,
+                "owned_by": infer_vendor(&model_id),
+            }))
+            .into_response();
+        }
     }
     let catalog = state.cache.pricing_snapshot().await;
     match catalog.require_rule(&model_id) {
@@ -3122,7 +3266,7 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
 
             let mut acc_total = 0usize;
             let mut acc_healthy = 0usize;
-            for acc in guard.accounts.values() {
+            for acc in guard.accounts.values().filter(|a| a.owner_tenant_id.is_none()) {
                 let gids = if acc.group_ids.is_empty() {
                     vec![acc.group_id.as_str()]
                 } else {
@@ -5865,15 +6009,16 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             .owner_tenant_id
             .and_then(|tid| guard.tenants.get(&tid))
             .map(|t| t.username.clone());
-        let (oauth_expires_at, oauth_email, oauth_plan_type) = match state.creds.get(&acc.id).await
-        {
-            Some(AccountCredential::OAuth { state: st, .. }) => (
-                Some(st.expires_at_epoch_secs),
-                st.email,
-                st.plan_type,
-            ),
-            _ => (None, None, None),
-        };
+        let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
+            match state.creds.get(&acc.id).await {
+                Some(AccountCredential::OAuth { state: st, .. }) => (
+                    Some(st.expires_at_epoch_secs),
+                    st.email,
+                    st.plan_type,
+                    st.subscription_expires_at,
+                ),
+                _ => (None, None, None, None),
+            };
         let now_utc = Utc::now();
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let effective_temp_unschedulable = acc
@@ -5881,8 +6026,13 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             .is_some_and(|u| u > now_utc);
         let effective_rate_limited = acc.rate_limit_reset_at.is_some_and(|u| u > now_utc);
         let effective_overloaded = acc.overload_until.is_some_and(|u| u > now_utc);
+        let mut acc_view = acc.clone();
+        acc_view.oauth_quota = acc_view
+            .oauth_quota
+            .as_ref()
+            .map(|q| q.normalized_for_display(now_utc));
         items.push(json!({
-            "account": acc,
+            "account": acc_view,
             "health": health_label,
             "active_concurrency": state.active_account_conc(&acc.id),
             "effective_temp_unschedulable": effective_temp_unschedulable,
@@ -5899,6 +6049,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             "oauth_expires_at": oauth_expires_at,
             "oauth_email": oauth_email,
             "oauth_plan_type": oauth_plan_type,
+            "oauth_subscription_expires_at": oauth_subscription_expires_at,
             "window_5h_stats": { "requests": w5.requests, "total_tokens": w5.total_tokens },
             "window_7d_stats": { "requests": w7.requests, "total_tokens": w7.total_tokens },
         }));
@@ -6673,6 +6824,7 @@ async fn build_channel_monitor_items(state: &AppState, include_sensitive: bool) 
     guard
         .accounts
         .values()
+        .filter(|acc| acc.owner_tenant_id.is_none())
         .map(|acc| {
             let (_, gids) = normalize_account_groups(Some(acc.group_id.clone()), acc.group_ids.clone());
             let group_names: Vec<String> = gids
@@ -6858,7 +7010,7 @@ async fn user_group_status_monitor(
 
             let mut acc_total = 0usize;
             let mut acc_healthy = 0usize;
-            for acc in guard.accounts.values() {
+            for acc in guard.accounts.values().filter(|a| a.owner_tenant_id.is_none()) {
                 let gids = if acc.group_ids.is_empty() {
                     vec![acc.group_id.as_str()]
                 } else {
@@ -6979,27 +7131,26 @@ async fn run_single_channel_check(state: &AppState, id: &str) -> Result<Value, C
         return Err(CanonicalError::bad_request("未找到该渠道账户"));
     };
     let client = state.clients.client_for(&runtime.proxy).await?;
-    let proto = acc
-        .runtime
-        .endpoint
-        .enabled_protocols
-        .iter()
-        .copied()
-        .next()
+    let proto_order = [
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        Protocol::GeminiGenAi,
+        Protocol::OpenAiImage,
+        Protocol::GeminiImage,
+    ];
+    let proto = proto_order
+        .into_iter()
+        .find(|p| acc.runtime.endpoint.enabled_protocols.contains(p))
         .unwrap_or(Protocol::OpenAiChat);
-    let model = match proto {
-        Protocol::AnthropicMessages => "claude-haiku-5.5",
-        Protocol::OpenAiResponses => "gpt-6-luna",
-        Protocol::GeminiGenAi => "gemini-2.5-flash",
-        _ => "deepseek-v4-flash",
-    };
+    let model = pick_probe_model_for_account(&acc, proto, None, None);
     let auth_headers = state
         .creds
         .resolve_auth_headers(id, proto, false)
         .await
         .unwrap_or_default();
     let started = std::time::Instant::now();
-    let st = probe_single_protocol(&client, &runtime.endpoint, proto, model, &auth_headers).await;
+    let st = probe_single_protocol(&client, &runtime.endpoint, proto, &model, &auth_headers).await;
     let latency = started.elapsed().as_millis() as u64;
     let (ok, code, err_msg) = match &st {
         ProtocolProbeStatus::Supported => (true, 200u16, None),
@@ -7011,6 +7162,8 @@ async fn run_single_channel_check(state: &AppState, id: &str) -> Result<Value, C
         .await;
     Ok(json!({
         "id": id,
+        "protocol": proto,
+        "model": model,
         "ok": ok,
         "latency_ms": latency,
         "error": err_msg,
@@ -7040,7 +7193,12 @@ async fn admin_channel_monitor_check_all(
     }
     let ids: Vec<String> = {
         let guard = state.records.read().await;
-        guard.accounts.keys().cloned().collect()
+        guard
+            .accounts
+            .values()
+            .filter(|acc| acc.owner_tenant_id.is_none())
+            .map(|acc| acc.id.clone())
+            .collect()
     };
     let mut results = Vec::new();
     for id in ids {
@@ -7197,6 +7355,9 @@ fn pick_probe_model_for_account(
         if let Some(found) = candidates.iter().find(|m| is_likely_image_only_model(m)) {
             return found.clone();
         }
+        if is_codex_backend_url(&acc.runtime.endpoint.base_url) {
+            return "gpt-image-1.5".to_string();
+        }
         return "gpt-image-1".to_string();
     }
 
@@ -7235,12 +7396,75 @@ fn pick_probe_model_for_account(
         return pool[0].clone();
     }
 
+    if is_codex_backend_url(&acc.runtime.endpoint.base_url) {
+        return "gpt-5.4".to_string();
+    }
+
     match proto {
         Protocol::AnthropicMessages => "claude-3-5-haiku-latest".to_string(),
         Protocol::GeminiGenAi | Protocol::GeminiImage => "gemini-2.5-flash".to_string(),
         Protocol::OpenAiImage => "gpt-image-1".to_string(),
         Protocol::OpenAiChat | Protocol::OpenAiResponses => "gpt-4o-mini".to_string(),
     }
+}
+
+fn is_pure_image_account(
+    acc: &AccountAdminRecord,
+    groups: &[GroupConfig],
+    override_model: Option<&str>,
+) -> bool {
+    let explicit_chat_override = override_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_likely_image_only_model(s))
+        .is_some();
+    if explicit_chat_override {
+        return false;
+    }
+    if acc.platform.eq_ignore_ascii_case("image") {
+        return true;
+    }
+    let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
+        vec![acc.group_id.as_str()]
+    } else {
+        acc.group_ids.iter().map(String::as_str).collect()
+    };
+    let bound_groups: Vec<&GroupConfig> = groups
+        .iter()
+        .filter(|g| acc_gids.contains(&g.id.as_str()))
+        .collect();
+    if !bound_groups.is_empty()
+        && bound_groups.iter().all(|g| {
+            g.slug.eq_ignore_ascii_case("image")
+                || matches!(&g.category, GroupCategory::Custom(c) if c.eq_ignore_ascii_case("image") || c == "生图")
+        })
+    {
+        return true;
+    }
+    let has_img_cap = account_has_image_capability(acc, groups)
+        || override_model
+            .map(str::trim)
+            .is_some_and(is_likely_image_only_model);
+    if !has_img_cap {
+        return false;
+    }
+    let has_any_configured_models = acc
+        .upstream_models
+        .iter()
+        .chain(acc.allowed_models.iter())
+        .chain(acc.model_mapping.values())
+        .map(|s| s.trim())
+        .any(|m| !m.is_empty() && m != "*");
+    let has_chat = account_has_chat_models(acc);
+    let has_text_protocol = acc.runtime.endpoint.enabled_protocols.iter().any(|p| {
+        matches!(
+            p,
+            Protocol::OpenAiChat
+                | Protocol::OpenAiResponses
+                | Protocol::AnthropicMessages
+                | Protocol::GeminiGenAi
+        )
+    });
+    (has_any_configured_models && !has_chat) || (!has_text_protocol && !has_any_configured_models)
 }
 
 async fn probe_account_protocols_internal(
@@ -7268,12 +7492,7 @@ async fn probe_account_protocols_internal(
         || override_model
             .map(str::trim)
             .is_some_and(is_likely_image_only_model);
-    let has_chat = account_has_chat_models(&acc);
-    let explicit_chat_override = override_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_likely_image_only_model(s))
-        .is_some();
-    let pure_image_channel = has_img_cap && !has_chat && !explicit_chat_override;
+    let pure_image_channel = is_pure_image_account(&acc, &groups, override_model);
 
     let mut targets = vec![
         Protocol::OpenAiChat,
@@ -7345,64 +7564,146 @@ async fn probe_account_protocols_internal(
     Ok((results, used_models))
 }
 
+const CODEX_DIRECT_IMAGE_MODELS: &[&str] = &[
+    "gpt-image-1.5",
+    "gpt-image-2",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2.6-sunburst",
+];
+
+async fn fetch_models_from_upstream(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    chatgpt_account_id: Option<&str>,
+) -> Result<(Vec<String>, Value), CanonicalError> {
+    let trimmed = base_url.trim_end_matches('/');
+    let is_codex = is_codex_backend_url(trimmed);
+    let models_url = if is_codex {
+        format!("{trimmed}/models?client_version={CODEX_CLIENT_VERSION}")
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/models")
+    } else {
+        format!("{trimmed}/v1/models")
+    };
+
+    let mut http_req = client
+        .get(&models_url)
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(tok) = token {
+        http_req = http_req.bearer_auth(tok);
+    }
+    if is_codex {
+        http_req = http_req
+            .header("Accept", "application/json")
+            .header("Originator", CODEX_ORIGINATOR)
+            .header("User-Agent", CODEX_USER_AGENT)
+            .header("Version", CODEX_CLIENT_VERSION);
+        if let Some(aid) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            http_req = http_req.header("ChatGPT-Account-Id", aid);
+        }
+    }
+
+    let resp = http_req.send().await.map_err(|e| {
+        CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            502,
+            format!("拉取上游模型列表失败: {e}"),
+        )
+    })?;
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            status.as_u16(),
+            format!("上游 /models 返回状态 {status}: {body_text}"),
+        ));
+    }
+    let val: Value = serde_json::from_str(&body_text).map_err(|e| {
+        CanonicalError::codec(format!("上游模型列表 JSON 解析失败: {e}"))
+    })?;
+
+    let mut models: Vec<String> = Vec::new();
+    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim)
+                && !id.is_empty()
+            {
+                models.push(id.to_string());
+            }
+        }
+    }
+    if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(slug) = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && !slug.is_empty()
+            {
+                models.push(slug.to_string());
+            }
+        }
+    }
+    if is_codex {
+        for m in CODEX_DIRECT_IMAGE_MODELS {
+            models.push((*m).to_string());
+        }
+    }
+    models.sort();
+    models.dedup();
+    Ok((models, val))
+}
+
 async fn run_auto_probe_for_account(state: AppState, id: String, fetch_models_first: bool) {
-    if fetch_models_first {
-        let (runtime_opt, token_opt) = {
-            let guard = state.records.read().await;
-            (guard.runtimes.get(&id).cloned(), None::<String>)
-        };
-        if let Some(runtime) = runtime_opt {
-            let tok = match token_opt {
-                Some(t) => Some(t),
-                None => match state.creds.get(&id).await {
-                    Some(AccountCredential::ApiKey { key, .. }) => Some(key),
-                    Some(AccountCredential::OAuth { state: st, .. }) => Some(st.access_token),
-                    None => None,
-                },
-            };
-            if let Ok(client) = state.clients.client_for(&runtime.proxy).await {
-                let trimmed = runtime.endpoint.base_url.trim_end_matches('/');
-                let models_url = if trimmed.ends_with("/v1") {
-                    format!("{trimmed}/models")
-                } else {
-                    format!("{trimmed}/v1/models")
-                };
-                let mut req = client
-                    .get(&models_url)
-                    .timeout(std::time::Duration::from_secs(12));
-                if let Some(ref t) = tok {
-                    req = req.bearer_auth(t);
-                }
-                if let Ok(resp) = req.send().await
-                    && resp.status().is_success()
-                    && let Ok(text) = resp.text().await
-                    && let Ok(val) = serde_json::from_str::<Value>(&text)
+    let runtime_opt = {
+        let guard = state.records.read().await;
+        guard.runtimes.get(&id).cloned()
+    };
+    if fetch_models_first && let Some(ref runtime) = runtime_opt {
+        let (tok, acct_id) = match state.creds.get(&id).await {
+            Some(AccountCredential::ApiKey { key, .. }) => (Some(key), None),
+            Some(AccountCredential::OAuth { state: mut st, provider }) => {
+                if st.is_expiring(Utc::now().timestamp()) && !st.refresh_token.trim().is_empty()
+                    && let Ok(refreshed) = state.creds.force_refresh(&id).await
                 {
-                    let mut models: Vec<String> = val
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| {
-                                    item.get("id").and_then(Value::as_str).map(str::to_string)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    models.sort();
-                    models.dedup();
-                    if !models.is_empty() {
-                        let mut guard = state.records.write().await;
-                        if let Some(rec) = guard.accounts.get_mut(&id) {
-                            rec.upstream_models = models;
-                        }
-                    }
+                    st = refreshed;
                 }
+                let aid = if provider == OAuthProvider::ChatGptCodex {
+                    st.account_id.clone()
+                } else {
+                    None
+                };
+                (Some(st.access_token), aid)
+            }
+            None => (None, None),
+        };
+        if let Ok(client) = state.clients.client_for(&runtime.proxy).await
+            && let Ok((models, _)) =
+                fetch_models_from_upstream(&client, &runtime.endpoint.base_url, tok.as_deref(), acct_id.as_deref()).await
+            && !models.is_empty()
+        {
+            let mut guard = state.records.write().await;
+            if let Some(rec) = guard.accounts.get_mut(&id) {
+                rec.upstream_models = models;
             }
         }
     }
 
     let _ = probe_account_protocols_internal(&state, &id, None, None, true).await;
+    if matches!(
+        state.creds.get(&id).await,
+        Some(AccountCredential::OAuth {
+            provider: OAuthProvider::ChatGptCodex,
+            ..
+        })
+    ) {
+        let _ = probe_account_usage_inner(state, id).await;
+    }
 }
 
 async fn admin_probe_account_protocols(
@@ -7484,26 +7785,20 @@ async fn test_account_connection_inner(
         }
     }
 
-    let proto = match mode.as_str() {
+    let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
+    let mut proto = match mode.as_str() {
         "image" => Protocol::OpenAiImage,
         "responses" => Protocol::OpenAiResponses,
         "anthropic" => Protocol::AnthropicMessages,
         "gemini" => Protocol::GeminiGenAi,
         _ => Protocol::OpenAiChat,
     };
-    let requested_model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| acc.upstream_models.first().cloned())
-        .unwrap_or_else(|| match proto {
-            Protocol::OpenAiImage => "gpt-image-1".to_string(),
-            Protocol::AnthropicMessages => "claude-3-5-haiku-latest".to_string(),
-            Protocol::GeminiGenAi => "gemini-2.5-flash".to_string(),
-            _ => "gpt-4o-mini".to_string(),
-        });
+    let mut pre_fallback_note: Option<String> = None;
+    if is_codex && mode == "chat" {
+        proto = Protocol::OpenAiResponses;
+        pre_fallback_note = Some("ChatGPT Codex OAuth 账号已自动通过 Responses API 验证连通".to_string());
+    }
+    let requested_model = pick_probe_model_for_account(&acc, proto, req.model.as_deref(), None);
     let effective_model = acc
         .model_mapping
         .get(&requested_model)
@@ -7547,7 +7842,8 @@ async fn test_account_connection_inner(
         fallback_note,
     ) = if !primary_attempt.ok
         && mode == "chat"
-        && primary_attempt.status_code == Some(400)
+        && !is_codex
+        && matches!(primary_attempt.status_code, Some(400 | 404 | 405))
         && runtime
             .endpoint
             .enabled_protocols
@@ -7587,7 +7883,7 @@ async fn test_account_connection_inner(
                 primary_attempt.output_text,
                 primary_attempt.image_data_url,
                 primary_attempt.error,
-                None,
+                pre_fallback_note,
             )
         }
     } else {
@@ -7599,7 +7895,7 @@ async fn test_account_connection_inner(
             primary_attempt.output_text,
             primary_attempt.image_data_url,
             primary_attempt.error,
-            None,
+            if primary_attempt.ok { pre_fallback_note } else { None },
         )
     };
 
@@ -7683,11 +7979,18 @@ async fn run_single_account_test(
     effective_model: &str,
     prompt_text: &str,
 ) -> SingleAccountTestOutcome {
+    let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
     let is_stream = proto == Protocol::OpenAiResponses;
     let url = runtime
         .endpoint
         .resolve_url(proto, Some(effective_model), is_stream);
     let payload = match proto {
+        Protocol::OpenAiImage if is_codex => json!({
+            "model": effective_model,
+            "prompt": prompt_text,
+            "n": 1,
+            "size": "1024x1024",
+        }),
         Protocol::OpenAiImage => json!({
             "model": effective_model,
             "prompt": prompt_text,
@@ -7697,6 +8000,7 @@ async fn run_single_account_test(
         }),
         Protocol::OpenAiResponses => json!({
             "model": effective_model,
+            "instructions": "You are a helpful coding assistant.",
             "input": [{ "role": "user", "content": [{ "type": "input_text", "text": prompt_text }] }],
             "stream": true,
             "store": false,
@@ -7719,8 +8023,8 @@ async fn run_single_account_test(
         }),
     };
 
-    let ua = if proto == Protocol::OpenAiResponses {
-        "codex_cli_rs/0.1.0"
+    let ua = if proto == Protocol::OpenAiResponses || is_codex {
+        CODEX_USER_AGENT
     } else {
         "Refract-Gateway/1.0"
     };
@@ -7729,6 +8033,16 @@ async fn run_single_account_test(
         .timeout(std::time::Duration::from_secs(if proto == Protocol::OpenAiImage { 60 } else { 25 }))
         .header("User-Agent", ua)
         .json(&payload);
+    if is_codex || proto == Protocol::OpenAiResponses {
+        builder = builder
+            .header("Originator", CODEX_ORIGINATOR)
+            .header("Version", CODEX_CLIENT_VERSION);
+        if proto == Protocol::OpenAiResponses {
+            builder = builder
+                .header("Accept", "text/event-stream")
+                .header("OpenAI-Beta", "responses=experimental");
+        }
+    }
     if proto == Protocol::AnthropicMessages {
         builder = builder.header("anthropic-version", "2023-06-01");
     }
@@ -7876,6 +8190,8 @@ struct FetchAccountModelsReq {
     base_url: Option<String>,
     api_key: Option<String>,
     proxy_id: Option<String>,
+    #[serde(default)]
+    chatgpt_account_id: Option<String>,
 }
 
 async fn admin_test_account_connection(
@@ -7928,17 +8244,36 @@ async fn fetch_account_models_inner(
         );
     }
 
-    let token = if let Some(k) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(k.to_string())
+    let (token, stored_chatgpt_account_id) = if let Some(k) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        (Some(k.to_string()), None)
     } else if let Some(aid) = req.account_id.as_deref() {
         match state.creds.get(aid).await {
-            Some(AccountCredential::ApiKey { key, .. }) => Some(key),
-            Some(AccountCredential::OAuth { state: st, .. }) => Some(st.access_token),
-            None => None,
+            Some(AccountCredential::ApiKey { key, .. }) => (Some(key), None),
+            Some(AccountCredential::OAuth { state: mut st, provider }) => {
+                if st.is_expiring(Utc::now().timestamp()) && !st.refresh_token.trim().is_empty()
+                    && let Ok(refreshed) = state.creds.force_refresh(aid).await
+                {
+                    st = refreshed;
+                }
+                let acct = if provider == OAuthProvider::ChatGptCodex {
+                    st.account_id.clone()
+                } else {
+                    None
+                };
+                (Some(st.access_token), acct)
+            }
+            None => (None, None),
         }
     } else {
-        None
+        (None, None)
     };
+    let chatgpt_account_id = req
+        .chatgpt_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(stored_chatgpt_account_id);
 
     let proxy_cfg = stored_proxy_cfg
         .or_else(|| stored_runtime.as_ref().map(|r| r.proxy.clone()))
@@ -7948,67 +8283,20 @@ async fn fetch_account_models_inner(
         Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
     };
 
+    let (models, val) = match fetch_models_from_upstream(
+        &client,
+        &base_url,
+        token.as_deref(),
+        chatgpt_account_id.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+    };
+
     let trimmed = base_url.trim_end_matches('/');
-    let models_url = if trimmed.ends_with("/v1") {
-        format!("{trimmed}/models")
-    } else {
-        format!("{trimmed}/v1/models")
-    };
-
-    let mut http_req = client
-        .get(&models_url)
-        .timeout(std::time::Duration::from_secs(15));
-    if let Some(ref tok) = token {
-        http_req = http_req.bearer_auth(tok);
-    }
-
-    let resp = match http_req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return error_to_http_response(
-                &CanonicalError::new(
-                    ErrorKind::UpstreamUnavailable,
-                    502,
-                    format!("拉取上游模型列表失败: {e}"),
-                ),
-                Protocol::OpenAiChat,
-            );
-        }
-    };
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return error_to_http_response(
-            &CanonicalError::new(
-                ErrorKind::UpstreamUnavailable,
-                status.as_u16(),
-                format!("上游 /models 返回状态 {status}: {body_text}"),
-            ),
-            Protocol::OpenAiChat,
-        );
-    }
-    let val: Value = match serde_json::from_str(&body_text) {
-        Ok(v) => v,
-        Err(e) => {
-            return error_to_http_response(
-                &CanonicalError::codec(format!("上游模型列表 JSON 解析失败: {e}")),
-                Protocol::OpenAiChat,
-            );
-        }
-    };
-
-    let mut models: Vec<String> = val
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    models.sort();
-    models.dedup();
-
+    let is_codex = is_codex_backend_url(trimmed);
     let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
     let mut declared_bps = val
         .get("declared_multiplier")
@@ -8016,7 +8304,8 @@ async fn fetch_account_models_inner(
         .and_then(Value::as_f64)
         .map(|f| (f * 10_000.0).round().max(0.0) as u32);
 
-    if declared_bps.is_none()
+    if !is_codex
+        && declared_bps.is_none()
         && let Some(ref tok) = token
     {
         let billing_url = format!("{root}/v1/sub2api/billing");
@@ -8750,6 +9039,15 @@ async fn admin_delete_price(
     }
     let mut catalog = state.cache.pricing_snapshot().await;
     let removed = catalog.remove(&model_id);
+    let delete_key = removed
+        .as_ref()
+        .map(ModelPriceRule::effective_key)
+        .unwrap_or_else(|| model_id.clone());
+    if let Some(pg) = &state.pg
+        && let Err(e) = pg.delete_model_price(&delete_key).await
+    {
+        return error_to_http_response(&e, Protocol::OpenAiChat);
+    }
     state.cache.replace_pricing(catalog).await;
     if let Some(rule) = removed {
         let key = rule.effective_key();
@@ -8760,6 +9058,10 @@ async fn admin_delete_price(
             .deleted_prices
             .insert(key, rule);
     }
+    if let Some(redis) = &state.redis {
+        let _ = redis.publish_cache_invalidation("pricing").await;
+    }
+    state.persist_site_state().await;
     Json(json!({ "deleted": model_id })).into_response()
 }
 
@@ -8788,9 +9090,24 @@ async fn admin_restore_price(
             Protocol::OpenAiChat,
         );
     };
+    if let Some(pg) = &state.pg
+        && let Err(e) = pg.upsert_model_price(&rule).await
+    {
+        state
+            .records
+            .write()
+            .await
+            .deleted_prices
+            .insert(rule.effective_key(), rule);
+        return error_to_http_response(&e, Protocol::OpenAiChat);
+    }
     let mut catalog = state.cache.pricing_snapshot().await;
     catalog.upsert(rule.clone());
     state.cache.replace_pricing(catalog).await;
+    if let Some(redis) = &state.redis {
+        let _ = redis.publish_cache_invalidation("pricing").await;
+    }
+    state.persist_site_state().await;
     Json(rule).into_response()
 }
 
@@ -12079,14 +12396,32 @@ async fn oauth_exchange_inner(
         .map(str::to_string)
         .or(jwt_acc)
         .or(atk_acc);
-    let email = val
+    let mut plan_type = jwt_plan.or(atk_plan);
+    let mut email = val
         .get("account")
         .and_then(|a| a.get("email_address"))
         .and_then(Value::as_str)
         .map(str::to_string)
         .or(jwt_email)
         .or(atk_email);
-    let plan_type = jwt_plan.or(atk_plan);
+    let mut subscription_expires_at = None;
+    let is_openai = !matches!(
+        sess.platform.as_str(),
+        "anthropic" | "claude" | "gemini" | "antigravity"
+    );
+    if is_openai {
+        let (ep, ee, es) = enrich_openai_oauth_metadata(
+            &client,
+            &access_token,
+            account_id.as_deref(),
+            plan_type.as_deref(),
+            email.as_deref(),
+        )
+        .await;
+        plan_type = ep.or(plan_type);
+        email = ee.or(email);
+        subscription_expires_at = es;
+    }
     let default_base_url = match sess.platform.as_str() {
         "anthropic" | "claude" => "https://api.anthropic.com",
         "gemini" | "antigravity" => "https://generativelanguage.googleapis.com",
@@ -12102,9 +12437,247 @@ async fn oauth_exchange_inner(
         "account_id": account_id,
         "email": email,
         "plan_type": plan_type,
+        "subscription_expires_at": subscription_expires_at,
         "default_base_url": default_base_url,
     }))
     .into_response()
+}
+
+fn is_chatgpt_account_deactivated(obj: &Value) -> bool {
+    for key in ["deactivated", "is_deactivated", "disabled", "is_disabled"] {
+        if obj.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["deactivated_at", "disabled_at", "deleted_at"] {
+        if obj
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    for key in ["status", "state"] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str)
+            && matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "deactivated" | "disabled" | "deleted" | "inactive" | "suspended"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_chatgpt_entitlement_expires_at(acct: &Value) -> Option<String> {
+    acct.get("entitlement")
+        .and_then(|e| e.get("expires_at"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_chatgpt_plan_type(acct: &Value) -> Option<String> {
+    acct.get("account")
+        .and_then(|a| a.get("plan_type"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            acct.get("entitlement")
+                .and_then(|e| e.get("subscription_plan"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn chatgpt_account_object_id(acct: &Value, fallback_key: &str) -> String {
+    acct.get("account")
+        .and_then(|a| a.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_key.trim())
+        .to_string()
+}
+
+fn is_usable_chatgpt_account_candidate(acct: &Value, now: DateTime<Utc>) -> bool {
+    if acct.is_null() || is_chatgpt_account_deactivated(acct) {
+        return false;
+    }
+    if acct
+        .get("account")
+        .is_some_and(is_chatgpt_account_deactivated)
+    {
+        return false;
+    }
+    if let Some(ea) = extract_chatgpt_entitlement_expires_at(acct)
+        && let Ok(dt) = DateTime::parse_from_rfc3339(&ea)
+    {
+        return dt.with_timezone(&Utc) > now;
+    }
+    true
+}
+
+async fn enrich_openai_oauth_metadata(
+    client: &reqwest::Client,
+    access_token: &str,
+    account_id: Option<&str>,
+    current_plan: Option<&str>,
+    current_email: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut plan_type = current_plan
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut email = current_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut sub_expires_at: Option<String> = None;
+
+    if access_token.trim().is_empty() {
+        return (plan_type, email, sub_expires_at);
+    }
+
+    let org_id = extract_openai_jwt_org_id(access_token);
+    let mut force_sub_lookup = false;
+
+    if let Ok(resp) = client
+        .get("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27")
+        .bearer_auth(access_token)
+        .header("Origin", "https://chatgpt.com")
+        .header("Referer", "https://chatgpt.com/")
+        .header("Accept", "application/json")
+        .header("User-Agent", CODEX_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<Value>().await
+        && let Some(accounts) = val.get("accounts").and_then(Value::as_object)
+    {
+        let now = Utc::now();
+        let mut matched: Option<(String, Option<String>, String, Option<String>)> = None;
+        for lookup in [org_id.as_deref(), account_id].into_iter().flatten() {
+            if let Some(acct) = accounts.get(lookup)
+                && is_usable_chatgpt_account_candidate(acct, now)
+                && let Some(pt) = extract_chatgpt_plan_type(acct)
+            {
+                let ea = extract_chatgpt_entitlement_expires_at(acct);
+                let aid = chatgpt_account_object_id(acct, lookup);
+                let em = acct
+                    .pointer("/account/email")
+                    .or_else(|| acct.pointer("/user/email"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                matched = Some((pt, ea, aid, em));
+                break;
+            }
+        }
+        if matched.is_none() {
+            let mut default_c = None;
+            let mut paid_c = None;
+            let mut any_c = None;
+            for (k, acct) in accounts {
+                if !is_usable_chatgpt_account_candidate(acct, now) {
+                    continue;
+                }
+                let Some(pt) = extract_chatgpt_plan_type(acct) else {
+                    continue;
+                };
+                let ea = extract_chatgpt_entitlement_expires_at(acct);
+                let aid = chatgpt_account_object_id(acct, k);
+                let em = acct
+                    .pointer("/account/email")
+                    .or_else(|| acct.pointer("/user/email"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if any_c.is_none() {
+                    any_c = Some((pt.clone(), ea.clone(), aid.clone(), em.clone()));
+                }
+                if acct
+                    .pointer("/account/is_default")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    default_c = Some((pt.clone(), ea.clone(), aid.clone(), em.clone()));
+                }
+                if !pt.eq_ignore_ascii_case("free") && paid_c.is_none() {
+                    paid_c = Some((pt, ea, aid, em));
+                }
+            }
+            matched = default_c.or(paid_c).or(any_c);
+        }
+
+        if let Some((cand_plan, cand_exp, cand_aid, cand_email)) = matched {
+            let applied_plan = plan_type.is_none();
+            if applied_plan {
+                plan_type = Some(cand_plan);
+            }
+            if email.is_none() {
+                email = cand_email;
+            }
+            if let Some(exp) = cand_exp {
+                let belongs = match account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(pid) if !cand_aid.is_empty() => pid.eq_ignore_ascii_case(&cand_aid),
+                    _ => true,
+                };
+                if applied_plan || belongs {
+                    sub_expires_at = Some(exp);
+                } else {
+                    force_sub_lookup = true;
+                }
+            }
+        }
+    }
+
+    if sub_expires_at.is_none() || force_sub_lookup {
+        let sub_acct_id = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(org_id);
+        if let Some(aid) = sub_acct_id
+            && let Ok(resp) = client
+                .get("https://chatgpt.com/backend-api/subscriptions")
+                .query(&[("account_id", aid.as_str())])
+                .bearer_auth(access_token)
+                .header("Origin", "https://chatgpt.com")
+                .header("Referer", "https://chatgpt.com/")
+                .header("Accept", "application/json")
+                .header("User-Agent", CODEX_USER_AGENT)
+                .timeout(std::time::Duration::from_secs(12))
+                .send()
+                .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+        {
+            if let Some(au) = val
+                .get("active_until")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && DateTime::parse_from_rfc3339(au).is_ok()
+            {
+                sub_expires_at = Some(au.to_string());
+            }
+            if plan_type.is_none()
+                && let Some(pt) = val
+                    .get("plan_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                plan_type = Some(pt.to_string());
+            }
+        }
+    }
+
+    (plan_type, email, sub_expires_at)
 }
 
 #[derive(Deserialize)]
@@ -12275,14 +12848,28 @@ async fn oauth_refresh_token_inner(
         .map(str::to_string)
         .or(jwt_acc)
         .or(atk_acc);
-    let email = val
+    let mut email = val
         .get("account")
         .and_then(|a| a.get("email_address"))
         .and_then(Value::as_str)
         .map(str::to_string)
         .or(jwt_email)
         .or(atk_email);
-    let plan_type = jwt_plan.or(atk_plan);
+    let mut plan_type = jwt_plan.or(atk_plan);
+    let mut subscription_expires_at = None;
+    if provider == OAuthProvider::ChatGptCodex {
+        let (ep, ee, es) = enrich_openai_oauth_metadata(
+            &client,
+            &access_token,
+            account_id.as_deref(),
+            plan_type.as_deref(),
+            email.as_deref(),
+        )
+        .await;
+        plan_type = ep.or(plan_type);
+        email = ee.or(email);
+        subscription_expires_at = es;
+    }
 
     Json(json!({
         "access_token": access_token,
@@ -12293,6 +12880,7 @@ async fn oauth_refresh_token_inner(
         "account_id": account_id,
         "email": email,
         "plan_type": plan_type,
+        "subscription_expires_at": subscription_expires_at,
         "default_base_url": default_base_url,
     }))
     .into_response()
@@ -12323,7 +12911,56 @@ async fn refresh_account_oauth_inner(state: AppState, id: String) -> Response {
         let _ = redis.release_oauth_lock(&id, &lock_owner).await;
     }
     match res {
-        Ok(tok) => {
+        Ok(mut tok) => {
+            if let Some(AccountCredential::OAuth {
+                provider: OAuthProvider::ChatGptCodex,
+                ..
+            }) = state.creds.get(&id).await
+            {
+                let proxy_cfg = state
+                    .records
+                    .read()
+                    .await
+                    .accounts
+                    .get(&id)
+                    .map(|a| a.runtime.proxy.clone())
+                    .unwrap_or_default();
+                if let Ok(client) = state.clients.client_for(&proxy_cfg).await {
+                    let (ep, ee, es) = enrich_openai_oauth_metadata(
+                        &client,
+                        &tok.access_token,
+                        tok.account_id.as_deref(),
+                        tok.plan_type.as_deref(),
+                        tok.email.as_deref(),
+                    )
+                    .await;
+                    let mut changed = false;
+                    if tok.plan_type.is_none() && ep.is_some() {
+                        tok.plan_type = ep;
+                        changed = true;
+                    }
+                    if tok.email.is_none() && ee.is_some() {
+                        tok.email = ee;
+                        changed = true;
+                    }
+                    if es.is_some() && tok.subscription_expires_at != es {
+                        tok.subscription_expires_at = es;
+                        changed = true;
+                    }
+                    if changed {
+                        state
+                            .creds
+                            .upsert(
+                                &id,
+                                AccountCredential::OAuth {
+                                    provider: OAuthProvider::ChatGptCodex,
+                                    state: tok.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
             state.persist_site_state().await;
             Json(json!({
                 "ok": true,
@@ -12331,6 +12968,7 @@ async fn refresh_account_oauth_inner(state: AppState, id: String) -> Response {
                 "account_id": tok.account_id,
                 "email": tok.email,
                 "plan_type": tok.plan_type,
+                "subscription_expires_at": tok.subscription_expires_at,
             }))
             .into_response()
         }
@@ -12350,46 +12988,62 @@ async fn admin_refresh_account_oauth(
 }
 
 async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
+    match probe_account_usage_for_id(&state, &id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => error_to_http_response(&err, Protocol::OpenAiResponses),
+    }
+}
+
+pub async fn probe_account_usage_for_id(state: &AppState, id: &str) -> Result<Value, CanonicalError> {
     let (acc, proxy_cfg) = {
         let guard = state.records.read().await;
-        let Some(acc) = guard.accounts.get(&id).cloned() else {
-            return error_to_http_response(
-                &CanonicalError::bad_request("未找到对应账号"),
-                Protocol::OpenAiChat,
-            );
+        let Some(acc) = guard.accounts.get(id).cloned() else {
+            return Err(CanonicalError::bad_request("未找到对应账号"));
         };
         (acc.clone(), acc.runtime.proxy)
     };
 
-    let Some(cred) = state.creds.get(&id).await else {
-        return error_to_http_response(
-            &CanonicalError::bad_request("未找到账号凭据"),
-            Protocol::OpenAiChat,
-        );
+    let Some(cred) = state.creds.get(id).await else {
+        return Err(CanonicalError::bad_request("未找到账号凭据"));
     };
     let AccountCredential::OAuth {
         provider,
         state: mut tok,
     } = cred
     else {
-        return error_to_http_response(
-            &CanonicalError::bad_request("仅 OAuth 授权账号支持主动查询 5h/7d 窗口额度"),
-            Protocol::OpenAiChat,
-        );
+        return Err(CanonicalError::bad_request(
+            "仅 OAuth 授权账号支持主动查询 5h/7d 窗口额度",
+        ));
     };
 
     if tok.is_expiring(Utc::now().timestamp()) && !tok.refresh_token.trim().is_empty()
-        && let Ok(refreshed) = state.creds.force_refresh(&id).await
+        && let Ok(refreshed) = state.creds.force_refresh(id).await
     {
         tok = refreshed;
     }
 
-    let client = match state.clients.client_for(&proxy_cfg).await {
-        Ok(c) => c,
-        Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
-    };
-
+    let client = state.clients.client_for(&proxy_cfg).await?;
+    let now = Utc::now();
     let mut quota = acc.oauth_quota.unwrap_or_default();
+
+    let apply_window_sample =
+        |pct_slot: &mut Option<u32>,
+         reset_slot: &mut Option<DateTime<Utc>>,
+         raw_pct: Option<f64>,
+         raw_reset: Option<DateTime<Utc>>| {
+            if let Some(p) = raw_pct {
+                if p <= 0.0 {
+                    *pct_slot = Some(0);
+                    *reset_slot = None;
+                } else {
+                    *pct_slot = Some((p.clamp(0.0, 999.0).round() as u32).max(1));
+                    *reset_slot = raw_reset.filter(|r| *r > now);
+                }
+            } else if let Some(r) = raw_reset {
+                *reset_slot = (r > now).then_some(r);
+            }
+        };
+
     match provider {
         OAuthProvider::Claude => {
             let resp = client
@@ -12398,92 +13052,84 @@ async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
                 .header("anthropic-beta", "oauth-2025-04-20")
                 .timeout(std::time::Duration::from_secs(15))
                 .send()
-                .await;
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    return error_to_http_response(
-                        &CanonicalError::new(
-                            ErrorKind::UpstreamUnavailable,
-                            502,
-                            format!("查询 Claude OAuth 额度失败: {e}"),
-                        ),
-                        Protocol::AnthropicMessages,
-                    );
-                }
-            };
+                .await
+                .map_err(|e| {
+                    CanonicalError::new(
+                        ErrorKind::UpstreamUnavailable,
+                        502,
+                        format!("查询 Claude OAuth 额度失败: {e}"),
+                    )
+                })?;
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
-                return error_to_http_response(
-                    &CanonicalError::new(
-                        ErrorKind::UpstreamUnavailable,
-                        status.as_u16(),
-                        format!("Claude OAuth 额度查询返回 {status}: {text}"),
-                    ),
-                    Protocol::AnthropicMessages,
-                );
+                return Err(CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    status.as_u16(),
+                    format!("Claude OAuth 额度查询返回 {status}: {text}"),
+                ));
             }
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(u5) = val.pointer("/five_hour/utilization").and_then(Value::as_f64) {
-                    quota.window_5h_used_pct = Some(u5.clamp(0.0, 999.0).round() as u32);
-                }
-                if let Some(r5) = val.pointer("/five_hour/resets_at").and_then(Value::as_str)
-                    && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(r5)
-                {
-                    quota.window_5h_reset_at = Some(dt.with_timezone(&Utc));
-                }
-                if let Some(u7) = val.pointer("/seven_day/utilization").and_then(Value::as_f64) {
-                    quota.window_7d_used_pct = Some(u7.clamp(0.0, 999.0).round() as u32);
-                }
-                if let Some(r7) = val.pointer("/seven_day/resets_at").and_then(Value::as_str)
-                    && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(r7)
-                {
-                    quota.window_7d_reset_at = Some(dt.with_timezone(&Utc));
-                }
+                quota.window_5h_absent = false;
+                let u5 = val.pointer("/five_hour/utilization").and_then(Value::as_f64);
+                let r5 = val
+                    .pointer("/five_hour/resets_at")
+                    .and_then(Value::as_str)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                apply_window_sample(
+                    &mut quota.window_5h_used_pct,
+                    &mut quota.window_5h_reset_at,
+                    u5,
+                    r5,
+                );
+
+                let u7 = val.pointer("/seven_day/utilization").and_then(Value::as_f64);
+                let r7 = val
+                    .pointer("/seven_day/resets_at")
+                    .and_then(Value::as_str)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                apply_window_sample(
+                    &mut quota.window_7d_used_pct,
+                    &mut quota.window_7d_reset_at,
+                    u7,
+                    r7,
+                );
             }
         }
         OAuthProvider::ChatGptCodex => {
             let mut req_builder = client
                 .get("https://chatgpt.com/backend-api/wham/usage")
                 .header("Authorization", format!("Bearer {}", tok.access_token))
+                .header("User-Agent", CODEX_USER_AGENT)
+                .header("Originator", "Codex Desktop")
+                .header("OpenAI-Beta", "codex-1")
                 .header("Accept", "application/json")
                 .timeout(std::time::Duration::from_secs(15));
             if let Some(ref acct) = tok.account_id {
                 req_builder = req_builder.header("ChatGPT-Account-Id", acct);
             }
-            let resp = match req_builder.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    return error_to_http_response(
-                        &CanonicalError::new(
-                            ErrorKind::UpstreamUnavailable,
-                            502,
-                            format!("查询 Codex 额度失败: {e}"),
-                        ),
-                        Protocol::OpenAiResponses,
-                    );
-                }
-            };
+            let resp = req_builder.send().await.map_err(|e| {
+                CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    502,
+                    format!("查询 Codex 额度失败: {e}"),
+                )
+            })?;
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
-                return error_to_http_response(
-                    &CanonicalError::new(
-                        ErrorKind::UpstreamUnavailable,
-                        status.as_u16(),
-                        format!("Codex /wham/usage 返回 {status}: {text}"),
-                    ),
-                    Protocol::OpenAiResponses,
-                );
+                return Err(CanonicalError::new(
+                    ErrorKind::UpstreamUnavailable,
+                    status.as_u16(),
+                    format!("Codex /wham/usage 返回 {status}: {text}"),
+                ));
             }
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
                 let rate_limit = val.get("rate_limit").unwrap_or(&val);
-                let parse_win = |win: &Value| -> (Option<u32>, Option<DateTime<Utc>>) {
-                    let pct = win
-                        .get("used_percent")
-                        .and_then(Value::as_f64)
-                        .map(|p| p.clamp(0.0, 999.0).round() as u32);
+                let parse_win = |win: &Value| -> (Option<f64>, Option<DateTime<Utc>>) {
+                    let pct = win.get("used_percent").and_then(Value::as_f64);
                     let reset = win
                         .get("reset_at")
                         .and_then(|v| {
@@ -12499,12 +13145,30 @@ async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
                         .or_else(|| {
                             win.get("reset_after_seconds")
                                 .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-                                .map(|s| Utc::now() + chrono::Duration::seconds(s.max(0)))
+                                .map(|s| now + chrono::Duration::seconds(s.max(0)))
                         });
                     (pct, reset)
                 };
-                let apply_wham_window =
-                    |quota: &mut OAuthQuotaSnapshot, win: &Value, is_primary_fallback: bool| {
+
+                let pri_opt = rate_limit.get("primary_window").filter(|v| !v.is_null());
+                let sec_opt = rate_limit.get("secondary_window").filter(|v| !v.is_null());
+
+                let pri_secs = pri_opt.and_then(|w| {
+                    w.get("limit_window_seconds")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                });
+                let only_weekly_window =
+                    pri_opt.is_some() && sec_opt.is_none() && pri_secs.is_some_and(|s| s >= 86_400);
+                if only_weekly_window {
+                    quota.window_5h_absent = true;
+                    quota.window_5h_used_pct = None;
+                    quota.window_5h_reset_at = None;
+                } else if pri_opt.is_some() || sec_opt.is_some() {
+                    quota.window_5h_absent = false;
+                }
+
+                let mut apply_wham_window =
+                    |win: &Value, is_primary_fallback: bool| {
                         let (pct, reset) = parse_win(win);
                         let secs = win
                             .get("limit_window_seconds")
@@ -12515,38 +13179,73 @@ async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
                             _ => !is_primary_fallback,
                         };
                         if is_7d {
-                            if let Some(p) = pct {
-                                quota.window_7d_used_pct = Some(p);
-                            }
-                            if reset.is_some() {
-                                quota.window_7d_reset_at = reset;
-                            }
+                            apply_window_sample(
+                                &mut quota.window_7d_used_pct,
+                                &mut quota.window_7d_reset_at,
+                                pct,
+                                reset,
+                            );
                         } else {
-                            if let Some(p) = pct {
-                                quota.window_5h_used_pct = Some(p);
-                            }
-                            if reset.is_some() {
-                                quota.window_5h_reset_at = reset;
-                            }
+                            apply_window_sample(
+                                &mut quota.window_5h_used_pct,
+                                &mut quota.window_5h_reset_at,
+                                pct,
+                                reset,
+                            );
                         }
                     };
-                if let Some(pri) = rate_limit.get("primary_window") {
-                    apply_wham_window(&mut quota, pri, true);
+                if let Some(pri) = pri_opt {
+                    apply_wham_window(pri, true);
                 }
-                if let Some(sec) = rate_limit.get("secondary_window") {
-                    apply_wham_window(&mut quota, sec, false);
+                if let Some(sec) = sec_opt {
+                    apply_wham_window(sec, false);
                 }
+            }
+            let (ep, ee, es) = enrich_openai_oauth_metadata(
+                &client,
+                &tok.access_token,
+                tok.account_id.as_deref(),
+                tok.plan_type.as_deref(),
+                tok.email.as_deref(),
+            )
+            .await;
+            let mut cred_changed = false;
+            if tok.plan_type.is_none() && ep.is_some() {
+                tok.plan_type = ep;
+                cred_changed = true;
+            }
+            if tok.email.is_none() && ee.is_some() {
+                tok.email = ee;
+                cred_changed = true;
+            }
+            if es.is_some() && tok.subscription_expires_at != es {
+                tok.subscription_expires_at = es;
+                cred_changed = true;
+            }
+            if cred_changed {
+                state
+                    .creds
+                    .upsert(
+                        id,
+                        AccountCredential::OAuth {
+                            provider: OAuthProvider::ChatGptCodex,
+                            state: tok.clone(),
+                        },
+                    )
+                    .await;
             }
         }
         OAuthProvider::Gemini => {
-            return Json(json!({ "ok": true, "oauth_quota": quota })).into_response();
+            return Ok(json!({ "ok": true, "oauth_quota": quota.normalized_for_display(now) }));
         }
     }
 
+    quota.updated_at = Some(now);
+    let normalized = quota.normalized_for_display(now);
     let updated_rec = {
         let mut guard = state.records.write().await;
-        if let Some(rec) = guard.accounts.get_mut(&id) {
-            rec.oauth_quota = Some(quota.clone());
+        if let Some(rec) = guard.accounts.get_mut(id) {
+            rec.oauth_quota = Some(normalized.clone());
             Some(rec.clone())
         } else {
             None
@@ -12558,7 +13257,13 @@ async fn probe_account_usage_inner(state: AppState, id: String) -> Response {
         state.sync_account_constraints_to_router(&rec);
     }
     state.persist_site_state().await;
-    Json(json!({ "ok": true, "oauth_quota": quota })).into_response()
+    Ok(json!({
+        "ok": true,
+        "oauth_quota": normalized,
+        "oauth_subscription_expires_at": tok.subscription_expires_at,
+        "oauth_plan_type": tok.plan_type,
+        "oauth_email": tok.email,
+    }))
 }
 
 async fn admin_probe_account_usage(
@@ -12627,18 +13332,25 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         .values()
         .filter(|a| a.owner_tenant_id == Some(snap.tenant_id))
     {
-        let (oauth_expires_at, oauth_email, oauth_plan_type) = match state.creds.get(&acc.id).await
-        {
-            Some(AccountCredential::OAuth { state: st, .. }) => (
-                Some(st.expires_at_epoch_secs),
-                st.email,
-                st.plan_type,
-            ),
-            _ => (None, None, None),
-        };
+        let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
+            match state.creds.get(&acc.id).await {
+                Some(AccountCredential::OAuth { state: st, .. }) => (
+                    Some(st.expires_at_epoch_secs),
+                    st.email,
+                    st.plan_type,
+                    st.subscription_expires_at,
+                ),
+                _ => (None, None, None, None),
+            };
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
+        let now_utc = Utc::now();
+        let mut acc_view = acc.clone();
+        acc_view.oauth_quota = acc_view
+            .oauth_quota
+            .as_ref()
+            .map(|q| q.normalized_for_display(now_utc));
         items.push(json!({
-            "account": acc,
+            "account": acc_view,
             "health": if acc.enabled {
                 json!({ "status": "healthy" })
             } else {
@@ -12648,6 +13360,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
             "oauth_expires_at": oauth_expires_at,
             "oauth_email": oauth_email,
             "oauth_plan_type": oauth_plan_type,
+            "oauth_subscription_expires_at": oauth_subscription_expires_at,
             "window_5h_stats": { "requests": w5.requests, "total_tokens": w5.total_tokens },
             "window_7d_stats": { "requests": w7.requests, "total_tokens": w7.total_tokens },
         }));

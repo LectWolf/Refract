@@ -10,13 +10,14 @@ pub enum UsageUpdateMode {
     MergeDelta,
 }
 
-/// Optional per-request image billing metadata for size/quality/count pricing.
+/// Optional per-request image billing metadata for size/quality/count/reference-image pricing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImageBillingDetail {
     pub size: Option<String>,
     pub quality: Option<String>,
     pub count: u32,
+    pub reference_image_count: u32,
 }
 
 /// Orthogonal 5-dimension token usage + per-call image count.
@@ -122,6 +123,7 @@ impl NormalizedUsage {
                 size,
                 quality,
                 count,
+                reference_image_count: 0,
             }),
             ..Self::default()
         }

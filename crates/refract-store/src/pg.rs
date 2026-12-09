@@ -472,6 +472,15 @@ impl PgStore {
         Ok(())
     }
 
+    pub async fn delete_model_price(&self, rule_key: &str) -> Result<(), CanonicalError> {
+        sqlx::query("DELETE FROM model_prices WHERE model_id = $1")
+            .bind(rule_key)
+            .execute(&self.pool)
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
     pub async fn lookup_api_key(
         &self,
         key_hash: &str,

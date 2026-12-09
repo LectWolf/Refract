@@ -88,6 +88,9 @@ export type AccountCredential =
         account_id?: string | null;
         token_url: string;
         client_id?: string | null;
+        email?: string | null;
+        plan_type?: string | null;
+        subscription_expires_at?: string | null;
       };
     };
 
@@ -142,6 +145,8 @@ export interface OAuthQuotaSnapshot {
   window_5h_reset_at?: string | null;
   window_7d_used_pct?: number | null;
   window_7d_reset_at?: string | null;
+  window_5h_absent?: boolean;
+  updated_at?: string | null;
 }
 
 export interface ManagedProxyRecord {
@@ -270,6 +275,7 @@ export interface AccountWithHealth {
   oauth_expires_at?: number | null;
   oauth_email?: string | null;
   oauth_plan_type?: string | null;
+  oauth_subscription_expires_at?: string | null;
   window_5h_stats?: { requests: number; total_tokens: number } | null;
   window_7d_stats?: { requests: number; total_tokens: number } | null;
 }
@@ -330,6 +336,8 @@ export interface TokenPriceCny {
 export interface ImagePriceCny {
   default_per_image_nano: number;
   tier_overrides: Record<string, number>;
+  ref_image_overrides?: Record<string, number>;
+  extra_per_ref_image_nano?: number;
 }
 
 export type PricingMode =

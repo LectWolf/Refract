@@ -51,12 +51,21 @@ impl TokenPriceCny {
     }
 }
 
-/// Per-image prices in nano-CNY, supporting optional `"size:quality"`, `"size"`, or `"quality"` overrides.
+/// Per-image prices in nano-CNY, supporting optional `"size:quality"`, `"size"`, `"quality"`,
+/// and img2img reference-image count overrides/surcharges.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImagePriceCny {
     pub default_per_image_nano: i64,
     pub tier_overrides: BTreeMap<String, i64>,
+    /// Reference image count tiered overrides (output image unit price in nano-CNY).
+    /// Key is reference image count (1, 2, 3, ...). When `ref_image_count > 0`, matches
+    /// the exact key or highest key `<= ref_image_count`.
+    #[serde(default)]
+    pub ref_image_overrides: BTreeMap<u32, i64>,
+    /// Extra surcharge per reference image (nano-CNY per reference image per output image).
+    #[serde(default)]
+    pub extra_per_ref_image_nano: i64,
 }
 
 /// Classify an image size or tier hint (e.g. `"1024x1024"`, `"1536x1024"`, `"2K"`)
@@ -97,12 +106,24 @@ impl ImagePriceCny {
         Self {
             default_per_image_nano: cny_to_nano(default_cny),
             tier_overrides: BTreeMap::new(),
+            ref_image_overrides: BTreeMap::new(),
+            extra_per_ref_image_nano: 0,
         }
     }
 
     pub fn with_override(mut self, tier_key: impl Into<String>, cny: f64) -> Self {
         self.tier_overrides
             .insert(tier_key.into(), cny_to_nano(cny));
+        self
+    }
+
+    pub fn with_ref_override(mut self, ref_count: u32, cny: f64) -> Self {
+        self.ref_image_overrides.insert(ref_count, cny_to_nano(cny));
+        self
+    }
+
+    pub fn with_extra_per_ref_cny(mut self, cny: f64) -> Self {
+        self.extra_per_ref_image_nano = cny_to_nano(cny);
         self
     }
 
@@ -135,6 +156,28 @@ impl ImagePriceCny {
             return p;
         }
         self.default_per_image_nano
+    }
+
+    pub fn price_per_image_nano_with_refs(
+        &self,
+        size: Option<&str>,
+        quality: Option<&str>,
+        ref_image_count: u32,
+    ) -> i64 {
+        let base = self.price_per_image_nano(size, quality);
+        if ref_image_count == 0 {
+            return base;
+        }
+        if let Some((&matched_k, &tier_price)) =
+            self.ref_image_overrides.range(..=ref_image_count).next_back()
+        {
+            let overflow = ref_image_count.saturating_sub(matched_k);
+            tier_price.saturating_add(i64::from(overflow).saturating_mul(self.extra_per_ref_image_nano))
+        } else {
+            base.saturating_add(
+                i64::from(ref_image_count).saturating_mul(self.extra_per_ref_image_nano),
+            )
+        }
     }
 }
 
@@ -728,18 +771,19 @@ fn calc_token_components(
 }
 
 fn calc_image_component(ip: &ImagePriceCny, usage: &NormalizedUsage) -> i128 {
-    let (count, size, quality) = match &usage.image_billing {
+    let (count, size, quality, ref_count) = match &usage.image_billing {
         Some(detail) => (
             detail.count.max(usage.image_count),
             detail.size.as_deref(),
             detail.quality.as_deref(),
+            detail.reference_image_count,
         ),
-        None => (usage.image_count, None, None),
+        None => (usage.image_count, None, None, 0),
     };
     if count == 0 {
         return 0;
     }
-    let unit = ip.price_per_image_nano(size, quality);
+    let unit = ip.price_per_image_nano_with_refs(size, quality, ref_count);
     i128::from(count) * i128::from(unit)
 }
 
@@ -1155,5 +1199,68 @@ mod tests {
         assert!(rule.matches_model("gpt-5.2"));
         assert!(rule.matches_model("claude-opus-4-6"));
         assert!(!rule.matches_model("gpt-4o"));
+    }
+
+    #[test]
+    fn bills_img2img_by_reference_image_count() {
+        let mut catalog = PricingCatalog::default();
+        // Pure surcharge mode: base 0.25 + 0.10 per ref image
+        catalog.upsert(ModelPriceRule {
+            id: "img-surcharge".into(),
+            model_id: "img-surcharge".into(),
+            name: "Img Surcharge".into(),
+            enabled: true,
+            mode: PricingMode::PerImage(
+                ImagePriceCny::from_cny(0.25)
+                    .with_override("2k", 0.50)
+                    .with_extra_per_ref_cny(0.10),
+            ),
+            model_aliases: vec![],
+            group_ids: vec![],
+            usage_scope: "both".into(),
+            account_ids: vec![],
+            time_windows: vec![],
+            context_tiers: vec![],
+            web_search_price_per_call_nano: None,
+            priority_tier_multiplier_bps: None,
+            flex_tier_multiplier_bps: None,
+        });
+
+        let mut u0 = NormalizedUsage::from_image(1, Some("1024x1024".into()), None);
+        assert_eq!(
+            catalog.calculate_cost("img-surcharge", &u0, 10000, 10000).unwrap().total_nano_cny,
+            cny_to_nano(0.25)
+        );
+
+        u0.image_billing.as_mut().unwrap().reference_image_count = 3;
+        // 0.25 + 3 * 0.10 = 0.55
+        assert_eq!(
+            catalog.calculate_cost("img-surcharge", &u0, 10000, 10000).unwrap().total_nano_cny,
+            cny_to_nano(0.55)
+        );
+
+        let mut u_2k = NormalizedUsage::from_image(2, Some("2048x2048".into()), None);
+        u_2k.image_billing.as_mut().unwrap().reference_image_count = 2;
+        // 2 * (0.50 + 2 * 0.10) = 1.40
+        assert_eq!(
+            catalog.calculate_cost("img-surcharge", &u_2k, 10000, 10000).unwrap().total_nano_cny,
+            cny_to_nano(1.40)
+        );
+
+        // Tiered ref overrides + overflow surcharge
+        let tiered = ImagePriceCny::from_cny(0.40)
+            .with_ref_override(1, 0.60)
+            .with_ref_override(2, 0.85)
+            .with_extra_per_ref_cny(0.15);
+        assert_eq!(tiered.price_per_image_nano_with_refs(None, None, 0), cny_to_nano(0.40));
+        assert_eq!(tiered.price_per_image_nano_with_refs(None, None, 1), cny_to_nano(0.60));
+        assert_eq!(tiered.price_per_image_nano_with_refs(None, None, 2), cny_to_nano(0.85));
+        // 4 refs -> matches tier 2 (0.85) + 2 * 0.15 = 1.15
+        assert_eq!(tiered.price_per_image_nano_with_refs(None, None, 4), cny_to_nano(1.15));
+
+        // Serde roundtrip with stringified u32 map keys from JSON
+        let json_str = serde_json::to_string(&tiered).unwrap();
+        let decoded: ImagePriceCny = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, tiered);
     }
 }

@@ -21,7 +21,10 @@ use tokio::sync::oneshot;
 
 use crate::{
     auth::{AccountCredential, CredentialManager},
-    profile::{ProfileKind, apply_profile_headers},
+    profile::{
+        CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, ProfileKind,
+        apply_profile_headers, is_codex_backend_url,
+    },
     proxy::{AccountProxyConfig, HttpClientPool},
 };
 
@@ -529,6 +532,40 @@ impl UpstreamDriver {
         timeout: Duration,
     ) -> Result<reqwest::Response, CanonicalError> {
         let client = self.clients.client_for(&account.proxy).await?;
+        let is_codex = is_codex_backend_url(url);
+        let effective_body = if is_codex && upstream_protocol == Protocol::OpenAiResponses {
+            if let Ok(mut val) = serde_json::from_slice::<Value>(&body)
+                && let Some(obj) = val.as_object_mut()
+            {
+                let mut changed = false;
+                if !obj.contains_key("store") {
+                    obj.insert("store".to_string(), Value::Bool(false));
+                    changed = true;
+                }
+                let missing_instructions = match obj.get("instructions") {
+                    None => true,
+                    Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if missing_instructions {
+                    obj.insert(
+                        "instructions".to_string(),
+                        Value::String("You are a helpful coding assistant.".to_string()),
+                    );
+                    changed = true;
+                }
+                if changed {
+                    serde_json::to_vec(&val).map(Bytes::from).unwrap_or(body)
+                } else {
+                    body
+                }
+            } else {
+                body
+            }
+        } else {
+            body
+        };
 
         for attempt in 0..2 {
             let force_refresh = attempt == 1;
@@ -542,12 +579,31 @@ impl UpstreamDriver {
                 }
             }
             apply_profile_headers(account.profile, upstream_protocol, &mut headers);
+            if is_codex {
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+                    headers.push(("user-agent".to_string(), CODEX_USER_AGENT.to_string()));
+                }
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("originator")) {
+                    headers.push(("originator".to_string(), CODEX_ORIGINATOR.to_string()));
+                }
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("version")) {
+                    headers.push(("version".to_string(), CODEX_CLIENT_VERSION.to_string()));
+                }
+                if upstream_protocol == Protocol::OpenAiResponses
+                    && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("openai-beta"))
+                {
+                    headers.push((
+                        "openai-beta".to_string(),
+                        "responses=experimental".to_string(),
+                    ));
+                }
+            }
 
             let mut req = client
                 .post(url)
                 .timeout(timeout)
                 .header("Content-Type", "application/json")
-                .body(body.clone());
+                .body(effective_body.clone());
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
             }

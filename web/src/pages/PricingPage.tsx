@@ -96,6 +96,8 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
   const [tier2k, setTier2k] = useState('0.68');
   const [tier4k, setTier4k] = useState('1.20');
   const [extraTiers, setExtraTiers] = useState<Record<string, number>>({});
+  const [extraPerRefCny, setExtraPerRefCny] = useState('');
+  const [refTiers, setRefTiers] = useState<Array<{ count: string; priceCny: string }>>([]);
 
   const [timeWindows, setTimeWindows] = useState<EditableTimeWindow[]>([]);
   const [contextTiers, setContextTiers] = useState<EditableContextTier[]>([]);
@@ -199,6 +201,8 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
     setTier2k('0.68');
     setTier4k('1.20');
     setExtraTiers({});
+    setExtraPerRefCny('');
+    setRefTiers([]);
     setTimeWindows([]);
     setContextTiers([]);
     setModalOpen(true);
@@ -275,6 +279,18 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
         }
       }
       setExtraTiers(keptExtra);
+      setExtraPerRefCny(
+        rule.mode.extra_per_ref_image_nano && rule.mode.extra_per_ref_image_nano > 0
+          ? formatCnySmartNumber(nanoToCnyNumber(rule.mode.extra_per_ref_image_nano))
+          : '',
+      );
+      setRefTiers(
+        Object.entries(rule.mode.ref_image_overrides || {})
+          .map(([k, v]) => ({ count: Number(k), priceCny: formatCnySmartNumber(nanoToCnyNumber(v)) }))
+          .filter((x) => Number.isFinite(x.count) && x.count > 0)
+          .sort((a, b) => a.count - b.count)
+          .map((x) => ({ count: String(x.count), priceCny: x.priceCny })),
+      );
     } else if (rule.mode.mode === 'per_token') {
       setModeKind('per_token');
       setInputCny(formatCnySmartNumber(nanoToCnyNumber(rule.mode.input_per_m_nano)));
@@ -438,6 +454,18 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
       assignTier('1.5k', tier15k);
       assignTier('2k', tier2k);
       assignTier('4k', tier4k);
+      const refOverrides: Record<string, number> = {};
+      for (const rt of refTiers) {
+        const cnt = Math.floor(Number(rt.count));
+        const price = Number(rt.priceCny);
+        if (Number.isFinite(cnt) && cnt > 0 && rt.priceCny.trim() && Number.isFinite(price) && price >= 0) {
+          refOverrides[String(cnt)] = cnyToNano(price);
+        }
+      }
+      const extraPerRefNano =
+        extraPerRefCny.trim() && Number.isFinite(Number(extraPerRefCny)) && Number(extraPerRefCny) > 0
+          ? cnyToNano(Number(extraPerRefCny))
+          : 0;
       rule = {
         id: ruleId,
         model_id: primaryModelId,
@@ -456,6 +484,8 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
           mode: 'per_image',
           default_per_image_nano: cnyToNano(Number(defaultImgCny) || 0),
           tier_overrides: overrides,
+          ref_image_overrides: refOverrides,
+          extra_per_ref_image_nano: extraPerRefNano,
         },
       };
     }
@@ -703,83 +733,130 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
                               </div>
                             </HoverCard>
                           ) : p.mode.mode === 'per_image' ? (
-                            <HoverCard
-                              align="left"
-                              widthClass="w-72"
-                              trigger={
-                                <div className="inline-flex flex-wrap items-center gap-1.5">
-                                  {sortedImgTiers.length > 0 ? (
-                                    sortedImgTiers.map((t) => (
-                                      <span
-                                        key={t.key}
-                                        className="font-mono-num inline-flex items-center gap-1 rounded-lg border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-white/5"
-                                      >
-                                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                          {t.label}
-                                        </span>
-                                        <span className="text-neutral-700 dark:text-neutral-200">
-                                          {formatCnyShort(t.nano)}
-                                        </span>
-                                      </span>
-                                    ))
-                                  ) : (
-                                    <span className="font-mono-num inline-flex items-center gap-1.5 rounded-lg border border-neutral-200/80 bg-neutral-50 px-2.5 py-1 text-[11px] dark:border-white/10 dark:bg-white/5">
-                                      默认 {formatCnyShort(p.mode.default_per_image_nano)} / 张
-                                    </span>
-                                  )}
-                                  <Info className="h-3.5 w-3.5 text-neutral-400" />
-                                </div>
-                              }
-                            >
-                              <div className="space-y-2 text-[11px]">
-                                <div className="flex items-center justify-between border-b border-neutral-200/80 pb-1.5 dark:border-white/10">
-                                  <span className="font-semibold">分辨率分档单价（元/张）</span>
-                                  <span className="font-mono-num text-neutral-400">
-                                    保底 {formatCnyShort(p.mode.default_per_image_nano)}
-                                  </span>
-                                </div>
-                                {sortedImgTiers.length === 0 ? (
-                                  <div className="text-neutral-400">全分辨率统一按保底单价计费</div>
-                                ) : (
-                                  <div className="space-y-1">
-                                    {sortedImgTiers.map((t) => (
-                                      <div key={t.key} className="flex items-center justify-between">
-                                        <span className="flex items-center gap-1.5">
-                                          <span className="font-mono-num font-semibold text-neutral-700 dark:text-neutral-200">
-                                            {t.label}
-                                          </span>
-                                          {t.rangeHint && (
-                                            <span className="text-[10px] text-neutral-400">
-                                              {t.rangeHint}
+                            (() => {
+                              const imgMode = p.mode;
+                              const refEntries = Object.entries(imgMode.ref_image_overrides ?? {})
+                                .map(([k, v]) => ({ count: Number(k), nano: v }))
+                                .filter((x) => Number.isFinite(x.count) && x.count > 0)
+                                .sort((a, b) => a.count - b.count);
+                              const extraRefNano = imgMode.extra_per_ref_image_nano ?? 0;
+                              return (
+                                <HoverCard
+                                  align="left"
+                                  widthClass="w-72"
+                                  trigger={
+                                    <div className="inline-flex flex-wrap items-center gap-1.5">
+                                      {sortedImgTiers.length > 0 ? (
+                                        sortedImgTiers.map((t) => (
+                                          <span
+                                            key={t.key}
+                                            className="font-mono-num inline-flex items-center gap-1 rounded-lg border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-white/5"
+                                          >
+                                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                              {t.label}
                                             </span>
-                                          )}
+                                            <span className="text-neutral-700 dark:text-neutral-200">
+                                              {formatCnyShort(t.nano)}
+                                            </span>
+                                          </span>
+                                        ))
+                                      ) : (
+                                        <span className="font-mono-num inline-flex items-center gap-1.5 rounded-lg border border-neutral-200/80 bg-neutral-50 px-2.5 py-1 text-[11px] dark:border-white/10 dark:bg-white/5">
+                                          默认 {formatCnyShort(imgMode.default_per_image_nano)} / 张
                                         </span>
-                                        <span className="font-mono-num font-medium">
-                                          {formatCnyShort(t.nano)}
+                                      )}
+                                      {refEntries.map((r) => (
+                                        <span
+                                          key={`ref-${r.count}`}
+                                          className="font-mono-num inline-flex items-center gap-1 rounded-lg border border-violet-500/25 bg-violet-500/8 px-2 py-0.5 text-[11px] text-violet-700 dark:text-violet-300"
+                                        >
+                                          <span>{r.count}参考图</span>
+                                          <span className="font-semibold">{formatCnyShort(r.nano)}</span>
                                         </span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                                {windows.length > 0 && (
-                                  <div className="space-y-1 border-t border-neutral-200/80 pt-2 dark:border-white/10">
-                                    <div className="font-semibold text-amber-600 dark:text-amber-300">
-                                      峰谷时段倍率（UTC+8）
+                                      ))}
+                                      {extraRefNano > 0 && (
+                                        <span className="font-mono-num inline-flex items-center rounded-lg border border-violet-500/25 bg-violet-500/8 px-2 py-0.5 text-[11px] text-violet-700 dark:text-violet-300">
+                                          +{formatCnyShort(extraRefNano)}/参考图
+                                        </span>
+                                      )}
+                                      <Info className="h-3.5 w-3.5 text-neutral-400" />
                                     </div>
-                                    {windows.map((w, idx) => (
-                                      <div key={idx} className="flex justify-between">
-                                        <span className="text-neutral-500">
-                                          {w.label || '时段'} ({formatHourWindow(w.start_hour, w.end_hour)})
-                                        </span>
-                                        <span className="font-mono-num font-semibold">
-                                          {formatMultiplierBadge(w.multiplier_bps)}
-                                        </span>
+                                  }
+                                >
+                                  <div className="space-y-2 text-[11px]">
+                                    <div className="flex items-center justify-between border-b border-neutral-200/80 pb-1.5 dark:border-white/10">
+                                      <span className="font-semibold">分辨率分档单价（元/张）</span>
+                                      <span className="font-mono-num text-neutral-400">
+                                        保底 {formatCnyShort(imgMode.default_per_image_nano)}
+                                      </span>
+                                    </div>
+                                    {sortedImgTiers.length === 0 ? (
+                                      <div className="text-neutral-400">全分辨率统一按保底单价计费</div>
+                                    ) : (
+                                      <div className="space-y-1">
+                                        {sortedImgTiers.map((t) => (
+                                          <div key={t.key} className="flex items-center justify-between">
+                                            <span className="flex items-center gap-1.5">
+                                              <span className="font-mono-num font-semibold text-neutral-700 dark:text-neutral-200">
+                                                {t.label}
+                                              </span>
+                                              {t.rangeHint && (
+                                                <span className="text-[10px] text-neutral-400">
+                                                  {t.rangeHint}
+                                                </span>
+                                              )}
+                                            </span>
+                                            <span className="font-mono-num font-medium">
+                                              {formatCnyShort(t.nano)}
+                                            </span>
+                                          </div>
+                                        ))}
                                       </div>
-                                    ))}
+                                    )}
+                                    {(refEntries.length > 0 || extraRefNano > 0) && (
+                                      <div className="space-y-1 border-t border-neutral-200/80 pt-2 dark:border-white/10">
+                                        <div className="font-semibold text-violet-600 dark:text-violet-300">
+                                          图生图参考图计费
+                                        </div>
+                                        {refEntries.map((r) => (
+                                          <div key={`tip-ref-${r.count}`} className="flex justify-between">
+                                            <span className="text-neutral-500">传入 {r.count} 张参考图</span>
+                                            <span className="font-mono-num font-semibold">
+                                              {formatCnyShort(r.nano)} / 张
+                                            </span>
+                                          </div>
+                                        ))}
+                                        {extraRefNano > 0 && (
+                                          <div className="flex justify-between">
+                                            <span className="text-neutral-500">每张参考图加价</span>
+                                            <span className="font-mono-num font-semibold">
+                                              +{formatCnyShort(extraRefNano)} / 参考图
+                                            </span>
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                    {windows.length > 0 && (
+                                      <div className="space-y-1 border-t border-neutral-200/80 pt-2 dark:border-white/10">
+                                        <div className="font-semibold text-amber-600 dark:text-amber-300">
+                                          峰谷时段倍率（UTC+8）
+                                        </div>
+                                        {windows.map((w, idx) => (
+                                          <div key={idx} className="flex justify-between">
+                                            <span className="text-neutral-500">
+                                              {w.label || '时段'} ({formatHourWindow(w.start_hour, w.end_hour)})
+                                            </span>
+                                            <span className="font-mono-num font-semibold">
+                                              {formatMultiplierBadge(w.multiplier_bps)}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
-                                )}
-                              </div>
-                            </HoverCard>
+                                </HoverCard>
+                              );
+                            })()
                           ) : (
                             <span className="font-mono-num text-neutral-500">混合计费规则</span>
                           )}
@@ -1347,6 +1424,87 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
                     </div>
                   ))}
                 </div>
+              </div>
+
+              {/* Img2Img Reference Image Count Pricing */}
+              <div className="rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 dark:border-white/8 dark:bg-white/3">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200">
+                    <Sparkles className="h-3.5 w-3.5 text-violet-500" />
+                    <span>图生图参考图计费（可选）</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRefTiers((prev) => {
+                        const nextCount = prev.length + 1;
+                        return [...prev, { count: String(nextCount), priceCny: '' }];
+                      })
+                    }
+                    className="btn-secondary h-7 px-2.5 text-[11px]"
+                  >
+                    + 添加参考图档位
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <PriceInput
+                    label="每张参考图加价 (元/张)"
+                    value={extraPerRefCny}
+                    onChange={setExtraPerRefCny}
+                    placeholder="0.10"
+                  />
+                </div>
+
+                {refTiers.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {refTiers.map((rt, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center gap-2 rounded-xl border border-neutral-200/80 bg-white p-2.5 dark:border-white/8 dark:bg-[#141417]"
+                      >
+                        <div className="w-28 shrink-0">
+                          <PriceInput
+                            label="参考图张数"
+                            value={rt.count}
+                            onChange={(v) =>
+                              setRefTiers((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, count: v } : row)),
+                              )
+                            }
+                            placeholder="1"
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <PriceInput
+                            label="生图单价 (元/张)"
+                            value={rt.priceCny}
+                            onChange={(v) =>
+                              setRefTiers((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, priceCny: v } : row)),
+                              )
+                            }
+                            placeholder="0.50"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRefTiers((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="mt-4 rounded p-1.5 text-neutral-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          aria-label="删除参考图档位"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <p className="mt-2 text-[11px] leading-relaxed text-neutral-400">
+                  0 张参考图（文生图）按上方基础/分辨率单价计费；命中参考图张数档位时按档位单价计费，超出最高档或未设档位时按基础价 + 每张参考图加价计费。
+                </p>
               </div>
             </div>
           )}

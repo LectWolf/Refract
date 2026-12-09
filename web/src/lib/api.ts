@@ -788,6 +788,7 @@ export async function fetchAccountModels(payload: {
   base_url?: string;
   api_key?: string;
   proxy_id?: string | null;
+  chatgpt_account_id?: string;
 }): Promise<{ models: string[]; count: number; declared_multiplier_bps?: number | null }> {
   return apiFetch('/admin/accounts/fetch-models', {
     method: 'POST',
@@ -804,6 +805,7 @@ export interface OAuthTokenExchangeResult {
   account_id?: string | null;
   email?: string | null;
   plan_type?: string | null;
+  subscription_expires_at?: string | null;
   default_base_url?: string | null;
 }
 
@@ -853,6 +855,7 @@ export async function refreshAccountOAuth(id: string): Promise<{
   account_id?: string | null;
   email?: string | null;
   plan_type?: string | null;
+  subscription_expires_at?: string | null;
 }> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/refresh-oauth`, {
     method: 'POST',
@@ -862,6 +865,9 @@ export async function refreshAccountOAuth(id: string): Promise<{
 export async function probeAccountUsage(id: string): Promise<{
   ok: boolean;
   oauth_quota: import('./types').OAuthQuotaSnapshot;
+  oauth_subscription_expires_at?: string | null;
+  oauth_plan_type?: string | null;
+  oauth_email?: string | null;
 }> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/probe-usage`, {
     method: 'POST',
@@ -1853,6 +1859,7 @@ export async function fetchUserAccountModels(payload: {
   account_id?: string;
   base_url?: string;
   api_key?: string;
+  chatgpt_account_id?: string;
 }): Promise<{ models: string[]; count: number }> {
   return apiFetch(
     '/api/user/accounts/fetch-models',
@@ -1908,6 +1915,7 @@ export async function refreshUserAccountOAuth(id: string): Promise<{
   account_id?: string | null;
   email?: string | null;
   plan_type?: string | null;
+  subscription_expires_at?: string | null;
 }> {
   return apiFetch(
     `/api/user/accounts/${encodeURIComponent(id)}/refresh-oauth`,
@@ -1919,6 +1927,9 @@ export async function refreshUserAccountOAuth(id: string): Promise<{
 export async function probeUserAccountUsage(id: string): Promise<{
   ok: boolean;
   oauth_quota: import('./types').OAuthQuotaSnapshot;
+  oauth_subscription_expires_at?: string | null;
+  oauth_plan_type?: string | null;
+  oauth_email?: string | null;
 }> {
   return apiFetch(
     `/api/user/accounts/${encodeURIComponent(id)}/probe-usage`,

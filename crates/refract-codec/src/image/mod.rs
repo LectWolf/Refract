@@ -415,6 +415,7 @@ impl ImageCodec for GeminiImageCodec {
             size: None,
             quality: None,
             count,
+            reference_image_count: 0,
         });
 
         Ok(CanonicalImageResponse {

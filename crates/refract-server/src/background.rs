@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use refract_ir::Protocol;
 use refract_upstream::execute_health_probe;
@@ -153,6 +156,63 @@ pub fn spawn_balance_probe_loop(state: AppState) {
             for aid in due_ids {
                 if let Err(e) = crate::routes::probe_single_account_balance(&state, &aid, None).await {
                     warn!(account_id = %aid, error = %e.message, "scheduled balance probe failed");
+                }
+            }
+        }
+    });
+}
+
+/// Periodically queries 5h/7d quota snapshots for enabled OAuth accounts (ChatGPT Codex & Claude),
+/// refreshing on startup/missing snapshot, after window resets expire, or every 5 minutes.
+pub fn spawn_oauth_quota_probe_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_attempted: HashMap<String, Instant> = HashMap::new();
+        loop {
+            ticker.tick().await;
+            let now = chrono::Utc::now();
+            let now_inst = Instant::now();
+            let due_ids: Vec<String> = {
+                let guard = state.records.read().await;
+                guard
+                    .accounts
+                    .values()
+                    .filter(|acc| {
+                        acc.enabled
+                            && (acc.credential_kind.starts_with("oauth")
+                                || acc.account_type == "oauth")
+                    })
+                    .filter(|acc| {
+                        let has_expired_active_window = acc.oauth_quota.as_ref().is_some_and(|q| {
+                            q.window_5h_reset_at
+                                .is_some_and(|r| r <= now && q.window_5h_used_pct.unwrap_or(0) > 0)
+                                || q.window_7d_reset_at.is_some_and(|r| {
+                                    r <= now && q.window_7d_used_pct.unwrap_or(0) > 0
+                                })
+                        });
+                        let min_cooldown_secs = if has_expired_active_window { 60 } else { 300 };
+                        let cooldown_ok = last_attempted
+                            .get(&acc.id)
+                            .is_none_or(|t| now_inst.duration_since(*t).as_secs() >= min_cooldown_secs);
+                        if !cooldown_ok {
+                            return false;
+                        }
+                        match &acc.oauth_quota {
+                            None => true,
+                            Some(_) if has_expired_active_window => true,
+                            Some(q) => q
+                                .updated_at
+                                .is_none_or(|t| (now - t).num_seconds() >= 300),
+                        }
+                    })
+                    .map(|acc| acc.id.clone())
+                    .collect()
+            };
+            for aid in due_ids {
+                last_attempted.insert(aid.clone(), now_inst);
+                if let Err(e) = crate::routes::probe_account_usage_for_id(&state, &aid).await {
+                    warn!(account_id = %aid, error = %e.message, "scheduled oauth 5h/7d quota probe failed");
                 }
             }
         }

@@ -289,6 +289,7 @@ export function ChannelsPage({
   const [aOauthClientId, setAOauthClientId] = useState('');
   const [aOauthEmail, setAOauthEmail] = useState('');
   const [aOauthPlanType, setAOauthPlanType] = useState('');
+  const [aOauthSubExpiresAt, setAOauthSubExpiresAt] = useState<string | null>(null);
   const [aOauthAccountId, setAOauthAccountId] = useState('');
   const [aCodexJson, setACodexJson] = useState('');
 
@@ -556,6 +557,20 @@ export function ChannelsPage({
     setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [accounts]);
 
+  const hasOAuthChannels = accounts.some(
+    (a) =>
+      a.account.credential_kind?.startsWith('oauth') ||
+      a.account.account_type === 'oauth',
+  );
+
+  useEffect(() => {
+    if (!hasOAuthChannels) return;
+    const id = window.setInterval(() => {
+      onRefresh();
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [hasOAuthChannels, onRefresh]);
+
   const parsedImportItems = useMemo(() => {
     if (!importText.trim()) return [];
     try {
@@ -626,6 +641,7 @@ export function ChannelsPage({
     setAOauthClientId('');
     setAOauthEmail('');
     setAOauthPlanType('');
+    setAOauthSubExpiresAt(null);
     setAOauthAccountId('');
     setACodexJson('');
     setOauthSessionId('');
@@ -698,6 +714,7 @@ export function ChannelsPage({
     setAOauthClientId('');
     setAOauthEmail(item.oauth_email ?? '');
     setAOauthPlanType(item.oauth_plan_type ?? '');
+    setAOauthSubExpiresAt(item.oauth_subscription_expires_at ?? null);
     setAOauthAccountId('');
     setACodexJson('');
     setOauthSessionId('');
@@ -817,6 +834,7 @@ export function ChannelsPage({
         base_url: aBaseUrl.trim(),
         api_key: aKey.trim() || aOauthAccess.trim() || undefined,
         proxy_id: aProxyId || null,
+        chatgpt_account_id: aOauthAccountId.trim() || undefined,
       });
       setAUpstreamModels(res.models);
       if (res.declared_multiplier_bps != null) {
@@ -896,6 +914,7 @@ export function ChannelsPage({
           client_id?: string | null;
           email?: string | null;
           plan_type?: string | null;
+          subscription_expires_at?: string | null;
         };
       }
     | null {
@@ -938,6 +957,7 @@ export function ChannelsPage({
             client_id: aOauthClientId.trim() || null,
             email: aOauthEmail.trim() || null,
             plan_type: aOauthPlanType.trim() || null,
+            subscription_expires_at: aOauthSubExpiresAt || null,
           },
         };
       }
@@ -1117,6 +1137,7 @@ export function ChannelsPage({
       setAOauthAccountId(tok.account_id || '');
       setAOauthEmail(tok.email || '');
       setAOauthPlanType(tok.plan_type || '');
+      setAOauthSubExpiresAt(tok.subscription_expires_at ?? null);
       if (tok.default_base_url && !editingAccId) {
         setABaseUrl(tok.default_base_url);
       }
@@ -1146,6 +1167,7 @@ export function ChannelsPage({
       setAOauthClientId(tok.client_id);
       setAOauthEmail(tok.email || '');
       setAOauthPlanType(tok.plan_type || '');
+      setAOauthSubExpiresAt(tok.subscription_expires_at ?? null);
       if (tok.default_base_url && !editingAccId) {
         setABaseUrl(tok.default_base_url);
       }
@@ -1161,6 +1183,7 @@ export function ChannelsPage({
           client_id: tok.client_id,
           email: tok.email ?? null,
           plan_type: tok.plan_type ?? null,
+          subscription_expires_at: tok.subscription_expires_at ?? null,
         },
       });
     } catch (e) {
@@ -1812,7 +1835,7 @@ export function ChannelsPage({
                           </span>
                         </button>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-3 align-middle">
+                      <td className="min-w-[220px] whitespace-normal px-3 py-3 align-middle">
                         <div className="flex items-center gap-1.5 font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
                           <span>{formatMultiplier(acc.cost_multiplier_bps ?? 10000)}</span>
                           {acc.balance_probe && (
@@ -1862,6 +1885,7 @@ export function ChannelsPage({
                             oauthExpiresAt={row.oauth_expires_at}
                             oauthEmail={row.oauth_email}
                             oauthPlanType={row.oauth_plan_type}
+                            oauthSubscriptionExpiresAt={row.oauth_subscription_expires_at}
                             onProbeUsage={async () => {
                               try {
                                 await probeAccountUsage(acc.id);
@@ -2405,10 +2429,11 @@ export function ChannelsPage({
                 <p className="text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
                   确认下方代理与分组配置后点击右下角「下一步」，生成 PKCE 授权链接并粘贴回调 URL 即可完成授权。
                 </p>
-                {(editingAccId && (aOauthExpiresAt || aOauthEmail)) && (
+                {(editingAccId && (aOauthExpiresAt || aOauthEmail || aOauthSubExpiresAt)) && (
                   <div className="text-[11px] text-neutral-600 dark:text-neutral-300">
                     当前凭据：{aOauthEmail || '已授权'}{aOauthPlanType ? ` · ${aOauthPlanType}` : ''}
-                    {aOauthExpiresAt ? ` · 到期 ${new Date(aOauthExpiresAt * 1000).toLocaleString('zh-CN')}` : ''}
+                    {aOauthSubExpiresAt ? ` · 订阅到期 ${new Date(aOauthSubExpiresAt).toLocaleDateString('zh-CN')}` : ''}
+                    {aOauthExpiresAt ? ` · 令牌过期 ${new Date(aOauthExpiresAt * 1000).toLocaleString('zh-CN')}` : ''}
                   </div>
                 )}
               </div>
@@ -3794,8 +3819,22 @@ export function ChannelsPage({
                 m !== '*' &&
                 !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(m),
             );
+            const hasTextProto = (acc.runtime.endpoint.enabled_protocols ?? []).some((p) =>
+              p === 'open_ai_chat' ||
+              p === 'open_ai_responses' ||
+              p === 'anthropic_messages' ||
+              p === 'gemini_gen_ai',
+            );
+            const hasConfiguredModels = [
+              ...(acc.upstream_models ?? []),
+              ...(acc.allowed_models ?? []),
+              ...Object.values(acc.model_mapping ?? {}),
+            ].some((m) => m && m !== '*');
+            const isPureImage =
+              acc.platform === 'image' ||
+              (hasImageCap && !hasChatCap && (hasConfiguredModels || !hasTextProto));
             const protocolList: Protocol[] =
-              hasImageCap && !hasChatCap
+              isPureImage
                 ? [
                     'open_ai_image',
                     'open_ai_chat',

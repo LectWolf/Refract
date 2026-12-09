@@ -23,6 +23,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { PrismLogo } from '../components/PrismLogo';
 import { Dialog } from '../components/ui/Dialog';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
@@ -3125,7 +3126,7 @@ export function SettingsPage({
                 <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
                   <div className="text-[11px] text-neutral-500">当前运行版本</div>
                   <div className="font-mono-num mt-1.5 text-lg font-semibold text-neutral-900 dark:text-white">
-                    v{versionInfo?.current_version || settings?.version || '0.1.2.0'}
+                    v{versionInfo?.current_version || settings?.version || '0.1.2.1'}
                   </div>
                 </div>
 
@@ -3133,7 +3134,7 @@ export function SettingsPage({
                   <div className="text-[11px] text-neutral-500">远端最新版本</div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <span className="font-mono-num text-lg font-semibold text-neutral-900 dark:text-white">
-                      v{versionInfo?.latest_version || settings?.version || '0.1.2.0'}
+                      v{versionInfo?.latest_version || settings?.version || '0.1.2.1'}
                     </span>
                     {versionInfo?.has_update ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -3184,9 +3185,7 @@ export function SettingsPage({
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>
-                  <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
-                    {versionInfo.release_notes}
-                  </pre>
+                  <MarkdownRenderer content={versionInfo.release_notes} />
                 </div>
               )}
 

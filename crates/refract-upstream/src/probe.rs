@@ -7,6 +7,10 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::profile::{
+    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT, is_codex_backend_url,
+};
+
 /// Template-driven upstream balance/usage probe (e.g. `{{baseUrl}}/v1/usage`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BalanceProbeConfig {
@@ -207,7 +211,11 @@ pub async fn execute_balance_probe(
     })
 }
 
-/// Sends a minimal non-streaming probe to verify whether an upstream account supports `protocol`.
+/// Sends a minimal probe to verify whether an upstream account supports `protocol`.
+///
+/// For `OpenAiResponses`, tries Codex-compatible streaming headers + payload first so strict
+/// Codex relays (e.g. Sub2API / ChatGPT backend) accept it, and falls back once to plain
+/// non-streaming Responses for standard OpenAI-compatible relays.
 pub async fn probe_single_protocol(
     client: &reqwest::Client,
     endpoint: &ProtocolEndpointConfig,
@@ -215,6 +223,66 @@ pub async fn probe_single_protocol(
     model: &str,
     auth_headers: &[(String, String)],
 ) -> ProtocolProbeStatus {
+    let is_codex = is_codex_backend_url(&endpoint.base_url);
+    if is_codex
+        && matches!(
+            protocol,
+            Protocol::OpenAiChat | Protocol::AnthropicMessages | Protocol::GeminiGenAi
+        )
+        && !endpoint.overrides.contains_key(&protocol)
+    {
+        return ProtocolProbeStatus::Unsupported {
+            reason: "ChatGPT Codex OAuth 仅原生支持 Responses 与 Images 协议".to_string(),
+        };
+    }
+
+    if protocol == Protocol::OpenAiResponses {
+        let codex_url = endpoint.resolve_url(protocol, Some(model), true);
+        let codex_body = json!({
+            "model": model,
+            "stream": true,
+            "store": false,
+            "instructions": "You are a helpful coding assistant.",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+        });
+        let primary = send_protocol_probe_request(
+            client,
+            &codex_url,
+            protocol,
+            &codex_body,
+            auth_headers,
+            true,
+        )
+        .await;
+        if let ProbeAttempt::Supported = primary {
+            return ProtocolProbeStatus::Supported;
+        }
+        if !is_codex
+            && matches!(primary, ProbeAttempt::HttpError { status: 400 | 405, .. })
+        {
+            let plain_url = endpoint.resolve_url(protocol, Some(model), false);
+            let plain_body = json!({
+                "model": model,
+                "stream": false,
+                "max_output_tokens": 1,
+                "input": "ping"
+            });
+            if let ProbeAttempt::Supported = send_protocol_probe_request(
+                client,
+                &plain_url,
+                protocol,
+                &plain_body,
+                auth_headers,
+                false,
+            )
+            .await
+            {
+                return ProtocolProbeStatus::Supported;
+            }
+        }
+        return primary.into_status();
+    }
+
     let url = endpoint.resolve_url(protocol, Some(model), false);
     let body = match protocol {
         Protocol::OpenAiChat => json!({
@@ -223,12 +291,7 @@ pub async fn probe_single_protocol(
             "max_tokens": 1,
             "messages": [{ "role": "user", "content": "ping" }]
         }),
-        Protocol::OpenAiResponses => json!({
-            "model": model,
-            "stream": false,
-            "max_output_tokens": 1,
-            "input": "ping"
-        }),
+        Protocol::OpenAiResponses => unreachable!("handled above"),
         Protocol::AnthropicMessages => json!({
             "model": model,
             "stream": false,
@@ -246,19 +309,65 @@ pub async fn probe_single_protocol(
         }),
     };
 
-    let mut req = client
-        .post(&url)
-        .timeout(Duration::from_secs(15))
-        .json(&body);
+    send_protocol_probe_request(client, &url, protocol, &body, auth_headers, is_codex)
+        .await
+        .into_status()
+}
+
+enum ProbeAttempt {
+    Supported,
+    HttpError { status: u16, reason: String },
+    Failed { reason: String },
+}
+
+impl ProbeAttempt {
+    fn into_status(self) -> ProtocolProbeStatus {
+        match self {
+            Self::Supported => ProtocolProbeStatus::Supported,
+            Self::HttpError { reason, .. } | Self::Failed { reason } => {
+                ProtocolProbeStatus::Unsupported { reason }
+            }
+        }
+    }
+}
+
+async fn send_protocol_probe_request(
+    client: &reqwest::Client,
+    url: &str,
+    protocol: Protocol,
+    body: &Value,
+    auth_headers: &[(String, String)],
+    codex_headers: bool,
+) -> ProbeAttempt {
+    let mut req = client.post(url).timeout(Duration::from_secs(15)).json(body);
     for (k, v) in auth_headers {
         req = req.header(k.as_str(), v.as_str());
     }
     if protocol == Protocol::AnthropicMessages {
-        req = req.header("anthropic-version", "2023-06-01");
+        req = req
+            .header("anthropic-version", "2023-06-01")
+            .header("User-Agent", "claude-cli/2.1.0 (external, cli)")
+            .header("Accept", "application/json");
+    } else if codex_headers {
+        req = req
+            .header("Originator", CODEX_ORIGINATOR)
+            .header("User-Agent", CODEX_USER_AGENT)
+            .header("Version", CODEX_CLIENT_VERSION);
+        if protocol == Protocol::OpenAiResponses {
+            req = req
+                .header("Accept", "text/event-stream")
+                .header("OpenAI-Beta", "responses=experimental");
+        } else {
+            req = req.header("Accept", "application/json");
+        }
+    } else {
+        req = req
+            .header("User-Agent", "Refract-Gateway/1.0")
+            .header("Accept", "application/json");
     }
 
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => ProtocolProbeStatus::Supported,
+        Ok(resp) if resp.status().is_success() => ProbeAttempt::Supported,
         Ok(resp) => {
             let status = resp.status();
             let snippet = resp.text().await.unwrap_or_default();
@@ -277,14 +386,15 @@ pub async fn probe_single_protocol(
                 && !lower.contains("forbidden")
                 && !lower.contains("insufficient")
             {
-                return ProtocolProbeStatus::Supported;
+                return ProbeAttempt::Supported;
             }
             let short: String = snippet.chars().take(180).collect();
-            ProtocolProbeStatus::Unsupported {
+            ProbeAttempt::HttpError {
+                status: status.as_u16(),
                 reason: format!("HTTP {status}: {short}"),
             }
         }
-        Err(e) => ProtocolProbeStatus::Unsupported {
+        Err(e) => ProbeAttempt::Failed {
             reason: format!("request failed: {e}"),
         },
     }
@@ -393,5 +503,45 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn probe_single_protocol_sends_codex_headers_for_responses_relays() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let client = reqwest::Client::new();
+        let endpoint = ProtocolEndpointConfig::new(format!("http://{addr}"));
+        let status = probe_single_protocol(
+            &client,
+            &endpoint,
+            Protocol::OpenAiResponses,
+            "gpt-5.4",
+            &[("Authorization".into(), "Bearer sk-relay".into())],
+        )
+        .await;
+        assert_eq!(status, ProtocolProbeStatus::Supported);
+
+        let captured = server.await.unwrap().to_ascii_lowercase();
+        assert!(captured.contains("user-agent: codex-tui/"));
+        assert!(captured.contains("originator: codex-tui"));
+        assert!(captured.contains("\"store\":false"));
+        assert!(captured.contains("\"stream\":true"));
+        assert!(captured.contains("\"instructions\":"));
     }
 }

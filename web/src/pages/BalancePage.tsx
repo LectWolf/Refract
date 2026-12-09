@@ -505,8 +505,8 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                           onClick={() => setTopupAmount(String(amt))}
                           className={`font-mono-num relative flex h-10 items-center justify-center rounded-xl border text-xs font-semibold transition ${
                             active
-                              ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 shadow-2xs ring-1 ring-emerald-500/30 dark:text-emerald-300'
-                              : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-700 hover:border-neutral-300 hover:bg-white dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-200 dark:hover:border-white/20'
+                              ? 'border-emerald-500 bg-emerald-500/12 text-emerald-700 shadow-2xs ring-1 ring-emerald-500/30 dark:border-emerald-400/70 dark:bg-emerald-500/18 dark:text-emerald-300 dark:ring-emerald-400/25'
+                              : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-700 hover:border-neutral-300 hover:bg-white dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-200 dark:hover:border-white/25 dark:hover:bg-white/[0.1] dark:hover:text-white'
                           }`}
                         >
                           ¥{amt}
@@ -539,7 +539,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                           className={`flex h-10.5 min-w-[132px] flex-1 items-center justify-between gap-2 rounded-xl border px-3 text-left transition sm:flex-none ${
                             active
                               ? meta.accentClass
-                              : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-700 hover:border-neutral-300 dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-300'
+                              : 'border-neutral-200/80 bg-[#F8F9FA] text-neutral-700 hover:border-neutral-300 hover:bg-white dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-300 dark:hover:border-white/25 dark:hover:bg-white/[0.08] dark:hover:text-white'
                           }`}
                         >
                           <span className="flex min-w-0 items-center gap-2">

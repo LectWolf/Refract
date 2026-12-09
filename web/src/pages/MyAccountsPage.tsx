@@ -108,6 +108,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [oauthClientId, setOauthClientId] = useState('');
   const [oauthEmail, setOauthEmail] = useState('');
   const [oauthPlanType, setOauthPlanType] = useState('');
+  const [oauthSubExpiresAt, setOauthSubExpiresAt] = useState<string | null>(null);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [restrictModels, setRestrictModels] = useState(false);
   const [selectedAllowedModels, setSelectedAllowedModels] = useState<string[]>([]);
@@ -120,25 +121,45 @@ export function MyAccountsPage({ onNotify }: Props) {
 
   // Test Modal
   const [testTarget, setTestTarget] = useState<AccountWithHealth | null>(null);
-  const [testMode, setTestMode] = useState<'chat' | 'responses' | 'anthropic' | 'gemini' | 'protocol'>('chat');
+  const [testMode, setTestMode] = useState<'chat' | 'responses' | 'image' | 'anthropic' | 'gemini' | 'protocol'>('chat');
   const [testModel, setTestModel] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<AccountTestResult | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       setItems(await listUserSelfAccounts());
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (!silent) {
+        onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [onNotify]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const hasOAuthAccounts = items.some(
+    (item) =>
+      item.account.credential_kind?.startsWith('oauth') ||
+      item.account.account_type === 'oauth',
+  );
+
+  useEffect(() => {
+    if (!hasOAuthAccounts) return;
+    const id = window.setInterval(() => {
+      void load(true);
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [hasOAuthAccounts, load]);
 
   useEffect(() => {
     if (!pendingDeleteId) return;
@@ -165,6 +186,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setOauthClientId('');
     setOauthEmail('');
     setOauthPlanType('');
+    setOauthSubExpiresAt(null);
     setRestrictModels(false);
     setSelectedAllowedModels([]);
     setModelSearch('');
@@ -194,6 +216,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setOauthClientId('');
     setOauthEmail(entry.oauth_email || '');
     setOauthPlanType(entry.oauth_plan_type || '');
+    setOauthSubExpiresAt(entry.oauth_subscription_expires_at ?? null);
     const allowed = (acc.allowed_models || []).filter((m) => m !== '*');
     setRestrictModels(allowed.length > 0);
     setSelectedAllowedModels(allowed);
@@ -231,7 +254,8 @@ export function MyAccountsPage({ onNotify }: Props) {
       const res = await fetchUserAccountModels({
         account_id: editingId ?? undefined,
         base_url: baseUrl.trim(),
-        api_key: apiKey.trim() || undefined,
+        api_key: apiKey.trim() || oauthAccess.trim() || undefined,
+        chatgpt_account_id: oauthAccountId.trim() || undefined,
       });
       setUpstreamModels(res.models || []);
       onNotify(`成功拉取 ${res.count} 个模型`, 'success');
@@ -280,6 +304,7 @@ export function MyAccountsPage({ onNotify }: Props) {
       setOauthClientId(tok.client_id);
       setOauthEmail(tok.email || '');
       setOauthPlanType(tok.plan_type || '');
+      setOauthSubExpiresAt(tok.subscription_expires_at ?? null);
       if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
@@ -310,6 +335,7 @@ export function MyAccountsPage({ onNotify }: Props) {
       setOauthClientId(tok.client_id);
       setOauthEmail(tok.email || '');
       setOauthPlanType(tok.plan_type || '');
+      setOauthSubExpiresAt(tok.subscription_expires_at ?? null);
       if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
@@ -352,6 +378,7 @@ export function MyAccountsPage({ onNotify }: Props) {
             client_id: oauthClientId.trim() || null,
             email: oauthEmail.trim() || null,
             plan_type: oauthPlanType.trim() || null,
+            subscription_expires_at: oauthSubExpiresAt || null,
           },
         };
       } else if (!editingId) {
@@ -366,6 +393,10 @@ export function MyAccountsPage({ onNotify }: Props) {
     }
 
     const allowedModels = restrictModels ? selectedAllowedModels : [];
+    const defaultProtocols: Protocol[] =
+      platform === 'openai' && authType === 'oauth'
+        ? ['open_ai_responses', 'open_ai_image']
+        : spec.defaultProtocols;
 
     setSaving(true);
     try {
@@ -378,7 +409,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         priority: 0,
         weight: 100,
         base_url: baseUrl.trim(),
-        enabled_protocols: spec.defaultProtocols,
+        enabled_protocols: defaultProtocols,
         allowed_models: allowedModels,
         upstream_models: upstreamModels,
         enabled,
@@ -554,6 +585,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                       oauthExpiresAt={entry.oauth_expires_at}
                       oauthEmail={entry.oauth_email}
                       oauthPlanType={entry.oauth_plan_type}
+                      oauthSubscriptionExpiresAt={entry.oauth_subscription_expires_at}
                       onProbeUsage={async () => {
                         try {
                           await probeUserAccountUsage(acc.id);
@@ -580,8 +612,18 @@ export function MyAccountsPage({ onNotify }: Props) {
                   <button
                     type="button"
                     onClick={() => {
+                      const isCodex = (acc.runtime.endpoint.base_url || '')
+                        .toLowerCase()
+                        .includes('/backend-api/codex');
+                      const nonImage = (acc.upstream_models || []).find(
+                        (m) =>
+                          !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(
+                            m,
+                          ),
+                      );
                       setTestTarget(entry);
-                      setTestModel(acc.upstream_models?.[0] || '');
+                      setTestMode(isCodex ? 'responses' : 'chat');
+                      setTestModel(nonImage || (isCodex ? 'gpt-5.4' : acc.upstream_models?.[0] || ''));
                       setTestResult(null);
                     }}
                     className="btn-secondary h-7.5 px-2.5 text-[11px]"
@@ -832,9 +874,14 @@ export function MyAccountsPage({ onNotify }: Props) {
                       {oauthPlanType}
                     </span>
                   )}
+                  {oauthSubExpiresAt && (
+                    <span className="font-mono-num text-emerald-700 dark:text-emerald-300">
+                      订阅到期：{new Date(oauthSubExpiresAt).toLocaleDateString('zh-CN')}
+                    </span>
+                  )}
                   {oauthExpiresAt && (
                     <span className="font-mono-num text-neutral-500">
-                      到期：{new Date(oauthExpiresAt * 1000).toLocaleString('zh-CN')}
+                      令牌：{new Date(oauthExpiresAt * 1000).toLocaleString('zh-CN')}
                     </span>
                   )}
                 </div>
@@ -1032,6 +1079,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                   options={[
                     { value: 'chat', label: 'Chat Completions' },
                     { value: 'responses', label: 'Responses API' },
+                    { value: 'image', label: '图像生成 (Images)' },
                     { value: 'anthropic', label: 'Anthropic Messages' },
                     { value: 'gemini', label: 'Gemini GenAI' },
                     { value: 'protocol', label: '自动协议探测' },

@@ -99,7 +99,7 @@ fn ensure_v1_suffix(base: &str, resource_path: &str) -> String {
     if base.ends_with(resource_path) {
         return base.to_string();
     }
-    if base.ends_with("/v1") {
+    if base.ends_with("/v1") || base.to_ascii_lowercase().contains("/backend-api/codex") {
         format!("{base}{resource_path}")
     } else {
         format!("{base}/v1{resource_path}")
@@ -142,6 +142,16 @@ mod tests {
         assert_eq!(
             root_only.resolve_url(Protocol::GeminiGenAi, Some("gemini-2.5-pro"), true),
             "https://api.example.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+
+        let codex = ProtocolEndpointConfig::new("https://chatgpt.com/backend-api/codex");
+        assert_eq!(
+            codex.resolve_url(Protocol::OpenAiResponses, None, true),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            codex.resolve_url(Protocol::OpenAiImage, None, false),
+            "https://chatgpt.com/backend-api/codex/images/generations"
         );
     }
 

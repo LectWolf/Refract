@@ -170,11 +170,45 @@ pub struct OAuthPkceSession {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OAuthQuotaSnapshot {
     pub window_5h_used_pct: Option<u32>,
     pub window_5h_reset_at: Option<DateTime<Utc>>,
     pub window_7d_used_pct: Option<u32>,
     pub window_7d_reset_at: Option<DateTime<Utc>>,
+    pub window_5h_absent: bool,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl OAuthQuotaSnapshot {
+    /// Normalizes rolling 5h/7d windows for API/UI display:
+    /// - Absent 5h windows never emit 5h utilization or countdown
+    /// - Unstarted (`<= 0%`) or already-expired (`reset_at <= now`) windows reset to `0%`
+    ///   and clear `reset_at` so UI shows "未开始" instead of a dead/stale countdown.
+    pub fn normalized_for_display(&self, now: DateTime<Utc>) -> Self {
+        let mut out = self.clone();
+        if out.window_5h_absent {
+            out.window_5h_used_pct = None;
+            out.window_5h_reset_at = None;
+        } else if out.window_5h_reset_at.is_some_and(|r| r <= now)
+            || out.window_5h_used_pct == Some(0)
+        {
+            if out.window_5h_used_pct.is_some() || out.window_5h_reset_at.is_some() {
+                out.window_5h_used_pct = Some(0);
+            }
+            out.window_5h_reset_at = None;
+        }
+
+        if out.window_7d_reset_at.is_some_and(|r| r <= now)
+            || out.window_7d_used_pct == Some(0)
+        {
+            if out.window_7d_used_pct.is_some() || out.window_7d_reset_at.is_some() {
+                out.window_7d_used_pct = Some(0);
+            }
+            out.window_7d_reset_at = None;
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2581,22 +2615,40 @@ impl AppState {
             let Some(acc) = guard.accounts.get_mut(account_id) else {
                 return;
             };
+            let now = Utc::now();
             let mut q = acc.oauth_quota.clone().unwrap_or_default();
             if let Some(p5) = rl.window_5h_used_pct {
-                q.window_5h_used_pct = Some(p5.clamp(0.0, 999.0).round() as u32);
-            }
-            if let Some(r5) = rl.window_5h_reset_at_secs {
-                q.window_5h_reset_at = DateTime::<Utc>::from_timestamp(r5, 0);
+                q.window_5h_absent = false;
+                if p5 <= 0.0 {
+                    q.window_5h_used_pct = Some(0);
+                    q.window_5h_reset_at = None;
+                } else {
+                    q.window_5h_used_pct = Some((p5.clamp(0.0, 999.0).round() as u32).max(1));
+                    if let Some(r5) = rl.window_5h_reset_at_secs {
+                        q.window_5h_reset_at =
+                            DateTime::<Utc>::from_timestamp(r5, 0).filter(|r| *r > now);
+                    }
+                }
+            } else if let Some(r5) = rl.window_5h_reset_at_secs {
+                q.window_5h_reset_at = DateTime::<Utc>::from_timestamp(r5, 0).filter(|r| *r > now);
             }
             if let Some(p7) = rl.window_7d_used_pct {
-                q.window_7d_used_pct = Some(p7.clamp(0.0, 999.0).round() as u32);
+                if p7 <= 0.0 {
+                    q.window_7d_used_pct = Some(0);
+                    q.window_7d_reset_at = None;
+                } else {
+                    q.window_7d_used_pct = Some((p7.clamp(0.0, 999.0).round() as u32).max(1));
+                    if let Some(r7) = rl.window_7d_reset_at_secs {
+                        q.window_7d_reset_at =
+                            DateTime::<Utc>::from_timestamp(r7, 0).filter(|r| *r > now);
+                    }
+                }
+            } else if let Some(r7) = rl.window_7d_reset_at_secs {
+                q.window_7d_reset_at = DateTime::<Utc>::from_timestamp(r7, 0).filter(|r| *r > now);
             }
-            if let Some(r7) = rl.window_7d_reset_at_secs {
-                q.window_7d_reset_at = DateTime::<Utc>::from_timestamp(r7, 0);
-            }
+            q.updated_at = Some(now);
             let t5 = acc.auto_pause_5h_threshold.unwrap_or(100.0);
             let t7 = acc.auto_pause_7d_threshold.unwrap_or(100.0);
-            let now = Utc::now();
             if let Some(p5) = rl.window_5h_used_pct
                 && t5 > 0.0
                 && p5 >= t5
@@ -3397,5 +3449,40 @@ mod tests {
         assert!(is_email_domain_allowed("12345@qq.com", &wl));
         assert!(is_email_domain_allowed("stu@mail.tsinghua.edu.cn", &wl));
         assert!(!is_email_domain_allowed("bot@tempmail.org", &wl));
+    }
+
+    #[test]
+    fn oauth_quota_normalized_for_display_clears_unstarted_expired_and_absent_windows() {
+        let now = Utc::now();
+        let future = now + chrono::Duration::hours(3);
+        let past = now - chrono::Duration::minutes(5);
+
+        let snap = OAuthQuotaSnapshot {
+            window_5h_used_pct: Some(0),
+            window_5h_reset_at: Some(future),
+            window_7d_used_pct: Some(42),
+            window_7d_reset_at: Some(past),
+            window_5h_absent: false,
+            updated_at: Some(now),
+        };
+        let norm = snap.normalized_for_display(now);
+        assert_eq!(norm.window_5h_used_pct, Some(0));
+        assert_eq!(norm.window_5h_reset_at, None);
+        assert_eq!(norm.window_7d_used_pct, Some(0));
+        assert_eq!(norm.window_7d_reset_at, None);
+
+        let absent_snap = OAuthQuotaSnapshot {
+            window_5h_used_pct: Some(10),
+            window_5h_reset_at: Some(future),
+            window_7d_used_pct: Some(25),
+            window_7d_reset_at: Some(future),
+            window_5h_absent: true,
+            updated_at: Some(now),
+        };
+        let absent_norm = absent_snap.normalized_for_display(now);
+        assert_eq!(absent_norm.window_5h_used_pct, None);
+        assert_eq!(absent_norm.window_5h_reset_at, None);
+        assert_eq!(absent_norm.window_7d_used_pct, Some(25));
+        assert_eq!(absent_norm.window_7d_reset_at, Some(future));
     }
 }

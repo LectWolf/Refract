@@ -397,6 +397,8 @@ export function GroupsPage({
           'open_ai_responses',
           'anthropic_messages',
           'gemini_gen_ai',
+          'open_ai_image',
+          'gemini_image',
         ],
         visibility: gVisibility,
         min_profit_margin_bps: Math.max(0, Math.round((Number(gMinMarginPct) || 0) * 100)),
@@ -1352,19 +1354,60 @@ export function GroupsPage({
                                   </span>
                                 </div>
                               ) : rule.mode.mode === 'per_image' ? (
-                                <div className="font-mono-num flex flex-wrap gap-1">
-                                  {sortResolutionTiers(rule.mode.tier_overrides).map((t) => (
-                                    <span
-                                      key={t.key}
-                                      className="inline-flex items-center gap-1 rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] dark:border-white/10 dark:bg-white/5"
-                                    >
-                                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                                        {t.label}
-                                      </span>
-                                      <span>{formatCnyShort(Math.round(t.nano * mulRatio))}</span>
-                                    </span>
-                                  ))}
-                                </div>
+                                (() => {
+                                  const imgMode = rule.mode;
+                                  const imgTiers = sortResolutionTiers(imgMode.tier_overrides);
+                                  const refEntries = Object.entries(imgMode.ref_image_overrides ?? {})
+                                    .map(([k, v]) => ({ count: Number(k), nano: v }))
+                                    .filter((x) => Number.isFinite(x.count) && x.count > 0)
+                                    .sort((a, b) => a.count - b.count);
+                                  const extraRefNano = imgMode.extra_per_ref_image_nano ?? 0;
+                                  return (
+                                    <div className="font-mono-num flex flex-wrap gap-1">
+                                      {imgTiers.length === 0 ? (
+                                        <span className="inline-flex items-center gap-1 rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] dark:border-white/10 dark:bg-white/5">
+                                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                            默认
+                                          </span>
+                                          <span>
+                                            {formatCnyShort(
+                                              Math.round(imgMode.default_per_image_nano * mulRatio),
+                                            )}{' '}
+                                            / 张
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        imgTiers.map((t) => (
+                                          <span
+                                            key={t.key}
+                                            className="inline-flex items-center gap-1 rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] dark:border-white/10 dark:bg-white/5"
+                                          >
+                                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                              {t.label}
+                                            </span>
+                                            <span>{formatCnyShort(Math.round(t.nano * mulRatio))}</span>
+                                          </span>
+                                        ))
+                                      )}
+                                      {refEntries.map((r) => (
+                                        <span
+                                          key={`ref-${r.count}`}
+                                          className="inline-flex items-center gap-1 rounded border border-violet-500/25 bg-violet-500/8 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300"
+                                        >
+                                          <span>{r.count}参考图</span>
+                                          <span className="font-semibold">
+                                            {formatCnyShort(Math.round(r.nano * mulRatio))}
+                                          </span>
+                                        </span>
+                                      ))}
+                                      {extraRefNano > 0 && (
+                                        <span className="inline-flex items-center rounded border border-violet-500/25 bg-violet-500/8 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300">
+                                          +{formatCnyShort(Math.round(extraRefNano * mulRatio))}/参考图
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })()
                               ) : (
                                 <span className="text-neutral-500">混合计费</span>
                               )}

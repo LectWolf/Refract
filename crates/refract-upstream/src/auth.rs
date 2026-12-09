@@ -45,6 +45,8 @@ pub struct OAuthTokenState {
     pub email: Option<String>,
     #[serde(default)]
     pub plan_type: Option<String>,
+    #[serde(default)]
+    pub subscription_expires_at: Option<String>,
 }
 
 fn decode_base64url_bytes(input: &str) -> Option<Vec<u8>> {
@@ -112,6 +114,32 @@ pub fn extract_openai_jwt_claims(jwt: &str) -> (Option<String>, Option<String>, 
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     (account_id, email, plan_type)
+}
+
+/// Extracts organization/personal org ID (`poid` / `org_id` / `organizations[0].id`) from an OpenAI OAuth JWT.
+pub fn extract_openai_jwt_org_id(jwt: &str) -> Option<String> {
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let payload_b64 = parts.next()?;
+    let decoded = decode_base64url_bytes(payload_b64)?;
+    let val = serde_json::from_slice::<Value>(&decoded).ok()?;
+    let auth_ns = val.get("https://api.openai.com/auth");
+    auth_ns
+        .and_then(|a| a.get("poid"))
+        .and_then(Value::as_str)
+        .or_else(|| auth_ns.and_then(|a| a.get("org_id")).and_then(Value::as_str))
+        .or_else(|| {
+            auth_ns
+                .and_then(|a| a.get("organizations"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| val.get("org_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 impl OAuthTokenState {
@@ -290,6 +318,7 @@ impl OAuthRefresher for HttpOAuthRefresher {
             client_id: current.client_id.clone(),
             email: next_email,
             plan_type: next_plan,
+            subscription_expires_at: current.subscription_expires_at.clone(),
         })
     }
 }
@@ -468,6 +497,7 @@ mod tests {
                 client_id: current.client_id.clone(),
                 email: current.email.clone(),
                 plan_type: current.plan_type.clone(),
+                subscription_expires_at: current.subscription_expires_at.clone(),
             })
         }
     }
@@ -492,6 +522,7 @@ mod tests {
                     client_id: None,
                     email: None,
                     plan_type: None,
+                    subscription_expires_at: None,
                 },
             },
         )

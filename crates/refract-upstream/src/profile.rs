@@ -1,6 +1,14 @@
 use refract_ir::Protocol;
 use serde::{Deserialize, Serialize};
 
+pub const CODEX_CLIENT_VERSION: &str = "0.146.0";
+pub const CODEX_ORIGINATOR: &str = "codex-tui";
+pub const CODEX_USER_AGENT: &str = "codex-tui/0.146.0 (Ubuntu 22.4.0; x86_64) xterm-256color";
+
+pub fn is_codex_backend_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("/backend-api/codex")
+}
+
 /// Client/upstream compatibility profile isolated from core translation pipeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,7 +36,7 @@ pub fn apply_profile_headers(
 
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
         let ua = match (profile, protocol) {
-            (_, Protocol::OpenAiResponses) | (ProfileKind::CodexCli, _) => "codex_cli_rs/0.1.0",
+            (_, Protocol::OpenAiResponses) | (ProfileKind::CodexCli, _) => CODEX_USER_AGENT,
             _ => "Refract-Gateway/1.0",
         };
         headers.push(("user-agent".to_string(), ua.to_string()));
@@ -49,10 +57,13 @@ pub fn apply_profile_headers(
             }
         }
         ProfileKind::CodexCli => {
-            if protocol == Protocol::OpenAiResponses
-                && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("originator"))
-            {
-                headers.push(("originator".to_string(), "codex_cli_rs".to_string()));
+            if protocol == Protocol::OpenAiResponses {
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("originator")) {
+                    headers.push(("originator".to_string(), CODEX_ORIGINATOR.to_string()));
+                }
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("version")) {
+                    headers.push(("version".to_string(), CODEX_CLIENT_VERSION.to_string()));
+                }
             }
         }
         ProfileKind::Cursor => {}
