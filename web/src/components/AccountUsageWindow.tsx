@@ -182,7 +182,7 @@ function WindowRow({
 }
 
 export function BalanceUsageWindows({ result, stats }: {
-  result: BalanceProbeResult;
+  result: Pick<BalanceProbeResult, 'windows' | 'currency' | 'window_error'>;
   stats?: AccountWithHealth['balance_window_stats'];
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -253,7 +253,7 @@ export function AccountUsageWindow({
     return () => window.clearInterval(id);
   }, [hasActiveClock]);
 
-  if (!isOAuth) {
+  if (!isOAuth || (compact && !has5h && !has7d)) {
     return null;
   }
 

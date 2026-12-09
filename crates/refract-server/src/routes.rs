@@ -8061,6 +8061,7 @@ async fn build_channel_monitor_items(
     drop(batches);
 
     let guard = state.records.read().await;
+    let now = Utc::now();
     let mut items: Vec<_> = guard
         .accounts
         .values()
@@ -8087,7 +8088,11 @@ async fn build_channel_monitor_items(
             } else {
                 0.0
             };
-            let health = match state.router.get_account(&acc.id).map(|s| s.health) {
+            let health = if acc.auth_error.is_some() {
+                "auth_expired"
+            } else if acc.temp_unschedulable_until.is_some_and(|until| until > now) {
+                "cooldown"
+            } else { match state.router.get_account(&acc.id).map(|s| s.health) {
                 Some(AccountHealth::Healthy) => "healthy",
                 Some(AccountHealth::Cooldown { .. }) => "cooldown",
                 Some(AccountHealth::ProbingFailback { .. }) => "probing_failback",
@@ -8099,7 +8104,7 @@ async fn build_channel_monitor_items(
                     Some(false) => "probe_failed",
                     None => "untested",
                 },
-            };
+            }};
             let recent = acc_agg.get(&acc.id);
             let recent_requests = recent.map(|r| r.requests).unwrap_or(0);
             let avg_cache_hit_rate = recent
@@ -8124,6 +8129,11 @@ async fn build_channel_monitor_items(
                 "enabled": acc.enabled,
                 "health": health,
                 "base_url": if include_sensitive { acc.runtime.endpoint.base_url.clone() } else { "".to_string() },
+                "oauth_quota": if include_sensitive && acc.credential_kind.starts_with("oauth:") {
+                    acc.oauth_quota.as_ref().map(|quota| quota.normalized_for_display(now))
+                } else { None },
+                "balance_quota": acc.last_balance.as_ref().filter(|balance| include_sensitive && !balance.windows.is_empty())
+                    .map(|balance| json!({"windows": balance.windows, "currency": balance.currency})),
                 "availability_pct": avail,
                 "total_checks": stats.total_checks,
                 "success_checks": stats.success_checks,

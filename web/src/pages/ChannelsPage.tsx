@@ -2271,6 +2271,9 @@ export function ChannelsPage({
 
                   <ChannelBalance account={acc} />
                   {acc.balance_probe && acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} />}
+                  {acc.credential_kind.startsWith('oauth') && acc.oauth_quota && (
+                    <AccountUsageWindow compact isOAuth quota={acc.oauth_quota} window5hStats={row.window_5h_stats} window7dStats={row.window_7d_stats} />
+                  )}
                   <div className="flex items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"

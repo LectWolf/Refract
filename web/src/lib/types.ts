@@ -905,6 +905,8 @@ export interface ChannelMonitorItem {
   enabled: boolean;
   health: string;
   base_url?: string;
+  oauth_quota?: OAuthQuotaSnapshot | null;
+  balance_quota?: Pick<BalanceProbeResult, 'windows' | 'currency'> | null;
   availability_pct: number;
   total_checks: number;
   success_checks: number;
