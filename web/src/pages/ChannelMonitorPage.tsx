@@ -6,7 +6,6 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { PlatformIcon, getPlatformSpec } from '../components/PlatformIcon';
-import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import {
@@ -342,12 +341,6 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                               </div>
                             ))}
                           </div>
-                          {(node?.oauth_quota || node?.balance_quota) && (
-                            <div className="mt-3 space-y-1">
-                              {node.oauth_quota && <AccountUsageWindow compact isOAuth quota={node.oauth_quota} />}
-                              {node.balance_quota && <BalanceUsageWindows result={node.balance_quota} />}
-                            </div>
-                          )}
                         </div>
 
                         {/* 18-Bucket History Bars with Custom Portal Hover Card */}
