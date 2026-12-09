@@ -48,6 +48,7 @@ import type {
   UserAffData,
   UserAnalyticsData,
   UserApiKeyItem,
+  UserKeyActivity,
   UserGroupOption,
   UserProfileData,
 } from './types';
@@ -381,6 +382,11 @@ export async function listUserKeys(): Promise<{
   return apiFetch('/api/user/keys', {}, 'user');
 }
 
+export async function listUserKeyActivity(concurrencyOnly = false): Promise<UserKeyActivity[]> {
+  const response = await apiFetch<{ items: UserKeyActivity[] }>(`/api/user/keys/activity${concurrencyOnly ? '?concurrency_only=1' : ''}`, {}, 'user');
+  return response.items;
+}
+
 export async function createUserKey(payload: {
   name: string;
   group_slug?: string;
@@ -389,6 +395,7 @@ export async function createUserKey(payload: {
   rpm_limit?: number | null;
   allowed_models?: string[];
   expires_in_days?: number | null;
+  expires_at?: string;
   self_account_ids?: string[];
 }): Promise<{ raw_key: string; record: UserApiKeyItem }> {
   return apiFetch(
@@ -413,6 +420,8 @@ export async function updateUserKey(
     clear_rpm?: boolean;
     allowed_models?: string[];
     expires_in_days?: number | null;
+    expires_at?: string;
+    reset_quota_usage?: boolean;
     clear_expiry?: boolean;
     active?: boolean;
     self_account_ids?: string[];
@@ -532,6 +541,14 @@ export async function getOverview(): Promise<OverviewData> {
   return apiFetch('/admin/overview');
 }
 
+export function listSubscriptionCosts<T>(): Promise<T> {
+  return apiFetch('/admin/subscription-costs');
+}
+
+export function saveSubscriptionCost(payload: object): Promise<unknown> {
+  return apiFetch('/admin/subscription-costs', { method: 'POST', body: JSON.stringify(payload) });
+}
+
 export async function listGroups(): Promise<GroupConfig[]> {
   const res = await apiFetch<{ items: GroupConfig[] }>('/admin/groups');
   return res.items;
@@ -642,7 +659,7 @@ export async function getGroupStatusMonitor(
 export async function testAccountConnection(
   id: string,
   payload: {
-    mode: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'image' | 'protocol';
+    mode: 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini' | 'image' | 'protocol';
     model?: string;
     prompt?: string;
   },
@@ -1916,7 +1933,7 @@ export async function deleteUserSelfAccount(id: string): Promise<void> {
 export async function testUserSelfAccountConnection(
   id: string,
   payload: {
-    mode: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'image' | 'protocol';
+    mode: 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini' | 'image' | 'protocol';
     model?: string;
     prompt?: string;
   },

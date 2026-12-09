@@ -18,7 +18,7 @@ use axum::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Local, Utc};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use refract_ir::{
     CanonicalError, CapabilityFlags, ErrorKind, ExecutionPath, Protocol, ProtocolEndpointConfig,
     ProtocolProbeStatus,
@@ -176,6 +176,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/user/profile", get(user_profile))
         .route("/api/user/keys", get(user_list_keys).post(user_create_key))
+        .route("/api/user/keys/activity", get(user_key_activity))
         .route(
             "/api/user/keys/{id}",
             put(user_update_key).delete(user_delete_key),
@@ -233,6 +234,7 @@ pub fn build_app(state: AppState) -> Router {
         )
         // Admin Console APIs
         .route("/admin/overview", get(admin_overview))
+        .route("/admin/subscription-costs", get(admin_list_subscription_costs).post(admin_save_subscription_cost))
         .route("/admin/groups", get(admin_list_groups).post(admin_upsert_group))
         .route("/admin/groups/reorder", post(admin_reorder_groups))
         .route("/admin/groups/{id}", delete(admin_delete_group))
@@ -2485,6 +2487,7 @@ async fn handle_openai_embeddings(
         Ok(k) => k,
         Err(resp) => return resp,
     };
+    let _key_concurrency = crate::pipeline::KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let client_ip = extract_client_ip(&headers, peer);
     let model = serde_json::from_slice::<Value>(&body)
         .ok()
@@ -3957,6 +3960,45 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
     .into_response()
 }
 
+async fn user_key_activity(
+    State(state): State<AppState>, headers: HeaderMap, Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let snap = match resolve_user_snapshot(&state, &headers).await { Ok(snap) => snap, Err(response) => return response };
+    let mut usage = HashMap::new();
+    if !params.contains_key("concurrency_only") {
+        let now = Utc::now();
+        let today = (now + chrono::Duration::hours(8)).date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+            - chrono::Duration::hours(8);
+        let from = now - chrono::Duration::days(30);
+        if let Some(pg) = &state.pg {
+            match pg.key_usage_totals(snap.tenant_id, from, today).await {
+                Ok(rows) => usage.extend(rows.into_iter().map(|(id, today_count, month_count, today_cost, month_cost)|
+                    (id, (today_count, month_count, today_cost, month_cost)))),
+                Err(_) => return error_to_http_response(&CanonicalError::new(ErrorKind::Internal, 500, "用量统计暂时不可用"), Protocol::OpenAiChat),
+            }
+        } else {
+            let batches = state.mem_logs.batches.lock().await;
+            for event in batches.iter().flatten().filter(|event| event.tenant_id == snap.tenant_id) {
+                let at = event_timestamp(event);
+                if at < from { continue; }
+                let totals = usage.entry(event.api_key_id).or_insert((0, 0, 0_i64, 0_i64));
+                totals.1 += 1;
+                totals.3 = totals.3.saturating_add(event.cost.total_nano_cny);
+                if at >= today { totals.0 += 1; totals.2 = totals.2.saturating_add(event.cost.total_nano_cny); }
+            }
+        }
+    }
+    let records = state.records.read().await;
+    let concurrency = state.key_inflight.lock().expect("key inflight lock");
+    let items: Vec<_> = records.api_keys.values().filter(|key| key.tenant_id == snap.tenant_id && !key.deleted)
+        .map(|key| {
+            let (today_requests, month_requests, today_nano_cny, month_nano_cny) = usage.get(&key.id).copied().unwrap_or_default();
+            json!({"id": key.id, "current_concurrency": concurrency.get(&key.id).copied().unwrap_or_default(),
+                   "today_requests": today_requests, "month_requests": month_requests, "today_nano_cny": today_nano_cny, "month_nano_cny": month_nano_cny})
+        }).collect();
+    Json(json!({"items": items})).into_response()
+}
+
 #[derive(Deserialize)]
 struct UserCreateKeyReq {
     name: String,
@@ -3967,6 +4009,7 @@ struct UserCreateKeyReq {
     rpm_limit: Option<u32>,
     allowed_models: Option<Vec<String>>,
     expires_in_days: Option<i64>,
+    expires_at: Option<DateTime<Utc>>,
     self_account_ids: Option<Vec<String>>,
 }
 
@@ -4054,10 +4097,11 @@ async fn user_create_key(
         }
     };
 
-    let expires_at = req
-        .expires_in_days
-        .filter(|&d| d > 0)
-        .map(|d| Utc::now() + chrono::Duration::days(d));
+    let expires_at = req.expires_at.or_else(|| req.expires_in_days.filter(|&days| days > 0)
+        .and_then(chrono::Duration::try_days).and_then(|duration| Utc::now().checked_add_signed(duration)));
+    if expires_at.is_some_and(|at| at <= Utc::now()) {
+        return error_to_http_response(&CanonicalError::bad_request("到期时间必须晚于当前时间"), Protocol::OpenAiChat);
+    }
 
     let raw_key = generate_api_key_hex64();
     let key_hash = hash_secret(&raw_key);
@@ -4127,6 +4171,9 @@ struct UserUpdateKeyReq {
     clear_rpm: bool,
     allowed_models: Option<Vec<String>>,
     expires_in_days: Option<i64>,
+    expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    reset_quota_usage: bool,
     #[serde(default)]
     clear_expiry: bool,
     active: Option<bool>,
@@ -4231,13 +4278,16 @@ async fn user_update_key(
             }
             if req.clear_expiry {
                 rec.expires_at = None;
+            } else if let Some(at) = req.expires_at {
+                rec.expires_at = Some(at);
             } else if let Some(days) = req.expires_in_days {
                 rec.expires_at = if days > 0 {
-                    Some(Utc::now() + chrono::Duration::days(days))
+                    chrono::Duration::try_days(days).and_then(|duration| Utc::now().checked_add_signed(duration))
                 } else {
                     None
                 };
             }
+            if req.reset_quota_usage { rec.spent_nano_cny = 0; }
             if let Some(act) = req.active {
                 rec.active = act;
             }
@@ -6084,6 +6134,81 @@ async fn admin_list_payment_orders(State(state): State<AppState>, headers: Heade
     Json(json!({ "items": items })).into_response()
 }
 
+async fn admin_list_subscription_costs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    let guard = state.records.read().await;
+    let now = Utc::now();
+    let mut bills: Vec<_> = guard.subscription_costs.iter().collect();
+    bills.sort_by_key(|bill| std::cmp::Reverse((bill.starts_at, bill.id)));
+    let items: Vec<_> = bills.into_iter().map(|bill| bill.view(now, !guard.accounts.contains_key(&bill.account_id))).collect();
+    let mut accounts: Vec<_> = guard.accounts.values().chain(guard.deleted_accounts.values())
+        .filter(|account| account.owner_tenant_id.is_none())
+        .map(|account| json!({"id": account.id, "name": account.name, "deleted": !guard.accounts.contains_key(&account.id)}))
+        .collect();
+    accounts.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Json(json!({"items": items, "accounts": accounts})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SaveSubscriptionCostReq {
+    id: Option<Uuid>,
+    account_id: String,
+    starts_at: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+    amount_nano_cny: i64,
+    total_credits: f64,
+    used_credits: f64,
+    #[serde(default)]
+    sync_monthly: bool,
+    #[serde(default)]
+    close: bool,
+    #[serde(default)]
+    note: String,
+}
+
+async fn admin_save_subscription_cost(
+    State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SaveSubscriptionCostReq>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    let bad = |message: &str| error_to_http_response(&CanonicalError::bad_request(message), Protocol::OpenAiChat);
+    if req.starts_at >= req.ends_at || !(1..=9_000_000_000_000_000).contains(&req.amount_nano_cny)
+        || !req.total_credits.is_finite() || req.total_credits <= 0.0
+        || !req.used_credits.is_finite() || !(0.0..=req.total_credits).contains(&req.used_credits)
+        || req.note.chars().count() > 500
+    { return bad("请检查账期、实付金额和积分"); }
+    let now = Utc::now();
+    let mut guard = state.records.write().await;
+    let existing = req.id.and_then(|id| guard.subscription_costs.iter().find(|bill| bill.id == id));
+    if req.id.is_some() && existing.is_none_or(|bill| bill.account_id != req.account_id) {
+        return bad("未找到对应账单");
+    }
+    let account = guard.accounts.get(&req.account_id).or_else(|| guard.deleted_accounts.get(&req.account_id))
+        .filter(|account| account.owner_tenant_id.is_none());
+    let Some(name) = existing.map(|bill| bill.account_name.clone()).or_else(|| account.map(|a| a.name.clone())) else {
+        return bad("未找到该平台渠道");
+    };
+    if guard.subscription_costs.iter().any(|bill| Some(bill.id) != req.id && bill.account_id == req.account_id
+        && req.starts_at < bill.ends_at && req.ends_at > bill.starts_at)
+    { return bad("该渠道已有重叠账期"); }
+    let account_deleted = !guard.accounts.contains_key(&req.account_id);
+    let mut bill = crate::subscription_cost::SubscriptionCost {
+        id: req.id.unwrap_or_else(Uuid::now_v7), account_id: req.account_id,
+        account_name: name, starts_at: req.starts_at, ends_at: req.ends_at,
+        amount_nano_cny: req.amount_nano_cny, total_credits: req.total_credits, used_credits: req.used_credits,
+        sync_monthly: req.sync_monthly, note: req.note.trim().to_string(),
+        closed_at: existing.and_then(|bill| bill.closed_at).or_else(|| (req.close || account_deleted).then_some(now)),
+    };
+    if let Some(balance) = account.filter(|a| a.last_balance_checked_at.is_some_and(|at| at >= bill.starts_at))
+        .and_then(|a| a.last_balance.as_ref())
+    { bill.account_usage(balance, now); }
+    let result = bill.view(now, account_deleted);
+    if let Some(existing) = guard.subscription_costs.iter_mut().find(|item| item.id == bill.id) { *existing = bill; }
+    else { guard.subscription_costs.push(bill); }
+    drop(guard);
+    state.persist_site_state().await;
+    Json(result).into_response()
+}
+
 #[derive(Deserialize)]
 struct AdminRefundOrderReq {
     refund_amount_cny: Option<f64>,
@@ -6838,6 +6963,7 @@ fn default_platforms_protocols(platform: &str) -> Vec<Protocol> {
 #[derive(Deserialize)]
 struct UpsertAccountReq {
     id: Option<String>,
+    owner_tenant_id: Option<Uuid>,
     group_id: Option<String>,
     #[serde(default)]
     group_ids: Vec<String>,
@@ -6984,6 +7110,20 @@ async fn admin_upsert_account(
         };
         (ex, rp, pid)
     };
+    let existing_owner = existing.as_ref().and_then(|e| e.owner_tenant_id);
+    let owner_tenant_id = req.owner_tenant_id.or(existing_owner);
+    if let Some(owner) = req.owner_tenant_id {
+        let guard = state.records.read().await;
+        if (existing.is_some() && existing_owner != Some(owner))
+            || !guard.tenants.get(&owner).is_some_and(|t| t.active && t.allow_self_accounts)
+            || req.group_id.is_some() || !req.group_ids.is_empty()
+        {
+            return error_to_http_response(
+                &CanonicalError::bad_request("自建账号仅能导入至已开通权限的用户，且不能绑定平台分组"),
+                Protocol::OpenAiChat,
+            );
+        }
+    }
 
     let cred_supplied = req.credential.is_some();
     let cred_kind = if let Some(cred) = req.credential {
@@ -7021,7 +7161,6 @@ async fn admin_upsert_account(
             }
         },
     };
-    let owner_tenant_id = existing.as_ref().and_then(|e| e.owner_tenant_id);
     if owner_tenant_id.is_none() {
         state.router.upsert_account(slot);
     }
@@ -7172,6 +7311,9 @@ async fn admin_delete_account(
     let mut guard = state.records.write().await;
     if let Some(acc) = guard.accounts.remove(&id) {
         guard.deleted_accounts.insert(id.clone(), acc);
+        for bill in guard.subscription_costs.iter_mut().filter(|bill| bill.account_id == id) {
+            bill.closed_at.get_or_insert_with(Utc::now);
+        }
     }
     guard.runtimes.remove(&id);
     drop(guard);
@@ -8651,7 +8793,7 @@ async fn test_account_connection_inner(
     let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
     let mut proto = match mode.as_str() {
         "image" => Protocol::OpenAiImage,
-        "responses" => Protocol::OpenAiResponses,
+        "responses" | "responses_ws" => Protocol::OpenAiResponses,
         "anthropic" => Protocol::AnthropicMessages,
         "gemini" => Protocol::GeminiGenAi,
         _ => Protocol::OpenAiChat,
@@ -8683,6 +8825,21 @@ async fn test_account_connection_inner(
         } else {
             "Reply with exactly OK."
         });
+
+    if mode == "responses_ws" {
+        let url = runtime.endpoint.resolve_url(Protocol::OpenAiResponses, Some(&effective_model), true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(25),
+            probe_responses_websocket(&client, &url, &auth_headers, &effective_model, prompt_text)).await;
+        let error = match result {
+            Ok(result) => result.err(),
+            Err(_) => Some("WebSocket 测试超时".to_string()),
+        };
+        return Json(json!({
+            "ok": error.is_none(), "mode": mode, "used_protocol": "open_ai_responses",
+            "model": effective_model, "latency_ms": started.elapsed().as_millis() as u64,
+            "output_text": error.is_none().then_some("握手成功，已收到 response.completed"), "error": error,
+        })).into_response();
+    }
 
     let primary_attempt = run_single_account_test(
         &client,
@@ -8789,6 +8946,68 @@ struct SingleAccountTestOutcome {
     output_text: Option<String>,
     image_data_url: Option<String>,
     error: Option<String>,
+}
+
+async fn probe_responses_websocket(
+    client: &reqwest::Client,
+    url: &str,
+    auth_headers: &[(String, String)],
+    model: &str,
+    prompt: &str,
+) -> Result<(), String> {
+    use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, handshake::{client::generate_key, derive_accept_key}, protocol::{Role, WebSocketConfig}}};
+
+    let key = generate_key();
+    let accept = derive_accept_key(key.as_bytes());
+    let mut request = client.get(url)
+        .version(reqwest::Version::HTTP_11)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", key)
+        .header("OpenAI-Beta", "responses_websockets=2026-02-06")
+        .header("User-Agent", current_codex_user_agent())
+        .header("Originator", CODEX_ORIGINATOR);
+    for (name, value) in auth_headers {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.map_err(|_| "WebSocket 连接失败".to_string())?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(format!("WebSocket 升级返回 HTTP {}", response.status().as_u16()));
+    }
+    if response.headers().get("Sec-WebSocket-Accept").and_then(|value| value.to_str().ok()) != Some(&accept) {
+        return Err("WebSocket 握手验证失败".to_string());
+    }
+    let io = response.upgrade().await.map_err(|_| "WebSocket 升级失败".to_string())?;
+    let config = WebSocketConfig::default().max_message_size(Some(1024 * 1024));
+    let mut socket = WebSocketStream::from_raw_socket(io, Role::Client, Some(config)).await;
+    let body = json!({
+        "type": "response.create", "model": model, "store": false,
+        "instructions": "Reply briefly.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+    });
+    socket.send(Message::Text(body.to_string().into())).await.map_err(|_| "WebSocket 请求发送失败".to_string())?;
+    while let Some(frame) = socket.next().await {
+        let frame = frame.map_err(|_| "WebSocket 在请求完成前断开".to_string())?;
+        match frame {
+            Message::Text(text) => {
+                let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
+                match event.get("type").and_then(Value::as_str) {
+                    Some("response.completed") => return Ok(()),
+                    Some("error" | "response.failed" | "response.incomplete") => {
+                        let message = event.pointer("/error/message").or_else(|| event.pointer("/response/error/message"))
+                            .and_then(Value::as_str).unwrap_or("上游未完成 WebSocket 请求");
+                        return Err(crate::pipeline::redact_sensitive_text(message));
+                    }
+                    _ => {}
+                }
+            }
+            Message::Ping(_) => socket.flush().await.map_err(|_| "WebSocket 在请求完成前断开".to_string())?,
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    Err("WebSocket 握手成功，但未收到 response.completed".to_string())
 }
 
 fn extract_responses_sse_text(raw: &str) -> Option<String> {
@@ -9772,6 +9991,9 @@ pub async fn probe_single_account_balance(
                     rec.last_balance_checked_at = Some(now);
                     rec.last_balance_error = None;
                     updated_acc = Some(rec.clone());
+                    for bill in guard.subscription_costs.iter_mut().filter(|bill| bill.account_id == id) {
+                        bill.account_usage(&res, now);
+                    }
                 }
             }
             if let Some(acc) = updated_acc
@@ -10317,6 +10539,7 @@ struct CreateTenantReq {
     username: String,
     email: Option<String>,
     password: Option<String>,
+    legacy_bcrypt_hash: Option<String>,
     role: Option<String>,
     balance_nano_cny: Option<i64>,
     rate_multiplier_bps: Option<u32>,
@@ -10337,6 +10560,18 @@ async fn admin_create_tenant(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
+    let is_import = req.legacy_bcrypt_hash.is_some();
+    let password_hash = if let Some(hash) = req.legacy_bcrypt_hash {
+        if req.password.is_some() || !crate::state::is_legacy_bcrypt(&hash) {
+            return error_to_http_response(
+                &CanonicalError::bad_request("导入需要有效的 BCrypt 密码摘要"),
+                Protocol::OpenAiChat,
+            );
+        }
+        hash
+    } else {
+        hash_password(req.password.as_deref().unwrap_or("123456"))
+    };
     let role = match req.role.as_deref() {
         Some("admin") => "admin".to_string(),
         _ => "user".to_string(),
@@ -10346,7 +10581,7 @@ async fn admin_create_tenant(
         id: tid,
         username: req.username,
         email: req.email.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        password_hash: hash_password(req.password.as_deref().unwrap_or("123456")),
+        password_hash,
         role,
         balance_nano_cny: req.balance_nano_cny.unwrap_or(0),
         rate_multiplier_bps: req.rate_multiplier_bps.unwrap_or(10000),
@@ -10364,7 +10599,18 @@ async fn admin_create_tenant(
         aff_total_earned_nano_cny: 0,
         allow_self_accounts: req.allow_self_accounts.unwrap_or(false),
     };
-    state.records.write().await.tenants.insert(rec.id, rec.clone());
+    let mut guard = state.records.write().await;
+    if is_import && (guard.tenants.contains_key(&rec.id) || guard.tenants.values().any(|t| {
+        t.username.eq_ignore_ascii_case(&rec.username)
+            || t.email.as_deref().zip(rec.email.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    })) {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::BadRequest, 409, "用户标识已存在"),
+            Protocol::OpenAiChat,
+        );
+    }
+    guard.tenants.insert(rec.id, rec.clone());
+    drop(guard);
     state.persist_site_state().await;
     Json(rec).into_response()
 }
@@ -15172,6 +15418,28 @@ async fn user_probe_account_usage(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn responses_websocket_probe_requires_a_completed_turn() {
+        use axum::{Router, extract::ws::{Message, WebSocketUpgrade}, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route("/v1/responses", get(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                let Some(Ok(Message::Text(text))) = socket.recv().await else { return; };
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(body["type"], "response.create");
+                let event = if body["model"] == "supported" { "response.completed" } else { "response.failed" };
+                socket.send(Message::Text(serde_json::json!({"type": event}).to_string().into())).await.unwrap();
+            })
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let client = reqwest::Client::new();
+        let base = format!("http://{address}/v1/responses");
+        assert!(super::probe_responses_websocket(&client, &base, &[], "supported", "test").await.is_ok());
+        assert!(super::probe_responses_websocket(&client, &base, &[], "unsupported", "test").await.is_err());
+        task.abort();
+    }
+
     #[tokio::test]
     async fn open_design_balance_settings_preserve_saved_key_when_field_is_empty() {
         use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};

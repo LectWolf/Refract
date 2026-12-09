@@ -741,7 +741,7 @@ export function ChannelsPage({
     setAAccountType('api_key');
     setAOauthMethod('browser');
     setARole('primary');
-    setAPriority('0');
+    setAPriority('10');
     setAWeight('100');
     setAConcurrency('5');
     setAEnabled(true);
@@ -1149,7 +1149,7 @@ export function ChannelsPage({
       account_type: selectedTypeSpec.id,
       extra_meta: extraMeta,
       role: aRole,
-      priority: Number(aPriority) || 0,
+      priority: aPriority.trim() ? Number(aPriority) : 10,
       weight,
       concurrency_limit: aConcurrency.trim() ? Math.max(1, Number(aConcurrency) || 1) : null,
       responses_websocket: aResponsesWs,
@@ -2935,7 +2935,7 @@ export function ChannelsPage({
                 </label>
                 <div className="flex h-9 items-center justify-between gap-3 rounded-[10px] border border-neutral-200/90 bg-[#F1F2F4] px-3 dark:border-white/10 dark:bg-[#18181B]">
                   <span className="truncate text-xs font-medium text-neutral-800 dark:text-neutral-100">
-                    支持 Responses WebSocket
+                    标记上游支持 Responses WebSocket
                   </span>
                   <Switch size="sm" checked={aResponsesWs} onChange={setAResponsesWs} />
                 </div>

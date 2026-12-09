@@ -856,6 +856,15 @@ export interface UserApiKeyItem {
   self_account_ids?: string[];
 }
 
+export interface UserKeyActivity {
+  id: string;
+  current_concurrency: number;
+  today_requests: number;
+  month_requests: number;
+  today_nano_cny: number;
+  month_nano_cny: number;
+}
+
 export type ChannelMonitorScope = 'platform' | 'self_accounts';
 
 export interface ChannelMonitorItem {

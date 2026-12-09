@@ -62,6 +62,17 @@ pub struct GroupMonitorLog {
 }
 
 impl PgStore {
+    pub async fn key_usage_totals(
+        &self, tenant: Uuid, from: DateTime<Utc>, today: DateTime<Utc>,
+    ) -> Result<Vec<(Uuid, i64, i64, i64, i64)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT api_key_id, COUNT(*) FILTER (WHERE created_at >= $3), COUNT(*),
+                COALESCE(SUM(cost_nano_cny) FILTER (WHERE created_at >= $3),0)::bigint,
+                COALESCE(SUM(cost_nano_cny),0)::bigint
+             FROM request_logs WHERE tenant_id=$1 AND created_at >= $2 GROUP BY api_key_id",
+        ).bind(tenant).bind(from).bind(today).fetch_all(&self.pool).await
+    }
+
     pub async fn visit_group_monitor_logs(
         &self,
         start: DateTime<Utc>,

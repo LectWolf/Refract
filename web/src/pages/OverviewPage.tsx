@@ -8,6 +8,7 @@ import {
   YAxis,
 } from 'recharts';
 import { ChartTooltip } from '../components/ui/ChartTooltip';
+import { SubscriptionCosts } from '../components/SubscriptionCosts';
 import { formatCny, formatPercent } from '../lib/format';
 import type { OverviewData } from '../lib/types';
 
@@ -45,6 +46,7 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
 
   return (
     <div className="space-y-6">
+      <SubscriptionCosts />
       {/* KPI Cards: Revenue / Upstream Cost / Net Profit / Pool & Latency */}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-4 xl:grid-cols-4">
         <KpiCard

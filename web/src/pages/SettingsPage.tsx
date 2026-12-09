@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
+import { PaymentOverview, paymentMethodLabel, paymentStatusLabel } from '../components/PaymentOverview';
 import { PrismLogo } from '../components/PrismLogo';
 import { Dialog } from '../components/ui/Dialog';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
@@ -305,6 +306,7 @@ export function SettingsPage({
   );
   const [paymentOrders, setPaymentOrders] = useState<AdminPaymentOrderItem[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
+  const [orderDetails, setOrderDetails] = useState<AdminPaymentOrderItem | null>(null);
   const [refundModal, setRefundModal] = useState<{
     item: AdminPaymentOrderItem;
     step: 1 | 2;
@@ -2021,22 +2023,7 @@ export function SettingsPage({
         )}
 
         {operationsView === 'payment_overview' && (
-          <section className="space-y-4">
-            <div className="surface-card flex items-center justify-between rounded-2xl p-5">
-              <h2 className="text-sm font-semibold">支付概览</h2>
-              <button type="button" disabled={ordersLoading} onClick={() => void loadPaymentOrders()} className="btn-secondary h-8 px-3 text-xs">刷新</button>
-            </div>
-            {ordersLoading && paymentOrders.length === 0 ? <LoadingSkeleton layout="cards" label="正在加载支付概览" /> : (
-              <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
-                {[
-                  ['订单数', paymentOrders.length],
-                  ['待支付', paymentOrders.filter(({ order }) => order.status === 'pending').length],
-                  ['实收金额', formatCnyShort(paymentOrders.reduce((sum, { order }) => sum + (order.paid_at ? order.amount_nano_cny : 0), 0))],
-                  ['已退款', formatCnyShort(paymentOrders.reduce((sum, { order }) => sum + (order.status === 'refunded' ? order.refund_amount_nano_cny ?? order.amount_nano_cny : 0), 0))],
-                ].map(([label, value]) => <div key={label} className="surface-card rounded-2xl p-5"><div className="text-xs text-neutral-500">{label}</div><div className="mt-2 text-xl font-semibold">{value}</div></div>)}
-              </div>
-            )}
-          </section>
+          <PaymentOverview orders={paymentOrders} loading={ordersLoading} onRefresh={() => void loadPaymentOrders()} />
         )}
 
         {operationsView === 'payment_orders' && (
@@ -2117,17 +2104,19 @@ export function SettingsPage({
                                         : 'bg-neutral-200/70 text-neutral-600 dark:bg-white/10 dark:text-neutral-300'
                                 }`}
                               >
-                                {ord.status}
+                                {paymentStatusLabel(ord.status)}
                               </span>
                             </td>
                             <td className="font-mono-num px-3 py-2.5 text-[11px] text-neutral-400">
                               {new Date(ord.created_at).toLocaleString('zh-CN', { hour12: false })}
                             </td>
                             <td className="px-5 py-2.5 text-right">
-                              {canRefund ? (
+                              <div className="flex justify-end gap-2 whitespace-nowrap">
+                                <button type="button" onClick={() => setOrderDetails(entry)} className="btn-secondary h-7 px-2.5 text-[11px]">查看</button>
                                 <button
                                   type="button"
-                                  disabled={!entry.allow_refund}
+                                  disabled={!canRefund || !entry.allow_refund}
+                                  title={!entry.allow_refund ? '该服务商未启用退款' : undefined}
                                   onClick={() =>
                                     setRefundModal({
                                       item: entry,
@@ -2142,13 +2131,9 @@ export function SettingsPage({
                                   }
                                   className="btn-secondary h-7 px-2.5 text-[11px] text-rose-500 disabled:opacity-40"
                                 >
-                                  {entry.allow_refund ? '退款' : '未启用退款'}
+                                  退款
                                 </button>
-                              ) : ord.status === 'refunded' && ord.refund_reason ? (
-                                <span className="text-[11px] text-neutral-400">{ord.refund_reason}</span>
-                              ) : (
-                                <span className="text-[11px] text-neutral-400">-</span>
-                              )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -2159,6 +2144,26 @@ export function SettingsPage({
               )}
             </div>
         )}
+
+        <Dialog open={Boolean(orderDetails)} onClose={() => setOrderDetails(null)} title="订单详情" maxWidthClass="max-w-xl">
+          {orderDetails && (() => {
+            const { order, current_balance_nano_cny } = orderDetails;
+            const time = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '—';
+            const fields = [
+              ['商户订单号', order.out_trade_no], ['网关交易号', order.trade_no],
+              ['用户', order.username], ['邮箱', order.email],
+              ['支付方式', paymentMethodLabel(order.provider_type)], ['服务商', order.provider_name],
+              ['订单金额', `¥${order.amount_cny}`], ['当前用户余额', formatCnyShort(current_balance_nano_cny)],
+              ['状态', paymentStatusLabel(order.status)], ['创建时间', time(order.created_at)],
+              ['支付时间', time(order.paid_at)], ['过期时间', time(order.expires_at)],
+              ['退款金额', order.refund_amount_nano_cny ? formatCnyShort(order.refund_amount_nano_cny) : '—'],
+              ['退款时间', time(order.refunded_at)], ['退款原因', order.refund_reason], ['退款错误', order.refund_error],
+            ];
+            return <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
+              {fields.map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-neutral-500">{label}</dt><dd className="mt-1 break-all font-medium">{value || '—'}</dd></div>)}
+            </dl>;
+          })()}
+        </Dialog>
 
         {/* 4. Security: Panel Rate Limiter & Request Rectifier */}
         {section === 'security' && (
@@ -3268,7 +3273,7 @@ export function SettingsPage({
                 <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
                   <div className="text-[11px] text-neutral-500">当前运行版本</div>
                   <div className="font-mono-num mt-1.5 text-lg font-semibold text-neutral-900 dark:text-white">
-                    v{versionInfo?.current_version || settings?.version || '0.1.2.9'}
+                    v{versionInfo?.current_version || settings?.version || '0.1.2.10'}
                   </div>
                 </div>
 
@@ -3276,7 +3281,7 @@ export function SettingsPage({
                   <div className="text-[11px] text-neutral-500">远端最新版本</div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <span className="font-mono-num text-lg font-semibold text-neutral-900 dark:text-white">
-                      v{versionInfo?.latest_version || settings?.version || '0.1.2.9'}
+                      v{versionInfo?.latest_version || settings?.version || '0.1.2.10'}
                     </span>
                     {versionInfo?.has_update ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">

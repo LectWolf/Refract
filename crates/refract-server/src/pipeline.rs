@@ -2258,8 +2258,54 @@ pub async fn execute_chat_request_with_ip(
     .await
 }
 
+pub(crate) struct KeyConcurrencyGuard {
+    state: AppState,
+    id: Uuid,
+}
+
+impl KeyConcurrencyGuard {
+    pub fn acquire(state: &AppState, id: Uuid) -> Self {
+        *state.key_inflight.lock().expect("key inflight lock").entry(id).or_default() += 1;
+        Self { state: state.clone(), id }
+    }
+}
+
+impl Drop for KeyConcurrencyGuard {
+    fn drop(&mut self) {
+        let mut counts = self.state.key_inflight.lock().expect("key inflight lock");
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(self.id) {
+            if *entry.get() <= 1 { entry.remove(); } else { *entry.get_mut() -= 1; }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_chat_request_full(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+    sticky_key: Option<String>,
+    client_ip: Option<String>,
+    client_headers: Option<&axum::http::HeaderMap>,
+    path_suffix: Option<String>,
+) -> Response {
+    let guard = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
+    let response = execute_chat_request_inner(state, key_snap, ingress, raw_body, model_override,
+        stream_override, sticky_key, client_ip, client_headers, path_suffix).await;
+    if response.headers().get(header::CONTENT_TYPE).is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream")) {
+        return response.map(|body| Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _guard = &guard;
+            chunk
+        })));
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_chat_request_inner(
     state: AppState,
     key_snap: ApiKeySnapshot,
     ingress: Protocol,
@@ -3575,6 +3621,7 @@ pub async fn execute_image_internal_with_ip(
     raw_body: Bytes,
     client_ip: Option<String>,
 ) -> Result<(Bytes, &'static str), CanonicalError> {
+    let _key_concurrency = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let (model, _) = match extract_model_and_stream(&raw_body, None, Some(false)) {
         Ok(pair) => pair,
         Err(_) => ("gpt-image-1".to_string(), false),

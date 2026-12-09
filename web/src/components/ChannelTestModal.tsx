@@ -25,7 +25,7 @@ interface ChannelTestModalProps {
 }
 
 type TestTab = 'chat' | 'image' | 'protocol';
-type ChatMode = 'chat' | 'responses' | 'anthropic' | 'gemini';
+type ChatMode = 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini';
 
 function defaultChatMode(account: NonNullable<ChannelTestModalProps['account']>): ChatMode {
   if (account.runtime.endpoint.base_url.toLowerCase().includes('/backend-api/codex')) return 'responses';
@@ -91,7 +91,7 @@ export function ChannelTestModal({
   const preferredModel = tab === 'protocol' ? '' : modelChoices.find((model) => isImageModelId(model) === (tab === 'image')) ?? '';
   const effectiveModel = modelChoices.includes(selectedModel) ? selectedModel : preferredModel;
 
-  const effectiveMode: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'image' | 'protocol' =
+  const effectiveMode: ChatMode | 'image' | 'protocol' =
     tab === 'chat' ? chatProto : tab;
 
   const handleRunTest = async () => {
@@ -200,6 +200,7 @@ export function ChannelTestModal({
                 [
                   { id: 'chat', label: 'OpenAI Chat' },
                   { id: 'responses', label: 'OpenAI Responses' },
+                  { id: 'responses_ws', label: 'Responses WebSocket' },
                   { id: 'anthropic', label: 'Claude Messages' },
                   { id: 'gemini', label: 'Gemini' },
                 ] as const

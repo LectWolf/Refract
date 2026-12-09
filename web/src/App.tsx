@@ -305,7 +305,7 @@ export function App() {
       return <div key={key}>
         <button type="button" aria-expanded={open} onClick={() => setOpenOperations((previous) => ({ ...previous, [key]: !open }))}
           className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium hover:bg-neutral-200/50 dark:hover:bg-white/6 ${active ? 'bg-neutral-200/50 text-neutral-900 dark:bg-white/8 dark:text-white' : 'text-neutral-600 dark:text-neutral-400'}`}>
-          <Icon className="h-4 w-4" />{section.label}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
+          <Icon className="h-4 w-4 shrink-0" />{section.label}<ChevronDown className={`ml-auto h-3.5 w-3.5 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>
         {open && <div className="ml-5 space-y-0.5 border-l border-neutral-200 pl-2 dark:border-white/10">
           {section.items.map((item) => <button key={item.path} type="button" aria-current={path === item.path ? 'page' : undefined}

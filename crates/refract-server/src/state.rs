@@ -1241,6 +1241,8 @@ struct SitePersistBlob {
     #[serde(default)]
     payment_orders: Vec<PaymentOrderRecord>,
     #[serde(default)]
+    subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
+    #[serde(default)]
     tenant_allow_self_accounts: HashMap<Uuid, bool>,
     #[serde(default)]
     groups: Vec<GroupConfig>,
@@ -1344,6 +1346,16 @@ pub fn hash_password(raw: &str) -> String {
     hash_secret(&format!("refract:pw:v1:{raw}"))
 }
 
+pub(crate) fn is_legacy_bcrypt(hash: &str) -> bool {
+    let bytes = hash.as_bytes();
+    bytes.len() == 60
+        && matches!(&bytes[..4], b"$2a$" | b"$2b$" | b"$2y$")
+        && bytes[4..6].iter().all(u8::is_ascii_digit)
+        && (b"04".as_slice()..=b"14".as_slice()).contains(&&bytes[4..6])
+        && bytes[6] == b'$'
+        && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/'))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: Uuid,
@@ -1443,6 +1455,7 @@ pub struct LocalRuntimeRecords {
     pub aff_commissions: Vec<AffCommissionRecord>,
     pub aff_transfers: Vec<AffTransferRecord>,
     pub payment_orders: Vec<PaymentOrderRecord>,
+    pub(crate) subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
     pub error_passthrough_rules: Vec<ErrorPassthroughRule>,
 }
 
@@ -1473,6 +1486,7 @@ impl Default for LocalRuntimeRecords {
             aff_commissions: Vec::new(),
             aff_transfers: Vec::new(),
             payment_orders: Vec::new(),
+            subscription_costs: Vec::new(),
             error_passthrough_rules: Vec::new(),
         }
     }
@@ -1497,6 +1511,7 @@ pub struct AppState {
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
     pub account_inflight: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
     pub(crate) open_design_sessions: Arc<std::sync::Mutex<HashMap<String, OpenDesignDeviceSession>>>,
     pub unsupported_models: Arc<std::sync::Mutex<HashMap<(String, String), Instant>>>,
@@ -1553,6 +1568,7 @@ impl AppState {
             web_dir: None,
             site_state_path: None,
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unsupported_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1682,6 +1698,7 @@ impl AppState {
             records.aff_commissions = blob.aff_commissions;
             records.aff_transfers = blob.aff_transfers;
             records.payment_orders = blob.payment_orders;
+            records.subscription_costs = blob.subscription_costs;
             if let Some(days) = blob.log_retention_days {
                 records.log_retention_days = days.max(1);
             }
@@ -1810,6 +1827,7 @@ impl AppState {
             web_dir: cfg.web_dir.clone(),
             site_state_path,
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unsupported_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1870,6 +1888,7 @@ impl AppState {
             aff_transfers: guard.aff_transfers.clone(),
             tenant_aff,
             payment_orders: guard.payment_orders.clone(),
+            subscription_costs: guard.subscription_costs.clone(),
             tenant_allow_self_accounts,
             groups: guard.groups.clone(),
             deleted_groups: guard.deleted_groups.clone(),
@@ -2107,8 +2126,8 @@ impl AppState {
         let ident_lower = ident.to_ascii_lowercase();
         let pw_hash = hash_password(password);
 
-        let mut guard = self.records.write().await;
-        let matched = guard
+        let invalid = || CanonicalError::new(ErrorKind::Unauthorized, 401, "用户名/邮箱或密码错误");
+        let matched = self.records.read().await
             .tenants
             .values()
             .find(|t| {
@@ -2120,17 +2139,27 @@ impl AppState {
                             .is_some_and(|e| e.to_ascii_lowercase() == ident_lower))
             })
             .cloned()
-            .ok_or_else(|| {
-                CanonicalError::new(ErrorKind::Unauthorized, 401, "用户名/邮箱或密码错误")
-            })?;
-
-        if matched.password_hash != pw_hash {
-            return Err(CanonicalError::new(
-                ErrorKind::Unauthorized,
-                401,
-                "用户名/邮箱或密码错误",
-            ));
+            .ok_or_else(invalid)?;
+        let legacy = is_legacy_bcrypt(&matched.password_hash);
+        if legacy {
+            if password.len() > 72 { return Err(invalid()); }
+            let hash = matched.password_hash.clone();
+            let password = password.to_owned();
+            if !tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+                .await.unwrap_or(false)
+            {
+                return Err(invalid());
+            }
+        } else if matched.password_hash != pw_hash {
+            return Err(invalid());
         }
+
+        let mut guard = self.records.write().await;
+        let tenant = guard.tenants.get_mut(&matched.id)
+            .filter(|tenant| tenant.active && (tenant.password_hash == matched.password_hash || tenant.password_hash == pw_hash))
+            .ok_or_else(invalid)?;
+        if legacy { tenant.password_hash = pw_hash; }
+        let matched = tenant.clone();
 
         let ttl_secs = if remember_me {
             180 * 86_400
@@ -2151,6 +2180,8 @@ impl AppState {
         } else {
             None
         };
+        drop(guard);
+        if legacy { self.persist_site_state().await; }
         Ok((token, matched, default_key))
     }
 
@@ -3665,6 +3696,23 @@ mod tests {
         assert_eq!(absent_norm.window_5h_reset_at, None);
         assert_eq!(absent_norm.window_7d_used_pct, Some(25));
         assert_eq!(absent_norm.window_7d_reset_at, Some(future));
+    }
+
+    #[tokio::test]
+    async fn successful_legacy_login_upgrades_bcrypt_hash() {
+        let state = AppState::new_local("migration-test");
+        let hash = bcrypt::hash("old account password", 4).unwrap().replacen("$2b$", "$2a$", 1);
+        let id = {
+            let mut records = state.records.write().await;
+            let tenant = records.tenants.values_mut().next().unwrap();
+            tenant.email = Some("migrated@example.com".into());
+            tenant.password_hash.clone_from(&hash);
+            tenant.id
+        };
+        assert!(state.login_with_password("migrated@example.com", "wrong password", false).await.is_err());
+        assert_eq!(state.records.read().await.tenants[&id].password_hash, hash);
+        assert!(state.login_with_password("migrated@example.com", "old account password", false).await.is_ok());
+        assert_eq!(state.records.read().await.tenants[&id].password_hash, hash_password("old account password"));
     }
 
     #[test]

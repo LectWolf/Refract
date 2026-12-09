@@ -200,7 +200,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setEditingId(null);
     setName('');
     setNote('');
-    setAccountPriority('0');
+    setAccountPriority('10');
     setAccountWeight('100');
     setAccountConcurrency('5');
     setPlatform('openai');
@@ -1169,7 +1169,7 @@ export function MyAccountsPage({ onNotify }: Props) {
 
           <div className="flex items-center justify-between rounded-xl border border-neutral-200/80 px-3.5 py-2.5 dark:border-white/10">
             <div>
-              <div>支持 Responses WebSocket 透传</div>
+              <div>标记上游支持 Responses WebSocket</div>
               <div className="text-[11px] text-neutral-400">
                 允许通过 WebSocket 持久连接调用 `/v1/responses`（默认开启）
               </div>

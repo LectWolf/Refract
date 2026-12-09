@@ -29,6 +29,7 @@ import {
   createUserKey,
   deleteUserKey,
   listUserKeys,
+  listUserKeyActivity,
   listUserSelfAccounts,
   normalizeErrorMessage,
   restoreUserKey,
@@ -42,9 +43,15 @@ import type {
   ApiEndpointConfig,
   ModelPriceRule,
   UserApiKeyItem,
+  UserKeyActivity,
   UserGroupOption,
 } from '../lib/types';
 import { FormInput } from '../components/ui/FormField';
+
+const keyExpiryFormat = new Intl.DateTimeFormat('sv-SE', {
+  dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai',
+});
+const keyExpiryInput = (date: Date) => keyExpiryFormat.format(date).replace(' ', 'T');
 
 interface KeyModelPriceRow {
   modelId: string;
@@ -99,8 +106,11 @@ export function ApiKeysPage({ onNotify }: Props) {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [quotaCny, setQuotaCny] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
-  const [allowedModels, setAllowedModels] = useState('');
-  const [expiresInDays, setExpiresInDays] = useState('');
+  const [allowedModels, setAllowedModels] = useState<string[]>([]);
+  const [whitelistSearch, setWhitelistSearch] = useState('');
+  const [expiry, setExpiry] = useState('');
+  const [resetQuota, setResetQuota] = useState(false);
+  const [activity, setActivity] = useState<Record<string, UserKeyActivity>>({});
 
   const [createdRawKey, setCreatedRawKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -143,6 +153,26 @@ export function ApiKeysPage({ onNotify }: Props) {
   useEffect(() => {
     void loadKeys();
   }, [loadKeys]);
+
+  useEffect(() => {
+    let disposed = false;
+    const read = async (concurrencyOnly: boolean) => {
+      if (document.hidden) return;
+      try {
+        const items = await listUserKeyActivity(concurrencyOnly);
+        if (disposed) return;
+        setActivity((previous) => Object.fromEntries(items.map((item) => [item.id,
+          concurrencyOnly && previous[item.id] ? { ...previous[item.id], current_concurrency: item.current_concurrency } : item,
+        ])));
+      } catch { /* Keep the last successful sample during a temporary failure. */ }
+    };
+    void read(false);
+    const fast = window.setInterval(() => void read(true), 4000);
+    const slow = window.setInterval(() => void read(false), 30000);
+    const onVisible = () => { if (!document.hidden) void read(false); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { disposed = true; window.clearInterval(fast); window.clearInterval(slow); document.removeEventListener('visibilitychange', onVisible); };
+  }, [keys.length]);
 
   useEffect(() => {
     if (!pendingDeleteId) return;
@@ -394,10 +424,31 @@ export function ApiKeysPage({ onNotify }: Props) {
     setShowAdvanced(false);
     setQuotaCny('');
     setRpmLimit('');
-    setAllowedModels('');
-    setExpiresInDays('');
+    setAllowedModels([]);
+    setWhitelistSearch('');
+    setExpiry('');
+    setResetQuota(false);
     setModalOpen(true);
   }
+
+  function renderConcurrency(key: UserApiKeyItem) {
+    const count = activity[key.id]?.current_concurrency;
+    return <span className={`font-mono-num inline-flex min-w-7 justify-center rounded-md px-2 py-1 text-xs ${count ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-400'}`}>{count ?? '—'}</span>;
+  }
+
+  function renderUsage(key: UserApiKeyItem, month = false) {
+    const stats = activity[key.id];
+    if (!stats) return '—';
+    return <><span className="font-mono-num">{formatCnyShort(month ? stats.month_nano_cny : stats.today_nano_cny)}</span><span className="ml-1.5 text-[10px] text-neutral-500">{month ? stats.month_requests : stats.today_requests} 次</span></>;
+  }
+
+  const modelOptions = modalOpen && showAdvanced ? [...new Set([
+    ...allowedModels,
+    ...getModelsForKey({ id: '', name: '', key_prefix: '',
+      group_id: groupBySlug.get(keyGroup)?.id ?? '', group_slug: keyGroup, routing_mode: routingMode,
+      self_account_ids: selectedSelfAccountIds, quota_nano_cny: null, spent_nano_cny: 0, active: true,
+    }).map((row) => row.modelId),
+  ])].filter((model) => model.toLowerCase().includes(whitelistSearch.trim().toLowerCase())).sort() : [];
 
   function openEditModal(k: UserApiKeyItem) {
     setEditingKey(k);
@@ -413,8 +464,10 @@ export function ApiKeysPage({ onNotify }: Props) {
     setKeyGroup(k.group_slug || groups[0]?.slug || 'openai');
     setQuotaCny(k.quota_nano_cny != null ? String(nanoToCnyNumber(k.quota_nano_cny)) : '');
     setRpmLimit(k.rpm_limit != null ? String(k.rpm_limit) : '');
-    setAllowedModels((k.allowed_models || []).join(', '));
-    setExpiresInDays('');
+    setAllowedModels(k.allowed_models ?? []);
+    setWhitelistSearch('');
+    setExpiry(k.expires_at ? keyExpiryInput(new Date(k.expires_at)) : '');
+    setResetQuota(false);
     setShowAdvanced(true);
     setModalOpen(true);
   }
@@ -429,12 +482,10 @@ export function ApiKeysPage({ onNotify }: Props) {
       onNotify('密钥名称最多支持 20 个字符', 'error');
       return;
     }
-    const parsedModels = allowedModels
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
     try {
+      const expiresAt = expiry ? new Date(`${expiry}:00+08:00`).toISOString() : undefined;
+      const changedExpiry = !editingKey || expiry !== (editingKey.expires_at ? keyExpiryInput(new Date(editingKey.expires_at)) : '');
+      if (changedExpiry && expiresAt && Date.parse(expiresAt) <= Date.now()) throw new Error('到期时间必须晚于当前时间');
       if (editingKey) {
         await updateUserKey(editingKey.id, {
           name: keyName.trim(),
@@ -444,8 +495,10 @@ export function ApiKeysPage({ onNotify }: Props) {
           clear_quota: !quotaCny.trim(),
           rpm_limit: rpmLimit.trim() ? Number(rpmLimit) || null : null,
           clear_rpm: !rpmLimit.trim(),
-          allowed_models: parsedModels,
-          expires_in_days: expiresInDays.trim() ? Number(expiresInDays) || null : null,
+          allowed_models: allowedModels,
+          expires_at: changedExpiry ? expiresAt : undefined,
+          clear_expiry: changedExpiry && !expiry,
+          reset_quota_usage: resetQuota,
           self_account_ids:
             routingMode === 'self_only' || routingMode === 'self_first'
               ? selectedSelfAccountIds
@@ -460,8 +513,8 @@ export function ApiKeysPage({ onNotify }: Props) {
           group_slug: keyGroup,
           quota_nano_cny: quotaCny.trim() ? cnyToNano(Number(quotaCny) || 0) : null,
           rpm_limit: rpmLimit.trim() ? Number(rpmLimit) || null : null,
-          allowed_models: parsedModels.length > 0 ? parsedModels : undefined,
-          expires_in_days: expiresInDays.trim() ? Number(expiresInDays) || null : null,
+          allowed_models: allowedModels,
+          expires_at: expiresAt,
           self_account_ids:
             routingMode === 'self_only' || routingMode === 'self_first'
               ? selectedSelfAccountIds
@@ -607,14 +660,17 @@ export function ApiKeysPage({ onNotify }: Props) {
                 <th className="whitespace-nowrap px-5 py-3.5 font-medium">名称 / 密钥</th>
                 <th className="whitespace-nowrap px-4 py-3.5 font-medium">状态</th>
                 <th className="whitespace-nowrap px-4 py-3.5 font-medium">路由策略与限制</th>
-                <th className="whitespace-nowrap px-4 py-3.5 font-medium">已消耗 / 额度</th>
+                <th className="whitespace-nowrap px-4 py-3.5 font-medium">今日用量</th>
+                <th className="whitespace-nowrap px-4 py-3.5 font-medium">近 30 天</th>
+                <th className="whitespace-nowrap px-4 py-3.5 font-medium">当前并发</th>
+                <th className="whitespace-nowrap px-4 py-3.5 font-medium">已用 / 总额度</th>
                 <th className="whitespace-nowrap px-5 py-3.5 text-right font-medium">启停与操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {keys.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-neutral-400">
+                  <td colSpan={8} className="py-12 text-center text-neutral-400">
                     暂无已创建的密钥，点击右上角「创建密钥」立即签发。
                   </td>
                 </tr>
@@ -677,21 +733,15 @@ export function ApiKeysPage({ onNotify }: Props) {
                               限 {k.allowed_models.length} 模型
                             </span>
                           )}
-                          {k.expires_at && (
-                            <span className="font-mono-num rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
-                              至 {k.expires_at.slice(0, 10)}
-                            </span>
-                          )}
                         </div>
+                        <div className="mt-1 whitespace-nowrap text-[11px] text-neutral-500">{k.expires_at ? `到期 ${keyExpiryFormat.format(new Date(k.expires_at))}` : '长期有效'}</div>
                       </td>
+                      <td className="whitespace-nowrap px-4 py-4">{renderUsage(k)}</td>
+                      <td className="whitespace-nowrap px-4 py-4">{renderUsage(k, true)}</td>
+                      <td className="px-4 py-4">{renderConcurrency(k)}</td>
                       <td className="whitespace-nowrap px-4 py-4 font-mono-num text-neutral-700 dark:text-neutral-200">
                         {formatCnyShort(k.spent_nano_cny)}
-                        {k.quota_nano_cny != null && (
-                          <span className="text-neutral-400">
-                            {' '}
-                            / {formatCnyShort(k.quota_nano_cny)}
-                          </span>
-                        )}
+                        <span className="text-neutral-500"> / {k.quota_nano_cny == null ? '不限' : formatCnyShort(k.quota_nano_cny)}</span>
                       </td>
                       <td className="whitespace-nowrap px-5 py-4 text-right">
                         <div className="inline-flex items-center gap-2">
@@ -814,10 +864,15 @@ export function ApiKeysPage({ onNotify }: Props) {
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between pt-1">
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div>今日 {renderUsage(k)}</div><div>近 30 天 {renderUsage(k, true)}</div>
+                    <div>当前并发 {renderConcurrency(k)}</div>
+                    <div className="self-center text-neutral-500">{k.expires_at ? `到期 ${keyExpiryFormat.format(new Date(k.expires_at))}` : '长期有效'}</div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <span className="font-mono-num text-[11px] text-neutral-600 dark:text-neutral-300">
                       已用 {formatCnyShort(k.spent_nano_cny)}
-                      {k.quota_nano_cny != null ? ` / ${formatCnyShort(k.quota_nano_cny)}` : ''}
+                      {` / ${k.quota_nano_cny == null ? '不限' : formatCnyShort(k.quota_nano_cny)}`}
                     </span>
                     <div className="flex items-center gap-1.5">
                       <button
@@ -1032,28 +1087,28 @@ export function ApiKeysPage({ onNotify }: Props) {
                     />
                   </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div className="col-span-2">
-                    <label className="mb-1 block text-[11px] text-neutral-500">
-                      模型白名单（逗号分隔，留空不限）
-                    </label>
-                    <FormInput
-                      value={allowedModels}
-                      onChange={(e) => setAllowedModels(e.target.value)}
-                      placeholder="例如：gpt-image-1, gpt-6-luna"
-                      className="input-field h-8 text-xs"
-                    />
+                {editingKey && <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                  <input type="checkbox" checked={resetQuota} onChange={(event) => setResetQuota(event.target.checked)} />保存时重置已用额度，保留用量记录
+                </label>}
+                <div>
+                  <label className="mb-1 block text-[11px] text-neutral-500" htmlFor="key-expiry">到期时间（北京时间）</label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FormInput id="key-expiry" type="datetime-local" value={expiry} onChange={(event) => setExpiry(event.target.value)} className="input-field h-8 min-w-0 flex-1 text-xs" />
+                    {[30, 90].map((days) => <button key={days} type="button" className="btn-secondary h-8 px-2 text-xs" onClick={() => {
+                      const base = expiry ? Date.parse(`${expiry}:00+08:00`) : Date.now();
+                      setExpiry(keyExpiryInput(new Date(base + days * 86_400_000)));
+                    }}>+{days} 天</button>)}
+                    <button type="button" onClick={() => setExpiry('')} className="btn-secondary h-8 px-2 text-xs">长期</button>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] text-neutral-500">有效天数</label>
-                    <FormInput
-                      type="number"
-                      min="1"
-                      value={expiresInDays}
-                      onChange={(e) => setExpiresInDays(e.target.value)}
-                      placeholder={editingKey ? '不调整' : '永久'}
-                      className="input-field h-8 text-xs"
-                    />
+                </div>
+                <div className="space-y-2">
+                  <div className="flex justify-between text-[11px] text-neutral-500"><label htmlFor="key-whitelist">模型白名单 · {allowedModels.length ? `已选 ${allowedModels.length} 个` : '未限制'}</label><button type="button" onClick={() => setAllowedModels([])} disabled={!allowedModels.length}>清空</button></div>
+                  <FormInput id="key-whitelist" value={whitelistSearch} onChange={(event) => setWhitelistSearch(event.target.value)} placeholder="搜索可用模型" className="input-field h-8 text-xs" />
+                  <div className="grid max-h-36 gap-1 overflow-y-auto rounded-lg border border-neutral-200 p-2 dark:border-white/10 sm:grid-cols-2">
+                    {modelOptions.length ? modelOptions.map((model) => <label key={model} className="flex min-w-0 items-start gap-2 p-1 text-xs">
+                      <input type="checkbox" checked={allowedModels.includes(model)} onChange={(event) => setAllowedModels((previous) => event.target.checked ? [...previous, model] : previous.filter((item) => item !== model))} />
+                      <span className="break-all">{model}</span>
+                    </label>) : <span className="p-1 text-xs text-neutral-500">暂无匹配模型</span>}
                   </div>
                 </div>
               </div>
