@@ -1213,7 +1213,7 @@ pub struct TenantRecord {
     pub id: Uuid,
     pub username: String,
     pub email: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, default)]
     pub password_hash: String,
     pub role: String,
     pub balance_nano_cny: i64,
@@ -1552,20 +1552,44 @@ impl AppState {
             {
                 mem_logs.batches.lock().await.push(rows);
             }
-            store
-                .load_runtime_state_json("runtime_v1")
-                .await
-                .ok()
-                .flatten()
-                .and_then(|val| serde_json::from_value::<SitePersistBlob>(val).ok())
+            if let Some(val) = store.load_runtime_state_json("runtime_v1").await? {
+                let _ = store
+                    .save_runtime_state_json("runtime_v1_last_boot", &val)
+                    .await;
+                let blob = serde_json::from_value::<SitePersistBlob>(val).map_err(|e| {
+                    tracing::error!(
+                        error = %e,
+                        "CRITICAL: failed to deserialize persisted runtime_v1 state; aborting startup to protect production data"
+                    );
+                    CanonicalError::codec(format!(
+                        "persisted runtime_v1 deserialization failed (aborting startup to protect production data): {e}"
+                    ))
+                })?;
+                Some(blob)
+            } else {
+                None
+            }
         } else if let Some(ref sp) = site_state_path
             && sp.is_file()
-            && let Ok(raw) = std::fs::read_to_string(sp)
         {
-            serde_json::from_str::<SitePersistBlob>(&raw).ok()
+            let raw = std::fs::read_to_string(sp).map_err(|e| {
+                CanonicalError::codec(format!("failed reading persisted site_state.json: {e}"))
+            })?;
+            let blob = serde_json::from_str::<SitePersistBlob>(&raw).map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    path = %sp.display(),
+                    "CRITICAL: failed to deserialize site_state.json; aborting startup to protect production data"
+                );
+                CanonicalError::codec(format!(
+                    "persisted site_state.json deserialization failed (aborting startup to protect production data): {e}"
+                ))
+            })?;
+            Some(blob)
         } else {
             None
         };
+        let had_loaded_blob = loaded_blob.is_some();
 
         if let Some(blob) = loaded_blob {
             records.site_settings = blob.site_settings;
@@ -1692,7 +1716,7 @@ impl AppState {
             async_image_tasks: Arc::new(RwLock::new(HashMap::new())),
             image_batches: Arc::new(RwLock::new(HashMap::new())),
         };
-        if built.pg.is_some() {
+        if built.pg.is_some() && !had_loaded_blob {
             built.persist_site_state().await;
         }
         Ok(built)
@@ -1769,7 +1793,14 @@ impl AppState {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(json_str) = serde_json::to_string_pretty(&blob) {
-                let _ = std::fs::write(path, json_str);
+                if path.is_file() {
+                    let bak_path = path.with_extension("json.bak");
+                    let _ = std::fs::copy(path, bak_path);
+                }
+                let tmp_path = path.with_extension("json.tmp");
+                if std::fs::write(&tmp_path, json_str).is_ok() {
+                    let _ = std::fs::rename(&tmp_path, path);
+                }
             }
         }
     }
@@ -3484,5 +3515,65 @@ mod tests {
         assert_eq!(absent_norm.window_5h_reset_at, None);
         assert_eq!(absent_norm.window_7d_used_pct, Some(25));
         assert_eq!(absent_norm.window_7d_reset_at, Some(future));
+    }
+
+    #[test]
+    fn site_persist_blob_roundtrips_without_tenant_password_hash() {
+        let mut records = LocalRuntimeRecords::default();
+        seed_local_dev_tenant(&mut records, false);
+        let tenant = records.tenants.values().next().unwrap().clone();
+        assert!(!tenant.password_hash.is_empty());
+
+        let blob = SitePersistBlob {
+            tenants: records.tenants.clone(),
+            tenant_password_hashes: records
+                .tenants
+                .iter()
+                .map(|(&tid, t)| (tid, t.password_hash.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&blob).unwrap();
+        // `password_hash` is skip_serializing so the JSON object in `tenants` omits it
+        let t_obj = serialized["tenants"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(!t_obj.contains_key("password_hash"));
+
+        // Re-deserializing from persisted JSON must succeed despite missing `password_hash`
+        let restored: SitePersistBlob = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.tenants.len(), 1);
+        assert_eq!(
+            restored.tenant_password_hashes.get(&tenant.id),
+            Some(&tenant.password_hash)
+        );
+    }
+
+    #[tokio::test]
+    async fn from_config_fails_closed_on_corrupt_site_state_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("refract_corrupt_test_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs_path = dir.join("usage_logs.json");
+        let state_path = dir.join("site_state.json");
+        let sentinel = "{\"corrupt\": [\"unclosed\"";
+        std::fs::write(&state_path, sentinel).unwrap();
+
+        let cfg = crate::ServerConfig {
+            local_logs_path: Some(logs_path),
+            ..crate::ServerConfig::from_env()
+        };
+        let err = match AppState::from_config(&cfg).await {
+            Ok(_) => panic!("from_config must abort when site_state.json is invalid"),
+            Err(e) => e,
+        };
+        assert!(err.message.contains("deserialization failed"));
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), sentinel);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

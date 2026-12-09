@@ -912,7 +912,7 @@ export function App() {
               rel="noreferrer"
               className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11px] font-medium text-neutral-500 transition hover:bg-neutral-200/50 hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/6 dark:hover:text-neutral-200"
             >
-              <span className="font-mono-num">v{settings?.version || '0.1.2.1'}</span>
+              <span className="font-mono-num">v{settings?.version || '0.1.2.2'}</span>
               <span className="inline-flex items-center gap-1">
                 GitHub
                 <ExternalLink className="h-3 w-3" />
