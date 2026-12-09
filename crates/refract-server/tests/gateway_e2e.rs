@@ -483,11 +483,12 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     let gen_resp = app.clone().oneshot(gen_req).await.unwrap();
     let gen_json: Value = serde_json::from_str(&read_body_string(gen_resp).await).unwrap();
     let code = gen_json["codes"][0]["code"].as_str().unwrap().to_string();
+    let (session, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
 
     let redeem_1 = Request::builder()
         .method("POST")
         .uri("/api/user/redeem")
-        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Authorization", format!("Bearer {session}"))
         .header("Content-Type", "application/json")
         .body(Body::from(json!({ "code": code }).to_string()))
         .unwrap();
@@ -497,7 +498,7 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     let redeem_2 = Request::builder()
         .method("POST")
         .uri("/api/user/redeem")
-        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Authorization", format!("Bearer {session}"))
         .header("Content-Type", "application/json")
         .body(Body::from(json!({ "code": code }).to_string()))
         .unwrap();
@@ -691,19 +692,18 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
 
 #[tokio::test]
 async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit() {
+    use axum::{Json, Router, routing::{get, post}};
+
     // Mock upstream inspecting the rewritten model field in request body.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req_str = String::from_utf8_lossy(&buf[..n]);
-            assert!(
-                req_str.contains("upstream-mapped-model"),
-                "expected mapped model in request body, got: {req_str}"
-            );
-            let body = json!({
+    let upstream = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"alias-gpt"},{"id":"upstream-mapped-model"}]})) }))
+        .route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+            if request["messages"][0]["content"] == "hi" {
+                assert_eq!(request["model"], "upstream-mapped-model");
+            }
+            Json(json!({
                 "id": "chat_map_1",
                 "object": "chat.completion",
                 "model": "upstream-mapped-model",
@@ -713,15 +713,10 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
                     "finish_reason": "stop"
                 }],
                 "usage": { "prompt_tokens": 1000, "completion_tokens": 500 }
-            })
-            .to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
+            }))
+        }));
+    tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
     });
 
     let state = AppState::new_local("admin-secret");
@@ -790,6 +785,7 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
                 "priority": 0,
                 "base_url": format!("http://{addr}"),
                 "enabled_protocols": ["open_ai_chat"],
+                "upstream_models": ["alias-gpt", "upstream-mapped-model"],
                 "cost_multiplier_bps": 2500,
                 "credential": { "kind": "api_key", "key": "sk-vip" }
             })
