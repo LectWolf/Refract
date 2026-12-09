@@ -150,6 +150,16 @@ impl PgStore {
         &self,
         limit: i64,
     ) -> Result<Vec<RequestChargeEvent>, CanonicalError> {
+        self.load_request_events(None, None, None, Some(limit.max(1))).await
+    }
+
+    pub async fn load_request_events(
+        &self,
+        tenant_id: Option<Uuid>,
+        from: Option<DateTime<Utc>>,
+        through: Option<DateTime<Utc>>,
+        limit: Option<i64>,
+    ) -> Result<Vec<RequestChargeEvent>, CanonicalError> {
         #[derive(FromRow)]
         struct LogRow {
             id: Uuid,
@@ -185,12 +195,13 @@ impl PgStore {
             upstream_error_detail: Option<String>,
             web_search_calls: i32,
             web_search_nano_cny: i64,
+            cost_breakdown: Option<sqlx::types::Json<CostBreakdown>>,
             service_tier: Option<String>,
             is_self_account: bool,
             client_ip: Option<String>,
         }
 
-        let rows: Vec<LogRow> = sqlx::query_as(
+        let mut rows = sqlx::query_as::<_, LogRow>(
             "SELECT id, tenant_id, api_key_id, api_key_name, group_id, account_id, model, \
                     ingress_protocol, upstream_protocol, execution_path, status_code, \
                     cost_nano_cny, upstream_cost_nano_cny, profit_nano_cny, \
@@ -198,16 +209,20 @@ impl PgStore {
                     uncached_input_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, \
                     output_tokens, reasoning_tokens, image_count, ttft_ms, total_duration_ms, \
                     error_kind, request_mode, reasoning_effort, upstream_status_code, \
-                    upstream_error_message, upstream_error_detail, web_search_calls, \
+                    upstream_error_message, upstream_error_detail, web_search_calls, cost_breakdown, \
                     web_search_nano_cny, service_tier, is_self_account, client_ip \
              FROM request_logs \
-             ORDER BY created_at DESC \
-             LIMIT $1",
+             WHERE ($1::uuid IS NULL OR tenant_id = $1) \
+               AND ($2::timestamptz IS NULL OR created_at >= $2) \
+               AND ($3::timestamptz IS NULL OR created_at <= $3) \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $4",
         )
-        .bind(limit.max(1))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(pg_err)?;
+        .bind(tenant_id)
+        .bind(from)
+        .bind(through)
+        .bind(limit)
+        .fetch(&self.pool);
 
         let parse_proto = |s: &str| match s {
             "OpenAiResponses" => Protocol::OpenAiResponses,
@@ -217,16 +232,14 @@ impl PgStore {
             "GeminiImage" => Protocol::GeminiImage,
             _ => Protocol::OpenAiChat,
         };
-        let mut out: Vec<RequestChargeEvent> = rows
-            .into_iter()
-            .rev()
-            .map(|r| {
+        let mut out = Vec::new();
+        while let Some(r) = rows.try_next().await.map_err(pg_err)? {
                 let exec = if r.execution_path == "IrPath" {
                     ExecutionPath::IrPath
                 } else {
                     ExecutionPath::FastPath
                 };
-                RequestChargeEvent {
+                out.push(RequestChargeEvent {
                     request_id: r.id,
                     tenant_id: r.tenant_id,
                     api_key_id: r.api_key_id,
@@ -259,14 +272,14 @@ impl PgStore {
                         ttft_ms: r.ttft_ms.map(|v| v.max(0) as u64),
                         total_duration_ms: r.total_duration_ms.max(0) as u64,
                     },
-                    cost: CostBreakdown {
+                    cost: r.cost_breakdown.map(|cost| cost.0).unwrap_or_else(|| CostBreakdown {
                         total_nano_cny: r.cost_nano_cny,
                         group_multiplier_bps: r.group_multiplier_bps.max(0) as u32,
                         user_multiplier_bps: r.user_multiplier_bps.max(0) as u32,
                         web_search_calls: r.web_search_calls.max(0) as u32,
                         web_search_nano_cny: r.web_search_nano_cny,
                         ..CostBreakdown::default()
-                    },
+                    }),
                     upstream_cost_nano_cny: r.upstream_cost_nano_cny,
                     profit_nano_cny: r.profit_nano_cny,
                     error_kind: r.error_kind,
@@ -277,10 +290,9 @@ impl PgStore {
                     upstream_error_detail: r.upstream_error_detail,
                     is_self_account: r.is_self_account,
                     client_ip: r.client_ip,
-                }
-            })
-            .collect();
-        out.shrink_to_fit();
+                });
+        }
+        out.reverse();
         Ok(out)
     }
 
@@ -671,7 +683,7 @@ impl LedgerSink for PgLedgerSink {
                     output_tokens, reasoning_tokens, image_count, cache_hit_rate, ttft_ms, total_duration_ms, \
                     tps, error_kind, request_mode, reasoning_effort, upstream_status_code, \
                     upstream_error_message, upstream_error_detail, web_search_calls, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip \
+                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown \
                  ) VALUES ( \
                     $1, $2, $3, $4, $5, $6, $7, \
                     $8, $9, $10, $11, \
@@ -681,7 +693,7 @@ impl LedgerSink for PgLedgerSink {
                     $21, $22, $23, $24, $25, $26, \
                     $27, $28, $29, $30, $31, \
                     $32, $33, $34, \
-                    $35, $36, $37, $38 \
+                    $35, $36, $37, $38, $39 \
                  ) ON CONFLICT DO NOTHING",
             )
             .bind(ev.request_id)
@@ -722,6 +734,7 @@ impl LedgerSink for PgLedgerSink {
             .bind(&ev.usage.service_tier)
             .bind(ev.is_self_account)
             .bind(&ev.client_ip)
+            .bind(sqlx::types::Json(&ev.cost))
             .execute(&mut *tx)
             .await
             .map_err(pg_err)?;

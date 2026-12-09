@@ -4842,14 +4842,27 @@ async fn user_usage(
             return (SELF_ACCOUNT_USAGE_GROUP.to_string(), "自建账号".to_string());
         }
         let id = ev.group_id.to_string();
-        let name = group_names.get(&id).cloned().unwrap_or_else(|| id.clone());
+        let name = group_names.get(&id).cloned().unwrap_or_else(|| {
+            if ev.group_id.is_nil() { "未设置".to_string() } else { id.clone() }
+        });
         (id, name)
     };
 
-    let batches = state.mem_logs.batches.lock().await;
-    let range_scoped: Vec<&RequestChargeEvent> = batches
-        .iter()
-        .flatten()
+    static USAGE_REPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _report_slot = if state.pg.is_some() { USAGE_REPORT_READS.acquire().await.ok() } else { None };
+    let persisted;
+    let batches;
+    let events: Box<dyn Iterator<Item = &RequestChargeEvent> + Send> = if let Some(pg) = &state.pg {
+        persisted = match pg.load_request_events((!include_all).then_some(snap.tenant_id), start_dt, end_dt, None).await {
+            Ok(events) => events,
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        };
+        Box::new(persisted.iter())
+    } else {
+        batches = state.mem_logs.batches.lock().await;
+        Box::new(batches.iter().flatten())
+    };
+    let range_scoped: Vec<&RequestChargeEvent> = events
         .filter(|ev| include_all || ev.tenant_id == snap.tenant_id)
         .filter(|ev| {
             let ts = event_timestamp(ev);
