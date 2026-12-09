@@ -426,6 +426,17 @@ impl PgStore {
                 .and_then(|o| o.remove("context_tiers"))
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let web_search_price_per_call_nano = price_config
+                .get("web_search_price_per_call_nano")
+                .and_then(serde_json::Value::as_i64);
+            let priority_tier_multiplier_bps = price_config
+                .get("priority_tier_multiplier_bps")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            let flex_tier_multiplier_bps = price_config
+                .get("flex_tier_multiplier_bps")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
             if let Ok(mode) = serde_json::from_value::<PricingMode>(price_config) {
                 catalog.upsert(ModelPriceRule {
                     id,
@@ -439,9 +450,9 @@ impl PgStore {
                     account_ids,
                     time_windows,
                     context_tiers,
-                    web_search_price_per_call_nano: None,
-                    priority_tier_multiplier_bps: None,
-                    flex_tier_multiplier_bps: None,
+                    web_search_price_per_call_nano,
+                    priority_tier_multiplier_bps,
+                    flex_tier_multiplier_bps,
                 });
             }
         }
@@ -459,6 +470,15 @@ impl PgStore {
             .map_err(|e| CanonicalError::codec(format!("failed serializing price rule: {e}")))?;
         if let Some(obj) = price_json.as_object_mut() {
             obj.insert("id".into(), serde_json::Value::String(rule_key.clone()));
+            if let Some(price) = rule.web_search_price_per_call_nano {
+                obj.insert("web_search_price_per_call_nano".into(), price.into());
+            }
+            if let Some(multiplier) = rule.priority_tier_multiplier_bps {
+                obj.insert("priority_tier_multiplier_bps".into(), multiplier.into());
+            }
+            if let Some(multiplier) = rule.flex_tier_multiplier_bps {
+                obj.insert("flex_tier_multiplier_bps".into(), multiplier.into());
+            }
             obj.insert(
                 "model_id".into(),
                 serde_json::Value::String(rule.model_id.trim().to_string()),
