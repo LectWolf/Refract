@@ -261,10 +261,10 @@ pub struct ModelPriceRule {
     /// Per-call web search fee in nano-CNY (`Some(0)` = free, `None` = group/default ¥0.07/call).
     #[serde(default)]
     pub web_search_price_per_call_nano: Option<i64>,
-    /// Service tier multiplier for `service_tier == "priority"` (bps; `None` = default 20000 when configured/requested? defaults to 20000=2x for OpenAI priority or custom).
+    /// Fast (`priority`) service tier multiplier in basis points. `None` uses the standard rate.
     #[serde(default)]
     pub priority_tier_multiplier_bps: Option<u32>,
-    /// Service tier multiplier for `service_tier == "flex"` (bps; e.g. 5000 = 0.5x).
+    /// Flex service tier multiplier in basis points. `None` uses the standard rate.
     #[serde(default)]
     pub flex_tier_multiplier_bps: Option<u32>,
 }

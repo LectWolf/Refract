@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 
 use axum::{
     Json,
@@ -1313,6 +1313,22 @@ fn calc_upstream_cost_and_profit(
     (upstream_cost_i64, profit)
 }
 
+fn usage_for_customer_billing(
+    usage: &NormalizedUsage,
+    requested_fast: bool,
+) -> Cow<'_, NormalizedUsage> {
+    let upstream_priority = usage
+        .service_tier
+        .as_deref()
+        .is_some_and(|tier| tier.trim().eq_ignore_ascii_case("priority"));
+    if requested_fast == upstream_priority {
+        return Cow::Borrowed(usage);
+    }
+    let mut billing_usage = usage.clone();
+    billing_usage.service_tier = requested_fast.then(|| "priority".to_string());
+    Cow::Owned(billing_usage)
+}
+
 pub fn extract_bearer_or_api_key(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
         && let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
@@ -1698,12 +1714,26 @@ async fn enqueue_failed_charge_event(
         .await;
 }
 
-/// Lightweight top-level JSON sniff so FastPath never deserializes full message history.
+struct RequestFields {
+    model: String,
+    stream: bool,
+    requested_fast: bool,
+}
+
 pub fn extract_model_and_stream(
     raw: &[u8],
     model_override: Option<String>,
     stream_override: Option<bool>,
 ) -> Result<(String, bool), CanonicalError> {
+    let fields = extract_request_fields(raw, model_override, stream_override)?;
+    Ok((fields.model, fields.stream))
+}
+
+fn extract_request_fields(
+    raw: &[u8],
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+) -> Result<RequestFields, CanonicalError> {
     let val: Value = serde_json::from_slice(raw)
         .map_err(|e| CanonicalError::bad_request(format!("invalid JSON body: {e}")))?;
     let model = model_override
@@ -1711,7 +1741,12 @@ pub fn extract_model_and_stream(
         .ok_or_else(|| CanonicalError::bad_request("missing 'model' field"))?;
     let stream = stream_override
         .unwrap_or_else(|| val.get("stream").and_then(Value::as_bool).unwrap_or(false));
-    Ok((model, stream))
+    let requested_fast = val.get("service_tier").and_then(Value::as_str) == Some("priority");
+    Ok(RequestFields {
+        model,
+        stream,
+        requested_fast,
+    })
 }
 
 pub async fn execute_chat_request(
@@ -2242,10 +2277,16 @@ pub async fn execute_chat_request_full(
     } else {
         (raw_body, false)
     };
-    let (model, stream) = match extract_model_and_stream(&raw_body, model_override, stream_override) {
-        Ok(pair) => pair,
+    let RequestFields {
+        model,
+        stream,
+        requested_fast,
+    } = match extract_request_fields(&raw_body, model_override, stream_override) {
+        Ok(fields) => fields,
         Err(e) => return error_to_http_response(&e, ingress),
     };
+    let requested_fast = requested_fast
+        && matches!(ingress, Protocol::OpenAiChat | Protocol::OpenAiResponses);
     let mut request_mode = detect_request_mode(&raw_body, stream, false);
     if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
         request_mode = "compact".to_string();
@@ -2893,7 +2934,10 @@ pub async fn execute_chat_request_full(
                                     catalog_c
                                         .calculate_cost_for_group_with_search(
                                             &model_c,
-                                            &report.usage,
+                                            &usage_for_customer_billing(
+                                                &report.usage,
+                                                requested_fast,
+                                            ),
                                             Some(&eff_group_str),
                                             grp_search_price_nano,
                                             eff_group_bps,
@@ -3015,7 +3059,7 @@ pub async fn execute_chat_request_full(
                         let cost = catalog
                             .calculate_cost_for_group_with_search(
                                 &model,
-                                &outcome.usage,
+                                &usage_for_customer_billing(&outcome.usage, requested_fast),
                                 Some(&eff_group_str),
                                 grp_search_price_nano,
                                 eff_group_bps,

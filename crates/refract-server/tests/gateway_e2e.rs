@@ -21,6 +21,124 @@ async fn read_body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn e2e_fast_billing_uses_the_request_tier() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(req): Json<Value>| async move {
+            let tier = if req["service_tier"] == "priority" { "default" } else { "priority" };
+            let mut reply = json!({
+                "id": "chat_tier", "object": "chat.completion", "created": 0,
+                "model": req["model"], "service_tier": tier,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}
+            });
+            if req["stream"] == true {
+                reply["object"] = json!("chat.completion.chunk");
+                reply["choices"] = json!([{"index": 0, "delta": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]);
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {reply}\n\ndata: [DONE]\n\n"),
+                ).into_response();
+            }
+            Json(reply).into_response()
+        }),
+    );
+    let mock_task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app = build_app(AppState::new_local("admin-secret"));
+
+    let post_json = |path: &str, key: &str, payload: Value| {
+        Request::post(path)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    let add_account = post_json(
+        "/admin/accounts",
+        "admin-secret",
+        json!({
+            "id": "acc_tier_e2e",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Tier mock", "role": "primary", "priority": 0,
+            "base_url": format!("http://{addr}"),
+            "enabled_protocols": ["open_ai_chat"],
+            "credential": {"kind": "api_key", "key": "sk-tier-test"}
+        }),
+    );
+    assert_eq!(
+        app.clone().oneshot(add_account).await.unwrap().status(),
+        StatusCode::OK
+    );
+    for (model, multiplier) in [("fast-configured", Some(20_000)), ("fast-unset", None)] {
+        let price = post_json(
+            "/admin/prices",
+            "admin-secret",
+            json!({
+                "model_id": model, "enabled": true, "priority_tier_multiplier_bps": multiplier,
+                "mode": {
+                    "mode": "per_token", "input_per_m_nano": 1_000_000,
+                    "cache_read_per_m_nano": 0, "cache_write_5m_per_m_nano": 0,
+                    "cache_write_1h_per_m_nano": 0, "output_per_m_nano": 1_000_000
+                }
+            }),
+        );
+        assert_eq!(
+            app.clone().oneshot(price).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    for stream in [false, true] {
+        for (model, tier) in [
+            ("fast-configured", Some("priority")),
+            ("fast-configured", None),
+            ("fast-unset", Some("priority")),
+        ] {
+            let mut payload = json!({"model": model, "stream": stream, "messages": [{"role": "user", "content": "hi"}]});
+            if let Some(tier) = tier {
+                payload["service_tier"] = json!(tier);
+            }
+            let request = post_json("/v1/chat/completions", DEFAULT_LOCAL_DEV_KEY, payload);
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(read_body_string(response).await.contains("chat_tier"));
+        }
+    }
+
+    let logs = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let request = Request::get("/admin/logs")
+                .header("Authorization", "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let logs: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+            if logs["items"].as_array().unwrap().len() == 6 {
+                break logs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for log in logs["items"].as_array().unwrap() {
+        let (charged, upstream) = match (log["model"].as_str(), log["service_tier"].as_str()) {
+            (Some("fast-configured"), Some("default")) => (22, 11),
+            (Some("fast-configured"), Some("priority")) => (11, 22),
+            (Some("fast-unset"), Some("default")) => (11, 11),
+            _ => panic!("unexpected usage log: {log}"),
+        };
+        assert_eq!(log["cost_nano_cny"], charged);
+        assert_eq!(log["upstream_cost_nano_cny"], upstream);
+    }
+    mock_task.abort();
+}
+
+#[tokio::test]
 async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     // Primary upstream always returns 503 Service temporarily unavailable / api_error.
     let pri_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

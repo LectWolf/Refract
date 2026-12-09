@@ -409,12 +409,16 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
     const parsedWebSearchNano = webSearchCny.trim()
       ? cnyToNano(Math.max(0, Number(webSearchCny) || 0))
       : null;
-    const parsedPriorityBps = priorityMul.trim()
-      ? Math.max(0, Math.round((Number(priorityMul) || 0) * 10000))
-      : null;
-    const parsedFlexBps = flexMul.trim()
-      ? Math.max(0, Math.round((Number(flexMul) || 0) * 10000))
-      : null;
+    for (const [label, value] of [['Fast', priorityMul], ['Flex', flexMul]]) {
+      if (!value.trim()) continue;
+      const multiplier = Number(value);
+      if (!Number.isFinite(multiplier) || multiplier < 0 || Math.round(multiplier * 10000) > 0xffffffff) {
+        onNotify(`${label} 倍率需为 0 至 429496.7295 之间的数字`, 'error');
+        return;
+      }
+    }
+    const parsedPriorityBps = priorityMul.trim() ? Math.round(Number(priorityMul) * 10000) : null;
+    const parsedFlexBps = flexMul.trim() ? Math.round(Number(flexMul) * 10000) : null;
 
     let rule: ModelPriceRule;
     if (modeKind === 'per_token') {
@@ -1279,8 +1283,8 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
                 <PriceInput label="5m 缓存写 (元/1M)" value={write5mCny} onChange={setWrite5mCny} />
                 <PriceInput label="1h 缓存写 (元/1M)" value={write1hCny} onChange={setWrite1hCny} />
                 <PriceInput label="联网搜索 (元/次, 留空默认¥0.07)" value={webSearchCny} onChange={setWebSearchCny} />
-                <PriceInput label="Priority 档位倍率 (留空2.0x)" value={priorityMul} onChange={setPriorityMul} />
-                <PriceInput label="Flex 档位倍率 (留空0.5x)" value={flexMul} onChange={setFlexMul} />
+                <PriceInput label="Fast 倍率（留空按普通价）" value={priorityMul} onChange={setPriorityMul} />
+                <PriceInput label="Flex 倍率（留空按普通价）" value={flexMul} onChange={setFlexMul} />
               </div>
 
               {/* Context Length Tiers */}
