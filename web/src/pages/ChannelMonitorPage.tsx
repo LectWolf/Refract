@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -20,7 +20,7 @@ import {
   normalizeErrorMessage,
 } from '../lib/api';
 import { formatDuration, formatPercent } from '../lib/format';
-import type { ChannelMonitorItem, GroupStatusBucket, GroupStatusItem } from '../lib/types';
+import type { ChannelMonitorItem, ChannelMonitorScope, GroupStatusBucket, GroupStatusItem } from '../lib/types';
 
 interface Props {
   isAdmin?: boolean;
@@ -60,35 +60,42 @@ function formatLocalRangeText(startIso: string, endIso: string, range: RangeKey)
 
 export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
   const [viewTab, setViewTab] = useState<'groups' | 'nodes'>('groups');
+  const showNodes = isAdmin && viewTab === 'nodes';
   const [range, setRange] = useState<RangeKey>('90m');
+  const [nodeScope, setNodeScope] = useState<ChannelMonitorScope>('platform');
   const [groupItems, setGroupItems] = useState<GroupStatusItem[]>([]);
   const [nodeItems, setNodeItems] = useState<ChannelMonitorItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshVersion, setRefreshVersion] = useState(0);
   const [checkingAll, setCheckingAll] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [hoveredBucket, setHoveredBucket] = useState<HoveredBucketState | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [groupRes, nodeRes] = await Promise.all([
-        getGroupStatusMonitor(range),
-        isAdmin && viewTab === 'nodes' ? listChannelMonitor() : Promise.resolve<ChannelMonitorItem[]>([]),
-      ]);
-      setGroupItems(groupRes.items);
-      if (isAdmin && viewTab === 'nodes') {
-        setNodeItems(nodeRes);
-      }
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [isAdmin, onNotify, range, viewTab]);
-
   useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    async function load() {
+      try {
+        if (showNodes) {
+          const items = await listChannelMonitor(nodeScope, controller.signal);
+          if (!controller.signal.aborted) setNodeItems(items);
+        } else {
+          const result = await getGroupStatusMonitor(range, controller.signal);
+          if (!controller.signal.aborted) setGroupItems(result.items);
+        }
+      } catch (e) {
+        if (!controller.signal.aborted) onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }
     void load();
-  }, [load]);
+    return () => controller.abort();
+  }, [showNodes, nodeScope, range, refreshVersion, onNotify]);
+
+  function refresh() {
+    setRefreshVersion((version) => version + 1);
+  }
 
   const platformSections = useMemo(() => {
     const ordered = [...groupItems].sort(
@@ -108,13 +115,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
   }, [groupItems]);
 
   const summary = useMemo(() => {
-    const groupCount = groupItems.length;
     const totalChannels = groupItems.reduce((s, g) => s + g.account_count, 0);
     const healthyChannels = groupItems.reduce((s, g) => s + g.healthy_account_count, 0);
     const onlineGroups = groupItems.filter((g) => g.healthy_account_count > 0).length;
-    const totalReq = groupItems.reduce((s, g) => s + g.total_requests, 0);
-    const okReq = groupItems.reduce((s, g) => s + g.success_count, 0);
-    const overallAvailability = totalReq > 0 ? (okReq / totalReq) * 100 : null;
     const serviceHealthLabel =
       totalChannels === 0
         ? '待接入'
@@ -124,20 +127,8 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
             ? '部分降级'
             : '全部在线';
     const serviceHealthy = totalChannels > 0 && healthyChannels > 0;
-    let ttftWeighted = 0;
-    let ttftWeight = 0;
-    for (const g of groupItems) {
-      if (g.total_requests > 0 && g.avg_ttft_ms !== null && g.avg_ttft_ms !== undefined) {
-        ttftWeighted += g.avg_ttft_ms * g.total_requests;
-        ttftWeight += g.total_requests;
-      }
-    }
-    const avgTtftMs = ttftWeight > 0 ? Math.round(ttftWeighted / ttftWeight) : null;
     return {
-      groupCount,
       onlineGroups,
-      overallAvailability,
-      avgTtftMs,
       serviceHealthLabel,
       serviceHealthy,
     };
@@ -152,7 +143,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
       } else {
         onNotify(`渠道「${name}」探测异常：${res.error || '连接失败'}`, 'error');
       }
-      await load();
+      refresh();
     } catch (e) {
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
@@ -163,13 +154,14 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
   async function handleCheckAll() {
     setCheckingAll(true);
     try {
-      const res = await checkChannelMonitorAll();
+      const scopeLabel = nodeScope === 'platform' ? '平台渠道' : '用户自建';
+      const res = await checkChannelMonitorAll(nodeScope);
       const okCount = res.results.filter((r) => r.ok).length;
       onNotify(
-        `批量探测完成：${okCount}/${res.results.length} 个渠道响应正常`,
+        `${scopeLabel}探测完成：${okCount}/${res.results.length} 个渠道响应正常`,
         okCount === res.results.length ? 'success' : 'info',
       );
-      await load();
+      refresh();
     } catch (e) {
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
@@ -188,12 +180,12 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
             渠道状态
           </h2>
           <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
-            按平台与分组实时查看可用状态、缓存命中率、请求成功率、首 Token 延迟及近 18 个时段趋势
+            {showNodes ? '查看平台和自建节点的探测结果' : '查看平台分组的在线状态、缓存命中率和近 18 个时段的请求趋势'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {viewTab === 'groups' && (
+          {!showNodes && (
             <SegmentedControl
               layoutId="monitor-range-tabs"
               size="sm"
@@ -208,7 +200,10 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
               layoutId="monitor-view-tabs"
               size="sm"
               value={viewTab}
-              onChange={(v) => setViewTab(v as 'groups' | 'nodes')}
+              onChange={(v) => {
+                setHoveredBucket(null);
+                setViewTab(v as 'groups' | 'nodes');
+              }}
               options={[
                 { value: 'groups', label: '分组状态' },
                 { value: 'nodes', label: '节点探测' },
@@ -216,21 +211,21 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
             />
           )}
 
-          {isAdmin && viewTab === 'nodes' && (
+          {showNodes && (
             <button
               type="button"
-              disabled={checkingAll}
+              disabled={checkingAll || busyId !== null || loading || nodeItems.length === 0}
               onClick={handleCheckAll}
               className="btn-primary inline-flex h-9 items-center px-3.5 text-xs leading-none"
             >
               <Radar className={`h-3.5 w-3.5 ${checkingAll ? 'animate-spin' : ''}`} />
-              <span>{checkingAll ? '批量探测中...' : '全部探测'}</span>
+              <span>{checkingAll ? '批量探测中...' : '探测当前范围'}</span>
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => void load()}
+            onClick={refresh}
             className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs leading-none"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -239,8 +234,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
         </div>
       </div>
 
-      {/* Compact Metrics Strip (no exact request counts or 1/1 leak) */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      {!showNodes && <div className="grid grid-cols-2 gap-3">
         <div className="surface-card flex items-center justify-between rounded-2xl px-4 py-3.5">
           <span className="text-xs text-neutral-500 dark:text-neutral-400">可用服务分组</span>
           <span className="font-mono-num text-sm font-bold text-neutral-900 dark:text-white">
@@ -260,25 +254,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
             {summary.serviceHealthLabel}
           </span>
         </div>
-        <div className="surface-card flex items-center justify-between rounded-2xl px-4 py-3.5">
-          <span className="text-xs text-neutral-500 dark:text-neutral-400">
-            {RANGE_OPTIONS.find((r) => r.value === range)?.label}可用率
-          </span>
-          <span className="font-mono-num text-sm font-bold text-neutral-900 dark:text-white">
-            {summary.overallAvailability !== null ? `${summary.overallAvailability.toFixed(1)}%` : '—'}
-          </span>
-        </div>
-        <div className="surface-card flex items-center justify-between rounded-2xl px-4 py-3.5">
-          <span className="text-xs text-neutral-500 dark:text-neutral-400">
-            {RANGE_OPTIONS.find((r) => r.value === range)?.label}平均首字
-          </span>
-          <span className="font-mono-num text-sm font-bold text-neutral-900 dark:text-white">
-            {summary.avgTtftMs !== null ? formatDuration(summary.avgTtftMs) : '—'}
-          </span>
-        </div>
-      </div>
+      </div>}
 
-      {viewTab === 'groups' ? (
+      {!showNodes ? (
         platformSections.length === 0 ? (
           <div className="surface-card rounded-2xl py-16 text-center text-xs text-neutral-400">
             {loading ? '正在加载渠道状态数据...' : '当前暂无可见的路由分组。'}
@@ -301,29 +279,11 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                   {sec.items.map((grp) => {
                     const spec = getPlatformSpec(grp.category);
                     const hasRequests = grp.total_requests > 0;
-                    const successColor =
-                      grp.success_rate === null
-                        ? 'text-neutral-400'
-                        : grp.success_rate >= 95
-                          ? 'text-emerald-500'
-                          : grp.success_rate >= 80
-                            ? 'text-amber-500'
-                            : 'text-rose-500';
                     const cacheDisplay =
                       grp.cache_hit_rate !== null && grp.cache_hit_rate !== undefined
                         ? formatPercent(
                             grp.cache_hit_rate <= 1 ? grp.cache_hit_rate : grp.cache_hit_rate / 100,
                           )
-                        : '—';
-                    const successDisplay =
-                      grp.success_rate !== null && grp.success_rate !== undefined
-                        ? `${grp.success_rate.toFixed(1)}%`
-                        : '—';
-                    const ttftDisplay =
-                      grp.avg_ttft_ms !== null && grp.avg_ttft_ms !== undefined
-                        ? grp.avg_ttft_ms >= 1000
-                          ? `${(grp.avg_ttft_ms / 1000).toFixed(1)}s`
-                          : `${grp.avg_ttft_ms}ms`
                         : '—';
 
                     const onlineStatus =
@@ -371,32 +331,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                             </span>
                           </div>
 
-                          {/* Metric Tiles: 缓存率 / 成功率 / 首 TOKEN */}
-                          <div className="mt-4 grid grid-cols-3 gap-2">
-                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-2.5 text-center sm:text-left dark:border-white/[0.08] dark:bg-white/[0.03]">
-                              <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
-                                缓存率
-                              </div>
-                              <div className="font-mono-num mt-1 whitespace-nowrap text-base font-bold tabular-nums text-neutral-900 dark:text-white">
-                                {cacheDisplay}
-                              </div>
-                            </div>
-                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-2.5 text-center sm:text-left dark:border-white/[0.08] dark:bg-white/[0.03]">
-                              <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
-                                成功率
-                              </div>
-                              <div className={`font-mono-num mt-1 whitespace-nowrap text-base font-bold tabular-nums ${successColor}`}>
-                                {successDisplay}
-                              </div>
-                            </div>
-                            <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-2.5 text-center sm:text-left dark:border-white/[0.08] dark:bg-white/[0.03]">
-                              <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
-                                首 TOKEN
-                              </div>
-                              <div className="font-mono-num mt-1 whitespace-nowrap text-base font-bold tabular-nums text-neutral-900 dark:text-white">
-                                {ttftDisplay}
-                              </div>
-                            </div>
+                          <div className="mt-3 flex items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+                            <span>缓存率</span>
+                            <span className="font-mono-num font-semibold text-neutral-800 dark:text-neutral-100">{cacheDisplay}</span>
                           </div>
                         </div>
 
@@ -466,9 +403,26 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
       ) : (
         /* Admin Node Probe View */
         <div className="surface-card overflow-hidden rounded-2xl">
+          <div className="border-b border-neutral-200/70 px-5 py-3 dark:border-white/8">
+            <SegmentedControl
+              layoutId="monitor-node-scope"
+              size="sm"
+              value={nodeScope}
+              onChange={(value) => {
+                if (value === nodeScope) return;
+                setLoading(true);
+                setNodeItems([]);
+                setNodeScope(value as ChannelMonitorScope);
+              }}
+              options={[
+                { value: 'platform', label: '平台渠道' },
+                { value: 'self_accounts', label: '用户自建' },
+              ]}
+            />
+          </div>
           {nodeItems.length === 0 ? (
             <div className="py-16 text-center text-xs text-neutral-400">
-              {loading ? '正在加载节点探测数据...' : '当前暂未接入上游渠道节点。'}
+              {loading ? '正在加载节点探测数据...' : nodeScope === 'platform' ? '暂无平台渠道节点' : '暂无用户自建节点'}
             </div>
           ) : (
             <div className="divide-y divide-neutral-200/70 dark:divide-white/8">
@@ -484,7 +438,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                         ? { label: '探测恢复', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' }
                         : item.health === 'auth_expired'
                           ? { label: '认证过期', cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300' }
-                          : { label: item.health, cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300' };
+                          : item.health === 'untested'
+                            ? { label: '待探测', cls: 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-400' }
+                            : { label: '探测失败', cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300' };
                 const checkedAtText = item.last_checked_at
                   ? new Date(item.last_checked_at).toLocaleTimeString('zh-CN', {
                       hour: '2-digit',
@@ -502,7 +458,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                 const groupsDisplay =
                   item.group_names && item.group_names.length > 0
                     ? item.group_names
-                    : [item.group_name];
+                    : [item.group_name].filter(Boolean);
 
                 return (
                   <div
@@ -511,14 +467,19 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                   >
                     <div className="min-w-0 w-full flex-1 space-y-1.5 sm:w-auto sm:min-w-[230px]">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className={okHealth ? 'status-dot-green' : 'status-dot-rose'} />
+                        <span className={item.health === 'untested' ? 'status-dot-zinc' : okHealth ? 'status-dot-green' : 'status-dot-rose'} />
                         <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
                           {item.name}
                         </span>
                         <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${healthBadge.cls}`}>
                           {healthBadge.label}
                         </span>
-                        {groupsDisplay.map((gname) => (
+                        {item.owner_username && (
+                          <span className="rounded bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
+                            {item.owner_username}
+                          </span>
+                        )}
+                        {nodeScope === 'platform' && groupsDisplay.map((gname) => (
                           <span
                             key={gname}
                             className="inline-flex items-center gap-1 rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 dark:bg-white/8 dark:text-neutral-300"
@@ -574,13 +535,13 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                           可用率{checkedAtText ? ` · ${checkedAtText}` : ''}
                         </span>
                         <span className="font-mono-num font-semibold text-neutral-900 dark:text-neutral-100">
-                          {item.availability_pct.toFixed(1)}%
+                          {item.total_checks > 0 ? `${item.availability_pct.toFixed(1)}%` : '—'}
                         </span>
                       </div>
                       <div className="h-2 w-full overflow-hidden rounded-full bg-neutral-200/80 dark:bg-white/10">
                         <div
                           className={`h-full rounded-full transition-all ${barColor}`}
-                          style={{ width: `${Math.min(100, Math.max(0, item.availability_pct))}%` }}
+                          style={{ width: `${item.total_checks > 0 ? Math.min(100, Math.max(0, item.availability_pct)) : 0}%` }}
                         />
                       </div>
                     </div>
@@ -591,7 +552,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                       )}
                       <button
                         type="button"
-                        disabled={busyId === item.id}
+                        disabled={busyId !== null || checkingAll}
                         onClick={() => handleCheckOne(item.id, item.name)}
                         className="btn-secondary h-8 px-3 text-xs"
                       >

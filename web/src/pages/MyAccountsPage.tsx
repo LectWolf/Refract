@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Edit3,
   ExternalLink,
@@ -17,6 +19,7 @@ import {
 import { AccountUsageWindow } from '../components/AccountUsageWindow';
 import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon } from '../components/PlatformIcon';
+import { SelfAccountStatsDialog } from '../components/SelfAccountStatsDialog';
 import { Dialog } from '../components/ui/Dialog';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
@@ -87,6 +90,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [items, setItems] = useState<AccountWithHealth[]>([]);
   const [loading, setLoading] = useState(true);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [statsTarget, setStatsTarget] = useState<{ id: string; name: string } | null>(null);
 
   // Add/Edit Dialog
   const [modalOpen, setModalOpen] = useState(false);
@@ -613,7 +617,15 @@ export function MyAccountsPage({ onNotify }: Props) {
                   </div>
                 </div>
 
-                <div className="mt-4 flex items-center justify-end gap-1.5 border-t border-neutral-200/70 pt-3 dark:border-white/8">
+                <div className="mt-4 flex flex-wrap items-center justify-end gap-1.5 border-t border-neutral-200/70 pt-3 dark:border-white/8">
+                  <button
+                    type="button"
+                    onClick={() => setStatsTarget({ id: acc.id, name: acc.name })}
+                    className="btn-secondary h-7.5 px-2.5 text-[11px]"
+                  >
+                    <Activity className="h-3 w-3" />
+                    查看数据
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -664,6 +676,10 @@ export function MyAccountsPage({ onNotify }: Props) {
       )}
 
       {/* Create / Edit Self Account Dialog */}
+      {statsTarget && (
+        <SelfAccountStatsDialog {...statsTarget} onClose={() => setStatsTarget(null)} />
+      )}
+
       <Dialog
         open={modalOpen}
         onClose={() => setModalOpen(false)}
@@ -788,15 +804,32 @@ export function MyAccountsPage({ onNotify }: Props) {
                     </button>
                   </div>
                   {oauthAuthUrl && (
-                    <a
-                      href={oauthAuthUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      打开官方授权页完成登录
-                    </a>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={oauthAuthUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        打开官方授权页完成登录
+                      </a>
+                      <button
+                        type="button"
+                        className="btn-secondary h-7 px-2.5 text-[11px]"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(oauthAuthUrl);
+                            onNotify('授权链接已复制', 'success');
+                          } catch {
+                            onNotify('无法读取剪贴板权限，可右键复制授权链接', 'error');
+                          }
+                        }}
+                      >
+                        <Copy className="h-3 w-3" />
+                        复制链接
+                      </button>
+                    </div>
                   )}
                   <div className="flex gap-2">
                     <input

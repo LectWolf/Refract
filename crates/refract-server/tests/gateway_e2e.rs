@@ -284,6 +284,7 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
     )
     .unwrap();
     std::fs::write(temp_dir.join("assets").join("app.js"), "console.log('ok');").unwrap();
+    std::fs::write(temp_dir.join("assets").join("app-Ab_Cde-F.js"), "console.log('hashed');").unwrap();
 
     let mut state = AppState::new_local("admin-secret");
     state.web_dir = Some(temp_dir.clone());
@@ -396,6 +397,7 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
         .await
         .unwrap();
     assert_eq!(root_resp.status(), StatusCode::OK);
+    assert_eq!(root_resp.headers()["cache-control"], "no-cache");
     assert!(read_body_string(root_resp).await.contains("REFRACT_SPA_SHELL"));
 
     let soft_resp = app
@@ -409,6 +411,7 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
         .await
         .unwrap();
     assert_eq!(soft_resp.status(), StatusCode::OK);
+    assert_eq!(soft_resp.headers()["cache-control"], "no-cache");
     assert!(read_body_string(soft_resp).await.contains("REFRACT_SPA_SHELL"));
 
     let asset_resp = app
@@ -422,7 +425,30 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
         .await
         .unwrap();
     assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert_eq!(asset_resp.headers()["cache-control"], "no-cache");
     assert!(read_body_string(asset_resp).await.contains("console.log('ok')"));
+
+    let versioned = app.clone().oneshot(Request::builder()
+        .uri("/assets/app-Ab_Cde-F.js").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(versioned.status(), StatusCode::OK);
+    assert_eq!(versioned.headers()["cache-control"], "public, max-age=31536000, immutable");
+    let conditional = app.clone().oneshot(Request::builder()
+        .uri("/assets/app-Ab_Cde-F.js")
+        .header("if-modified-since", versioned.headers()["last-modified"].clone())
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(conditional.headers()["cache-control"], "public, max-age=31536000, immutable");
+
+    let missing = app.clone().oneshot(Request::builder()
+        .uri("/assets/missing-Ab_Cde-F.js").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()["cache-control"], "no-store");
+    assert!(!read_body_string(missing).await.contains("REFRACT_SPA_SHELL"));
+
+    let admin_response = app.oneshot(Request::builder().uri("/admin/groups")
+        .header("Authorization", "Bearer admin-secret").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(admin_response.status(), StatusCode::OK);
+    assert_eq!(admin_response.headers()["cache-control"], "private, no-store");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -1,18 +1,14 @@
 import { useEffect, useState } from 'react';
 import { Clock, KeyRound, RefreshCw } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
-import type { OAuthQuotaSnapshot } from '../lib/types';
-
-interface WindowStats {
-  requests: number;
-  total_tokens: number;
-}
+import { formatCny, formatCnyShort, formatCompactTokens } from '../lib/format';
+import type { AccountQuotaWindowStats, OAuthQuotaSnapshot } from '../lib/types';
 
 interface Props {
   isOAuth: boolean;
   quota?: OAuthQuotaSnapshot | null;
-  window5hStats?: WindowStats | null;
-  window7dStats?: WindowStats | null;
+  window5hStats?: AccountQuotaWindowStats | null;
+  window7dStats?: AccountQuotaWindowStats | null;
   oauthExpiresAt?: number | null;
   oauthEmail?: string | null;
   oauthPlanType?: string | null;
@@ -20,12 +16,6 @@ interface Props {
   compact?: boolean;
   onProbeUsage?: () => Promise<void>;
   onRefreshOAuth?: () => Promise<void>;
-}
-
-function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n);
 }
 
 function formatResetCountdown(resetsAt: string | null | undefined, utilization: number, nowMs: number): string {
@@ -110,7 +100,7 @@ function WindowRow({
   tone: 'indigo' | 'emerald';
   utilization: number | null | undefined;
   resetsAt?: string | null;
-  stats?: WindowStats | null;
+  stats?: AccountQuotaWindowStats | null;
   nowMs: number;
 }) {
   const pct = Math.max(0, Math.round(utilization ?? 0));
@@ -129,41 +119,43 @@ function WindowRow({
       : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300';
 
   const resetLabel = formatResetCountdown(resetsAt, pct, nowMs);
+  const hasEstimate = Boolean(stats?.total_tokens && resetsAt && pct > 0 && pct <= 100 && new Date(resetsAt).getTime() > nowMs);
+  const estimatedTokens = hasEstimate && stats ? Math.round(stats.total_tokens * 100 / pct) : null;
+  const estimatedValue = hasEstimate && stats?.value_nano_cny != null
+    ? Math.round(stats.value_nano_cny * 100 / pct)
+    : null;
 
   return (
-    <div className="space-y-0.5">
-      {stats && (stats.requests > 0 || stats.total_tokens > 0) && (
-        <div className="flex items-center gap-1 text-[9px] text-neutral-400 dark:text-neutral-500">
-          <span className="rounded bg-neutral-100 px-1 py-0.2 dark:bg-white/6">
-            {stats.requests} req
-          </span>
-          <span className="rounded bg-neutral-100 px-1 py-0.2 dark:bg-white/6">
-            {formatCompactTokens(stats.total_tokens)} tok
-          </span>
-        </div>
-      )}
-      <div className="flex items-center gap-1.5">
-        <span className={`w-7 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
+    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[10px]">
+      <div className="flex items-center gap-1 whitespace-nowrap">
+        <span className={`w-6 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
           {label}
         </span>
-        <div className="h-1.5 w-10 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
-          <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: barWidth }} />
-        </div>
-        <span className={`font-mono-num w-8 shrink-0 text-right text-[10px] font-semibold ${pctColor}`}>
-          {pct > 999 ? '>999%' : `${pct}%`}
-        </span>
-        {pct <= 0 ? (
-          <Tooltip content="当前窗口尚未开始使用，首次真实请求后才开始计算倒计时">
-            <span className="font-mono-num shrink-0 cursor-help text-[10px] text-neutral-400">
-              {resetLabel}
+        {utilization != null && (
+          <>
+            <div className="h-1.5 w-7 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
+              <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: barWidth }} />
+            </div>
+            <span className={`w-6 shrink-0 text-right font-semibold ${pctColor}`}>
+              {pct > 999 ? '>999%' : `${pct}%`}
             </span>
-          </Tooltip>
-        ) : (
-          <span className="font-mono-num shrink-0 text-[10px] text-neutral-400">
-            {resetLabel}
-          </span>
+            <span className="min-w-11 text-neutral-500 dark:text-neutral-400">{resetLabel}</span>
+          </>
         )}
       </div>
+      {stats && stats.requests > 0 && (
+        <Tooltip content={`${stats.requests} 次请求 · ${stats.total_tokens.toLocaleString()} tokens${stats.value_nano_cny != null ? ` · 已用参考价值 ${formatCnyShort(stats.value_nano_cny)}` : ''}${estimatedTokens != null ? ' · 预估按当前窗口用量与上游使用率线性外推' : ''}`}>
+          <span className="cursor-help whitespace-nowrap text-neutral-600 dark:text-neutral-300">
+            {formatCompactTokens(stats.total_tokens)}
+            {estimatedTokens == null ? ' tok' : (
+              <span className="text-neutral-500 dark:text-neutral-400">
+                {' / ≈'}{formatCompactTokens(estimatedTokens)}
+                {estimatedValue != null && ` · ≈${formatCny(estimatedValue, 2)}`}
+              </span>
+            )}
+          </span>
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -214,7 +206,7 @@ export function AccountUsageWindow({
   })();
 
   return (
-    <div className={compact ? 'space-y-1.5' : 'space-y-1.5 rounded-xl border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]'}>
+    <div className={compact ? 'space-y-1' : 'space-y-1.5 rounded-xl border border-neutral-200/70 bg-neutral-50/70 p-2.5 dark:border-white/8 dark:bg-white/[0.03]'}>
       {(has5h || has7d) && (
         <div className="space-y-1">
           {quota?.window_5h_absent ? (
@@ -252,7 +244,7 @@ export function AccountUsageWindow({
         </div>
       )}
 
-      {isOAuth && (
+      {!compact && isOAuth && (
         <div className="space-y-1 text-[10px]">
           {(oauthPlanType || oauthEmail) && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -307,7 +299,7 @@ export function AccountUsageWindow({
         </div>
       )}
 
-      {(onProbeUsage || (isOAuth && onRefreshOAuth)) && (
+      {!compact && isOAuth && (onProbeUsage || onRefreshOAuth) && (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {isOAuth && onProbeUsage && (
             <Tooltip

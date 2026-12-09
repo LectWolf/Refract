@@ -13,6 +13,7 @@ import type {
   BalanceProbeConfig,
   BalanceProbeResult,
   ChannelMonitorItem,
+  ChannelMonitorScope,
   ChargeLogItem,
   ClashSubscriptionRecord,
   CyberBlockedSession,
@@ -33,6 +34,8 @@ import type {
   RectifierSettings,
   RedeemCodeRecord,
   RiskControlSettings,
+  SelfAccountStatsRange,
+  SelfAccountUsageStats,
   SettingsData,
   SiteSettings,
   SmtpSettings,
@@ -345,8 +348,24 @@ export async function resetForgotPassword(payload: {
   );
 }
 
-export async function getPublicCatalog(): Promise<PublicCatalog> {
-  return apiFetch('/api/public/catalog', {}, 'none');
+let catalogRequest: Promise<PublicCatalog> | undefined;
+let catalogSnapshot: { value: PublicCatalog; loadedAt: number } | undefined;
+
+export function getPublicCatalog(force = false): Promise<PublicCatalog> {
+  if (catalogRequest && !force) return catalogRequest;
+  if (!force && catalogSnapshot && Date.now() - catalogSnapshot.loadedAt < 30_000) {
+    return Promise.resolve(catalogSnapshot.value);
+  }
+  const request = apiFetch<PublicCatalog>('/api/public/catalog', { cache: 'no-cache' }, 'none')
+    .then((value) => {
+      if (catalogRequest === request) catalogSnapshot = { value, loadedAt: Date.now() };
+      return value;
+    })
+    .finally(() => {
+      if (catalogRequest === request) catalogRequest = undefined;
+    });
+  catalogRequest = request;
+  return request;
 }
 
 export async function listUserKeys(): Promise<{
@@ -441,7 +460,7 @@ export async function getUsageReport(params: {
   protocol?: string;
   billing_type?: 'all' | 'token' | 'image';
   execution_path?: 'all' | 'fast_path' | 'ir_path';
-}): Promise<UsageReportData> {
+}, signal?: AbortSignal): Promise<UsageReportData> {
   const sp = new URLSearchParams();
   if (params.start) sp.set('start', params.start);
   if (params.end) sp.set('end', params.end);
@@ -465,7 +484,7 @@ export async function getUsageReport(params: {
     sp.set('execution_path', params.execution_path);
   }
   const qs = sp.toString();
-  return apiFetch(`/api/user/usage${qs ? `?${qs}` : ''}`, {}, 'user');
+  return apiFetch(`/api/user/usage${qs ? `?${qs}` : ''}`, { signal }, 'user');
 }
 
 export async function getV1Models(apiKey?: string): Promise<{
@@ -484,12 +503,13 @@ export async function getV1Models(apiKey?: string): Promise<{
 }
 
 export async function getAuthMe(): Promise<{ user: AuthUser; renewed_token?: string | null }> {
+  const session = getSessionToken();
   const res = await apiFetch<{ user: AuthUser; renewed_token?: string | null }>(
     '/api/auth/me',
     {},
     'user',
   );
-  if (res.renewed_token) {
+  if (res.renewed_token && getSessionToken() === session) {
     setSessionToken(res.renewed_token);
   }
   return res;
@@ -611,15 +631,11 @@ export async function importAccounts(
   });
 }
 
-export async function listPublicChannelMonitor(): Promise<ChannelMonitorItem[]> {
-  const res = await apiFetch<{ items: ChannelMonitorItem[] }>('/api/channel-monitor', {}, 'user');
-  return res.items;
-}
-
 export async function getGroupStatusMonitor(
   range: '90m' | '24h' | '7d' | '30d' = '24h',
+  signal?: AbortSignal,
 ): Promise<GroupStatusMonitorResponse> {
-  return apiFetch(`/api/monitor/groups?range=${encodeURIComponent(range)}`, {}, 'user');
+  return apiFetch(`/api/monitor/groups?range=${encodeURIComponent(range)}`, { signal }, 'user');
 }
 
 export async function testAccountConnection(
@@ -640,8 +656,8 @@ export async function getAccountStats(id: string): Promise<AccountUsageStats> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/stats`);
 }
 
-export async function listChannelMonitor(): Promise<ChannelMonitorItem[]> {
-  const res = await apiFetch<{ items: ChannelMonitorItem[] }>('/admin/channel-monitor');
+export async function listChannelMonitor(scope: ChannelMonitorScope, signal?: AbortSignal): Promise<ChannelMonitorItem[]> {
+  const res = await apiFetch<{ items: ChannelMonitorItem[] }>(`/admin/channel-monitor?scope=${scope}`, { signal });
   return res.items;
 }
 
@@ -654,10 +670,10 @@ export async function checkChannelMonitorOne(id: string): Promise<{
   return apiFetch(`/admin/channel-monitor/${encodeURIComponent(id)}/check`, { method: 'POST' });
 }
 
-export async function checkChannelMonitorAll(): Promise<{
+export async function checkChannelMonitorAll(scope: ChannelMonitorScope): Promise<{
   results: { id: string; ok: boolean; latency_ms?: number; error?: string | null }[];
 }> {
-  return apiFetch('/admin/channel-monitor/check-all', { method: 'POST' });
+  return apiFetch(`/admin/channel-monitor/check-all?scope=${scope}`, { method: 'POST' });
 }
 
 export async function toggleAccountProtocol(
@@ -871,6 +887,20 @@ export async function probeAccountUsage(id: string): Promise<{
 }> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/probe-usage`, {
     method: 'POST',
+  });
+}
+
+export async function getAccountResetCredits(id: string, signal?: AbortSignal): Promise<{
+  available_count: number;
+  expirations: string[];
+}> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/quota-reset-credits`, { signal });
+}
+
+export async function replaceAccountOAuth(id: string, provider: string, token: OAuthTokenExchangeResult): Promise<void> {
+  await apiFetch(`/admin/accounts/${encodeURIComponent(id)}/oauth-credential`, {
+    method: 'PUT',
+    body: JSON.stringify({ kind: 'oauth', provider, state: token }),
   });
 }
 
@@ -1835,6 +1865,14 @@ export async function refundAdminPaymentOrder(
 export async function listUserSelfAccounts(): Promise<AccountWithHealth[]> {
   const res = await apiFetch<{ items: AccountWithHealth[] }>('/api/user/accounts', {}, 'user');
   return res.items || [];
+}
+
+export async function getSelfAccountStats(
+  id: string,
+  range: SelfAccountStatsRange,
+  signal?: AbortSignal,
+): Promise<SelfAccountUsageStats> {
+  return apiFetch(`/api/user/accounts/${encodeURIComponent(id)}/stats?range=${range}`, { signal }, 'user');
 }
 
 export async function upsertUserSelfAccount(

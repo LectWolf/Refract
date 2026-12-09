@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -29,7 +29,6 @@ import {
   X,
 } from 'lucide-react';
 import { MarkdownView } from './components/MarkdownView';
-import { ModelMarketplaceView } from './components/ModelMarketplaceView';
 import { PrismLogo } from './components/PrismLogo';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
 import { Dialog } from './components/ui/Dialog';
@@ -39,9 +38,9 @@ import {
   ApiError,
   getAdminToken,
   getAuthMe,
-  getHealth,
   getOverview,
   getPublicCatalog,
+  getPublicVersion,
   getSessionToken,
   getSettings,
   getUserProfile,
@@ -73,38 +72,45 @@ import type {
   SiteSettings,
   TenantRecord,
 } from './lib/types';
-import { AffiliatePage } from './pages/AffiliatePage';
-import { AnnouncementsPage } from './pages/AnnouncementsPage';
-import { ApiKeysPage } from './pages/ApiKeysPage';
-import { BalancePage } from './pages/BalancePage';
-import { ChannelMonitorPage } from './pages/ChannelMonitorPage';
-import { ChannelsPage } from './pages/ChannelsPage';
-import { GroupsPage } from './pages/GroupsPage';
-import { LandingPage } from './pages/LandingPage';
-import { LoginPage } from './pages/LoginPage';
-import { MyAccountsPage } from './pages/MyAccountsPage';
-import { OverviewPage } from './pages/OverviewPage';
-import { PricingPage } from './pages/PricingPage';
-import { ProxiesPage } from './pages/ProxiesPage';
-import { RedeemPage } from './pages/RedeemPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { StudioPage } from './pages/StudioPage';
-import { UsageRecordsPage } from './pages/UsageRecordsPage';
-import { UsersPage } from './pages/UsersPage';
+const AffiliatePage = lazy(() => import('./pages/AffiliatePage').then((module) => ({ default: module.AffiliatePage })));
+const AnnouncementsPage = lazy(() => import('./pages/AnnouncementsPage').then((module) => ({ default: module.AnnouncementsPage })));
+const ApiKeysPage = lazy(() => import('./pages/ApiKeysPage').then((module) => ({ default: module.ApiKeysPage })));
+const BalancePage = lazy(() => import('./pages/BalancePage').then((module) => ({ default: module.BalancePage })));
+const ChannelMonitorPage = lazy(() => import('./pages/ChannelMonitorPage').then((module) => ({ default: module.ChannelMonitorPage })));
+const ChannelsPage = lazy(() => import('./pages/ChannelsPage').then((module) => ({ default: module.ChannelsPage })));
+const GroupsPage = lazy(() => import('./pages/GroupsPage').then((module) => ({ default: module.GroupsPage })));
+const LandingPage = lazy(() => import('./pages/LandingPage').then((module) => ({ default: module.LandingPage })));
+const LoginPage = lazy(() => import('./pages/LoginPage').then((module) => ({ default: module.LoginPage })));
+const MyAccountsPage = lazy(() => import('./pages/MyAccountsPage').then((module) => ({ default: module.MyAccountsPage })));
+const OverviewPage = lazy(() => import('./pages/OverviewPage').then((module) => ({ default: module.OverviewPage })));
+const PricingPage = lazy(() => import('./pages/PricingPage').then((module) => ({ default: module.PricingPage })));
+const ProxiesPage = lazy(() => import('./pages/ProxiesPage').then((module) => ({ default: module.ProxiesPage })));
+const RedeemPage = lazy(() => import('./pages/RedeemPage').then((module) => ({ default: module.RedeemPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })));
+const StudioPage = lazy(() => import('./pages/StudioPage').then((module) => ({ default: module.StudioPage })));
+const UsageRecordsPage = lazy(() => import('./pages/UsageRecordsPage').then((module) => ({ default: module.UsageRecordsPage })));
+const UsersPage = lazy(() => import('./pages/UsersPage').then((module) => ({ default: module.UsersPage })));
+
+const ModelMarketplaceView = lazy(() => import('./components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
+
+function PageLoading() {
+  return <div className="px-4 py-12 text-center text-xs text-neutral-500">正在加载页面…</div>;
+}
 
 const BOOT_CACHE_KEY = 'refract_boot_cache';
 
 interface BootSnapshot {
-  user?: AuthUser | null;
-  balanceNano?: number | null;
-  overview?: OverviewData | null;
+  userId: string;
+  overview: OverviewData;
+  fetchedAt: number;
 }
 
 function readBootSnapshot(): BootSnapshot | null {
   try {
     const raw = sessionStorage.getItem(BOOT_CACHE_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as BootSnapshot;
+    const snapshot = JSON.parse(raw) as BootSnapshot;
+    return snapshot.fetchedAt > Date.now() - 60_000 ? snapshot : null;
   } catch {
     return null;
   }
@@ -140,6 +146,18 @@ type ViewKey =
   | 'redeem'
   | 'announcements'
   | 'settings';
+
+const ADMIN_VIEW_DATA = {
+  overview: ['overview'],
+  groups: ['groups', 'accounts', 'prices'],
+  channels: ['groups', 'accounts', 'prices', 'proxies'],
+  pricing: ['prices', 'accounts', 'groups'],
+  proxies: ['proxies', 'accounts'],
+  users: ['users', 'groups'],
+  redeem: ['redeem'],
+  announcements: [],
+  settings: ['settings'],
+} as const satisfies Partial<Record<ViewKey, readonly string[]>>;
 
 function pathToView(path: string, isAdmin: boolean): ViewKey {
   if (
@@ -195,11 +213,6 @@ function markSeenPopupStamp(stamp: string) {
 export function App() {
   const { path, navigate } = useRouter();
 
-  const initialBoot = useMemo(() => {
-    const hasAuth = Boolean(getSessionToken() || getAdminToken());
-    return hasAuth ? readBootSnapshot() : null;
-  }, []);
-
   const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>(() => {
     const saved = localStorage.getItem('refract_theme');
     return saved === 'dark' || saved === 'light' ? saved : 'system';
@@ -218,9 +231,10 @@ export function App() {
       return next;
     });
   }, [systemDark]);
-  const [authChecked, setAuthChecked] = useState<boolean>(() => Boolean(initialBoot?.user));
-  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => initialBoot?.user ?? null);
-  const [hasTokenAccess, setHasTokenAccess] = useState<boolean>(() => Boolean(getAdminToken()));
+  const [authChecked, setAuthChecked] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [hasTokenAccess, setHasTokenAccess] = useState(() => !getSessionToken() && Boolean(getAdminToken()));
+  const startupAuth = useRef<Promise<Awaited<ReturnType<typeof getAuthMe>>> | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -238,18 +252,17 @@ export function App() {
   const [bellSeenStamp, setBellSeenStamp] = useState<string>(
     () => localStorage.getItem(SEEN_BELL_KEY) || '',
   );
-  const [balanceNano, setBalanceNano] = useState<number | null>(
-    () => initialBoot?.balanceNano ?? initialBoot?.user?.balance_nano_cny ?? null,
-  );
+  const [balanceNano, setBalanceNano] = useState<number | null>(null);
 
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [avatarMenuPos, setAvatarMenuPos] = useState<{ top: number; right: number } | null>(null);
   const avatarBtnRef = useRef<HTMLButtonElement | null>(null);
   const avatarMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const [overview, setOverview] = useState<OverviewData | null>(
-    () => initialBoot?.overview ?? null,
-  );
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [version, setVersion] = useState<{ version: string; repo_url: string } | null>(null);
+  const adminRequests = useRef(new Map<string, { session: string; pending?: Promise<void>; fetchedAt?: number }>());
+  const adminRefreshRun = useRef(0);
   const [groups, setGroups] = useState<GroupConfig[]>([]);
   const [accounts, setAccounts] = useState<AccountWithHealth[]>([]);
   const [prices, setPrices] = useState<ModelPriceRule[]>([]);
@@ -266,6 +279,7 @@ export function App() {
 
   const isAdmin = currentUser?.role === 'admin' || (!currentUser && hasTokenAccess);
   const viewKey = pathToView(path, isAdmin);
+  const isConsole = !['/', '/models', '/docs', '/login', '/register'].includes(path);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -304,10 +318,10 @@ export function App() {
       .catch(() => null);
   }, []);
 
-  const loadPublicSiteAndAnnouncements = useCallback(async () => {
+  const loadPublicSiteAndAnnouncements = useCallback(async (refreshCatalog = true) => {
     try {
       const [cat, list] = await Promise.all([
-        getPublicCatalog().catch(() => null),
+        getPublicCatalog(refreshCatalog).catch(() => null),
         listPublicAnnouncements().catch(() => []),
       ]);
       if (cat?.site) {
@@ -327,7 +341,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    loadPublicSiteAndAnnouncements();
+    void loadPublicSiteAndAnnouncements(false);
   }, [loadPublicSiteAndAnnouncements]);
 
   useEffect(() => {
@@ -399,6 +413,7 @@ export function App() {
   const clearExpiredSession = useCallback(
     (redirectLogin = false, silent = false) => {
       writeBootSnapshot(null);
+      adminRequests.current.clear();
       setSessionToken('');
       setAdminToken('');
       setCurrentUser(null);
@@ -415,20 +430,30 @@ export function App() {
 
   // Verify initial session cleanly — stale tokens after local server restart are wiped silently.
   useEffect(() => {
-    (async () => {
+    let active = true;
+    void (async () => {
       const sess = getSessionToken();
       if (sess) {
         try {
-          const res = await getAuthMe();
+          startupAuth.current ??= getAuthMe();
+          const res = await startupAuth.current;
+          if (!active || getSessionToken() !== (res.renewed_token || sess)) return;
+          const cached = readBootSnapshot();
+          const cachedOverview = cached?.userId === res.user.id && res.user.role === 'admin'
+            ? cached.overview
+            : null;
+          setOverview(cachedOverview);
           setCurrentUser(res.user);
           setBalanceNano(res.user.balance_nano_cny);
           setHasTokenAccess(true);
-          writeBootSnapshot({
-            user: res.user,
-            balanceNano: res.user.balance_nano_cny,
-            overview: readBootSnapshot()?.overview ?? null,
-          });
-        } catch {
+          if (!cachedOverview) writeBootSnapshot(null);
+        } catch (error) {
+          if (!active || getSessionToken() !== sess) return;
+          if (!(error instanceof ApiError) || (error.status !== 401 && error.status !== 403)) {
+            notify('暂时无法验证登录，请刷新页面重试', 'error');
+            setAuthChecked(true);
+            return;
+          }
           writeBootSnapshot(null);
           setSessionToken('');
           setAdminToken('');
@@ -436,72 +461,101 @@ export function App() {
           setHasTokenAccess(false);
         }
       }
-      setAuthChecked(true);
+      if (active) setAuthChecked(true);
     })();
-  }, []);
+    return () => { active = false; };
+  }, [notify]);
 
-  const refreshAll = useCallback(async () => {
-    setLoading(true);
-    await getHealth().catch(() => null);
+  const refreshBalance = useCallback(async () => {
+    const token = getSessionToken();
+    if (!token) return;
+    try {
+      const profile = await getUserProfile();
+      if (getSessionToken() === token) setBalanceNano(profile.balance_nano_cny);
+    } catch (error) {
+      if (getSessionToken() === token) notify(error instanceof Error ? error.message : '余额刷新失败', 'error');
+    }
+  }, [notify]);
 
-    if (!currentUser && !hasTokenAccess) {
+  const loadAdminView = useCallback(async (force: boolean) => {
+    const session = getAdminToken();
+    const routeData = ADMIN_VIEW_DATA[viewKey as keyof typeof ADMIN_VIEW_DATA];
+    const run = ++adminRefreshRun.current;
+    if (!routeData?.length || !authChecked || !isConsole || !isAdmin || !session) {
       setLoading(false);
       return;
     }
-
-    try {
-      const profilePromise = getUserProfile()
-        .then((p) => setBalanceNano(p.balance_nano_cny))
-        .catch(() => null);
-
-      if (isAdmin) {
-        const [ov, grp, acc, pr, tn, rc, st, px] = await Promise.all([
-          getOverview(),
-          listGroups(),
-          listAccounts(),
-          listPrices(),
-          listTenants(),
-          listRedeemCodes(),
-          getSettings(),
-          listProxies(),
-          profilePromise,
-        ]);
-        setOverview(ov);
-        setGroups(grp);
-        setAccounts(acc);
-        setPrices(pr);
-        setUsers(tn);
-        setRedeemCodes(rc);
-        setSettings(st);
-        setProxiesState(px);
-        writeBootSnapshot({
-          user: currentUser ?? readBootSnapshot()?.user ?? null,
-          balanceNano: readBootSnapshot()?.balanceNano ?? balanceNano,
-          overview: ov,
-        });
-      } else {
-        await profilePromise;
+    const tasks = {
+      overview: async () => {
+        const value = await getOverview();
+        if (getAdminToken() !== session) return;
+        setOverview(value);
+        if (currentUser?.id) {
+          writeBootSnapshot({ userId: currentUser.id, overview: value, fetchedAt: Date.now() });
+        }
+      },
+      groups: async () => { const value = await listGroups(); if (getAdminToken() === session) setGroups(value); },
+      accounts: async () => { const value = await listAccounts(); if (getAdminToken() === session) setAccounts(value); },
+      prices: async () => { const value = await listPrices(); if (getAdminToken() === session) setPrices(value); },
+      users: async () => { const value = await listTenants(); if (getAdminToken() === session) setUsers(value); },
+      redeem: async () => { const value = await listRedeemCodes(); if (getAdminToken() === session) setRedeemCodes(value); },
+      settings: async () => { const value = await getSettings(); if (getAdminToken() === session) setSettings(value); },
+      proxies: async () => { const value = await listProxies(); if (getAdminToken() === session) setProxiesState(value); },
+    };
+    const pending = routeData.flatMap((key) => {
+      const cached = adminRequests.current.get(key);
+      if (cached?.session === session && !force) {
+        if (cached.pending) return [cached.pending];
+        if (cached.fetchedAt && Date.now() - cached.fetchedAt < 15_000) return [];
       }
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) {
-        clearExpiredSession(true, false);
-      } else {
-        notify(e instanceof Error ? e.message : '拉取系统数据失败', 'error');
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [currentUser, hasTokenAccess, isAdmin, clearExpiredSession, notify]);
+      const entry: { session: string; pending?: Promise<void>; fetchedAt?: number } = { session };
+      const request = (async () => {
+        // A refresh after a mutation must run after any earlier read of the same resource.
+        if (cached?.session === session) await cached.pending;
+        if (getAdminToken() !== session) return;
+        try {
+          await tasks[key]();
+          entry.fetchedAt = Date.now();
+        } catch (error) {
+          if (getAdminToken() !== session) return;
+          if (error instanceof ApiError && error.status === 401) clearExpiredSession(true, false);
+          else notify(error instanceof Error ? error.message : '加载页面数据失败', 'error');
+        } finally {
+          entry.pending = undefined;
+        }
+      })();
+      entry.pending = request;
+      adminRequests.current.set(key, entry);
+      return [request];
+    });
+    setLoading(pending.length > 0);
+    await Promise.all(pending);
+    if (adminRefreshRun.current === run) setLoading(false);
+  }, [viewKey, authChecked, isConsole, isAdmin, currentUser?.id, clearExpiredSession, notify]);
+
+  useEffect(() => { void loadAdminView(false); }, [loadAdminView]);
 
   useEffect(() => {
-    if (authChecked && (currentUser || hasTokenAccess)) {
-      refreshAll();
-    }
-  }, [authChecked, currentUser, hasTokenAccess, refreshAll]);
+    if (!isConsole) return;
+    let active = true;
+    void getPublicVersion().then((value) => { if (active) setVersion(value); }).catch(() => null);
+    return () => { active = false; };
+  }, [isConsole]);
+
+  const refreshCurrentView = useCallback(() => { void loadAdminView(true); }, [loadAdminView]);
 
   async function handleLogout() {
     setAvatarOpen(false);
     writeBootSnapshot(null);
+    adminRequests.current.clear();
+    setOverview(null);
+    setGroups([]);
+    setAccounts([]);
+    setPrices([]);
+    setUsers([]);
+    setRedeemCodes([]);
+    setSettings(null);
+    setProxiesState({ configured: false, proxies: {}, pool_items: [], clash_subscriptions: [], bound_counts: {} });
     await logoutSession();
     setAdminToken('');
     setCurrentUser(null);
@@ -704,6 +758,7 @@ export function App() {
   if (path === '/' || path === '/models' || path === '/docs') {
     return (
       <>
+        <Suspense fallback={<PageLoading />}>
         <LandingPage
           path={path}
           navigate={navigate}
@@ -712,6 +767,7 @@ export function App() {
           currentUser={currentUser}
           hasAdminAccess={isAdmin}
         />
+        </Suspense>
         <ToastViewport items={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -725,6 +781,7 @@ export function App() {
     }
     return (
       <>
+        <Suspense fallback={<PageLoading />}>
         <LoginPage
           path={path}
           navigate={navigate}
@@ -739,6 +796,7 @@ export function App() {
             navigate(user.role === 'admin' ? '/console' : '/portal/keys');
           }}
         />
+        </Suspense>
         <ToastViewport items={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -907,12 +965,12 @@ export function App() {
               返回商业首页
             </button>
             <a
-              href={settings?.repo_url || 'https://github.com/LectWolf/Refract'}
+              href={version?.repo_url || 'https://github.com/LectWolf/Refract'}
               target="_blank"
               rel="noreferrer"
               className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11px] font-medium text-neutral-500 transition hover:bg-neutral-200/50 hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/6 dark:hover:text-neutral-200"
             >
-              <span className="font-mono-num">v{settings?.version || '0.1.2.4'}</span>
+              <span className="font-mono-num">{version ? `v${version.version}` : 'Refract'}</span>
               <span className="inline-flex items-center gap-1">
                 GitHub
                 <ExternalLink className="h-3 w-3" />
@@ -1274,6 +1332,7 @@ export function App() {
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               >
+                <Suspense fallback={<PageLoading />}>
                 {viewKey === 'overview' && isAdmin && (
                   <OverviewPage
                     overview={overview}
@@ -1300,17 +1359,17 @@ export function App() {
                 {viewKey === 'studio' && <StudioPage notify={notify} onNavigate={navigate} />}
                 {viewKey === 'monitor' && <ChannelMonitorPage isAdmin={isAdmin} onNotify={notify} />}
                 {viewKey === 'billing' && (
-                  <BalancePage onNotify={notify} onBalanceChanged={refreshAll} />
+                  <BalancePage onNotify={notify} onBalanceChanged={refreshBalance} />
                 )}
                 {viewKey === 'aff' && (
-                  <AffiliatePage onNotify={notify} onBalanceChanged={refreshAll} />
+                  <AffiliatePage onNotify={notify} onBalanceChanged={refreshBalance} />
                 )}
                 {viewKey === 'groups' && isAdmin && (
                   <GroupsPage
                     groups={groups}
                     accounts={accounts}
                     prices={prices}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onNavigate={navigate}
                     onOpenGroupChannels={(gid) => {
                       setChannelsInitialGroupFilter(gid);
@@ -1327,7 +1386,7 @@ export function App() {
                     proxiesState={proxiesState}
                     initialGroupFilter={channelsInitialGroupFilter}
                     onConsumeInitialGroupFilter={() => setChannelsInitialGroupFilter(undefined)}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onNotify={notify}
                   />
                 )}
@@ -1336,7 +1395,7 @@ export function App() {
                     prices={prices}
                     accounts={accounts}
                     groups={groups}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onNotify={notify}
                   />
                 )}
@@ -1344,7 +1403,7 @@ export function App() {
                   <ProxiesPage
                     proxiesState={proxiesState}
                     accounts={accounts}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onNotify={notify}
                   />
                 )}
@@ -1352,7 +1411,7 @@ export function App() {
                   <UsersPage
                     users={users}
                     groups={groups}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onViewUsage={(q) => {
                       setUsageInitialUser(q);
                       navigate('/portal/usage');
@@ -1363,7 +1422,7 @@ export function App() {
                 {viewKey === 'redeem' && isAdmin && (
                   <RedeemPage
                     redeemCodes={redeemCodes}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onNotify={notify}
                   />
                 )}
@@ -1376,11 +1435,12 @@ export function App() {
                 {viewKey === 'settings' && isAdmin && (
                   <SettingsPage
                     settings={settings}
-                    onRefresh={refreshAll}
+                    onRefresh={refreshCurrentView}
                     onSiteSettingsChanged={loadPublicSiteAndAnnouncements}
                     onNotify={notify}
                   />
                 )}
+                </Suspense>
               </motion.div>
             </AnimatePresence>
           </main>

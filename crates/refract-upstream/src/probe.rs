@@ -77,12 +77,12 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             low_balance_threshold: Some(1.0),
         }),
         "sub2api" | "linksyncx" => Some(BalanceProbeConfig {
-            url_template: "{{baseUrl}}/api/v1/user/balance".to_string(),
+            url_template: "{{baseUrl}}/v1/usage".to_string(),
             method: "GET".to_string(),
             extra_headers: Vec::new(),
-            used_path: Some("data.used".to_string()),
-            limit_path: Some("data.total".to_string()),
-            remaining_path: Some("data.balance".to_string()),
+            used_path: Some("quota.used".to_string()),
+            limit_path: Some("quota.limit".to_string()),
+            remaining_path: Some("remaining".to_string()),
             unit_divisor: 1.0,
             template: Some("sub2api".to_string()),
             interval_secs: 300,
@@ -105,6 +105,8 @@ pub struct BalanceProbeResult {
     pub used: Option<f64>,
     pub limit: Option<f64>,
     pub remaining: Option<f64>,
+    #[serde(default)]
+    pub unlimited: bool,
     pub raw: Value,
 }
 
@@ -145,7 +147,16 @@ pub async fn execute_balance_probe(
     base_url: &str,
     auth_headers: &[(String, String)],
 ) -> Result<BalanceProbeResult, CanonicalError> {
-    let url = render_probe_url(&cfg.url_template, base_url);
+    let base = base_url.trim_end_matches('/');
+    let sub2api = matches!(cfg.template.as_deref(), Some("sub2api" | "linksyncx"));
+    let mut url = render_probe_url(&cfg.url_template, base);
+    if sub2api
+        && url
+            .strip_prefix(base)
+            .is_some_and(|path| matches!(path, "/api/v1/user/balance" | "/v1/usage"))
+    {
+        url = format!("{}/v1/usage", base.trim_end_matches("/v1"));
+    }
     let method = Method::from_bytes(cfg.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|e| CanonicalError::bad_request(format!("invalid probe HTTP method: {e}")))?;
 
@@ -185,39 +196,60 @@ pub async fn execute_balance_probe(
         cfg.unit_divisor
     };
 
-    let used = cfg
-        .used_path
-        .as_deref()
-        .and_then(|p| extract_json_number(&raw, p))
-        .map(|v| v / div);
-    let limit = cfg
-        .limit_path
-        .as_deref()
-        .and_then(|p| extract_json_number(&raw, p))
-        .map(|v| v / div);
-    let remaining = cfg
-        .remaining_path
-        .as_deref()
-        .and_then(|p| extract_json_number(&raw, p))
-        .map(|v| v / div)
-        .or_else(|| match (limit, used) {
-            (Some(l), Some(u)) => Some((l - u).max(0.0)),
-            _ => None,
-        });
+    let read_number = |path: Option<&str>, fallback: &[&str]| {
+        path.and_then(|p| extract_json_number(&raw, p))
+            .or_else(|| {
+                sub2api
+                    .then_some(fallback)
+                    .and_then(|paths| paths.iter().find_map(|p| extract_json_number(&raw, p)))
+            })
+            .filter(|value| value.is_finite())
+            .map(|value| value / div)
+    };
+    let used = read_number(
+        cfg.used_path.as_deref(),
+        &["quota.used", "data.used_balance", "data.used"],
+    );
+    let limit = read_number(
+        cfg.limit_path.as_deref(),
+        &["quota.limit", "data.total_balance", "data.total"],
+    );
+    let remaining = read_number(
+        cfg.remaining_path.as_deref(),
+        &[
+            "remaining",
+            "quota.remaining",
+            "balance",
+            "data.remaining_balance",
+            "data.balance",
+        ],
+    )
+    .or_else(|| limit.zip(used).map(|(limit, used)| (limit - used).max(0.0)));
+    let unlimited = sub2api
+        && raw["subscription"].is_object()
+        && extract_json_number(&raw, "remaining") == Some(-1.0);
+    let remaining = if unlimited { None } else { remaining };
+    if !unlimited && used.is_none() && limit.is_none() && remaining.is_none() {
+        return Err(CanonicalError::codec(if sub2api {
+            "Sub2API 未返回可读取的钱包余额或 Key 总额度，当前 Key 可能只有周期限额"
+        } else {
+            "余额接口未返回匹配的数值，请检查字段路径"
+        }));
+    }
 
     Ok(BalanceProbeResult {
         used,
         limit,
         remaining,
+        unlimited,
         raw,
     })
 }
 
 /// Sends a minimal probe to verify whether an upstream account supports `protocol`.
 ///
-/// For `OpenAiResponses`, tries Codex-compatible streaming headers + payload first so strict
-/// Codex relays (e.g. Sub2API / ChatGPT backend) accept it, and falls back once to plain
-/// non-streaming Responses for standard OpenAI-compatible relays.
+/// Text protocols try streaming first because some relays require it, then retry rejected
+/// request formats with a non-streaming request.
 pub async fn probe_single_protocol(
     client: &reqwest::Client,
     endpoint: &ProtocolEndpointConfig,
@@ -254,6 +286,7 @@ pub async fn probe_single_protocol(
             &codex_body,
             auth_headers,
             true,
+            true,
         )
         .await;
         if let ProbeAttempt::Supported = primary {
@@ -276,6 +309,7 @@ pub async fn probe_single_protocol(
                 &plain_body,
                 auth_headers,
                 false,
+                false,
             )
             .await
             {
@@ -285,18 +319,22 @@ pub async fn probe_single_protocol(
         return primary.into_status();
     }
 
-    let url = endpoint.resolve_url(protocol, Some(model), false);
-    let body = match protocol {
+    let stream = matches!(
+        protocol,
+        Protocol::OpenAiChat | Protocol::AnthropicMessages | Protocol::GeminiGenAi
+    );
+    let url = endpoint.resolve_url(protocol, Some(model), stream);
+    let mut body = match protocol {
         Protocol::OpenAiChat => json!({
             "model": model,
-            "stream": false,
+            "stream": stream,
             "max_tokens": 1,
             "messages": [{ "role": "user", "content": "ping" }]
         }),
         Protocol::OpenAiResponses => unreachable!("handled above"),
         Protocol::AnthropicMessages => json!({
             "model": model,
-            "stream": false,
+            "stream": stream,
             "max_tokens": 1,
             "messages": [{ "role": "user", "content": "ping" }]
         }),
@@ -311,9 +349,23 @@ pub async fn probe_single_protocol(
         }),
     };
 
-    send_protocol_probe_request(client, &url, protocol, &body, auth_headers, is_codex)
+    let primary =
+        send_protocol_probe_request(client, &url, protocol, &body, auth_headers, is_codex, stream)
+            .await;
+    if stream && matches!(primary, ProbeAttempt::HttpError { status: 400 | 405 | 406 | 415 | 422, .. }) {
+        if let Some(stream_flag) = body.get_mut("stream") {
+            *stream_flag = json!(false);
+        }
+        let url = endpoint.resolve_url(protocol, Some(model), false);
+        if let ProbeAttempt::Supported = send_protocol_probe_request(
+            client, &url, protocol, &body, auth_headers, is_codex, false,
+        )
         .await
-        .into_status()
+        {
+            return ProtocolProbeStatus::Supported;
+        }
+    }
+    primary.into_status()
 }
 
 enum ProbeAttempt {
@@ -340,16 +392,20 @@ async fn send_protocol_probe_request(
     body: &Value,
     auth_headers: &[(String, String)],
     codex_headers: bool,
+    stream: bool,
 ) -> ProbeAttempt {
-    let mut req = client.post(url).timeout(Duration::from_secs(15)).json(body);
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_secs(15))
+        .header("Accept", if stream { "text/event-stream" } else { "application/json" })
+        .json(body);
     for (k, v) in auth_headers {
         req = req.header(k.as_str(), v.as_str());
     }
     if protocol == Protocol::AnthropicMessages {
         req = req
             .header("anthropic-version", "2023-06-01")
-            .header("User-Agent", "claude-cli/2.1.0 (external, cli)")
-            .header("Accept", "application/json");
+            .header("User-Agent", "claude-cli/2.1.0 (external, cli)");
     } else if codex_headers {
         let ver = current_codex_client_version();
         let ua = current_codex_user_agent();
@@ -359,16 +415,11 @@ async fn send_protocol_probe_request(
             .header("Version", ver);
         if protocol == Protocol::OpenAiResponses {
             req = req
-                .header("Accept", "text/event-stream")
                 .header("OpenAI-Beta", "responses=experimental")
                 .header("X-Codex-Window-ID", Uuid::now_v7().to_string());
-        } else {
-            req = req.header("Accept", "application/json");
         }
     } else {
-        req = req
-            .header("User-Agent", "Refract-Gateway/1.0")
-            .header("Accept", "application/json");
+        req = req.header("User-Agent", "Refract-Gateway/1.0");
     }
 
     match req.send().await {
@@ -508,6 +559,80 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn sub2api_reads_wallet_balance_with_legacy_template_and_v1_base_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let n = sock.read(&mut request).await.unwrap();
+            assert!(request[..n].starts_with(b"GET /v1/usage HTTP/1.1\r\n"));
+            let body = r#"{"mode":"unrestricted","remaining":12.5,"unit":"USD"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        let mut cfg = balance_probe_preset("sub2api").unwrap();
+        cfg.url_template = "{{baseUrl}}/api/v1/user/balance".to_string();
+        cfg.remaining_path = Some("data.balance".to_string());
+        let balance = execute_balance_probe(
+            &reqwest::Client::new(),
+            &cfg,
+            &format!("http://{addr}/v1"),
+            &[],
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(balance.remaining, Some(12.5));
+        assert_eq!(balance.used, None);
+        assert_eq!(balance.limit, None);
+    }
+
+    #[tokio::test]
+    async fn chat_and_messages_probe_streaming_with_non_streaming_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (path, streaming, response) in [
+                ("/v1/chat/completions", true, "200 OK"),
+                ("/v1/messages", true, "400 Bad Request"),
+                ("/v1/messages", false, "200 OK"),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let flag = format!("\"stream\":{streaming}");
+                loop {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&request).contains(&flag) {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                let accept = if streaming { "text/event-stream" } else { "application/json" };
+                assert!(request.starts_with(&format!("post {path} http/1.1\r\n")));
+                assert!(request.contains(&format!("accept: {accept}\r\n")));
+                let response = format!("HTTP/1.1 {response}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::new();
+        let endpoint = ProtocolEndpointConfig::new(format!("http://{addr}"));
+        for protocol in [Protocol::OpenAiChat, Protocol::AnthropicMessages] {
+            assert_eq!(
+                probe_single_protocol(&client, &endpoint, protocol, "gpt-6.2-sol", &[]).await,
+                ProtocolProbeStatus::Supported,
+            );
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]

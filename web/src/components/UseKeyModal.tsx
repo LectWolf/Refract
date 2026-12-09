@@ -58,9 +58,11 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
   const buildMagpieUrl = () => {
     const params = new URLSearchParams([
       ['name', `Refract-${keyItem?.group_slug || 'default'}`],
-      ['base_url', `${origin}/v1`],
-      ['api_key', effectiveKey],
-      ['type', 'openai'],
+      ['chat', `${origin}/v1`],
+      ['responses', `${origin}/v1`],
+      ['anthropic', origin],
+      ['gemini', `${origin}/v1beta`],
+      ['key', effectiveKey],
     ]);
     return `magpie://import?${params.toString()}`;
   };

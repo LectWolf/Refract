@@ -1454,6 +1454,7 @@ pub struct AppState {
     pub cache: Arc<HotCache>,
     pub ledger: Arc<RwLock<Option<LedgerWorkerHandle>>>,
     pub mem_logs: Arc<InMemoryLedgerSink>,
+    pub(crate) group_status_samples: Arc<tokio::sync::Mutex<HashMap<&'static str, Arc<crate::routes::GroupStatusSample>>>>,
     pub records: Arc<RwLock<LocalRuntimeRecords>>,
     pub pg: Option<PgStore>,
     pub redis: Option<RedisCoordinator>,
@@ -1507,6 +1508,7 @@ impl AppState {
             cache,
             ledger: Arc::new(RwLock::new(Some(ledger_handle))),
             mem_logs,
+            group_status_samples: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg: None,
             redis: None,
@@ -1537,8 +1539,9 @@ impl AppState {
         let driver = Arc::new(UpstreamDriver::new(clients.clone(), creds.clone()));
         let router = Arc::new(RouterEngine::default());
         let cache = Arc::new(HotCache::default());
+        const RECENT_LOG_LIMIT: usize = 12_000;
         let mem_logs = Arc::new(if cfg.database_url.is_some() {
-            InMemoryLedgerSink::default()
+            InMemoryLedgerSink::with_recent_limit(RECENT_LOG_LIMIT)
         } else {
             cfg.local_logs_path
                 .clone()
@@ -1591,7 +1594,7 @@ impl AppState {
             .and_then(|p| p.parent().map(|dir| dir.join("site_state.json")));
 
         let loaded_blob: Option<SitePersistBlob> = if let Some(store) = &pg {
-            if let Ok(rows) = store.load_recent_request_logs(5000).await
+            if let Ok(rows) = store.load_recent_request_logs(RECENT_LOG_LIMIT as i64).await
                 && !rows.is_empty()
             {
                 mem_logs.batches.lock().await.push(rows);
@@ -1745,6 +1748,7 @@ impl AppState {
             cache,
             ledger: Arc::new(RwLock::new(Some(ledger_handle))),
             mem_logs,
+            group_status_samples: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg,
             redis,
@@ -2017,14 +2021,6 @@ impl AppState {
             }
             drop(guard);
             self.cache.invalidate_all().await;
-        }
-        if self.pg.is_some() {
-            let mut batches = self.mem_logs.batches.lock().await;
-            batches.push(vec![event.clone()]);
-            if batches.len() > 256 {
-                let drain_n = batches.len().saturating_sub(256);
-                batches.drain(0..drain_n);
-            }
         }
         if let Some(handle) = self.ledger.read().await.as_ref() {
             let _ = handle.enqueue(event);

@@ -68,9 +68,14 @@ pub trait LedgerSink: Send + Sync {
 pub struct InMemoryLedgerSink {
     pub batches: Mutex<Vec<Vec<RequestChargeEvent>>>,
     persist_path: Option<PathBuf>,
+    recent_limit: Option<usize>,
 }
 
 impl InMemoryLedgerSink {
+    pub fn with_recent_limit(limit: usize) -> Self {
+        Self { recent_limit: Some(limit), ..Self::default() }
+    }
+
     pub fn with_persist_path(path: PathBuf) -> Self {
         let mut initial_batches = Vec::new();
         if path.is_file() {
@@ -92,6 +97,7 @@ impl InMemoryLedgerSink {
         Self {
             batches: Mutex::new(initial_batches),
             persist_path: Some(path),
+            recent_limit: None,
         }
     }
 
@@ -134,7 +140,24 @@ impl InMemoryLedgerSink {
 #[async_trait]
 impl LedgerSink for InMemoryLedgerSink {
     async fn flush_batch(&self, batch: Vec<RequestChargeEvent>) -> Result<(), CanonicalError> {
-        self.batches.lock().await.push(batch);
+        {
+            let mut batches = self.batches.lock().await;
+            batches.push(batch);
+            if let Some(limit) = self.recent_limit {
+                let mut excess = batches.iter().map(Vec::len).sum::<usize>().saturating_sub(limit);
+                let full_batches = batches.iter().take_while(|batch| {
+                    if excess < batch.len() {
+                        return false;
+                    }
+                    excess -= batch.len();
+                    true
+                }).count();
+                batches.drain(..full_batches);
+                if excess > 0 && let Some(oldest) = batches.first_mut() {
+                    oldest.drain(..excess);
+                }
+            }
+        }
         if self.persist_path.is_some() {
             self.persist_snapshot().await;
         }

@@ -257,8 +257,7 @@ export function UsageRecordsPage({
     return RANGE_PRESETS.find((r) => r.value === preset)?.label ?? '近24小时';
   }, [preset, appliedCustom]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
       let start: string | undefined;
       let end: string | undefined;
@@ -288,12 +287,13 @@ export function UsageRecordsPage({
         billing_type: billingTypeFilter,
         protocol: protocolFilter !== 'all' ? protocolFilter : undefined,
         execution_path: isAdmin && scope === 'all' ? execPathFilter : undefined,
-      });
+      }, signal);
+      if (signal.aborted) return;
       setReport(res);
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (!signal.aborted) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [
     preset,
@@ -315,10 +315,17 @@ export function UsageRecordsPage({
   ]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setReport(null);
+    setSelectedError(null);
     const t = window.setTimeout(() => {
-      void load();
+      void load(controller.signal);
     }, 180);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      controller.abort();
+    };
   }, [load]);
 
   useEffect(() => {
@@ -423,8 +430,17 @@ export function UsageRecordsPage({
   };
 
   const summary = report?.summary;
-  const items = report?.items ?? [];
-  const errorItems = report?.error_items ?? [];
+  const items = useMemo(() => {
+    const successful = (report?.items ?? []).filter((item) => item.status_code < 400 && !item.error_kind);
+    return [...new Map(successful.map((item) => [item.id, item])).values()];
+  }, [report]);
+  const errorItems = useMemo(() => {
+    const successfulIds = new Set(items.map((item) => item.id));
+    const errors = (report?.error_items ?? []).filter(
+      (item) => (item.status_code >= 400 || item.error_kind) && !successfulIds.has(item.id),
+    );
+    return [...new Map(errors.map((item) => [item.id, item])).values()];
+  }, [report, items]);
   const activeRecords = activeTab === 'details' ? items : errorItems;
   const totalPages = Math.max(1, Math.ceil(activeRecords.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -896,11 +912,6 @@ export function UsageRecordsPage({
             >
               <AlertTriangle className="h-3.5 w-3.5" />
               <span>错误请求</span>
-              {errorItems.length > 0 && (
-                <span className="font-mono-num rounded-full bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-300">
-                  {errorItems.length}
-                </span>
-              )}
               {activeTab === 'errors' && (
                 <span className="absolute right-0 bottom-0 left-0 h-0.5 rounded-full bg-rose-500" />
               )}
@@ -939,7 +950,9 @@ export function UsageRecordsPage({
           </div>
         </div>
 
-        {activeTab === 'details' ? (
+        {loading ? (
+          <div className="px-5 py-8 text-center text-xs text-neutral-400">正在加载使用记录...</div>
+        ) : activeTab === 'details' ? (
           <>
             <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-left text-[11px]">

@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -11,11 +11,12 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import { ModelMarketplaceView } from '../components/ModelMarketplaceView';
 import { PublicNavbar } from '../components/PublicNavbar';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { getPublicCatalog, getUserApiKey, getV1Models } from '../lib/api';
 import type { AuthUser, PublicCatalog } from '../lib/types';
+
+const ModelMarketplaceView = lazy(() => import('../components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
 
 interface LandingPageProps {
   path: string;
@@ -399,7 +400,9 @@ curl ${apiBaseV1}/chat/completions \\
       {/* Model Marketplace */}
       {!isDocsRoute && (
         <section className="mx-auto max-w-[1680px] px-4 py-12 sm:px-6 lg:px-8">
-          <ModelMarketplaceView />
+          <Suspense fallback={<p className="py-8 text-center text-xs text-neutral-500">正在加载模型广场…</p>}>
+            <ModelMarketplaceView />
+          </Suspense>
         </section>
       )}
 

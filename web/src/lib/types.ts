@@ -111,6 +111,7 @@ export interface BalanceProbeResult {
   used: number | null;
   limit: number | null;
   remaining: number | null;
+  unlimited?: boolean;
   raw: unknown;
 }
 
@@ -257,6 +258,12 @@ export interface AccountHealth {
   reason?: string;
 }
 
+export interface AccountQuotaWindowStats {
+  requests: number;
+  total_tokens: number;
+  value_nano_cny?: number | null;
+}
+
 export interface AccountWithHealth {
   account: AccountAdminRecord;
   health: AccountHealth;
@@ -276,8 +283,8 @@ export interface AccountWithHealth {
   oauth_email?: string | null;
   oauth_plan_type?: string | null;
   oauth_subscription_expires_at?: string | null;
-  window_5h_stats?: { requests: number; total_tokens: number } | null;
-  window_7d_stats?: { requests: number; total_tokens: number } | null;
+  window_5h_stats?: AccountQuotaWindowStats | null;
+  window_7d_stats?: AccountQuotaWindowStats | null;
 }
 
 export interface AccountWindowStats {
@@ -322,6 +329,19 @@ export interface AccountUsageStats {
     status_code: number;
     message: string;
   }[];
+}
+
+export type SelfAccountStatsRange = '90m' | '24h' | '7d';
+
+export interface SelfAccountUsageStats extends AccountUsageStats {
+  windows: AccountUsageStats['windows'] & { '90m': AccountWindowStats };
+  buckets: Array<{
+    start_at: string;
+    end_at: string;
+    total: number;
+    success: number;
+    avg_ttft_ms: number | null;
+  }>;
 }
 
 export interface TokenPriceCny {
@@ -822,6 +842,8 @@ export interface UserApiKeyItem {
   self_account_ids?: string[];
 }
 
+export type ChannelMonitorScope = 'platform' | 'self_accounts';
+
 export interface ChannelMonitorItem {
   id: string;
   name: string;
@@ -829,6 +851,7 @@ export interface ChannelMonitorItem {
   group_ids?: string[];
   group_name: string;
   group_names?: string[];
+  owner_username?: string | null;
   role: AccountRole;
   enabled: boolean;
   health: string;

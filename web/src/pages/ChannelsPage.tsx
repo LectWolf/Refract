@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Coins,
+  CalendarClock,
   Copy,
   Download,
   ExternalLink,
@@ -61,6 +62,7 @@ import {
   fetchAccountModels,
   generateOAuthUrl,
   getAccountStats,
+  getAccountResetCredits,
   importAccounts,
   normalizeErrorMessage,
   probeAccountBalance,
@@ -69,6 +71,7 @@ import {
   probeAllAccountBalances,
   refreshAccountOAuth,
   refreshOAuthToken,
+  replaceAccountOAuth,
   setAccountBalanceProbe,
   updateAccountProxy,
   upsertAccount,
@@ -105,6 +108,25 @@ interface Props {
 
 type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
+
+function ChannelSubscription({ account }: { account: AccountWithHealth }) {
+  const { oauth_email: email, oauth_plan_type: plan, oauth_subscription_expires_at: expiresAt } = account;
+  const date = expiresAt ? new Date(expiresAt) : null;
+  const expiry = date && Number.isFinite(date.getTime()) ? date : null;
+  if (!plan && !expiry) return null;
+  const expired = expiry != null && expiry.getTime() <= Date.now();
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]" title={email ?? undefined}>
+      {plan && <span className="rounded bg-violet-500/12 px-1.5 font-medium uppercase text-violet-600 dark:text-violet-300">{plan}</span>}
+      {expiry && (
+        <span className={`font-mono-num inline-flex items-center gap-1 ${expired ? 'text-rose-500' : 'text-neutral-500 dark:text-neutral-400'}`}>
+          <CalendarClock className="h-3 w-3" />
+          {expired ? '订阅已到期' : '订阅到期'} {expiry.toLocaleDateString('sv-SE')}
+        </span>
+      )}
+    </div>
+  );
+}
 
 function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
   switch (preset) {
@@ -152,9 +174,9 @@ function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
         url_template: '{{baseUrl}}/v1/usage',
         method: 'GET',
         extra_headers: [['Authorization', 'Bearer {{apiKey}}']],
-        used_path: 'data.used_balance',
-        limit_path: 'data.total_balance',
-        remaining_path: 'data.remaining_balance',
+        used_path: 'quota.used',
+        limit_path: 'quota.limit',
+        remaining_path: 'remaining',
         unit_divisor: 1,
         template: 'sub2api',
         interval_secs: 300,
@@ -256,10 +278,15 @@ export function ChannelsPage({
     left: number;
   } | null>(null);
   const [pendingDeleteAccId, setPendingDeleteAccId] = useState<string | null>(null);
+  const [pendingOAuthIds, setPendingOAuthIds] = useState<string[]>([]);
+  const [creditTarget, setCreditTarget] = useState<AccountAdminRecord | null>(null);
+  const [creditResult, setCreditResult] = useState<Awaited<ReturnType<typeof getAccountResetCredits>> | null>(null);
+  const [creditError, setCreditError] = useState('');
 
   // Add/Edit Channel Dialog (default platform: 'custom' 通用中转, empty bound groups)
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAccId, setEditingAccId] = useState<string | null>(null);
+  const [reauthorizing, setReauthorizing] = useState(false);
   const [step, setStep] = useState<1 | 2>(1);
 
   const [aName, setAName] = useState('');
@@ -437,16 +464,29 @@ export function ChannelsPage({
         setPendingDeleteAccId(null);
       }
     };
-    const onScrollOrResize = () => setMoreMenuState(null);
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('[data-channel-more-menu]')) return;
+      setMoreMenuState(null);
+    };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
-    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
-      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [moreMenuState]);
+
+  useEffect(() => {
+    if (!creditTarget) return;
+    const controller = new AbortController();
+    getAccountResetCredits(creditTarget.id, controller.signal).then(
+      (result) => { if (!controller.signal.aborted) setCreditResult(result); },
+      (error: Error) => { if (!controller.signal.aborted) setCreditError(normalizeErrorMessage(error.message)); },
+    );
+    return () => controller.abort();
+  }, [creditTarget]);
 
   function openMoreMenu(id: string, btnEl: HTMLButtonElement) {
     if (moreMenuState?.id === id) {
@@ -455,9 +495,10 @@ export function ChannelsPage({
     }
     const rect = btnEl.getBoundingClientRect();
     const menuW = 168;
-    const menuH = 210;
+    const oauth = accounts.find((row) => row.account.id === id)?.account.credential_kind.startsWith('oauth');
+    const menuH = Math.min(oauth ? 330 : 230, window.innerHeight - 16);
     const spaceBelow = window.innerHeight - rect.bottom;
-    const top = spaceBelow < menuH && rect.top > menuH ? rect.top - menuH - 6 : rect.bottom + 6;
+    const top = Math.max(8, Math.min(spaceBelow < menuH ? rect.top - menuH - 6 : rect.bottom + 6, window.innerHeight - menuH - 8));
     const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
     setMoreMenuState({ id, top, left });
   }
@@ -616,6 +657,7 @@ export function ChannelsPage({
 
   function openAddModal() {
     setEditingAccId(null);
+    setReauthorizing(false);
     setStep(1);
     setAName('');
     setANote('');
@@ -675,7 +717,7 @@ export function ChannelsPage({
     setModalOpen(true);
   }
 
-  function openEditModal(item: AccountWithHealth) {
+  function openEditModal(item: AccountWithHealth, reauthorize = false) {
     const acc = item.account;
     const platKey = resolvePlatformKey(acc.platform ?? 'custom');
     const spec = getPlatformSpec(platKey);
@@ -686,12 +728,13 @@ export function ChannelsPage({
         : spec.accountTypes.find((t) => t.authMode !== 'oauth')?.id || spec.accountTypes[0].id);
 
     setEditingAccId(acc.id);
-    setStep(1);
+    setReauthorizing(reauthorize);
+    setStep(reauthorize ? 2 : 1);
     setAName(acc.name);
     setANote(acc.note ?? '');
     setAPlatform(platKey);
     setAAccountType(inferredType);
-    setAOauthMethod('token');
+    setAOauthMethod(reauthorize ? 'browser' : 'token');
     setARole(acc.role);
     setAPriority(String(acc.priority));
     setAConcurrency(acc.concurrency_limit != null ? String(acc.concurrency_limit) : '');
@@ -1155,6 +1198,13 @@ export function ChannelsPage({
         session_id: oauthSessionId,
         callback_input: oauthCallbackInput.trim(),
       });
+      if (reauthorizing && editingAccId) {
+        await replaceAccountOAuth(editingAccId, selectedTypeSpec.oauthProvider ?? 'chat_gpt_codex', tok);
+        setModalOpen(false);
+        onNotify('渠道已重新授权', 'success');
+        onRefresh();
+        return;
+      }
       setAOauthAccess(tok.access_token);
       setAOauthRefresh(tok.refresh_token);
       setAOauthExpiresAt(tok.expires_at_epoch_secs);
@@ -1185,6 +1235,25 @@ export function ChannelsPage({
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
       setOauthExchanging(false);
+    }
+  }
+
+  async function runOAuthAction(item: AccountWithHealth, refreshToken: boolean) {
+    const id = item.account.id;
+    setMoreMenuState(null);
+    setPendingOAuthIds((ids) => [...ids, id]);
+    try {
+      if (refreshToken) await refreshAccountOAuth(id);
+      else await probeAccountUsage(id);
+      onNotify(refreshToken ? 'OAuth 令牌已刷新' : '5h / 7d 窗口额度已刷新', 'success');
+      onRefresh();
+    } catch (error) {
+      onNotify(normalizeErrorMessage((error as Error).message), 'error', {
+        label: '重新授权',
+        onClick: () => openEditModal(item, true),
+      });
+    } finally {
+      setPendingOAuthIds((ids) => ids.filter((pendingId) => pendingId !== id));
     }
   }
 
@@ -1405,6 +1474,7 @@ export function ChannelsPage({
       return;
     }
     setBalTesting(true);
+    setBalResult(null);
     try {
       const res = await probeAccountBalance(balTarget.id, buildBalancePayload());
       setBalResult(res);
@@ -1784,6 +1854,7 @@ export function ChannelsPage({
                               {acc.note ? `${acc.note} · ` : ''}
                               {acc.runtime.endpoint.base_url}
                             </div>
+                            <ChannelSubscription account={row} />
                           </div>
                         </div>
                       </td>
@@ -1862,7 +1933,9 @@ export function ChannelsPage({
                                 : 'text-amber-600 dark:text-amber-400'
                           }`}
                         >
-                          {acc.last_balance?.remaining != null
+                          {acc.last_balance?.unlimited
+                            ? '余额不限额'
+                            : acc.last_balance?.remaining != null
                             ? `余 ${acc.last_balance.remaining.toFixed(2)}`
                             : acc.last_balance?.limit != null
                               ? `额 ${acc.last_balance.limit.toFixed(2)}`
@@ -1877,28 +1950,6 @@ export function ChannelsPage({
                             quota={acc.oauth_quota}
                             window5hStats={row.window_5h_stats}
                             window7dStats={row.window_7d_stats}
-                            oauthExpiresAt={row.oauth_expires_at}
-                            oauthEmail={row.oauth_email}
-                            oauthPlanType={row.oauth_plan_type}
-                            oauthSubscriptionExpiresAt={row.oauth_subscription_expires_at}
-                            onProbeUsage={async () => {
-                              try {
-                                await probeAccountUsage(acc.id);
-                                onNotify('5h / 7d 窗口额度已刷新', 'success');
-                                onRefresh();
-                              } catch (e) {
-                                onNotify(normalizeErrorMessage((e as Error).message), 'error');
-                              }
-                            }}
-                            onRefreshOAuth={async () => {
-                              try {
-                                await refreshAccountOAuth(acc.id);
-                                onNotify('OAuth 令牌已刷新', 'success');
-                                onRefresh();
-                              } catch (e) {
-                                onNotify(normalizeErrorMessage((e as Error).message), 'error');
-                              }
-                            }}
                           />
                         </div>
                       </td>
@@ -1949,7 +2000,7 @@ export function ChannelsPage({
                           </Tooltip>
                           <button
                             type="button"
-                            onClick={() => openEditModal({ account: acc, health, active_concurrency })}
+                            onClick={() => openEditModal(row)}
                             className="btn-secondary h-7 px-2.5 text-[11px]"
                           >
                             <Pencil className="h-3 w-3" />
@@ -1959,6 +2010,7 @@ export function ChannelsPage({
                             <button
                               type="button"
                               data-channel-more-wrap
+                              aria-label={`更多操作 · ${acc.name}`}
                               onClick={(e) => openMoreMenu(acc.id, e.currentTarget)}
                               className="btn-secondary h-7 px-2 text-[11px]"
                             >
@@ -1980,7 +2032,8 @@ export function ChannelsPage({
 
           {/* Mobile Compact Cards */}
           <div className="divide-y divide-neutral-200/70 md:hidden dark:divide-white/8">
-            {pagedAccounts.map(({ account: acc, health, active_concurrency }) => {
+            {pagedAccounts.map((row) => {
+              const { account: acc, active_concurrency } = row;
               const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
               const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
               const isEnabled = acc.enabled ?? true;
@@ -2017,6 +2070,7 @@ export function ChannelsPage({
                         <div className="mt-0.5 truncate font-mono text-[10px] text-neutral-400">
                           {acc.runtime.endpoint.base_url}
                         </div>
+                        <ChannelSubscription account={row} />
                       </div>
                     </div>
                     <Switch size="sm" checked={isEnabled} onChange={() => handleToggleEnabled(acc)} />
@@ -2051,7 +2105,7 @@ export function ChannelsPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => openEditModal({ account: acc, health, active_concurrency })}
+                      onClick={() => openEditModal(row)}
                       className="btn-secondary h-7 px-2.5 text-[11px]"
                     >
                       <Pencil className="h-3 w-3" />
@@ -2060,6 +2114,7 @@ export function ChannelsPage({
                     <button
                       type="button"
                       data-channel-more-wrap
+                      aria-label={`更多操作 · ${acc.name}`}
                       onClick={(e) => openMoreMenu(acc.id, e.currentTarget)}
                       className="btn-secondary h-7 px-2 text-[11px]"
                     >
@@ -2096,6 +2151,20 @@ export function ChannelsPage({
           if (!item) return null;
           const acc = item.account;
           const isPendingDel = pendingDeleteAccId === acc.id;
+          const isOAuth = acc.credential_kind.startsWith('oauth');
+          const isCodexOAuth = acc.credential_kind === 'oauth:ChatGptCodex' || (isOAuth && acc.platform === 'openai');
+          const oauthPending = pendingOAuthIds.includes(acc.id);
+          const oauthActions = [
+            { label: '查询额度', icon: Radar, action: () => void runOAuthAction(item, false) },
+            { label: '刷新令牌', icon: RefreshCw, action: () => void runOAuthAction(item, true) },
+            { label: '重新授权', icon: KeyRound, action: () => { setMoreMenuState(null); openEditModal(item, true); } },
+            ...(isCodexOAuth ? [{ label: '查看重置次数', icon: CalendarClock, action: () => {
+              setMoreMenuState(null);
+              setCreditResult(null);
+              setCreditError('');
+              setCreditTarget(acc);
+            } }] : []),
+          ];
           return createPortal(
             <div
               data-channel-more-menu
@@ -2104,9 +2173,10 @@ export function ChannelsPage({
                 top: moreMenuState.top,
                 left: moreMenuState.left,
                 width: 168,
+                maxHeight: window.innerHeight - moreMenuState.top - 8,
                 zIndex: 120,
               }}
-              className="rounded-xl border border-neutral-200/90 bg-white/98 p-1.5 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#18181D]/98"
+              className="overflow-y-auto rounded-xl border border-neutral-200/90 bg-white/98 p-1.5 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#18181D]/98"
             >
               <button
                 type="button"
@@ -2119,6 +2189,23 @@ export function ChannelsPage({
                 <Eye className="h-3.5 w-3.5 text-neutral-400" />
                 渠道详情
               </button>
+              {isOAuth && (
+                <>
+                  {oauthActions.map(({ label, icon: Icon, action }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={action}
+                      disabled={oauthPending}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 disabled:opacity-50 dark:text-neutral-200 dark:hover:bg-white/8"
+                    >
+                      <Icon className="h-3.5 w-3.5 text-sky-500" />
+                      {label}
+                    </button>
+                  ))}
+                  <div className="my-1 border-t border-neutral-200/70 dark:border-white/8" />
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -2206,15 +2293,40 @@ export function ChannelsPage({
           );
         })()}
 
+      <Dialog open={Boolean(creditTarget)} onClose={() => setCreditTarget(null)} title={`${creditTarget?.name ?? ''} · Codex 重置次数`} maxWidthClass="max-w-sm">
+        {creditError ? (
+          <p className="text-xs text-rose-500">{creditError}</p>
+        ) : creditResult ? (
+          <div className="space-y-3">
+            <div className="surface-subtle flex items-center justify-between rounded-xl p-3">
+              <span className="text-xs text-neutral-500 dark:text-neutral-400">剩余重置次数</span>
+              <strong className="font-mono-num text-base">{creditResult.available_count} 次</strong>
+            </div>
+            {creditResult.expirations.length > 0 && (
+              <div className="space-y-1 text-xs text-neutral-600 dark:text-neutral-300">
+                <div className="font-medium">到期明细</div>
+                <ul className="max-h-48 space-y-1 overflow-auto font-mono-num text-[11px]">
+                  {creditResult.expirations.map((expiration, index) => (
+                    <li key={`${expiration}-${index}`}>{new Date(expiration).toLocaleString('zh-CN', { hour12: false })}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="py-2 text-xs text-neutral-500 dark:text-neutral-400">正在查询上游重置次数…</p>
+        )}
+      </Dialog>
+
       {/* Add / Edit Channel Dialog (LinkSyncx-style 14-platform + dynamic AccountType + 2-Step OAuth) */}
       <Dialog
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editingAccId ? '编辑账号' : '添加账号'}
+        title={reauthorizing ? `重新授权 · ${aName}` : editingAccId ? '编辑账号' : '添加账号'}
         maxWidthClass="max-w-4xl"
       >
         {/* 2-Step OAuth Indicator */}
-        {isOAuthBrowserFlow && (
+        {isOAuthBrowserFlow && !reauthorizing && (
           <div className="mb-5 flex items-center justify-center gap-4 border-b border-neutral-200/70 pb-4 dark:border-white/8">
             <div className="flex items-center gap-2">
               <span
@@ -2428,7 +2540,6 @@ export function ChannelsPage({
                   <div className="text-[11px] text-neutral-600 dark:text-neutral-300">
                     当前凭据：{aOauthEmail || '已授权'}{aOauthPlanType ? ` · ${aOauthPlanType}` : ''}
                     {aOauthSubExpiresAt ? ` · 订阅到期 ${new Date(aOauthSubExpiresAt).toLocaleDateString('zh-CN')}` : ''}
-                    {aOauthExpiresAt ? ` · 令牌过期 ${new Date(aOauthExpiresAt * 1000).toLocaleString('zh-CN')}` : ''}
                   </div>
                 )}
               </div>
@@ -3188,7 +3299,7 @@ export function ChannelsPage({
                   className="btn-secondary h-8 px-3 text-[11px]"
                 >
                   <RefreshCw className={`h-3 w-3 ${oauthGenerating ? 'animate-spin' : ''}`} />
-                  重新生成链接
+                  {oauthAuthUrl ? '重新生成链接' : '生成授权链接'}
                 </button>
               </div>
 
@@ -3239,11 +3350,11 @@ export function ChannelsPage({
             <div className="flex items-center justify-between pt-2">
               <button
                 type="button"
-                onClick={() => setStep(1)}
+                onClick={() => reauthorizing ? setModalOpen(false) : setStep(1)}
                 className="btn-secondary h-9 px-4 text-xs"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                上一步
+                {!reauthorizing && <ArrowLeft className="h-3.5 w-3.5" />}
+                {reauthorizing ? '取消' : '上一步'}
               </button>
               <button
                 type="button"
@@ -3251,7 +3362,7 @@ export function ChannelsPage({
                 onClick={handleExchangeAndSave}
                 className="btn-primary h-9 px-5 text-xs"
               >
-                {oauthExchanging ? '兑换令牌中...' : savingAcc ? '创建中...' : '兑换凭据并创建渠道'}
+                {oauthExchanging ? '兑换令牌中...' : savingAcc ? '保存中...' : reauthorizing ? '保存新授权' : '兑换凭据并创建渠道'}
               </button>
             </div>
           </div>
@@ -3408,15 +3519,17 @@ export function ChannelsPage({
           {balResult && (
             <div className="surface-subtle space-y-2 rounded-xl p-3">
               <div className="flex flex-wrap gap-3 text-[11px]">
-                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                  剩余：{balResult.remaining ?? '-'}
-                </span>
-                <span className="text-neutral-600 dark:text-neutral-300">
-                  已用：{balResult.used ?? '-'}
-                </span>
-                <span className="text-neutral-600 dark:text-neutral-300">
-                  总额：{balResult.limit ?? '-'}
-                </span>
+                {balResult.unlimited && <span>不限额</span>}
+                {balResult.remaining != null && (
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    剩余：{balResult.remaining}
+                  </span>
+                )}
+                {balResult.used != null && <span>已用：{balResult.used}</span>}
+                {balResult.limit != null && <span>总额：{balResult.limit}</span>}
+                {!balResult.unlimited && balResult.remaining == null && balResult.used == null && balResult.limit == null && (
+                  <span className="text-neutral-500">上次探测未读取到余额，请重新测试。</span>
+                )}
               </div>
               <pre className="max-h-32 overflow-auto rounded-lg bg-black/5 p-2 font-mono text-[10px] text-neutral-600 dark:bg-black/30 dark:text-neutral-300">
                 {JSON.stringify(balResult.raw, null, 2)}
@@ -4055,7 +4168,9 @@ export function ChannelsPage({
                     {acc.last_balance && (
                       <span className="font-mono-num rounded-md bg-amber-500/10 px-2.5 py-1 text-amber-600 dark:text-amber-400">
                         余额：
-                        {acc.last_balance.remaining != null
+                        {acc.last_balance.unlimited
+                          ? '不限额'
+                          : acc.last_balance.remaining != null
                           ? `剩余 ${acc.last_balance.remaining.toFixed(2)}`
                           : acc.last_balance.limit != null
                             ? `总额 ${acc.last_balance.limit.toFixed(2)}`

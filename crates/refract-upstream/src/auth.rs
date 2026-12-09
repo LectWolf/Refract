@@ -351,6 +351,21 @@ impl CredentialManager {
         self.store.read().await.get(account_id).cloned()
     }
 
+    pub async fn update_oauth_metadata(
+        &self,
+        account_id: &str,
+        provider: OAuthProvider,
+        updated: &OAuthTokenState,
+    ) {
+        let mut store = self.store.write().await;
+        if let Some(AccountCredential::OAuth { provider: current_provider, state }) = store.get_mut(account_id)
+            && *current_provider == provider && state.access_token == updated.access_token
+            && state.refresh_token == updated.refresh_token
+        {
+            *state = updated.clone();
+        }
+    }
+
     pub async fn snapshot_all(&self) -> HashMap<String, AccountCredential> {
         self.store.read().await.clone()
     }
@@ -371,14 +386,7 @@ impl CredentialManager {
         self.sf
             .work(format!("force:{acc_id}"), move || async move {
                 let refreshed = refresher_c.refresh(provider, &state).await?;
-                store_c.write().await.insert(
-                    acc_id,
-                    AccountCredential::OAuth {
-                        provider,
-                        state: refreshed.clone(),
-                    },
-                );
-                Ok(refreshed)
+                store_refreshed_oauth(&store_c, &acc_id, provider, &state, refreshed).await
             })
             .await
     }
@@ -429,22 +437,14 @@ impl CredentialManager {
                     self.sf
                         .work(acc_id.clone(), move || async move {
                             // Re-read inside leader in case an earlier refresh already updated it.
-                            let latest = match store_c.read().await.get(&acc_id).cloned() {
-                                Some(AccountCredential::OAuth { state: s, .. }) => s,
-                                _ => state,
+                            let Some(AccountCredential::OAuth { provider, state: latest }) = store_c.read().await.get(&acc_id).cloned() else {
+                                return Err(CanonicalError::bad_request("OAuth 凭据已变更，请重试"));
                             };
                             if !force_refresh && !latest.is_expiring(now_epoch_secs()) {
                                 return Ok(latest);
                             }
                             let refreshed = refresher_c.refresh(provider, &latest).await?;
-                            store_c.write().await.insert(
-                                acc_id,
-                                AccountCredential::OAuth {
-                                    provider,
-                                    state: refreshed.clone(),
-                                },
-                            );
-                            Ok(refreshed)
+                            store_refreshed_oauth(&store_c, &acc_id, provider, &latest, refreshed).await
                         })
                         .await?
                 } else {
@@ -464,6 +464,26 @@ impl CredentialManager {
             }
         }
     }
+}
+
+async fn store_refreshed_oauth(
+    store: &RwLock<HashMap<String, AccountCredential>>,
+    account_id: &str,
+    provider: OAuthProvider,
+    previous: &OAuthTokenState,
+    refreshed: OAuthTokenState,
+) -> Result<OAuthTokenState, CanonicalError> {
+    let mut store = store.write().await;
+    let Some(AccountCredential::OAuth { provider: current_provider, state }) = store.get_mut(account_id) else {
+        return Err(CanonicalError::bad_request("OAuth 凭据已变更，请重试"));
+    };
+    if *current_provider != provider {
+        return Err(CanonicalError::bad_request("OAuth 平台已变更，请重试"));
+    }
+    if state.access_token == previous.access_token && state.refresh_token == previous.refresh_token {
+        *state = refreshed;
+    }
+    Ok(state.clone())
 }
 
 pub fn now_epoch_secs() -> i64 {

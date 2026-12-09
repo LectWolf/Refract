@@ -6,7 +6,7 @@ pub mod routes;
 pub mod smtp;
 pub mod state;
 
-pub const APP_VERSION: &str = "0.1.2.4";
+pub const APP_VERSION: &str = "0.1.2.5";
 pub const REPO_URL: &str = "https://github.com/LectWolf/Refract";
 
 pub use config::ServerConfig;

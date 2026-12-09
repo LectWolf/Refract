@@ -1739,6 +1739,13 @@ pub async fn execute_chat_request(
     .await
 }
 
+struct SelfAccountFailure {
+    error: CanonicalError,
+    account_id: Option<Uuid>,
+    protocol: Protocol,
+    path: ExecutionPath,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_self_accounts_chat(
     state: &AppState,
@@ -1758,7 +1765,7 @@ async fn try_self_accounts_chat(
     client_ip: Option<&str>,
     extra_headers: &[(String, String)],
     path_suffix: Option<&str>,
-) -> Result<Response, Option<CanonicalError>> {
+) -> Result<Response, Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiChat,
         Protocol::OpenAiResponses,
@@ -1784,7 +1791,7 @@ async fn try_self_accounts_chat(
     };
     candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
 
-    let mut last_err: Option<CanonicalError> = None;
+    let mut last_err = None;
     for acc in candidates {
         let has_explicit_mapping = acc.model_mapping.contains_key(model);
         let mapped = acc.model_mapping.get(model).cloned();
@@ -2127,7 +2134,12 @@ async fn try_self_accounts_chat(
                                 .await;
                         }
                     }
-                    last_err = Some(err);
+                    last_err = Some(SelfAccountFailure {
+                        error: err,
+                        account_id: Uuid::parse_str(&acc.id).ok(),
+                        protocol: upstream_protocol,
+                        path: execution_path,
+                    });
                     break;
                 }
             }
@@ -2318,32 +2330,35 @@ pub async fn execute_chat_request_full(
             Ok(resp) => return resp,
             Err(maybe_err) if key_snap.routing_mode == "self_only" => {
                 release_redis_conc(&state, conc_acquired, &conc_scope).await;
-                let final_err = maybe_err.unwrap_or_else(|| {
-                    CanonicalError::new(
+                let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
+                    error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
                         503,
                         format!("未匹配到支持模型 \"{model}\" 的可用自建账号，请检查「我的账号」配置"),
-                    )
+                    ),
+                    account_id: None,
+                    protocol: ingress,
+                    path: ExecutionPath::FastPath,
                 });
                 enqueue_failed_charge_event(
                     &state,
                     request_id,
                     &key_snap,
                     key_snap.group_id,
-                    None,
+                    failure.account_id,
                     &model,
                     ingress,
-                    ingress,
-                    ExecutionPath::FastPath,
+                    failure.protocol,
+                    failure.path,
                     request_mode,
                     reasoning_effort,
-                    &final_err,
+                    &failure.error,
                     req_started.elapsed().as_millis() as u64,
                     true,
                     client_ip.as_deref(),
                 )
                 .await;
-                return error_to_http_response(&final_err, ingress);
+                return error_to_http_response(&failure.error, ingress);
             }
             Err(_) => {
                 // `self_first`: fall through to paid platform group routing.
@@ -3308,7 +3323,7 @@ async fn try_self_accounts_image(
     model: &str,
     request_id: Uuid,
     client_ip: Option<&str>,
-) -> Result<(Bytes, &'static str), Option<CanonicalError>> {
+) -> Result<(Bytes, &'static str), Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiImage,
         Protocol::OpenAiChat,
@@ -3332,7 +3347,7 @@ async fn try_self_accounts_image(
     };
     candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
 
-    let mut last_err: Option<CanonicalError> = None;
+    let mut last_err = None;
     for acc in candidates {
         if !acc.allowed_models.is_empty()
             && !acc.allowed_models.iter().any(|m| m == "*" || m == model)
@@ -3443,7 +3458,12 @@ async fn try_self_accounts_image(
                             .await;
                     }
                 }
-                last_err = Some(err);
+                last_err = Some(SelfAccountFailure {
+                    error: err,
+                    account_id: Uuid::parse_str(&acc.id).ok(),
+                    protocol: upstream_protocol,
+                    path: execution_path,
+                });
             }
         }
     }
@@ -3482,32 +3502,35 @@ pub async fn execute_image_internal_with_ip(
         {
             Ok(ok) => return Ok(ok),
             Err(maybe_err) if key_snap.routing_mode == "self_only" => {
-                let err = maybe_err.unwrap_or_else(|| {
-                    CanonicalError::new(
+                let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
+                    error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
                         503,
                         format!("未匹配到支持生图模型 \"{model}\" 的可用自建账号"),
-                    )
+                    ),
+                    account_id: None,
+                    protocol: ingress,
+                    path: ExecutionPath::FastPath,
                 });
                 enqueue_failed_charge_event(
                     &state,
                     request_id,
                     &key_snap,
                     key_snap.group_id,
-                    None,
+                    failure.account_id,
                     &model,
                     ingress,
-                    ingress,
-                    ExecutionPath::FastPath,
+                    failure.protocol,
+                    failure.path,
                     "image".to_string(),
                     None,
-                    &err,
+                    &failure.error,
                     0,
                     true,
                     client_ip.as_deref(),
                 )
                 .await;
-                return Err(err);
+                return Err(failure.error);
             }
             Err(_) => {}
         }
