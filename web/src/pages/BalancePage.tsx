@@ -45,6 +45,7 @@ import type {
   UserBillingRecord,
   UserProfileData,
 } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
 
 interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
@@ -447,7 +448,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
 
           <div className="mt-5 space-y-3">
             <div className="flex items-center gap-2.5">
-              <input
+              <FormInput
                 value={redeemCode}
                 onChange={(e) => setRedeemCode(e.target.value)}
                 onKeyDown={(e) => {
@@ -569,7 +570,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                       <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 font-mono text-xs font-semibold text-neutral-400">
                         ¥
                       </span>
-                      <input
+                      <FormInput
                         type="number"
                         min={payInfo.min_amount_cny ?? 1}
                         max={payInfo.max_amount_cny ?? 5000}

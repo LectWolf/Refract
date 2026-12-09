@@ -116,6 +116,9 @@ export interface BalanceProbeResult {
   unlimited?: boolean;
   currency?: string;
   window_error?: string;
+  account_email?: string | null;
+  subscription_period_end?: string | null;
+  subscription_expires_at?: string | null;
   windows?: { period: BalanceQuotaPeriod; used: number; limit: number; unit?: 'credits'; starts_at?: string | null; resets_at: string | null }[];
   raw: unknown;
 }
@@ -173,6 +176,8 @@ export interface ManagedProxyRecord {
   last_error?: string | null;
   last_checked_at?: string | null;
   exit_ip?: string | null;
+  exit_country?: string | null;
+  platform_checks?: Record<string, boolean>;
 }
 
 export interface ClashSubscriptionRecord {
@@ -201,6 +206,7 @@ export interface ProxyPoolState {
   pool_items?: ManagedProxyRecord[];
   clash_subscriptions?: ClashSubscriptionRecord[];
   bound_counts?: Record<string, number>;
+  traffic?: Record<string, { today_bytes: number; total_bytes: number; active_connections: number; daily: { date: string; bytes: number }[] }>;
 }
 
 export interface AccountAdminRecord {
@@ -287,6 +293,7 @@ export interface AccountWithHealth {
   owner_username?: string | null;
   oauth_expires_at?: number | null;
   oauth_email?: string | null;
+  managed_command_code_balance?: boolean;
   oauth_plan_type?: string | null;
   oauth_subscription_expires_at?: string | null;
   window_5h_stats?: AccountQuotaWindowStats | null;
@@ -854,6 +861,7 @@ export type ChannelMonitorScope = 'platform' | 'self_accounts';
 export interface ChannelMonitorItem {
   id: string;
   name: string;
+  platform: string;
   group_id: string;
   group_ids?: string[];
   group_name: string;
@@ -877,6 +885,10 @@ export interface ChannelMonitorItem {
   avg_cache_hit_rate?: number;
   avg_ttft_ms?: number | null;
   avg_duration_ms?: number | null;
+  total_requests?: number;
+  success_rate?: number | null;
+  cache_hit_rate?: number | null;
+  buckets?: GroupStatusBucket[];
 }
 
 export interface UsageDimensionItem {
@@ -892,6 +904,7 @@ export interface UsageDimensionItem {
 
 export interface UsageSeriesPoint {
   label: string;
+  start_at?: string;
   requests: number;
   cache_read_tokens: number;
   input_tokens: number;

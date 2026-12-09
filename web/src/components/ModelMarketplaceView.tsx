@@ -22,6 +22,7 @@ import { ModelIcon } from './ModelIcon';
 import { PlatformIcon } from './PlatformIcon';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { LoadingSkeleton } from './ui/LoadingSkeleton';
+import { FormInput } from './ui/FormField';
 
 function VendorBadge({ vendor }: { vendor: string }) {
   const styles: Record<string, string> = {
@@ -390,7 +391,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-            <input
+            <FormInput
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索模型名 / 厂商..."

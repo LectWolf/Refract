@@ -6,6 +6,7 @@ import {
   Bell,
   ChevronDown,
   Coins,
+  ClipboardList,
   ExternalLink,
   FileText,
   Gift,
@@ -179,12 +180,24 @@ function pathToView(path: string, isAdmin: boolean): ViewKey {
   if (path.startsWith('/console/users')) return 'users';
   if (path.startsWith('/console/redeem')) return 'redeem';
   if (path.startsWith('/console/announcements')) return 'announcements';
-  if (path.startsWith('/console/settings')) return 'settings';
+  if (path.startsWith('/console/settings') || path.startsWith('/console/affiliates') || path.startsWith('/console/orders')) return 'settings';
   if (path.startsWith('/portal/billing')) return 'billing';
   if (path.startsWith('/portal/accounts')) return 'self_accounts';
   if (path.startsWith('/portal')) return 'keys';
   return isAdmin ? 'overview' : 'keys';
 }
+
+const adminOperations = {
+  affiliates: { label: '邀请返利', icon: Users, items: [
+    { path: '/console/affiliates/invites', label: '邀请记录', view: 'invites' },
+    { path: '/console/affiliates/commissions', label: '返利记录', view: 'commissions' },
+    { path: '/console/affiliates/transfers', label: '提取记录', view: 'transfers' },
+  ] },
+  orders: { label: '订单管理', icon: ClipboardList, items: [
+    { path: '/console/orders/overview', label: '支付概览', view: 'payment_overview' },
+    { path: '/console/orders/list', label: '订单管理', view: 'payment_orders' },
+  ] },
+} as const;
 
 const SEEN_POPUPS_KEY = 'refract_seen_popup_announcements_v1';
 const SEEN_BELL_KEY = 'refract_seen_bell_stamp_v1';
@@ -281,6 +294,29 @@ export function App() {
   const isAdmin = currentUser?.role === 'admin' || (!currentUser && hasTokenAccess);
   const canUseSelfAccounts = currentUser?.allow_self_accounts === true;
   const viewKey = pathToView(path, isAdmin);
+  const operationsPage = Object.values(adminOperations).flatMap((section) => [...section.items]).find((item) => item.path === path);
+  const [openOperations, setOpenOperations] = useState<Partial<Record<keyof typeof adminOperations, boolean>>>({});
+  function renderOperations(mobile = false) {
+    if (!isAdmin) return null;
+    return (Object.entries(adminOperations) as [keyof typeof adminOperations, typeof adminOperations[keyof typeof adminOperations]][]).map(([key, section]) => {
+      const active = section.items.some((item) => item.path === path);
+      const open = openOperations[key] ?? active;
+      const Icon = section.icon;
+      return <div key={key}>
+        <button type="button" aria-expanded={open} onClick={() => setOpenOperations((previous) => ({ ...previous, [key]: !open }))}
+          className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium hover:bg-neutral-200/50 dark:hover:bg-white/6 ${active ? 'bg-neutral-200/50 text-neutral-900 dark:bg-white/8 dark:text-white' : 'text-neutral-600 dark:text-neutral-400'}`}>
+          <Icon className="h-4 w-4" />{section.label}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
+        </button>
+        {open && <div className="ml-5 space-y-0.5 border-l border-neutral-200 pl-2 dark:border-white/10">
+          {section.items.map((item) => <button key={item.path} type="button" aria-current={path === item.path ? 'page' : undefined}
+            onClick={() => { if (mobile) setMobileNavOpen(false); navigate(item.path); }}
+            className={`block w-full rounded-lg px-3 py-2 text-left text-xs ${path === item.path ? 'bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300' : 'text-neutral-600 hover:bg-neutral-200/50 dark:text-neutral-400 dark:hover:bg-white/6'}`}>
+            {item.label}
+          </button>)}
+        </div>}
+      </div>;
+    });
+  }
   const isConsole = !['/', '/models', '/docs', '/login', '/register'].includes(path);
   const adminViewData = ADMIN_VIEW_DATA[viewKey as keyof typeof ADMIN_VIEW_DATA];
   const adminDataPending = isAdmin && adminViewData?.some((key) => {
@@ -849,7 +885,7 @@ export function App() {
   const avatarInitial = displayName.slice(0, 1).toUpperCase();
 
   const activeTitle =
-    visibleNavGroups.flatMap((g) => g.items).find((i) => i.key === viewKey)?.label ?? '控制台';
+    operationsPage?.label ?? visibleNavGroups.flatMap((g) => g.items).find((i) => i.key === viewKey)?.label ?? '控制台';
 
   const siteBrandName = siteSettings?.site_name?.trim() || 'Refract';
   const siteBrandSubtitle = siteSettings?.site_subtitle?.trim() || '全协议 AI 中转网关';
@@ -935,7 +971,7 @@ export function App() {
                   </div>
                   <div className="space-y-0.5">
                     {grp.items.map((item) => {
-                      const active = item.key === viewKey;
+                      const active = item.key === viewKey && !operationsPage;
                       return (
                         <button
                           key={item.path}
@@ -961,6 +997,7 @@ export function App() {
                         </button>
                       );
                     })}
+                    {grp.group === '网关与运营' && renderOperations()}
                   </div>
                 </div>
               ))}
@@ -1291,7 +1328,7 @@ export function App() {
                           </div>
                           <div className="space-y-0.5">
                             {grp.items.map((item) => {
-                              const active = item.key === viewKey;
+                              const active = item.key === viewKey && !operationsPage;
                               return (
                                 <button
                                   key={item.path}
@@ -1311,6 +1348,7 @@ export function App() {
                                 </button>
                               );
                             })}
+                            {grp.group === '网关与运营' && renderOperations(true)}
                           </div>
                         </div>
                       ))}
@@ -1344,7 +1382,7 @@ export function App() {
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               >
-                <Suspense fallback={<PageLoading />}>
+                <Suspense fallback={viewKey === 'studio' ? null : <PageLoading />}>
                 {adminDataPending ? <PageLoading /> : <>
                 {viewKey === 'overview' && isAdmin && (
                   <OverviewPage
@@ -1447,6 +1485,8 @@ export function App() {
                 )}
                 {viewKey === 'settings' && isAdmin && (
                   <SettingsPage
+                    key={operationsPage?.path ?? "settings"}
+                    operationsView={operationsPage?.view}
                     settings={settings}
                     onRefresh={refreshCurrentView}
                     onSiteSettingsChanged={loadPublicSiteAndAnnouncements}

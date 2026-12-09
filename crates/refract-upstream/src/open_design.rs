@@ -6,7 +6,9 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::probe::{BalanceProbeResult, BalanceQuotaWindow, extract_json_number};
+use crate::probe::{
+    BalanceProbeResult, BalanceQuotaWindow, account_email, billing_date, extract_json_number,
+};
 
 const CONTROL: &str = "https://amr-api.open-design.ai";
 const DEVICE_PATH: &str = "/api/v1/cli/device-authorizations";
@@ -35,7 +37,10 @@ pub struct DeviceAuthorization {
 
 pub enum DevicePoll {
     Pending,
-    Approved { control_key: String },
+    Approved {
+        control_key: String,
+        email: Option<String>,
+    },
     Ended,
 }
 
@@ -114,6 +119,7 @@ fn parse_device_poll(
         if let Some(key) = control_key {
             return Ok(DevicePoll::Approved {
                 control_key: key.to_owned(),
+                email: account_email(&body["user"]["email"]),
             });
         }
     }
@@ -157,20 +163,9 @@ pub(crate) async fn probe(
             "Open Design 额度查询仅支持官方 HTTPS 渠道",
         ));
     }
-    let key = headers
-        .iter()
-        .find_map(|(name, value)| {
-            if !name.eq_ignore_ascii_case("authorization") {
-                return None;
-            }
-            value.strip_prefix("Bearer ").map(str::trim).filter(|key| {
-                key.strip_prefix("vela_ctrl_")
-                    .is_some_and(|suffix| !suffix.is_empty())
-            })
-        })
-        .ok_or_else(|| {
-            CanonicalError::bad_request("Open Design 额度查询需要 vela_ctrl_ 开头的控制密钥")
-        })?;
+    let key = control_key(headers).ok_or_else(|| {
+        CanonicalError::bad_request("Open Design 额度查询需要 vela_ctrl_ 开头的控制密钥")
+    })?;
 
     let root = Url::parse(CONTROL).expect("invalid Open Design control URL");
     let workspace = get_json(
@@ -188,12 +183,35 @@ pub(crate) async fn probe(
                 .filter(|id| !id.is_empty())
         })
         .ok_or_else(|| CanonicalError::codec("Open Design 未返回工作区 ID"))?;
+    let summary_url = root.join("/api/v1/billing/summary").unwrap();
     let mut url = root;
     url.path_segments_mut()
         .expect("control URL has a host")
         .extend(["api", "v1", "workspaces", id, "billing", "preflight"]);
-    let preflight = get_json(client, url, key).await?;
-    parse_preflight(&preflight)
+    let (preflight, summary) = tokio::join!(
+        get_json(client, url, key),
+        get_json(client, summary_url, key)
+    );
+    let mut result = parse_preflight(&preflight?)?;
+    if let Ok(summary) = summary {
+        result.subscription_period_end = billing_date(&summary["subscriptionCurrentPeriodEnd"]);
+        if summary["subscriptionCancelAtPeriodEnd"].as_bool() == Some(true) {
+            result.subscription_expires_at = result.subscription_period_end;
+        }
+    }
+    Ok(result)
+}
+
+pub fn control_key(headers: &[(String, String)]) -> Option<&str> {
+    headers.iter().find_map(|(name, value)| {
+        if !name.eq_ignore_ascii_case("authorization") {
+            return None;
+        }
+        value.strip_prefix("Bearer ").map(str::trim).filter(|key| {
+            key.strip_prefix("vela_ctrl_")
+                .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(char::is_whitespace))
+        })
+    })
 }
 
 async fn get_json(client: &Client, url: Url, key: &str) -> Result<Value, CanonicalError> {
@@ -284,6 +302,9 @@ fn parse_preflight(value: &Value) -> Result<BalanceProbeResult, CanonicalError> 
         windows: windows.into_iter().map(|(_, window)| window).collect(),
         currency: Some("USD".to_string()),
         window_error: None,
+        account_email: None,
+        subscription_period_end: None,
+        subscription_expires_at: None,
         raw: json!({"balanceUsd": value["balanceUsd"], "windows": value["codingPlan"]["windows"]}),
     })
 }
@@ -306,7 +327,7 @@ mod tests {
         ));
         assert!(
             matches!(parse_device_poll(StatusCode::OK, &json!({"user":{"controlKey":"vela_ctrl_test","runtimeKey":"test"}})).unwrap(),
-            DevicePoll::Approved { control_key } if control_key == "vela_ctrl_test")
+            DevicePoll::Approved { control_key, .. } if control_key == "vela_ctrl_test")
         );
         assert!(
             parse_device_poll(

@@ -31,12 +31,12 @@ function formatResetCountdown(resetsAt: string | null | undefined, utilization: 
   const diffMins = Math.floor((diffMs % 3_600_000) / 60_000);
   if (diffHours >= 24) {
     const days = Math.floor(diffHours / 24);
-    return `${days}d ${diffHours % 24}h`;
+    return `${days} 天 ${diffHours % 24} 小时`;
   }
   if (diffHours > 0) {
-    return `${diffHours}h ${diffMins}m`;
+    return `${diffHours} 小时 ${diffMins} 分`;
   }
-  return `${Math.max(1, diffMins)}m`;
+  return `${Math.max(1, diffMins)} 分钟`;
 }
 
 function formatExpirySummary(epochSecs: number, nowMs: number): { label: string; expired: boolean; soon: boolean; fullDate: string } {
@@ -135,7 +135,7 @@ function WindowRow({
   return (
     <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[10px]" title={resetsAt ? `重置 ${new Date(resetsAt).toLocaleString()}` : undefined}>
       <div className="flex items-center gap-1 whitespace-nowrap">
-        <span className={`w-6 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
+        <span className={`min-w-9 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
           {label}
         </span>
         {utilization != null && (
@@ -188,7 +188,7 @@ export function BalanceUsageWindows({ result, stats }: {
       {result.windows?.map((window) => (
         <WindowRow
           key={window.period}
-          label={window.period === 'monthly' ? '月' : window.period}
+          label={window.period === 'monthly' ? '月度' : window.period === '5h' ? '5 小时' : '7 天'}
           tone={window.period === '5h' ? 'indigo' : window.period === '7d' ? 'emerald' : 'violet'}
           utilization={window.used / window.limit * 100}
           resetsAt={window.resets_at}
@@ -222,8 +222,8 @@ export function AccountUsageWindow({
   const [probing, setProbing] = useState(false);
   const [refreshingToken, setRefreshingToken] = useState(false);
 
-  const has5h = Boolean(quota?.window_5h_absent) || quota?.window_5h_used_pct != null || Boolean(quota?.window_5h_reset_at) || Boolean(window5hStats && window5hStats.requests > 0);
-  const has7d = quota?.window_7d_used_pct != null || Boolean(quota?.window_7d_reset_at) || Boolean(window7dStats && window7dStats.requests > 0);
+  const has5h = Boolean(quota?.window_5h_absent) || quota?.window_5h_used_pct != null || Boolean(quota?.window_5h_reset_at);
+  const has7d = quota?.window_7d_used_pct != null || Boolean(quota?.window_7d_reset_at);
   const hasActiveClock =
     Boolean((quota?.window_5h_used_pct ?? 0) > 0 && quota?.window_5h_reset_at) ||
     Boolean((quota?.window_7d_used_pct ?? 0) > 0 && quota?.window_7d_reset_at) ||
@@ -237,7 +237,7 @@ export function AccountUsageWindow({
     return () => window.clearInterval(id);
   }, [hasActiveClock]);
 
-  if (!isOAuth && !has5h && !has7d) {
+  if (!isOAuth) {
     return null;
   }
 
@@ -267,7 +267,7 @@ export function AccountUsageWindow({
           ) : (
             has5h && (
               <WindowRow
-                label="5h"
+                label="5 小时"
                 tone="indigo"
                 utilization={quota?.window_5h_used_pct}
                 resetsAt={quota?.window_5h_reset_at}
@@ -278,7 +278,7 @@ export function AccountUsageWindow({
           )}
           {has7d && (
             <WindowRow
-              label="7d"
+              label="7 天"
               tone="emerald"
               utilization={quota?.window_7d_used_pct}
               resetsAt={quota?.window_7d_reset_at}

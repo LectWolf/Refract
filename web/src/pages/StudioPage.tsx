@@ -29,7 +29,6 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { ModelIcon } from '../components/ModelIcon';
 import { Dialog } from '../components/ui/Dialog';
 import { SafeImage } from '../components/ui/SafeImage';
@@ -74,6 +73,7 @@ import {
   type StudioWorkItem,
 } from '../lib/studioDb';
 import type { StudioJobRecord } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -1363,7 +1363,7 @@ export function StudioPage({ notify }: Props) {
   };
 
   if (checkingKey) {
-    return <LoadingSkeleton label="正在验证生图工作台授权" />;
+    return <div aria-busy="true" aria-label="正在验证生图工作台授权" />;
   }
 
   if (keyCheckError) {
@@ -1497,7 +1497,7 @@ export function StudioPage({ notify }: Props) {
 
               <div className="relative min-w-0 flex-1">
                 <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                <input
+                <FormInput
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索提示词、参数..."
@@ -1977,7 +1977,7 @@ export function StudioPage({ notify }: Props) {
                                   })}
                                 </div>
                                 {q.allow_custom !== false && (
-                                  <input
+                                  <FormInput
                                     type="text"
                                     disabled={Boolean(msg.answersSubmitted)}
                                     value={customVal}
@@ -2164,7 +2164,7 @@ export function StudioPage({ notify }: Props) {
                     <ImagePlus className="h-4 w-4" />
                   </button>
                 </Tooltip>
-                <input
+                <FormInput
                   value={agentInput}
                   onChange={(e) => setAgentInput(e.target.value)}
                   onPaste={(e) => {
@@ -2202,7 +2202,7 @@ export function StudioPage({ notify }: Props) {
       </div>
 
       {/* Shared Hidden File Input (available in both Gallery and Agent tabs) */}
-      <input
+      <FormInput
         ref={fileInputRef}
         type="file"
         accept="image/*"
@@ -2476,7 +2476,7 @@ export function StudioPage({ notify }: Props) {
             )}
 
             <div className="flex items-start gap-2">
-              <textarea
+              <FormTextarea
                 ref={textareaRef}
                 rows={2}
                 value={prompt}
@@ -3067,7 +3067,7 @@ export function StudioPage({ notify }: Props) {
                   <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                     宽度 (px)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min={512}
                     max={3840}
@@ -3088,7 +3088,7 @@ export function StudioPage({ notify }: Props) {
                   <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                     高度 (px)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min={512}
                     max={3840}
@@ -3154,7 +3154,7 @@ export function StudioPage({ notify }: Props) {
             <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
               图片 URL
             </label>
-            <input
+            <FormInput
               value={refUrlInput}
               onChange={(e) => setRefUrlInput(e.target.value)}
               onKeyDown={(e) => {

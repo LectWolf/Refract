@@ -35,6 +35,8 @@ pub struct BalanceProbeConfig {
     pub interval_secs: u64,
     #[serde(default)]
     pub low_balance_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_email: Option<String>,
 }
 
 /// Built-in LinkSyncx-style upstream balance probe presets.
@@ -51,6 +53,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("open_design".to_string()),
             interval_secs: 300,
             low_balance_threshold: None,
+            authorized_email: None,
         }),
         "command_code" => Some(BalanceProbeConfig {
             url_template: "https://api.commandcode.ai/alpha/billing/credits".to_string(),
@@ -63,6 +66,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("command_code".to_string()),
             interval_secs: 300,
             low_balance_threshold: None,
+            authorized_email: None,
         }),
         "deepseek" => Some(BalanceProbeConfig {
             url_template: "{{baseUrl}}/user/balance".to_string(),
@@ -75,6 +79,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("deepseek".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            authorized_email: None,
         }),
         "kimi" | "moonshot" => Some(BalanceProbeConfig {
             url_template: "{{baseUrl}}/v1/users/me/balance".to_string(),
@@ -87,6 +92,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("kimi".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            authorized_email: None,
         }),
         "newapi" | "oneapi" => Some(BalanceProbeConfig {
             url_template: "{{baseUrl}}/v1/dashboard/billing/subscription".to_string(),
@@ -99,6 +105,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("newapi".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            authorized_email: None,
         }),
         "sub2api" | "linksyncx" => Some(BalanceProbeConfig {
             url_template: "{{baseUrl}}/v1/usage".to_string(),
@@ -111,6 +118,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("sub2api".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            authorized_email: None,
         }),
         _ => None,
     }
@@ -137,6 +145,12 @@ pub struct BalanceProbeResult {
     pub currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_period_end: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub raw: Value,
 }
 
@@ -150,6 +164,16 @@ pub struct BalanceQuotaWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_at: Option<chrono::DateTime<chrono::Utc>>,
     pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub(crate) fn billing_date(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?.trim())
+        .ok()
+        .map(|date| date.with_timezone(&chrono::Utc))
+}
+
+pub(crate) fn account_email(value: &Value) -> Option<String> {
+    value.as_str().map(str::trim).filter(|email| !email.is_empty()).map(str::to_owned)
 }
 
 /// Renders `{{baseUrl}}` templates cleanly without producing double slashes.
@@ -293,6 +317,9 @@ pub async fn execute_balance_probe(
         windows: Vec::new(),
         currency: None,
         window_error: None,
+        account_email: None,
+        subscription_period_end: None,
+        subscription_expires_at: None,
         raw,
     })
 }
@@ -587,6 +614,7 @@ mod tests {
             template: None,
             interval_secs: 0,
             low_balance_threshold: None,
+            authorized_email: None,
         };
 
         let result = execute_balance_probe(

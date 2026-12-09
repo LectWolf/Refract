@@ -2,6 +2,12 @@ import type { GroupCategory, Protocol } from './types';
 
 export const NANO_PER_CNY = 1_000_000_000;
 
+const accountNameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+
+export function compareAccountNames(a: { name: string; id: string }, b: { name: string; id: string }) {
+  return accountNameOrder.compare(a.name, b.name) || a.id.localeCompare(b.id);
+}
+
 export function cnyToNano(cny: number): number {
   if (!Number.isFinite(cny)) return 0;
   return Math.round(cny * NANO_PER_CNY);

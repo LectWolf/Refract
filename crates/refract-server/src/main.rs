@@ -36,6 +36,7 @@ async fn main() {
     spawn_balance_probe_loop(state.clone());
     spawn_oauth_quota_probe_loop(state.clone());
     spawn_codex_version_sync_loop(state.clone());
+    refract_server::background::spawn_managed_clash_loop(state.clone());
 
     let app = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr)
@@ -56,4 +57,5 @@ async fn main() {
         .expect("server exited with error");
 
     state.shutdown_ledger().await;
+    state.flush_proxy_traffic().await;
 }

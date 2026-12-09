@@ -33,6 +33,7 @@ import {
 } from '../lib/api';
 import { cnyToNano, formatCnyShort } from '../lib/format';
 import type { BalanceLedgerEntry, GroupConfig, TenantRecord } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -472,7 +473,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative w-64 sm:w-72">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-            <input
+            <FormInput
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="邮箱/用户名/备注 模糊搜索..."
@@ -949,7 +950,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
 
                         <div className="flex shrink-0 items-center gap-2">
                           <span className="text-[11px] text-neutral-400">专属倍率</span>
-                          <input
+                          <FormInput
                             type="number"
                             step="0.01"
                             min="0"
@@ -1029,7 +1030,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
 
                       <div className="flex shrink-0 items-center gap-2">
                         <span className="text-[11px] text-neutral-400">专属倍率</span>
-                        <input
+                        <FormInput
                           type="number"
                           step="0.01"
                           min="0"
@@ -1080,7 +1081,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">用户名</label>
-              <input
+              <FormInput
                 value={editUsername}
                 onChange={(e) => setEditUsername(e.target.value)}
                 className="input-field h-10 px-3 text-sm"
@@ -1088,7 +1089,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">邮箱</label>
-              <input
+              <FormInput
                 type="email"
                 value={editEmail}
                 onChange={(e) => setEditEmail(e.target.value)}
@@ -1100,7 +1101,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">
                 重置密码（留空不改）
               </label>
-              <input
+              <FormInput
                 type="password"
                 value={editPassword}
                 onChange={(e) => setEditPassword(e.target.value)}
@@ -1122,7 +1123,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">并发上限</label>
-              <input
+              <FormInput
                 type="number"
                 value={editConcurrency}
                 onChange={(e) => setEditConcurrency(e.target.value)}
@@ -1131,7 +1132,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">备注</label>
-              <input
+              <FormInput
                 value={editNote}
                 onChange={(e) => setEditNote(e.target.value)}
                 placeholder="内部备注信息"
@@ -1200,7 +1201,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">用户名</label>
-              <input
+              <FormInput
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="例如 Lingqi"
@@ -1209,7 +1210,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">邮箱</label>
-              <input
+              <FormInput
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -1219,7 +1220,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">初始密码</label>
-              <input
+              <FormInput
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -1241,7 +1242,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">初始余额 (¥)</label>
-              <input
+              <FormInput
                 type="number"
                 value={balance}
                 onChange={(e) => setBalance(e.target.value)}
@@ -1250,7 +1251,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">并发上限</label>
-              <input
+              <FormInput
                 type="number"
                 value={concurrency}
                 onChange={(e) => setConcurrency(e.target.value)}
@@ -1260,7 +1261,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
           </div>
           <div>
             <label className="mb-1.5 block text-xs font-medium text-neutral-500">备注</label>
-            <input
+            <FormInput
               value={note}
               onChange={(e) => setNote(e.target.value)}
               placeholder="可选"
@@ -1309,7 +1310,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">
                 {balanceModal.mode === 'recharge' ? '充值金额 (¥)' : '退款扣减金额 (¥)'}
               </label>
-              <input
+              <FormInput
                 type="number"
                 min="0"
                 step="0.01"
@@ -1320,7 +1321,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">备注说明</label>
-              <input
+              <FormInput
                 value={balanceReason}
                 onChange={(e) => setBalanceReason(e.target.value)}
                 className="input-field h-10 px-3 text-sm"

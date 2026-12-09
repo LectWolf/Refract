@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { AccountUsageWindow } from '../components/AccountUsageWindow';
+import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
 import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon } from '../components/PlatformIcon';
@@ -39,8 +39,9 @@ import {
   testUserSelfAccountConnection,
   upsertUserSelfAccount,
 } from '../lib/api';
-import { PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { compareAccountNames, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import type { AccountWithHealth, Protocol } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
@@ -78,6 +79,12 @@ const SELF_PLATFORMS: {
     id: 'deepseek',
     label: 'DeepSeek',
     defaultUrl: 'https://api.deepseek.com',
+    defaultProtocols: ['open_ai_chat', 'open_ai_responses', 'anthropic_messages'],
+  },
+  {
+    id: 'command_code',
+    label: 'Command Code',
+    defaultUrl: 'https://api.commandcode.ai/provider/v1',
     defaultProtocols: ['open_ai_chat', 'open_ai_responses', 'anthropic_messages'],
   },
   {
@@ -146,7 +153,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     try {
       const accounts = await listUserSelfAccounts();
       if (run !== loadRun.current) return;
-      setItems(accounts);
+      setItems([...accounts].sort((a, b) => compareAccountNames(a.account, b.account)));
       setLoadError('');
     } catch (e) {
       if (run === loadRun.current && !silent) {
@@ -170,16 +177,18 @@ export function MyAccountsPage({ onNotify }: Props) {
   const hasOAuthAccounts = items.some(
     (item) =>
       item.account.credential_kind?.startsWith('oauth') ||
-      item.account.account_type === 'oauth',
+      item.account.account_type === 'oauth' || item.managed_command_code_balance,
   );
+  const pendingCommandCodeBalance = items.some((row) => row.managed_command_code_balance
+    && row.account.enabled && !row.account.last_balance_checked_at);
 
   useEffect(() => {
     if (!hasOAuthAccounts) return;
     const id = window.setInterval(() => {
       void load(true);
-    }, 60_000);
+    }, pendingCommandCodeBalance ? 5_000 : 60_000);
     return () => window.clearInterval(id);
-  }, [hasOAuthAccounts, load]);
+  }, [hasOAuthAccounts, load, pendingCommandCodeBalance]);
 
   useEffect(() => {
     if (!pendingDeleteId) return;
@@ -600,9 +609,11 @@ export function MyAccountsPage({ onNotify }: Props) {
                         <div className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-50">
                           {acc.name}
                         </div>
-                        <div className="font-mono-num mt-0.5 truncate text-[11px] text-neutral-400">
-                          {acc.runtime.endpoint.base_url}
-                        </div>
+                        {(entry.oauth_email || acc.last_balance?.account_email) && (
+                          <div className="mt-0.5 truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+                            {entry.oauth_email || acc.last_balance?.account_email}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <Switch
@@ -652,6 +663,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                   </div>
 
                   <div className="mt-3">
+                    {acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={entry.balance_window_stats} />}
                     <AccountUsageWindow
                       isOAuth={acc.credential_kind.startsWith('oauth')}
                       quota={acc.oauth_quota}
@@ -745,7 +757,7 @@ export function MyAccountsPage({ onNotify }: Props) {
               <label className="mb-1.5 block font-medium text-neutral-600 dark:text-neutral-300">
                 账号名称
               </label>
-              <input
+              <FormInput
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="例如：我的 Claude Pro"
@@ -780,7 +792,7 @@ export function MyAccountsPage({ onNotify }: Props) {
 
           <label className="block space-y-1.5 text-neutral-600 dark:text-neutral-300">
             <span className="font-medium">备注（可选）</span>
-            <textarea
+            <FormTextarea
               value={note}
               onChange={(e) => setNote(e.target.value)}
               rows={2}
@@ -792,19 +804,19 @@ export function MyAccountsPage({ onNotify }: Props) {
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <label className="space-y-1.5">
               <span className="block font-medium text-neutral-600 dark:text-neutral-300">优先级</span>
-              <input type="number" min={0} step={1} value={accountPriority} onChange={(event) => setAccountPriority(event.target.value)}
+              <FormInput type="number" min={0} step={1} value={accountPriority} onChange={(event) => setAccountPriority(event.target.value)}
                 className="input-field h-9 px-3 text-xs" />
               <span className="block text-[11px] text-neutral-500">数字越小越优先</span>
             </label>
             <label className="space-y-1.5">
               <span className="block font-medium text-neutral-600 dark:text-neutral-300">同级权重</span>
-              <input type="number" min={1} step={1} value={accountWeight} onChange={(event) => setAccountWeight(event.target.value)}
+              <FormInput type="number" min={1} step={1} value={accountWeight} onChange={(event) => setAccountWeight(event.target.value)}
                 className="input-field h-9 px-3 text-xs" />
               <span className="block text-[11px] text-neutral-500">同级流量按权重和空闲并发分配</span>
             </label>
             <label className="space-y-1.5">
               <span className="block font-medium text-neutral-600 dark:text-neutral-300">账号并发上限</span>
-              <input type="number" min={1} step={1} value={accountConcurrency} onChange={(event) => setAccountConcurrency(event.target.value)}
+              <FormInput type="number" min={1} step={1} value={accountConcurrency} onChange={(event) => setAccountConcurrency(event.target.value)}
                 placeholder="不限" className="input-field h-9 px-3 text-xs" />
               <span className="block text-[11px] text-neutral-500">留空表示不限</span>
             </label>
@@ -832,7 +844,7 @@ export function MyAccountsPage({ onNotify }: Props) {
             <label className="mb-1.5 block font-medium text-neutral-600 dark:text-neutral-300">
               上游基准 URL
             </label>
-            <input
+            <FormInput
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder="https://api.openai.com"
@@ -845,7 +857,7 @@ export function MyAccountsPage({ onNotify }: Props) {
               <label className="mb-1.5 block font-medium text-neutral-600 dark:text-neutral-300">
                 {editingId ? 'API Key（留空保持不变）' : 'API Key'}
               </label>
-              <input
+              <FormInput
                 type="password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
@@ -916,7 +928,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                     </div>
                   )}
                   <div className="flex gap-2">
-                    <input
+                    <FormInput
                       value={oauthCallbackInput}
                       onChange={(e) => setOauthCallbackInput(e.target.value)}
                       placeholder="粘贴授权成功后的完整回调链接或 Code#State"
@@ -937,7 +949,7 @@ export function MyAccountsPage({ onNotify }: Props) {
               {oauthMode === 'refresh_token' && (
                 <div className="space-y-2">
                   <div className="flex gap-2">
-                    <input
+                    <FormInput
                       type="password"
                       value={oauthRefresh}
                       onChange={(e) => setOauthRefresh(e.target.value)}
@@ -958,27 +970,27 @@ export function MyAccountsPage({ onNotify }: Props) {
 
               {oauthMode === 'manual' && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <FormInput
                     type="password"
                     value={oauthAccess}
                     onChange={(e) => setOauthAccess(e.target.value)}
                     placeholder="Access Token"
                     className="input-field font-mono-num h-8.5 px-2.5 text-[11px]"
                   />
-                  <input
+                  <FormInput
                     type="password"
                     value={oauthRefresh}
                     onChange={(e) => setOauthRefresh(e.target.value)}
                     placeholder="Refresh Token"
                     className="input-field font-mono-num h-8.5 px-2.5 text-[11px]"
                   />
-                  <input
+                  <FormInput
                     value={oauthAccountId}
                     onChange={(e) => setOauthAccountId(e.target.value)}
                     placeholder="Account ID / ChatGPT Account ID"
                     className="input-field font-mono-num h-8.5 px-2.5 text-[11px]"
                   />
-                  <input
+                  <FormInput
                     value={oauthTokenUrl}
                     onChange={(e) => setOauthTokenUrl(e.target.value)}
                     placeholder="Token 刷新地址"
@@ -1041,7 +1053,7 @@ export function MyAccountsPage({ onNotify }: Props) {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="relative min-w-[180px] flex-1">
                   <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-neutral-400" />
-                  <input
+                  <FormInput
                     value={modelSearch}
                     onChange={(e) => setModelSearch(e.target.value)}
                     placeholder="搜索已拉取的模型..."
@@ -1115,7 +1127,7 @@ export function MyAccountsPage({ onNotify }: Props) {
             </div>
 
             <div className="flex gap-2">
-              <input
+              <FormInput
                 value={customModelDraft}
                 onChange={(e) => setCustomModelDraft(e.target.value)}
                 onKeyDown={(e) => {

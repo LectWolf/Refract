@@ -4630,6 +4630,7 @@ struct UsageQuery {
     start: Option<String>,
     end: Option<String>,
     granularity: Option<String>,
+    timezone_offset_minutes: Option<i32>,
     scope: Option<String>,
     limit: Option<usize>,
     user_q: Option<String>,
@@ -4969,8 +4970,7 @@ async fn user_usage(
     let mut by_group_map: HashMap<(String, String), DimAgg> = HashMap::new();
     let mut by_endpoint_map: HashMap<String, DimAgg> = HashMap::new();
     let mut by_user_map: HashMap<String, UserAgg> = HashMap::new();
-    let mut series_order: Vec<String> = Vec::new();
-    let mut series_map: HashMap<String, SeriesAgg> = HashMap::new();
+    let mut series_map: BTreeMap<i64, SeriesAgg> = BTreeMap::new();
 
     let raw_end = end_dt.unwrap_or_else(Utc::now);
     let raw_start = start_dt.unwrap_or_else(|| {
@@ -4986,6 +4986,20 @@ async fn user_usage(
         raw_start
     };
     let eff_end = raw_end;
+    let trend_offset = i64::from(q.timezone_offset_minutes.unwrap_or(0).clamp(-840, 840)) * 60;
+    let trend_span = (eff_end - eff_start).num_seconds();
+    let trend_day = use_day || trend_span > 744 * 3600;
+    let trend_interval = if trend_day { 86400 * (1 + trend_span / (744 * 86400)) } else { 3600 };
+    let trend_bucket = |at: DateTime<Utc>| {
+        (at.timestamp() + trend_offset).div_euclid(trend_interval) * trend_interval - trend_offset
+    };
+    if !filtered.is_empty() {
+        let start = trend_bucket(eff_start);
+        let end = trend_bucket(eff_end);
+        for instant in (start..=end).step_by(trend_interval as usize) {
+            series_map.insert(instant, SeriesAgg::default());
+        }
+    }
     let total_span_secs = (eff_end - eff_start).num_seconds().max(364) as f64;
     const HEATMAP_CELLS: usize = 364;
     let cell_secs = total_span_secs / HEATMAP_CELLS as f64;
@@ -5052,16 +5066,7 @@ async fn user_usage(
             u.standard_nano += ev.cost.base_nano_cny;
         }
 
-        let local_dt: DateTime<Local> = event_timestamp(ev).into();
-        let label = if use_day {
-            local_dt.format("%m-%d").to_string()
-        } else {
-            local_dt.format("%m-%d %H:00").to_string()
-        };
-        if !series_map.contains_key(&label) {
-            series_order.push(label.clone());
-        }
-        let s = series_map.entry(label).or_default();
+        let s = series_map.entry(trend_bucket(event_timestamp(ev))).or_default();
         s.requests += 1;
         s.cache_read_tokens += cr_t;
         s.input_tokens += in_t;
@@ -5160,21 +5165,21 @@ async fn user_usage(
         .collect();
     by_user_ranked.sort_by_key(|x| std::cmp::Reverse(x.0));
 
-    let series: Vec<Value> = series_order
+    let series: Vec<Value> = series_map
         .into_iter()
-        .filter_map(|label| {
-            series_map.remove(&label).map(|s| {
-                json!({
-                    "label": label,
-                    "requests": s.requests,
-                    "cache_read_tokens": s.cache_read_tokens,
-                    "input_tokens": s.input_tokens,
-                    "output_tokens": s.output_tokens,
-                    "cache_write_tokens": s.cache_write_tokens,
-                    "total_tokens": s.total_tokens,
-                    "actual_cost_cny": (s.actual_nano as f64 / NANO_PER_CNY as f64 * 10000.0).round() / 10000.0,
-                })
-            })
+        .filter_map(|(timestamp, s)| {
+            let local = DateTime::from_timestamp(timestamp + trend_offset, 0)?;
+            Some(json!({
+                "label": local.format(if trend_day { "%m-%d" } else { "%m-%d %H:%M" }).to_string(),
+                "start_at": DateTime::from_timestamp(timestamp, 0),
+                "requests": s.requests,
+                "cache_read_tokens": s.cache_read_tokens,
+                "input_tokens": s.input_tokens,
+                "output_tokens": s.output_tokens,
+                "cache_write_tokens": s.cache_write_tokens,
+                "total_tokens": s.total_tokens,
+                "actual_cost_cny": s.actual_nano as f64 / NANO_PER_CNY as f64,
+            }))
         })
         .collect();
 
@@ -6734,9 +6739,10 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             .map(|t| t.username.clone());
         let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
             match state.creds.get(&acc.id).await {
-                Some(AccountCredential::OAuth { state: st, .. }) => (
+                Some(AccountCredential::OAuth { state: st, provider }) => (
                     Some(st.expires_at_epoch_secs),
-                    st.email,
+                    st.email.or_else(|| (provider == OAuthProvider::ChatGptCodex)
+                        .then(|| extract_openai_jwt_claims(&st.access_token).1).flatten()),
                     st.plan_type,
                     st.subscription_expires_at,
                 ),
@@ -6750,6 +6756,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
         let effective_rate_limited = acc.rate_limit_reset_at.is_some_and(|u| u > now_utc);
         let effective_overloaded = acc.overload_until.is_some_and(|u| u > now_utc);
         let mut acc_view = acc.clone();
+        acc_view.balance_probe = acc.balance_probe_config();
         acc_view.oauth_quota = acc_view
             .oauth_quota
             .as_ref()
@@ -6767,6 +6774,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             "overload_until": acc.overload_until,
             "last_balance_checked_at": acc.last_balance_checked_at,
             "last_balance_error": acc.last_balance_error,
+            "managed_command_code_balance": acc.manages_command_code_balance(),
             "owner_tenant_id": acc.owner_tenant_id,
             "owner_username": owner_username,
             "oauth_expires_at": oauth_expires_at,
@@ -6779,9 +6787,8 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
         }));
     }
     items.sort_by(|a, b| {
-        a["account"]["priority"]
-            .as_u64()
-            .cmp(&b["account"]["priority"].as_u64())
+        a["account"]["name"].as_str().cmp(&b["account"]["name"].as_str())
+            .then_with(|| a["account"]["id"].as_str().cmp(&b["account"]["id"].as_str()))
     });
     Json(json!({ "items": items })).into_response()
 }
@@ -7551,6 +7558,7 @@ enum ChannelMonitorScope {
 struct ChannelMonitorQuery {
     #[serde(default)]
     scope: ChannelMonitorScope,
+    range: Option<String>,
 }
 
 impl ChannelMonitorScope {
@@ -7643,6 +7651,7 @@ async fn build_channel_monitor_items(
             json!({
                 "id": acc.id,
                 "name": acc.name,
+                "platform": acc.platform,
                 "group_id": acc.group_id,
                 "group_ids": gids,
                 "group_name": group_name,
@@ -7709,6 +7718,39 @@ pub(crate) struct GroupStatusSample {
     cutoff: DateTime<Utc>,
     bucket_secs: i64,
     per_group: HashMap<String, GroupAgg>,
+    per_node: HashMap<(Uuid, bool), GroupAgg>,
+}
+
+fn monitor_range(range: Option<&str>) -> (&'static str, i64) {
+    match range {
+        None | Some("90m") => ("90m", 90 * 60),
+        Some("7d") => ("7d", 7 * 86_400),
+        Some("30d") => ("30d", 30 * 86_400),
+        _ => ("24h", 86_400),
+    }
+}
+
+fn monitor_buckets(sample: &GroupStatusSample, agg: Option<&GroupAgg>) -> Vec<Value> {
+    (0..GROUP_STATUS_BUCKET_COUNT).map(|i| {
+        let start = sample.cutoff + chrono::Duration::seconds(sample.bucket_secs * i as i64);
+        let b = agg.and_then(|a| a.buckets.get(i));
+        let total = b.map_or(0, |b| b.total);
+        let success = b.map_or(0, |b| b.success);
+        json!({
+            "start_at": start,
+            "end_at": start + chrono::Duration::seconds(sample.bucket_secs),
+            "total": total,
+            "success": success,
+            "error": total.saturating_sub(success),
+            "success_rate": monitor_success_rate(success, total),
+            "cache_hit_rate": b.filter(|b| b.success > 0).map(|b| b.hit_sum / b.success as f64),
+            "avg_ttft_ms": b.and_then(|b| b.ttft_sum.checked_div(b.ttft_cnt)),
+        })
+    }).collect()
+}
+
+fn monitor_success_rate(success: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| ((success as f64 / total as f64) * 1000.0).round() / 10.0)
 }
 
 async fn group_status_sample(
@@ -7728,7 +7770,9 @@ async fn group_status_sample(
     let bucket_count = GROUP_STATUS_BUCKET_COUNT;
     let bucket_secs = window_secs / bucket_count as i64;
     let mut per_group: HashMap<String, GroupAgg> = HashMap::new();
-    let mut add = |group_id: Uuid, ts: DateTime<Utc>, status: u16, kind: Option<&str>,
+    let mut per_node: HashMap<(Uuid, bool), GroupAgg> = HashMap::new();
+    let mut add = |group_id: Uuid, account_id: Option<Uuid>, is_self_account: bool,
+                   ts: DateTime<Utc>, status: u16, kind: Option<&str>,
                    message: Option<&str>, hit: f64, ttft: Option<u64>| {
         let ok = status < 400 && kind.is_none();
         if !ok && crate::pipeline::is_client_availability_ignored_error(status, kind, message) {
@@ -7736,29 +7780,37 @@ async fn group_status_sample(
         }
         let elapsed = (ts - cutoff).num_seconds().clamp(0, window_secs - 1);
         let b_idx = ((elapsed / bucket_secs) as usize).min(bucket_count - 1);
-        let entry = per_group.entry(group_id.to_string()).or_insert_with(|| GroupAgg {
+        let empty = || GroupAgg {
             buckets: vec![BucketAcc::default(); bucket_count],
             ..Default::default()
-        });
-        let bucket = &mut entry.buckets[b_idx];
-        entry.total += 1;
-        bucket.total += 1;
-        if ok {
-            entry.success += 1;
-            bucket.success += 1;
-            entry.hit_sum += hit;
-            bucket.hit_sum += hit;
-            if let Some(ttft) = ttft {
-                entry.ttft_sum += ttft;
-                entry.ttft_cnt += 1;
-                bucket.ttft_sum += ttft;
-                bucket.ttft_cnt += 1;
+        };
+        let update = |entry: &mut GroupAgg| {
+            let bucket = &mut entry.buckets[b_idx];
+            entry.total += 1;
+            bucket.total += 1;
+            if ok {
+                entry.success += 1;
+                bucket.success += 1;
+                entry.hit_sum += hit;
+                bucket.hit_sum += hit;
+                if let Some(ttft) = ttft {
+                    entry.ttft_sum += ttft;
+                    entry.ttft_cnt += 1;
+                    bucket.ttft_sum += ttft;
+                    bucket.ttft_cnt += 1;
+                }
             }
+        };
+        if !is_self_account {
+            update(per_group.entry(group_id.to_string()).or_insert_with(empty));
+        }
+        if let Some(account_id) = account_id {
+            update(per_node.entry((account_id, is_self_account)).or_insert_with(empty));
         }
     };
     if let Some(pg) = &state.pg {
         pg.visit_group_monitor_logs(cutoff, end, |ev| add(
-            ev.group_id, ev.created_at, ev.status_code as u16,
+            ev.group_id, ev.account_id, ev.is_self_account, ev.created_at, ev.status_code as u16,
             ev.error_kind.as_deref(), ev.upstream_message.as_deref(), ev.cache_hit_rate,
             ev.ttft_ms.and_then(|ms| u64::try_from(ms).ok()),
         )).await.map_err(|_| {
@@ -7767,16 +7819,16 @@ async fn group_status_sample(
         })?;
     } else {
         let batches = state.mem_logs.batches.lock().await;
-        for ev in batches.iter().flatten().filter(|ev| !ev.is_self_account) {
+        for ev in batches.iter().flatten() {
             let ts = event_timestamp(ev);
             if ts >= cutoff && ts <= end {
-                add(ev.group_id, ts, ev.status_code, ev.error_kind.as_deref(),
+                add(ev.group_id, ev.account_id, ev.is_self_account, ts, ev.status_code, ev.error_kind.as_deref(),
                     ev.upstream_error_message.as_deref().or(ev.upstream_error_detail.as_deref()),
                     ev.usage.cache_hit_rate(), ev.metrics.ttft_ms);
             }
         }
     }
-    let sample = std::sync::Arc::new(GroupStatusSample { sampled_at, cutoff, bucket_secs, per_group });
+    let sample = std::sync::Arc::new(GroupStatusSample { sampled_at, cutoff, bucket_secs, per_group, per_node });
     cache.insert(range_key, sample.clone());
     Ok(sample)
 }
@@ -7791,18 +7843,11 @@ async fn user_group_status_monitor(
         Err(resp) => return resp,
     };
 
-    let (range_key, window_secs) = match q.range.as_deref() {
-        None | Some("90m") => ("90m", 90 * 60),
-        Some("7d") => ("7d", 7 * 86_400),
-        Some("30d") => ("30d", 30 * 86_400),
-        _ => ("24h", 86_400),
-    };
+    let (range_key, window_secs) = monitor_range(q.range.as_deref());
     let sample = match group_status_sample(&state, range_key, window_secs).await {
         Ok(sample) => sample,
         Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
     };
-    let cutoff = sample.cutoff;
-    let bucket_secs = sample.bucket_secs;
 
     let guard = state.records.read().await;
     let tenant = guard.tenants.get(&snap.tenant_id);
@@ -7842,42 +7887,10 @@ async fn user_group_status_monitor(
             let agg = sample.per_group.get(&g.id);
             let total_requests = agg.map(|a| a.total).unwrap_or(0);
             let success_count = agg.map(|a| a.success).unwrap_or(0);
-            let success_rate = if total_requests > 0 {
-                Some(((success_count as f64 / total_requests as f64) * 1000.0).round() / 10.0)
-            } else {
-                None
-            };
-            let cache_hit_rate = agg
-                .filter(|a| a.success > 0)
-                .map(|a| a.hit_sum / a.success as f64);
+            let success_rate = monitor_success_rate(success_count, total_requests);
+            let cache_hit_rate = agg.filter(|a| a.success > 0).map(|a| a.hit_sum / a.success as f64);
             let avg_ttft_ms = agg.and_then(|a| a.ttft_sum.checked_div(a.ttft_cnt));
-
-            let buckets: Vec<Value> = (0..GROUP_STATUS_BUCKET_COUNT)
-                .map(|i| {
-                    let b_start = cutoff + chrono::Duration::seconds(bucket_secs * i as i64);
-                    let b_end = b_start + chrono::Duration::seconds(bucket_secs);
-                    let b = agg.and_then(|a| a.buckets.get(i));
-                    let bt = b.map(|x| x.total).unwrap_or(0);
-                    let bs = b.map(|x| x.success).unwrap_or(0);
-                    let b_rate = if bt > 0 {
-                        Some(((bs as f64 / bt as f64) * 1000.0).round() / 10.0)
-                    } else {
-                        None
-                    };
-                    let b_hit = b.filter(|x| x.success > 0).map(|x| x.hit_sum / x.success as f64);
-                    let b_ttft = b.and_then(|x| x.ttft_sum.checked_div(x.ttft_cnt));
-                    json!({
-                        "start_at": b_start.to_rfc3339(),
-                        "end_at": b_end.to_rfc3339(),
-                        "total": bt,
-                        "success": bs,
-                        "error": bt.saturating_sub(bs),
-                        "success_rate": b_rate,
-                        "cache_hit_rate": b_hit,
-                        "avg_ttft_ms": b_ttft,
-                    })
-                })
-                .collect();
+            let buckets = monitor_buckets(&sample, agg);
 
             json!({
                 "id": g.id,
@@ -7925,7 +7938,23 @@ async fn admin_channel_monitor(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
-    let items = build_channel_monitor_items(&state, query.scope, true).await;
+    let (range, seconds) = monitor_range(query.range.as_deref());
+    let sample = match group_status_sample(&state, range, seconds).await {
+        Ok(sample) => sample,
+        Err(err) => return error_to_http_response(&err, Protocol::OpenAiChat),
+    };
+    let is_self = matches!(query.scope, ChannelMonitorScope::SelfAccounts);
+    let mut items = build_channel_monitor_items(&state, query.scope, true).await;
+    for item in &mut items {
+        let agg = item["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+            .and_then(|id| sample.per_node.get(&(id, is_self)));
+        let total = agg.map_or(0, |agg| agg.total);
+        item["total_requests"] = json!(total);
+        item["success_rate"] = json!(monitor_success_rate(agg.map_or(0, |agg| agg.success), total));
+        item["cache_hit_rate"] = json!(agg.filter(|agg| agg.success > 0).map(|agg| agg.hit_sum / agg.success as f64));
+        item["avg_ttft_ms"] = json!(agg.and_then(|agg| agg.ttft_sum.checked_div(agg.ttft_cnt)));
+        item["buckets"] = json!(monitor_buckets(&sample, agg));
+    }
     Json(json!({ "items": items })).into_response()
 }
 
@@ -9466,11 +9495,54 @@ async fn admin_set_account_balance_probe(
             Protocol::OpenAiChat,
         );
     };
+    if rec.manages_command_code_balance() {
+        return error_to_http_response(&CanonicalError::bad_request("Command Code 额度由渠道自动管理"), Protocol::OpenAiChat);
+    }
+    let cfg = match cfg.map(|config| resolve_balance_probe_config(config, rec.balance_probe.as_ref())).transpose() {
+        Ok(config) => config,
+        Err(err) => return error_to_http_response(&err, Protocol::OpenAiChat),
+    };
+    let previous_design_key = open_design_balance_key(rec.balance_probe.as_ref());
+    let next_design_key = open_design_balance_key(cfg.as_ref());
+    if previous_design_key != next_design_key {
+        rec.last_balance = None;
+        rec.last_balance_checked_at = None;
+        rec.last_balance_error = None;
+    }
     rec.balance_probe = cfg;
     let record = rec.clone();
     drop(guard);
     state.persist_site_state().await;
     Json(record).into_response()
+}
+
+fn open_design_balance_key(config: Option<&BalanceProbeConfig>) -> Option<&str> {
+    let config = config.filter(|config| config.template.as_deref() == Some("open_design"))?;
+    refract_upstream::open_design::control_key(&config.extra_headers)
+}
+
+fn resolve_balance_probe_config(
+    mut proposed: BalanceProbeConfig,
+    existing: Option<&BalanceProbeConfig>,
+) -> Result<BalanceProbeConfig, CanonicalError> {
+    use refract_upstream::open_design::control_key;
+
+    if proposed.template.as_deref() != Some("open_design") {
+        return Ok(proposed);
+    }
+    let saved = existing.filter(|config| config.template.as_deref() == Some("open_design"));
+    if proposed.extra_headers.is_empty()
+        && let Some(key) = saved.and_then(|config| control_key(&config.extra_headers))
+    {
+        proposed.extra_headers.push(("Authorization".into(), format!("Bearer {key}")));
+    }
+    if control_key(&proposed.extra_headers).is_none() {
+        return Err(CanonicalError::bad_request("请输入 vela_ctrl_ 开头的 Open Design 控制密钥，或完成官方授权"));
+    }
+    proposed.authorized_email = saved
+        .filter(|config| control_key(&config.extra_headers) == control_key(&proposed.extra_headers))
+        .and_then(|config| config.authorized_email.clone());
+    Ok(proposed)
 }
 
 #[derive(Deserialize)]
@@ -9554,8 +9626,8 @@ async fn admin_poll_open_design_authorization(
         session.device.clone()
     };
     let result = poll_device_authorization(&client, &device).await;
-    let control_key = match result {
-        Ok(DevicePoll::Approved { control_key }) => control_key,
+    let (control_key, email) = match result {
+        Ok(DevicePoll::Approved { control_key, email }) => (control_key, email),
         pending => {
             let mut sessions = state.open_design_sessions.lock().expect("open_design_sessions lock");
             let Some(session) = sessions.get_mut(&id).filter(|session| session.id == session_id) else {
@@ -9588,6 +9660,7 @@ async fn admin_poll_open_design_authorization(
         let mut cfg = balance_probe_preset("open_design").expect("Open Design balance preset");
         cfg.interval_secs = session.interval_secs;
         cfg.low_balance_threshold = session.low_balance_threshold;
+        cfg.authorized_email = email;
         cfg.extra_headers.push(("Authorization".into(), format!("Bearer {control_key}")));
         account.balance_probe = Some(cfg);
         account.last_balance = None;
@@ -9615,20 +9688,20 @@ pub async fn probe_single_account_balance(
     id: &str,
     override_cfg: Option<BalanceProbeConfig>,
 ) -> Result<BalanceProbeResult, CanonicalError> {
-    let (runtime, saved_cfg) = {
+    let (runtime, saved_cfg, configured_cfg, managed) = {
         let guard = state.records.read().await;
         let rt = guard.runtimes.get(id).cloned();
-        let cfg = guard
-            .accounts
-            .get(id)
-            .and_then(|a| a.balance_probe.clone());
-        (rt, cfg)
+        let account = guard.accounts.get(id);
+        let saved = account.and_then(|a| a.balance_probe.clone());
+        let configured = account.and_then(AccountAdminRecord::balance_probe_config);
+        (rt, saved, configured, account.is_some_and(AccountAdminRecord::manages_command_code_balance))
     };
     let Some(runtime) = runtime else {
         return Err(CanonicalError::bad_request("未找到该上游账户"));
     };
-    let Some(raw_cfg) = override_cfg.or_else(|| saved_cfg.clone()) else {
-        return Err(CanonicalError::bad_request("该账户尚未配置余额查询模板"));
+    let raw_cfg = match override_cfg.filter(|_| !managed) {
+        Some(config) => resolve_balance_probe_config(config, saved_cfg.as_ref())?,
+        None => configured_cfg.ok_or_else(|| CanonicalError::bad_request("该账户尚未配置余额查询模板"))?,
     };
     let client = state.clients.client_for(&runtime.proxy).await?;
     let (raw_api_key, raw_access_token) = match state.creds.get(id).await {
@@ -9662,6 +9735,9 @@ pub async fn probe_single_account_balance(
     let now = Utc::now();
     match execute_balance_probe(&client, &cfg, &runtime.endpoint.base_url, &auth_headers).await {
         Ok(mut res) => {
+            if res.account_email.is_none() {
+                res.account_email.clone_from(&raw_cfg.authorized_email);
+            }
             let mut updated_acc = None;
             {
                 let mut guard = state.records.write().await;
@@ -9758,7 +9834,7 @@ async fn admin_probe_all_account_balances(
         guard
             .accounts
             .values()
-            .filter(|acc| acc.enabled && acc.balance_probe.is_some())
+            .filter(|acc| acc.enabled && acc.balance_probe_config().is_some())
             .filter(|acc| filter.is_empty() || filter.contains(&acc.id))
             .map(|acc| acc.id.clone())
             .collect()
@@ -12384,6 +12460,8 @@ fn parse_proxy_nodes_from_text(sub_id: &str, raw: &str) -> Vec<ManagedProxyRecor
                 last_error: None,
                 last_checked_at: None,
                 exit_ip: None,
+                exit_country: None,
+                platform_checks: Default::default(),
             });
         } else {
             *name = None;
@@ -12476,6 +12554,8 @@ fn parse_proxy_nodes_from_text(sub_id: &str, raw: &str) -> Vec<ManagedProxyRecor
                     last_error: None,
                     last_checked_at: None,
                     exit_ip: None,
+                    exit_country: None,
+                platform_checks: Default::default(),
                 });
             }
             continue;
@@ -12511,6 +12591,8 @@ fn parse_proxy_nodes_from_text(sub_id: &str, raw: &str) -> Vec<ManagedProxyRecor
                     last_error: None,
                     last_checked_at: None,
                     exit_ip: None,
+                    exit_country: None,
+                    platform_checks: Default::default(),
                 });
             }
             continue;
@@ -12548,23 +12630,24 @@ fn format_managed_proxy_url(p: &ManagedProxyRecord) -> Option<String> {
     let scheme = match p.protocol.to_ascii_lowercase().as_str() {
         "socks5" | "socks5h" | "socks" => "socks5h",
         "https" => "https",
-        _ => "http",
+        "http" => "http",
+        _ => return None,
     };
-    let auth = match (&p.username, &p.password) {
-        (Some(u), Some(pw)) if !u.trim().is_empty() => format!("{}:{}@", u.trim(), pw.trim()),
-        (Some(u), None) if !u.trim().is_empty() => format!("{}@", u.trim()),
-        _ => String::new(),
-    };
-    Some(format!("{scheme}://{auth}{}:{}", p.server.trim(), p.port))
+    let host = p.server.trim();
+    let host = if host.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{host}]") } else { host.to_string() };
+    let mut url = reqwest::Url::parse(&format!("{scheme}://{host}:{}", p.port)).ok()?;
+    url.set_username(p.username.as_deref().unwrap_or_default()).ok()?;
+    url.set_password(p.password.as_deref()).ok()?;
+    Some(url.to_string())
 }
 
-fn resolve_proxy_config_for_record(p: &ManagedProxyRecord) -> AccountProxyConfig {
+pub(crate) fn resolve_proxy_config_for_record(p: &ManagedProxyRecord) -> AccountProxyConfig {
     if p.kind == "clash_node" {
         if let Some(url) = format_managed_proxy_url(p) {
             return AccountProxyConfig::StaticProxy { url };
         }
         return AccountProxyConfig::ClashNode {
-            proxy_name: p.name.clone(),
+            proxy_name: p.id.clone(),
         };
     }
     match format_managed_proxy_url(p) {
@@ -12582,6 +12665,10 @@ async fn admin_list_proxies(State(state): State<AppState>, headers: HeaderMap) -
     } else {
         None
     };
+    let traffic = match &state.managed_clash {
+        Some(runtime) => runtime.traffic().await,
+        None => HashMap::new(),
+    };
     let guard = state.records.read().await;
     let mut bound_counts: HashMap<String, usize> = HashMap::new();
     for acc in guard.accounts.values() {
@@ -12590,11 +12677,12 @@ async fn admin_list_proxies(State(state): State<AppState>, headers: HeaderMap) -
         }
     }
     Json(json!({
-        "configured": state.mihomo.is_some(),
+        "configured": state.mihomo.is_some() || state.managed_clash.is_some(),
         "proxies": mihomo_proxies.unwrap_or_else(|| json!({})),
         "pool_items": guard.managed_proxies,
         "clash_subscriptions": guard.clash_subscriptions,
         "bound_counts": bound_counts,
+        "traffic": traffic,
     }))
     .into_response()
 }
@@ -12688,6 +12776,8 @@ async fn admin_add_static_proxy(
         last_error: None,
         last_checked_at: None,
         exit_ip: None,
+        exit_country: None,
+        platform_checks: Default::default(),
     };
 
     let mut guard = state.records.write().await;
@@ -12711,12 +12801,9 @@ async fn admin_delete_proxy_item(
     }
     let mut guard = state.records.write().await;
     guard.managed_proxies.retain(|p| p.id != id);
-    for acc in guard.accounts.values_mut() {
-        if acc.proxy_id.as_deref() == Some(id.as_str()) {
-            acc.proxy_id = None;
-            acc.runtime.proxy = AccountProxyConfig::Direct;
-        }
-    }
+    detach_deleted_proxies(&mut guard, std::slice::from_ref(&id));
+    drop(guard);
+    state.persist_site_state().await;
     Json(json!({ "deleted": id })).into_response()
 }
 
@@ -12736,7 +12823,47 @@ async fn admin_toggle_proxy_item(
         );
     };
     p.enabled = !p.enabled;
-    Json(p.clone()).into_response()
+    let record = p.clone();
+    drop(guard);
+    state.persist_site_state().await;
+    Json(record).into_response()
+}
+
+type ProxyExitProbe = (u64, Option<String>, Option<String>, BTreeMap<String, bool>);
+
+async fn probe_proxy_exit(client: &reqwest::Client) -> Result<ProxyExitProbe, String> {
+    let endpoints = ["https://www.cloudflare.com/cdn-cgi/trace", "https://api.ipify.org/?format=json"];
+    let probes = endpoints.into_iter().map(|url| async move {
+        let started = std::time::Instant::now();
+        let response = client.get(url).timeout(std::time::Duration::from_secs(8)).send().await.ok()?.error_for_status().ok()?;
+        let latency = started.elapsed().as_millis() as u64;
+        let body = response.text().await.ok()?;
+        let trace_field = |name: &str| body.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key == name).then_some(value)
+        });
+        let json_ip = serde_json::from_str::<Value>(&body).ok().and_then(|value| value["ip"].as_str().map(str::to_owned));
+        let ip = trace_field("ip").map(str::to_owned).or(json_ip).filter(|ip| ip.parse::<std::net::IpAddr>().is_ok());
+        let country = trace_field("loc").filter(|part| part.len() == 2 && part.bytes().all(|c| c.is_ascii_uppercase())).map(str::to_owned);
+        ip.map(|ip| (latency, ip, country))
+    });
+    let ping = async {
+        let started = std::time::Instant::now();
+        client.get("https://www.gstatic.com/generate_204").timeout(std::time::Duration::from_secs(6)).send().await.ok()
+            .filter(|response| response.status().as_u16() == 204).map(|_| started.elapsed().as_millis() as u64)
+    };
+    let platforms = [("OpenAI", "https://api.openai.com/v1/models"), ("Anthropic", "https://api.anthropic.com/v1/models"),
+                     ("Gemini", "https://generativelanguage.googleapis.com/v1beta/models"), ("Grok", "https://api.x.ai/v1/models")];
+    let checks = platforms.into_iter().map(|(platform, url)| async move {
+        let result = client.get(url).timeout(std::time::Duration::from_secs(6)).send().await;
+        let reachable = result.is_ok_and(|response| response.status().is_success() || response.status().as_u16() == 401);
+        (platform.to_string(), reachable)
+    });
+    let (identity, ping, platforms) = tokio::join!(futures_util::future::join_all(probes), ping, futures_util::future::join_all(checks));
+    let best = identity.into_iter().flatten().min_by_key(|sample| (sample.2.is_none(), sample.0));
+    let checks = platforms.into_iter().collect();
+    if let Some((latency, ip, country)) = best { return Ok((ping.unwrap_or(latency), Some(ip), country, checks)); }
+    ping.map(|latency| (latency, None, None, checks)).ok_or_else(|| "节点未通过出站连通性探测".to_string())
 }
 
 async fn admin_test_proxy_item(
@@ -12758,62 +12885,61 @@ async fn admin_test_proxy_item(
         );
     };
 
-    let started = std::time::Instant::now();
-    let test_result: Result<(u64, Option<String>), String> =
-        if let Some(proxy_url) = format_managed_proxy_url(&item) {
-            match reqwest::Proxy::all(&proxy_url) {
-                Ok(proxy) => match reqwest::Client::builder()
-                    .proxy(proxy)
-                    .timeout(std::time::Duration::from_secs(6))
-                    .build()
-                {
-                    Ok(client) => match client.get("https://api.ipify.org?format=json").send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            let ms = started.elapsed().as_millis() as u64;
-                            let ip = resp
-                                .json::<Value>()
-                                .await
-                                .ok()
-                                .and_then(|v| v.get("ip").and_then(Value::as_str).map(str::to_string));
-                            Ok((ms, ip))
-                        }
-                        Ok(resp) => Err(format!("连通性探测返回 HTTP {}", resp.status())),
-                        Err(e) => Err(format!("代理连接超时或失败: {e}")),
-                    },
-                    Err(e) => Err(format!("构建代理客户端失败: {e}")),
-                },
-                Err(e) => Err(format!("代理地址格式无效: {e}")),
-            }
-        } else if let Some(mihomo) = &state.mihomo {
-            match mihomo
-                .test_proxy_delay(&item.name, "https://www.gstatic.com/generate_204", 5000)
-                .await
-            {
-                Ok(ms) => Ok((ms, None)),
-                Err(e) => Err(e.message),
-            }
+    if let Some(runtime) = &state.managed_clash {
+        let _ = runtime.sync(&state).await;
+    }
+    let cfg = resolve_proxy_config_for_record(&item);
+    let result = if matches!(cfg, AccountProxyConfig::ClashNode { .. }) && state.managed_clash.is_none() {
+        if let Some(mihomo) = &state.mihomo {
+            mihomo.test_proxy_delay(&item.name, "https://www.gstatic.com/generate_204", 5000).await
+                .map(|ms| (ms, None, None, BTreeMap::new()))
+                .map_err(|error| error.message)
         } else {
-            Err("该节点仅导入元信息，尚未挂载内置 mihomo 核心进行本地隧道测速".to_string())
-        };
-
-    match test_result {
-        Ok((ms, ip)) => {
+            Err("该协议需要 Mihomo 核心，当前实例未启用".to_string())
+        }
+    } else if matches!(cfg, AccountProxyConfig::Direct) {
+        Err("节点没有可用的代理地址".to_string())
+    } else {
+        match state.clients.client_for(&cfg).await {
+            Ok(client) => probe_proxy_exit(&client).await,
+            Err(_) => Err("未能为节点建立代理连接".to_string()),
+        }
+    };
+    match result {
+        Ok((ms, ip, country, checks)) => {
             item.latency_ms = Some(ms);
             item.last_ok = Some(true);
             item.last_error = None;
-            item.exit_ip = ip.or(item.exit_ip);
+            if ip.is_some() { item.exit_ip = ip; }
+            if country.is_some() { item.exit_country = country; }
+            item.platform_checks = checks;
         }
-        Err(msg) => {
+        Err(message) => {
+            item.latency_ms = None;
             item.last_ok = Some(false);
-            item.last_error = Some(msg);
+            item.last_error = Some(message);
+            item.platform_checks.clear();
         }
     }
     item.last_checked_at = Some(Utc::now());
 
     let mut guard = state.records.write().await;
-    if let Some(pos) = guard.managed_proxies.iter().position(|p| p.id == id) {
-        guard.managed_proxies[pos] = item.clone();
-    }
+    let Some(current) = guard.managed_proxies.iter_mut().find(|p| p.id == id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该代理节点"),
+            Protocol::OpenAiChat,
+        );
+    };
+    current.latency_ms = item.latency_ms;
+    current.last_ok = item.last_ok;
+    current.last_error = item.last_error;
+    current.last_checked_at = item.last_checked_at;
+    current.exit_ip = item.exit_ip;
+    current.exit_country = item.exit_country;
+    current.platform_checks = item.platform_checks;
+    let item = current.clone();
+    drop(guard);
+    state.persist_site_state().await;
     Json(item).into_response()
 }
 
@@ -12917,6 +13043,8 @@ async fn admin_add_clash_subscription(
             let mut guard = state.records.write().await;
             guard.clash_subscriptions.push(sub.clone());
             guard.managed_proxies.extend(nodes);
+            drop(guard);
+            state.persist_site_state().await;
             Json(sub).into_response()
         }
         Err(msg) => error_to_http_response(&CanonicalError::bad_request(msg), Protocol::OpenAiChat),
@@ -12942,15 +13070,46 @@ async fn admin_delete_clash_subscription(
     guard
         .managed_proxies
         .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
-    for acc in guard.accounts.values_mut() {
+    detach_deleted_proxies(&mut guard, &removed_ids);
+    drop(guard);
+    state.persist_site_state().await;
+    Json(json!({ "deleted": id })).into_response()
+}
+
+fn detach_deleted_proxies(records: &mut crate::state::LocalRuntimeRecords, removed_ids: &[String]) {
+    for (account_id, acc) in &mut records.accounts {
         if let Some(pid) = &acc.proxy_id
             && removed_ids.contains(pid)
         {
             acc.proxy_id = None;
             acc.runtime.proxy = AccountProxyConfig::Direct;
+            if let Some(runtime) = records.runtimes.get_mut(account_id) {
+                runtime.proxy = AccountProxyConfig::Direct;
+            }
         }
     }
-    Json(json!({ "deleted": id })).into_response()
+}
+
+fn replace_clash_subscription_nodes(records: &mut crate::state::LocalRuntimeRecords, subscription: &str, mut nodes: Vec<ManagedProxyRecord>) {
+    for node in &mut nodes {
+        if let Some(previous) = records.managed_proxies.iter().find(|previous| {
+            previous.source_subscription_id.as_deref() == Some(subscription)
+                && previous.protocol == node.protocol && previous.name == node.name
+                && previous.server == node.server && previous.port == node.port
+        }) {
+            node.id.clone_from(&previous.id);
+            node.enabled = previous.enabled;
+            node.latency_ms = previous.latency_ms;
+            node.last_ok = previous.last_ok;
+            node.last_error.clone_from(&previous.last_error);
+            node.last_checked_at = previous.last_checked_at;
+            node.exit_ip.clone_from(&previous.exit_ip);
+            node.exit_country.clone_from(&previous.exit_country);
+            node.platform_checks.clone_from(&previous.platform_checks);
+        }
+    }
+    records.managed_proxies.retain(|item| item.source_subscription_id.as_deref() != Some(subscription));
+    records.managed_proxies.extend(nodes);
 }
 
 async fn admin_refresh_clash_subscription(
@@ -12990,13 +13149,12 @@ async fn admin_refresh_clash_subscription(
             sub.updated_at = Utc::now();
             sub.last_error = None;
             let mut guard = state.records.write().await;
-            guard
-                .managed_proxies
-                .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
-            guard.managed_proxies.extend(nodes);
+            replace_clash_subscription_nodes(&mut guard, &id, nodes);
             if let Some(pos) = guard.clash_subscriptions.iter().position(|s| s.id == id) {
                 guard.clash_subscriptions[pos] = sub.clone();
             }
+            drop(guard);
+            state.persist_site_state().await;
             Json(sub).into_response()
         }
         Err(msg) => {
@@ -13071,10 +13229,7 @@ async fn admin_update_clash_subscription_filters(
         sub.updated_at = Utc::now();
         sub.last_error = None;
         let mut guard = state.records.write().await;
-        guard
-            .managed_proxies
-            .retain(|p| p.source_subscription_id.as_deref() != Some(id.as_str()));
-        guard.managed_proxies.extend(nodes);
+        replace_clash_subscription_nodes(&mut guard, &id, nodes);
         if let Some(pos) = guard.clash_subscriptions.iter().position(|s| s.id == id) {
             guard.clash_subscriptions[pos] = sub.clone();
         }
@@ -13102,6 +13257,7 @@ async fn admin_update_clash_subscription_filters(
             guard.clash_subscriptions[pos] = sub.clone();
         }
     }
+    state.persist_site_state().await;
     Json(sub).into_response()
 }
 
@@ -14578,6 +14734,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         Err(r) => return r,
     };
     let win_map = compute_account_window_stats_map(&state).await;
+    let balance_win_map = compute_balance_window_stats(&state).await;
     let guard = state.records.read().await;
     let mut items: Vec<Value> = Vec::new();
     for acc in guard
@@ -14587,9 +14744,10 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
     {
         let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
             match state.creds.get(&acc.id).await {
-                Some(AccountCredential::OAuth { state: st, .. }) => (
+                Some(AccountCredential::OAuth { state: st, provider }) => (
                     Some(st.expires_at_epoch_secs),
-                    st.email,
+                    st.email.or_else(|| (provider == OAuthProvider::ChatGptCodex)
+                        .then(|| extract_openai_jwt_claims(&st.access_token).1).flatten()),
                     st.plan_type,
                     st.subscription_expires_at,
                 ),
@@ -14598,6 +14756,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let now_utc = Utc::now();
         let mut acc_view = acc.clone();
+        acc_view.balance_probe = acc.balance_probe_config();
         acc_view.oauth_quota = acc_view
             .oauth_quota
             .as_ref()
@@ -14616,6 +14775,8 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
             "oauth_email": oauth_email,
             "oauth_plan_type": oauth_plan_type,
             "oauth_subscription_expires_at": oauth_subscription_expires_at,
+            "managed_command_code_balance": acc.manages_command_code_balance(),
+            "balance_window_stats": balance_win_map.get(&acc.id),
             "window_5h_stats": w5,
             "window_7d_stats": w7,
         }));
@@ -14753,7 +14914,7 @@ async fn user_upsert_account(
             .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.responses_websocket)),
         credential_kind: cred_kind,
         auth_error: existing.as_ref().filter(|_| !cred_supplied).and_then(|account| account.auth_error.clone()),
-        balance_probe: req.balance_probe,
+        balance_probe: req.balance_probe.or_else(|| existing.as_ref().and_then(|account| account.balance_probe.clone())),
         last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
         probe_results: existing
             .as_ref()
@@ -15011,6 +15172,58 @@ async fn user_probe_account_usage(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn open_design_balance_settings_preserve_saved_key_when_field_is_empty() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let app = super::build_app(state.clone());
+        let request = |method: &str, uri: &str, payload: Value| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", "Bearer adm-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let created = app.clone().oneshot(request("POST", "/admin/accounts", json!({
+            "name":"Open Design", "platform":"open_design", "role":"primary", "priority":0,
+            "base_url":"https://amr-link.open-design.ai/v1", "enabled":false,
+            "credential":{"kind":"api_key", "key":"inference-key-fixture"}
+        }))).await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(&to_bytes(created.into_body(), 16384).await.unwrap()).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let uri = format!("/admin/accounts/{id}/balance-probe");
+        let mut config = super::balance_probe_preset("open_design").unwrap();
+
+        let save = |config: &super::BalanceProbeConfig| {
+            app.clone().oneshot(request("PUT", &uri, json!(config)))
+        };
+        assert_eq!(save(&config).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        config.extra_headers = vec![("Authorization".into(), "Bearer vela_ctrl_fixture".into())];
+        assert_eq!(save(&config).await.unwrap().status(), StatusCode::OK);
+
+        config.extra_headers.clear();
+        config.interval_secs = 900;
+        config.low_balance_threshold = Some(2.5);
+        assert_eq!(save(&config).await.unwrap().status(), StatusCode::OK);
+        {
+            let records = state.records.read().await;
+            let saved = records.accounts[id].balance_probe.as_ref().unwrap();
+            assert_eq!(saved.interval_secs, 900);
+            assert_eq!(saved.low_balance_threshold, Some(2.5));
+            assert_eq!(refract_upstream::open_design::control_key(&saved.extra_headers), Some("vela_ctrl_fixture"));
+        }
+
+        let cleared = app.oneshot(request("PUT", &uri, Value::Null)).await.unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert!(state.records.read().await.accounts[id].balance_probe.is_none());
+    }
+
     #[test]
     fn error_sanitization_hides_upstream_urls_and_keys() {
         let raw = "upstream https://api.upstream-example.com/v1 returned 429 using sk-secret12345 rate limit exceeded";
@@ -15217,6 +15430,8 @@ mod tests {
                 last_error: None,
                 last_checked_at: None,
                 exit_ip: None,
+                exit_country: None,
+                platform_checks: Default::default(),
             });
         }
         let app = super::build_app(state.clone());

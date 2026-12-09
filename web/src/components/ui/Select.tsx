@@ -2,12 +2,14 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Check, ChevronDown, Search } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { FormInput } from './FormField';
 
 export interface SelectOption {
   value: string;
   label: string;
   desc?: string;
   icon?: ReactNode;
+  filterGroup?: string;
 }
 
 interface SelectProps {
@@ -25,6 +27,7 @@ interface SelectProps {
   menuMinWidth?: number;
   emptyText?: string;
   className?: string;
+  filterGroups?: { value: string; label: string }[];
 }
 
 export function Select({
@@ -42,9 +45,11 @@ export function Select({
   menuMinWidth,
   emptyText = '没有匹配选项',
   className = '',
+  filterGroups,
 }: SelectProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [filterGroup, setFilterGroup] = useState('');
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -62,14 +67,15 @@ export function Select({
 
   const filteredOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!searchable || !q) return options;
-    return options.filter(
+    const scoped = filterGroup ? options.filter((option) => !option.filterGroup || option.filterGroup === filterGroup) : options;
+    if (!searchable || !q) return scoped;
+    return scoped.filter(
       (opt) =>
         opt.label.toLowerCase().includes(q) ||
         opt.value.toLowerCase().includes(q) ||
         (opt.desc && opt.desc.toLowerCase().includes(q)),
     );
-  }, [options, query, searchable]);
+  }, [options, query, searchable, filterGroup]);
 
   const updatePos = useCallback(() => {
     const tr = triggerRef.current;
@@ -88,6 +94,7 @@ export function Select({
   useEffect(() => {
     if (!open) {
       setQuery('');
+      setFilterGroup('');
       return;
     }
     if (searchable) {
@@ -185,7 +192,7 @@ export function Select({
                   <div className="shrink-0 border-b border-neutral-200/80 bg-white/98 p-2 dark:border-white/10 dark:bg-[#16161A]/98">
                     <div className="relative">
                       <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                      <input
+                      <FormInput
                         ref={searchInputRef}
                         type="text"
                         value={query}
@@ -201,6 +208,13 @@ export function Select({
                         className="h-8 w-full rounded-lg border border-neutral-200 bg-neutral-50 pl-8 pr-2.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-emerald-500/60 focus:outline-none dark:border-white/10 dark:bg-[#101015] dark:text-white"
                       />
                     </div>
+                    {filterGroups && filterGroups.length > 0 && (
+                      <select aria-label="筛选国家或地区" value={filterGroup} onChange={(event) => setFilterGroup(event.target.value)}
+                        className="input-field mt-2 h-8 text-xs">
+                        <option value="">全部国家或地区</option>
+                        {filterGroups.map((group) => <option key={group.value} value={group.value}>{group.label}</option>)}
+                      </select>
+                    )}
                   </div>
                 )}
                 <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-1.5">

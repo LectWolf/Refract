@@ -14,6 +14,7 @@ import {
   sendForgotPasswordCode,
 } from '../lib/api';
 import type { AuthUser, SiteSettings } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
 
 interface LoginPageProps {
   path: string;
@@ -266,6 +267,7 @@ export function LoginPage({
             <AnimatePresence mode="wait">
               <motion.form
                 key={mode}
+                autoComplete={mode === 'login' ? 'on' : 'off'}
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -6 }}
@@ -282,6 +284,7 @@ export function LoginPage({
                       <div className="relative">
                         <Mail className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-neutral-400" />
                         <input
+                          name="username"
                           value={identifier}
                           onChange={(e) => setIdentifier(e.target.value)}
                           placeholder="请输入用户名或邮箱"
@@ -299,6 +302,7 @@ export function LoginPage({
                       <div className="relative">
                         <Lock className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-neutral-400" />
                         <input
+                          name="password"
                           type="password"
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
@@ -359,7 +363,7 @@ export function LoginPage({
                       <label className="mb-1.5 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
                         账号绑定邮箱
                       </label>
-                      <input
+                      <FormInput
                         type="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
@@ -372,7 +376,7 @@ export function LoginPage({
                         邮箱验证码
                       </label>
                       <div className="flex gap-2">
-                        <input
+                        <FormInput
                           value={emailCode}
                           onChange={(e) => setEmailCode(e.target.value)}
                           placeholder="6 位数字验证码"
@@ -398,12 +402,11 @@ export function LoginPage({
                       <label className="mb-1.5 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
                         新密码
                       </label>
-                      <input
+                      <FormInput
                         type="password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="至少 6 位新密码"
-                        autoComplete="new-password"
                         className="input-field h-10 px-3.5 text-sm"
                       />
                     </div>
@@ -411,12 +414,11 @@ export function LoginPage({
                       <label className="mb-1.5 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
                         确认新密码
                       </label>
-                      <input
+                      <FormInput
                         type="password"
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="再次输入新密码"
-                        autoComplete="new-password"
                         className="input-field h-10 px-3.5 text-sm"
                       />
                     </div>
@@ -439,7 +441,7 @@ export function LoginPage({
                       <label className="mb-1.5 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
                         用户名
                       </label>
-                      <input
+                      <FormInput
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
                         placeholder="2~48 个字符"
@@ -450,7 +452,7 @@ export function LoginPage({
                       <label className="mb-1.5 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
                         邮箱{emailVerifyRequired || emailWhitelistRequired ? '（必填）' : '（可选）'}
                       </label>
-                      <input
+                      <FormInput
                         type="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
@@ -473,7 +475,7 @@ export function LoginPage({
                           邮箱验证码
                         </label>
                         <div className="flex gap-2">
-                          <input
+                          <FormInput
                             value={emailCode}
                             onChange={(e) => setEmailCode(e.target.value)}
                             placeholder="6 位数字验证码"
@@ -500,12 +502,11 @@ export function LoginPage({
                       <label className="mb-1.5 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
                         设置密码
                       </label>
-                      <input
+                      <FormInput
                         type="password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="至少 6 位密码"
-                        autoComplete="new-password"
                         className="input-field h-10 px-3.5 text-sm"
                       />
                     </div>

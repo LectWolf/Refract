@@ -2,6 +2,7 @@ import { BookOpen, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-
 import { useEffect, useMemo, useState } from 'react';
 import type { UserApiKeyItem } from '../lib/types';
 import { Dialog } from './ui/Dialog';
+import { FormInput } from './ui/FormField';
 
 interface UseKeyModalProps {
   keyItem: UserApiKeyItem | null;
@@ -191,7 +192,7 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
                 <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">
                   历史密钥仅保留脱敏前缀；粘贴完整密钥后，下方所有命令与一键导入链接将自动替换：
                 </label>
-                <input
+                <FormInput
                   type="text"
                   value={manualKey}
                   onChange={(e) => setManualKey(e.target.value)}

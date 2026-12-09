@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from 'recharts';
 import {
   Activity,
   AlertTriangle,
@@ -45,8 +46,10 @@ import type {
   UsageHeatmapCell,
   UsageRecordItem,
   UsageReportData,
+  UsageSeriesPoint,
   UsageUserRankItem,
 } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
 
 interface Props {
   isAdmin?: boolean;
@@ -612,7 +615,7 @@ export function UsageRecordsPage({
               <label className="mb-1 block text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
                 用户
               </label>
-              <input
+              <FormInput
                 value={userQuery}
                 onChange={(e) => setUserQuery(e.target.value)}
                 placeholder="按邮箱或用户名搜索用户..."
@@ -625,7 +628,7 @@ export function UsageRecordsPage({
             <label className="mb-1 block text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
               API 密钥
             </label>
-            <input
+            <FormInput
               value={apiKeyQuery}
               onChange={(e) => setApiKeyQuery(e.target.value)}
               placeholder="按名称搜索 API 密钥..."
@@ -699,7 +702,7 @@ export function UsageRecordsPage({
                 <label className="mb-1 block text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
                   渠道账户
                 </label>
-                <input
+                <FormInput
                   value={accountQuery}
                   onChange={(e) => setAccountQuery(e.target.value)}
                   placeholder="按名称搜索渠道..."
@@ -859,6 +862,7 @@ export function UsageRecordsPage({
       <UsageHeatmapCard
         cells={report?.heatmap ?? []}
         ticks={report?.heatmap_ticks ?? []}
+        series={report?.series ?? []}
         metric={heatmapMetric}
         onMetricChange={setHeatmapMetric}
         loading={loading}
@@ -1868,6 +1872,84 @@ const HEATMAP_LEVEL_CLASSES = [
   'bg-blue-600 dark:bg-[#2b7bff]',
 ] as const;
 
+const trendTokenSegments = [
+  { key: 'cache_read_tokens', name: '缓存读取', color: 'var(--color-emerald-500)' },
+  { key: 'input_tokens', name: '输入', color: 'var(--color-amber-500)' },
+  { key: 'output_tokens', name: '输出', color: 'var(--color-sky-500)' },
+  { key: 'cache_write_tokens', name: '缓存写入', color: 'var(--color-violet-500)' },
+] as const;
+
+function UsageTrendChart({ series, metric, loading }: {
+  series: UsageSeriesPoint[];
+  metric: 'tokens' | 'requests' | 'cost';
+  loading: boolean;
+}) {
+  const segments = metric === 'tokens' ? trendTokenSegments : metric === 'requests'
+    ? [{ key: 'requests', name: '请求', color: '#3b82f6' }] as const
+    : [{ key: 'actual_cost_cny', name: '费用', color: '#0d9488' }] as const;
+  const totals = segments.map(({ key }) => series.reduce((sum, point) => sum + point[key], 0));
+  const total = totals.reduce((sum, value) => sum + value, 0);
+  const cacheInput = totals[0] + (totals[1] ?? 0) + (totals[3] ?? 0);
+  const format = (value: number) => metric === 'cost' ? `¥${value.toLocaleString('zh-CN', { maximumFractionDigits: 6 })}` : formatCompactTokens(value);
+  const labelSteps = Math.max(1, Math.ceil(series.length / 8));
+  const dayBoundaries = series.filter((point, i) => i === 0 || point.label.slice(0, 5) !== series[i - 1].label.slice(0, 5));
+  const showDayBoundaries = dayBoundaries.length <= 8;
+  const firstLabels = new Set(dayBoundaries.map((point) => point.label));
+  const axisTicks = series.filter((point, i) => i % labelSteps === 0 || (showDayBoundaries && firstLabels.has(point.label))).map((point) => point.label);
+  if (loading) return <LoadingSkeleton layout="dialog" label="正在加载用量趋势" />;
+  if (!series.length) return <div className="grid h-44 place-items-center text-xs text-neutral-500">所选时间范围内暂无统计样本</div>;
+  return (
+    <>
+      <div className="mb-2 flex flex-wrap gap-3 text-xs text-neutral-500 dark:text-neutral-400">
+        <span>合计 <strong className="font-mono-num text-neutral-900 dark:text-neutral-50">{format(total)}</strong></span>
+        {metric === 'tokens' && <span>缓存命中率 {cacheInput > 0 ? formatPercent(totals[0] / cacheInput) : '—'}</span>}
+      </div>
+      <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+        {segments.map(({ key, name, color }, index) => (
+          <span key={key} className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-[2px]" style={{ backgroundColor: color }} />
+            {name} <span className="font-mono-num">{format(totals[index])}</span>
+          </span>
+        ))}
+      </div>
+      <div className="h-56 w-full text-neutral-500 dark:text-neutral-400">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={series} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} barCategoryGap="16%">
+            <CartesianGrid vertical={false} stroke="currentColor" strokeOpacity={0.18} />
+            <XAxis dataKey="label" ticks={axisTicks} interval="preserveStartEnd" tickFormatter={(label: string) =>
+              label.length > 5 && !firstLabels.has(label) ? label.slice(6) : label
+            } tickLine={false} axisLine={false} minTickGap={24} tick={{ fill: 'currentColor', fontSize: 10 }} />
+            <YAxis width={55} tickLine={false} axisLine={false} tickFormatter={format} allowDecimals={metric === 'cost'} tick={{ fill: 'currentColor', fontSize: 10 }} />
+            <ChartTooltip
+              cursor={{ fill: 'currentColor', opacity: 0.09 }}
+              content={({ active, payload, label }) => {
+                const point = payload?.[0]?.payload as UsageSeriesPoint | undefined;
+                if (!active || !point) return null;
+                const inputs = point.cache_read_tokens + point.input_tokens + point.cache_write_tokens;
+                const timestamp = point.start_at ? new Date(point.start_at).toLocaleString('sv-SE').slice(0, 16) : label;
+                return <div className="surface-card min-w-40 rounded-xl border border-neutral-200 p-3 text-xs shadow-xl dark:border-white/12">
+                  <div className="font-mono-num mb-2 text-neutral-500 dark:text-neutral-400">{timestamp}</div>
+                  {segments.map(({ key, name, color }) => <div key={key} className="my-1 flex items-center gap-2">
+                    <span className="h-2 w-2 rounded-[2px]" style={{ backgroundColor: color }} />
+                    <strong className="font-mono-num">{format(point[key])}</strong><span className="text-neutral-500 dark:text-neutral-400">{name}</span>
+                  </div>)}
+                  {metric === 'tokens' && <div className="mt-2 space-y-1 border-t border-neutral-200 pt-2 text-neutral-500 dark:border-white/10 dark:text-neutral-400">
+                    <div>合计 {format(point.total_tokens)}</div>
+                    <div>缓存命中率 {inputs > 0 ? formatPercent(point.cache_read_tokens / inputs) : '—'}</div>
+                  </div>}
+                </div>;
+              }}
+            />
+            {segments.map(({ key, name, color }) => (
+              <Bar key={key} dataKey={key} name={name} fill={color} stackId="usage" maxBarSize={50} isAnimationActive={false} />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    </>
+  );
+}
+
 function tileValue(cell: UsageHeatmapCell, metric: 'tokens' | 'requests' | 'cost'): number {
   if (metric === 'requests') return cell.requests;
   if (metric === 'cost') return cell.actual_cost_nano_cny;
@@ -1886,16 +1968,19 @@ function tileLevel(val: number, maxVal: number): number {
 function UsageHeatmapCard({
   cells,
   ticks,
+  series,
   metric,
   onMetricChange,
   loading,
 }: {
   cells: UsageHeatmapCell[];
   ticks: string[];
+  series: UsageSeriesPoint[];
   metric: 'tokens' | 'requests' | 'cost';
   onMetricChange: (m: 'tokens' | 'requests' | 'cost') => void;
   loading: boolean;
 }) {
+  const [view, setView] = useState<'heatmap' | 'trend'>('heatmap');
   const [hovered, setHovered] = useState<{ cell: UsageHeatmapCell; rect: DOMRect } | null>(null);
   const maxVal = useMemo(
     () => cells.reduce((mx, c) => Math.max(mx, tileValue(c, metric)), 0),
@@ -1925,9 +2010,16 @@ function UsageHeatmapCard({
   return (
     <div className="surface-card rounded-2xl p-5">
       <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2.5">
-        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">用量热力图</h3>
+        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">{view === 'heatmap' ? '用量热力图' : '用量趋势'}</h3>
 
-        <SegmentedControl
+        <div className="flex flex-wrap gap-2">
+          <SegmentedControl
+            size="sm"
+            value={view}
+            onChange={(v) => { setHovered(null); setView(v as typeof view); }}
+            options={[{ value: 'heatmap', label: '热力图' }, { value: 'trend', label: '堆叠柱状图' }]}
+          />
+          <SegmentedControl
           layoutId="usage-heatmap-metric"
           size="sm"
           value={metric}
@@ -1937,10 +2029,13 @@ function UsageHeatmapCard({
             { value: 'requests', label: '请求' },
             { value: 'cost', label: '费用' },
           ]}
-        />
+          />
+        </div>
       </div>
 
-      {displayCells.length === 0 && loading ? (
+      {view === 'trend' ? (
+        <UsageTrendChart series={series} metric={metric} loading={loading} />
+      ) : displayCells.length === 0 && loading ? (
         <LoadingSkeleton layout="dialog" label="正在生成用量热力图" />
       ) : displayCells.length === 0 ? (
         <div className="flex h-36 items-center justify-center rounded-xl border border-dashed border-neutral-200 text-xs text-neutral-400 dark:border-white/10">

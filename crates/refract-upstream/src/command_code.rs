@@ -5,7 +5,9 @@ use refract_ir::{CanonicalError, ErrorKind, Protocol};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
-use crate::probe::{BalanceProbeResult, BalanceQuotaWindow, extract_json_number};
+use crate::probe::{
+    BalanceProbeResult, BalanceQuotaWindow, account_email, billing_date, extract_json_number,
+};
 
 const API_ROOT: &str = "https://api.commandcode.ai";
 
@@ -21,19 +23,22 @@ pub fn command_code_model_protocols(model: &str) -> &'static [Protocol] {
     }
 }
 
-pub(crate) async fn probe(
-    client: &Client,
-    base_url: &str,
-    auth_headers: &[(String, String)],
-) -> Result<BalanceProbeResult, CanonicalError> {
-    let official = Url::parse(base_url).is_ok_and(|url| {
+pub fn is_command_code_endpoint(base_url: &str) -> bool {
+    Url::parse(base_url).is_ok_and(|url| {
         url.scheme() == "https"
             && url.host_str() == Some("api.commandcode.ai")
             && url.port().is_none()
             && url.username().is_empty()
             && url.password().is_none()
-    });
-    if !official {
+    })
+}
+
+pub(crate) async fn probe(
+    client: &Client,
+    base_url: &str,
+    auth_headers: &[(String, String)],
+) -> Result<BalanceProbeResult, CanonicalError> {
+    if !is_command_code_endpoint(base_url) {
         return Err(CanonicalError::bad_request(
             "Command Code 余额查询仅支持官方 HTTPS 渠道",
         ));
@@ -151,9 +156,22 @@ async fn fetch_usage(
 
     let mut windows = rolling_windows(&credits);
     let mut raw = json!({ "credits": credits["credits"], "windowLimits": credits["windowLimits"] });
+    let mut subscription_period_end = None;
+    let mut subscription_expires_at = None;
     let monthly_result = async {
         let subscription = get_json(client, root, bearer, "/alpha/billing/subscriptions", &query).await?;
         let plan = &subscription["data"];
+        subscription_period_end = billing_date(&plan["currentPeriodEnd"]);
+        subscription_expires_at = billing_date(&plan["endedAt"])
+            .or_else(|| billing_date(&plan["cancelAt"]))
+            .or_else(|| {
+                (plan["cancelAtPeriodEnd"].as_bool() == Some(true)).then_some(subscription_period_end).flatten()
+            });
+        raw["subscription"] = json!({
+            "planId": plan["planId"],
+            "currentPeriodStart": plan["currentPeriodStart"],
+            "currentPeriodEnd": plan["currentPeriodEnd"],
+        });
         let period_start = plan["currentPeriodStart"].as_str().map(str::trim).filter(|start| !start.is_empty());
         let Some(period_start) = period_start else { return Ok(()) };
         let mut summary_query = query.clone();
@@ -170,16 +188,9 @@ async fn fetch_usage(
                 limit,
                 unit: None,
                 starts_at: DateTime::parse_from_rfc3339(period_start).ok().map(|date| date.with_timezone(&Utc)),
-                resets_at: plan["currentPeriodEnd"].as_str()
-                    .and_then(|date| DateTime::parse_from_rfc3339(date.trim()).ok())
-                    .map(|date| date.with_timezone(&Utc)),
+                resets_at: subscription_period_end,
             });
         }
-        raw["subscription"] = json!({
-            "planId": plan["planId"],
-            "currentPeriodStart": plan["currentPeriodStart"],
-            "currentPeriodEnd": plan["currentPeriodEnd"],
-        });
         raw["summary"] = json!({"totalMonthlyCredits": summary["totalMonthlyCredits"], "totalCost": summary["totalCost"]});
         Ok::<(), CanonicalError>(())
     }.await;
@@ -197,6 +208,9 @@ async fn fetch_usage(
         windows,
         currency: Some("USD".to_string()),
         window_error,
+        account_email: account_email(&identity["user"]["email"]),
+        subscription_period_end,
+        subscription_expires_at,
         raw,
     })
 }
@@ -215,14 +229,17 @@ mod tests {
         let root = format!("http://{}", listener.local_addr().unwrap());
         let mock = tokio::spawn(async move {
             for (path, body) in [
-                ("/alpha/whoami", r#"{"org":{"id":"team-1"}}"#),
+                (
+                    "/alpha/whoami",
+                    r#"{"user":{"email":"dev@example.test"},"org":{"id":"team-1"}}"#,
+                ),
                 (
                     "/alpha/billing/credits?orgId=team-1",
                     r#"{"credits":{"monthlyCredits":"64.9","purchasedCredits":20,"freeCredits":5},"windowLimits":{"limited":true,"fiveHour":{"used":2,"cap":"10","resetAt":"1790000000000"},"weekly":{"used":10,"cap":50}}}"#,
                 ),
                 (
                     "/alpha/billing/subscriptions?orgId=team-1",
-                    r#"{"data":{"currentPeriodStart":"2026-09-01T00:00:00Z","currentPeriodEnd":"2026-10-01T00:00:00Z"}}"#,
+                    r#"{"data":{"currentPeriodStart":"2026-09-01T00:00:00Z","currentPeriodEnd":"2026-10-01T00:00:00Z","cancelAtPeriodEnd":true}}"#,
                 ),
                 (
                     "/alpha/usage/summary?orgId=team-1&since=2026-09-01T00%3A00%3A00Z",
@@ -271,6 +288,12 @@ mod tests {
         assert_eq!(result.windows[2].period, "monthly");
         assert_eq!(result.windows[2].used, 35.1);
         assert_eq!(result.windows[2].limit, 100.0);
+        assert_eq!(result.account_email.as_deref(), Some("dev@example.test"));
+        assert_eq!(result.subscription_period_end, result.windows[2].resets_at);
+        assert_eq!(
+            result.subscription_expires_at,
+            result.subscription_period_end
+        );
         assert!(result.window_error.is_none());
     }
 

@@ -44,6 +44,10 @@
     overflow-x: clip;
   }
 
+  @media (min-width: 64rem) and (pointer: fine) {
+    html { font-size: 110%; }
+  }
+
   body {
     overflow-x: clip;
     font-family:
@@ -256,4 +260,7 @@ input[type='number'] {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(113, 113, 122, 0.45);
+}
+.masked-input {
+  -webkit-text-security: disc;
 }

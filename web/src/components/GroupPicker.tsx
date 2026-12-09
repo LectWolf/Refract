@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom';
 import type { UserGroupOption } from '../lib/types';
 import { getPlatformSpec, PlatformIcon } from './PlatformIcon';
+import { FormInput } from './ui/FormField';
 
 interface GroupPickerProps {
   value: string;
@@ -196,7 +197,7 @@ export function GroupPicker({
                 <div className="border-b border-neutral-200/80 p-2.5 dark:border-white/10">
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                    <input
+                    <FormInput
                       ref={searchRef}
                       type="text"
                       value={query}

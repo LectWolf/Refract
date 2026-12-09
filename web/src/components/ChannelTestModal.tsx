@@ -11,6 +11,7 @@ import { normalizeErrorMessage, testAccountConnection } from '../lib/api';
 import { PROTOCOL_SHORT_LABELS } from '../lib/format';
 import { isImageModelId } from '../lib/imageCapabilities';
 import type { AccountTestResult, AccountWithHealth, Protocol } from '../lib/types';
+import { FormInput } from './ui/FormField';
 
 interface ChannelTestModalProps {
   account: AccountWithHealth['account'] | null;
@@ -259,7 +260,7 @@ export function ChannelTestModal({
                 <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2">
                   <ModelIcon model={customModel || effectiveModel} size={14} />
                 </span>
-                <input
+                <FormInput
                   value={customModel}
                   onChange={(e) => setCustomModel(e.target.value)}
                   placeholder={
@@ -278,7 +279,7 @@ export function ChannelTestModal({
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 测试提示词（可选，留空使用轻量默认探针）
               </label>
-              <input
+              <FormInput
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 placeholder={

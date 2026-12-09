@@ -465,6 +465,7 @@ export async function getUsageReport(params: {
   if (params.start) sp.set('start', params.start);
   if (params.end) sp.set('end', params.end);
   if (params.granularity) sp.set('granularity', params.granularity);
+  sp.set('timezone_offset_minutes', String(-new Date(params.start ?? Date.now()).getTimezoneOffset()));
   if (params.scope) sp.set('scope', params.scope);
   if (params.limit) sp.set('limit', String(params.limit));
   if (params.user_q) sp.set('user_q', params.user_q);
@@ -656,8 +657,8 @@ export async function getAccountStats(id: string): Promise<AccountUsageStats> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/stats`);
 }
 
-export async function listChannelMonitor(scope: ChannelMonitorScope, signal?: AbortSignal): Promise<ChannelMonitorItem[]> {
-  const res = await apiFetch<{ items: ChannelMonitorItem[] }>(`/admin/channel-monitor?scope=${scope}`, { signal });
+export async function listChannelMonitor(scope: ChannelMonitorScope, range: string, signal?: AbortSignal): Promise<ChannelMonitorItem[]> {
+  const res = await apiFetch<{ items: ChannelMonitorItem[] }>(`/admin/channel-monitor?scope=${scope}&range=${encodeURIComponent(range)}`, { signal });
   return res.items;
 }
 

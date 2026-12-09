@@ -22,6 +22,8 @@ import {
 import {
   Bar,
   BarChart,
+  Line,
+  LineChart,
   CartesianGrid,
   Cell,
   ResponsiveContainer,
@@ -56,6 +58,50 @@ import type {
   ManagedProxyRecord,
   ProxyPoolState,
 } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
+
+function NodeTelemetry({ node, traffic }: {
+  node: ManagedProxyRecord;
+  traffic?: NonNullable<ProxyPoolState['traffic']>[string];
+}) {
+  const country = node.exit_country || node.country;
+  return (
+    <div className="mt-3 space-y-2.5">
+      <div className="grid grid-cols-3 divide-x divide-neutral-200 rounded-lg bg-neutral-100/80 py-2 text-center dark:divide-white/10 dark:bg-white/5">
+        {[
+          ['延迟', node.latency_ms != null ? `${node.latency_ms} ms` : '—'],
+          ['今日', traffic ? formatBytes(traffic.today_bytes) : '—'],
+          ['连接数', traffic?.active_connections ?? '—'],
+        ].map(([label, value]) => <div key={label}>
+          <div className="text-[10px] text-neutral-500 dark:text-neutral-400">{label}</div>
+          <div className="font-mono-num mt-0.5 text-xs font-semibold">{value}</div>
+        </div>)}
+      </div>
+      {traffic ? <div>
+        <div className="flex justify-between text-[10px] text-neutral-500 dark:text-neutral-400"><span>近 7 天</span><span>累计 {formatBytes(traffic.total_bytes)}</span></div>
+        <div className="mt-1 h-10" aria-label="近 7 天节点流量趋势">
+          <ResponsiveContainer>
+            <LineChart data={traffic.daily} margin={{ top: 3, right: 3, bottom: 3, left: 3 }}>
+              <RechartsTooltip labelFormatter={(_label, payload) => payload[0]?.payload?.date || ''}
+                formatter={(value) => [formatBytes(Number(value)), '流量']} />
+              <Line dataKey="bytes" type="linear" stroke="var(--color-emerald-500)" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      </div> : <div className="text-[10px] text-neutral-400">近 7 天 · 暂无流量采集</div>}
+      <div className="flex min-w-0 items-center gap-1.5 text-[10px] text-neutral-500 dark:text-neutral-400">
+        <CountryFlag code={country} /><span className="truncate">{node.exit_ip || '出口 IP 待查询'} · {countryDisplayName(country)}</span>
+      </div>
+      <div className="flex flex-wrap gap-1">
+        {['OpenAI', 'Anthropic', 'Gemini', 'Grok'].map((platform) => {
+          const ok = node.platform_checks?.[platform];
+          return <span key={platform} title={ok == null ? '待探测' : ok ? '接口可达' : '接口不可达'}
+            className={`rounded px-1.5 py-0.5 text-[10px] ${ok == null ? 'bg-neutral-100 text-neutral-500 dark:bg-white/8' : ok ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300' : 'bg-rose-500/12 text-rose-600 dark:text-rose-300'}`}>{platform}</span>;
+        })}
+      </div>
+    </div>
+  );
+}
 
 interface Props {
   proxiesState: ProxyPoolState;
@@ -482,9 +528,12 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
     if (selectedIds.length === 0) return;
     setBatchBusy(true);
     try {
-      const subset = selectedIds.slice(0, 15);
-      await Promise.allSettled(subset.map((id) => testProxyItem(id)));
-      onNotify(`已完成 ${subset.length} 个选中节点的连通性测速`, 'success');
+      let reachable = 0;
+      for (let start = 0; start < selectedIds.length; start += 6) {
+        const results = await Promise.allSettled(selectedIds.slice(start, start + 6).map((id) => testProxyItem(id)));
+        reachable += results.filter((result) => result.status === 'fulfilled' && result.value.last_ok).length;
+      }
+      onNotify(`已探测 ${selectedIds.length} 个节点，可用 ${reachable} 个`, 'success');
       onRefresh();
     } finally {
       setBatchBusy(false);
@@ -1010,7 +1059,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="relative min-w-[200px] flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-              <input
+              <FormInput
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索节点名称、服务器、协议或地区..."
@@ -1063,7 +1112,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               />
             </div>
 
-            <input
+            <FormInput
               value={quickExcludeKw}
               onChange={(e) => setQuickExcludeKw(e.target.value)}
               placeholder="排除关键词（如：实验, 倍率）"
@@ -1098,6 +1147,15 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
           </div>
         </div>
 
+        {filteredItems.length > 0 && <div className="flex flex-wrap gap-2 border-b border-neutral-200/70 px-4 py-2 dark:border-white/8">
+          <button type="button" className="btn-secondary h-7 px-2.5 text-[11px]"
+            onClick={() => setSelectedIds((previous) => [...new Set([...previous, ...filteredItems.map((node) => node.id)])])}>全选筛选结果</button>
+          <button type="button" className="btn-secondary h-7 px-2.5 text-[11px]" onClick={() => setSelectedIds((previous) => {
+            const selected = new Set(previous);
+            for (const node of filteredItems) { if (!selected.delete(node.id)) selected.add(node.id); }
+            return [...selected];
+          })}>反选</button>
+        </div>}
         {selectedIds.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/25 bg-emerald-500/8 px-4 py-2.5 text-xs">
             <div className="flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
@@ -1157,7 +1215,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
           <>
             {/* LinkSyncx ClashNodeCard Grid View */}
             {viewMode === 'card' && (
-              <div className="hidden grid-cols-1 gap-3.5 p-4 md:grid md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3.5 p-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {pagedItems.map((item) => {
                   const sub = item.source_subscription_id
                     ? subscriptions.find((s) => s.id === item.source_subscription_id)
@@ -1237,10 +1295,11 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                             {item.server}:{item.port}
                           </div>
                           <div className="flex items-center justify-between text-[10px]">
-                            <span className="truncate">{item.exit_ip ? `出口 ${item.exit_ip}` : '未解析出口 IP'}</span>
+                            <span className="truncate" title={item.last_error ?? undefined}>{item.last_error || ''}</span>
                             <span className="shrink-0 text-neutral-400">绑定 {boundCount} 渠道</span>
                           </div>
                         </div>
+                        <NodeTelemetry node={item} traffic={proxiesState.traffic?.[item.id]} />
                       </div>
 
                       <div className="mt-3.5 flex items-center justify-end gap-1.5 border-t border-neutral-200/70 pt-2.5 dark:border-white/8">
@@ -1422,7 +1481,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
             </div>
 
             {/* Mobile Compact Cards */}
-            <div className="divide-y divide-neutral-200/70 md:hidden dark:divide-white/8">
+            <div className={viewMode === 'list' ? 'divide-y divide-neutral-200/70 md:hidden dark:divide-white/8' : 'hidden'}>
               {pagedItems.map((item) => {
                 const sub = item.source_subscription_id
                   ? subscriptions.find((s) => s.id === item.source_subscription_id)
@@ -1561,7 +1620,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
               仅保留包含关键词（逗号或换行分隔，留空不限）
             </label>
-            <input
+            <FormInput
               value={fIncludeKw}
               onChange={(e) => setFIncludeKw(e.target.value)}
               placeholder="例如：JP, HK, US, 新加坡"
@@ -1573,7 +1632,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
               排除包含关键词（逗号或换行分隔，留空不限）
             </label>
-            <input
+            <FormInput
               value={fExcludeKw}
               onChange={(e) => setFExcludeKw(e.target.value)}
               placeholder="例如：0.1x, 倍率, 试用, 家宽"
@@ -1629,9 +1688,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">节点名称</label>
-              <input
+              <FormInput
                 name="refract_proxy_name"
-                autoComplete="off"
                 value={pName}
                 onChange={(e) => setPName(e.target.value)}
                 placeholder="例如：东京静态节点"
@@ -1647,10 +1705,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
           {staticMode === 'url' ? (
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">代理地址 URL</label>
-              <input
+              <FormInput
                 name="refract_proxy_url"
-                autoComplete="off"
-                data-1p-ignore="true"
                 value={pUrl}
                 onChange={(e) => setPUrl(e.target.value)}
                 placeholder="例如：socks5h://user:pass@1.2.3.4:1080 或 http://127.0.0.1:7890"
@@ -1673,9 +1729,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               </div>
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">主机 / IP</label>
-                <input
+                <FormInput
                   name="refract_proxy_host"
-                  autoComplete="off"
                   value={pServer}
                   onChange={(e) => setPServer(e.target.value)}
                   placeholder="127.0.0.1"
@@ -1684,9 +1739,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               </div>
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">端口</label>
-                <input
+                <FormInput
                   name="refract_proxy_port"
-                  autoComplete="off"
                   value={pPort}
                   onChange={(e) => setPPort(e.target.value)}
                   placeholder="1080"
@@ -1695,9 +1749,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               </div>
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">认证用户名（可选）</label>
-                <input
+                <FormInput
                   name="refract_proxy_user"
-                  autoComplete="off"
                   value={pUser}
                   onChange={(e) => setPUser(e.target.value)}
                   className="input-field h-9 text-xs"
@@ -1705,11 +1758,9 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               </div>
               <div className="sm:col-span-2">
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">认证密码（可选）</label>
-                <input
+                <FormInput
                   type="password"
                   name="refract_proxy_secret"
-                  autoComplete="new-password"
-                  data-1p-ignore="true"
                   value={pPass}
                   onChange={(e) => setPPass(e.target.value)}
                   className="input-field h-9 text-xs"
@@ -1746,9 +1797,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
         >
           <div>
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">订阅名称</label>
-            <input
+            <FormInput
               name="refract_clash_name"
-              autoComplete="off"
               value={cName}
               onChange={(e) => setCName(e.target.value)}
               placeholder="例如：主力专线节点组"
@@ -1769,9 +1819,8 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
           {cMode === 'url' ? (
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">订阅地址</label>
-              <input
+              <FormInput
                 name="refract_clash_url"
-                autoComplete="off"
                 value={cUrl}
                 onChange={(e) => setCUrl(e.target.value)}
                 placeholder="https://example.com/api/v1/client/subscribe?token=..."
@@ -1783,7 +1832,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 Clash proxies YAML、Base64 文本或逐行节点 URI（ss/vmess/vless/trojan/socks5/http）
               </label>
-              <textarea
+              <FormTextarea
                 rows={5}
                 value={cRaw}
                 onChange={(e) => setCRaw(e.target.value)}
@@ -1801,13 +1850,13 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
               <Switch size="sm" checked={cFilterInfo} onChange={setCFilterInfo} />
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <input
+              <FormInput
                 value={cIncludeKw}
                 onChange={(e) => setCIncludeKw(e.target.value)}
                 placeholder="仅保留关键词（可选，如 JP, HK）"
                 className="input-field h-8 text-[11px]"
               />
-              <input
+              <FormInput
                 value={cExcludeKw}
                 onChange={(e) => setCExcludeKw(e.target.value)}
                 placeholder="排除关键词（可选，如 倍率, 试用）"

@@ -61,6 +61,8 @@ import type {
   UpstreamProbeRuntimeStatus,
   VersionCheckResult,
 } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 
 type EmailTemplateKey = 'register_verify' | 'password_reset' | 'recharge_success' | 'login_alert';
 
@@ -139,6 +141,7 @@ function createEmptyProviderDraft(providerType = 'alipay'): PaymentProviderInsta
 
 interface Props {
   settings: SettingsData | null;
+  operationsView?: AffAuditTab | "payment_overview" | "payment_orders";
   onRefresh: () => void;
   onSiteSettingsChanged?: () => void;
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
@@ -226,11 +229,14 @@ const NAV_ITEMS: { key: SettingsSection; label: string; desc: string; icon: Reac
 
 export function SettingsPage({
   settings,
+  operationsView,
   onRefresh,
   onSiteSettingsChanged,
   onNotify,
 }: Props) {
-  const [section, setSection] = useState<SettingsSection>('general');
+  const [settingsSection, setSection] = useState<SettingsSection>('general');
+  const paymentView = operationsView === 'payment_overview' || operationsView === 'payment_orders';
+  const section = operationsView ? paymentView ? 'payment' : 'aff' : settingsSection;
   const [saving, setSaving] = useState(false);
 
   // 1. General & Site
@@ -369,7 +375,8 @@ export function SettingsPage({
   const [affMaxCny, setAffMaxCny] = useState('0');
   const [affOverview, setAffOverview] = useState<AdminAffOverview | null>(null);
   const [affLoading, setAffLoading] = useState(false);
-  const [affAuditTab, setAffAuditTab] = useState<AffAuditTab>('invites');
+  const [settingsAuditTab, setAffAuditTab] = useState<AffAuditTab>('invites');
+  const affAuditTab = operationsView && !paymentView ? operationsView : settingsAuditTab;
 
   // 8. Version & Updates
   const [versionInfo, setVersionInfo] = useState<VersionCheckResult | null>(null);
@@ -567,12 +574,13 @@ export function SettingsPage({
     } else if (section === 'aff' && !affOverview) {
       void loadAffOverview();
     } else if (section === 'payment') {
-      void loadPaymentOrders();
+      if (operationsView) void loadPaymentOrders();
     } else if (section === 'version' && !versionInfo) {
       void loadVersionCheck(false);
     }
   }, [
     section,
+    operationsView,
     affOverview,
     versionInfo,
     loadAffOverview,
@@ -936,9 +944,9 @@ export function SettingsPage({
   );
 
   return (
-    <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]">
+    <div className={`grid grid-cols-1 items-start gap-5 ${operationsView ? "" : "lg:grid-cols-[224px_minmax(0,1fr)]"}`}>
       {/* Left Sticky Settings Navigation */}
-      <aside className="surface-card rounded-2xl p-2 lg:sticky lg:top-20">
+      {!operationsView && <aside className="surface-card rounded-2xl p-2 lg:sticky lg:top-20">
         <div className="px-2.5 pt-1.5 pb-2 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
           系统配置分类
         </div>
@@ -965,7 +973,7 @@ export function SettingsPage({
             );
           })}
         </nav>
-      </aside>
+      </aside>}
 
       {/* Right Settings Content Area */}
       <div className="min-w-0 space-y-5">
@@ -1017,7 +1025,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     站点名称
                   </label>
-                  <input
+                  <FormInput
                     value={siteName}
                     onChange={(e) => setSiteName(e.target.value)}
                     placeholder="Refract"
@@ -1028,7 +1036,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     站点副标题
                   </label>
-                  <input
+                  <FormInput
                     value={siteSubtitle}
                     onChange={(e) => setSiteSubtitle(e.target.value)}
                     placeholder="全协议 AI 中转网关"
@@ -1039,7 +1047,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     联系方式文本
                   </label>
-                  <input
+                  <FormInput
                     value={contactText}
                     onChange={(e) => setContactText(e.target.value)}
                     placeholder="输入客服邮箱、工单链接或售后联系方式"
@@ -1050,7 +1058,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     主 API 端点地址（留空使用当前站点域名）
                   </label>
-                  <input
+                  <FormInput
                     value={primaryApiUrl}
                     onChange={(e) => setPrimaryApiUrl(e.target.value)}
                     placeholder={origin}
@@ -1079,7 +1087,7 @@ export function SettingsPage({
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
-                  <input
+                  <FormInput
                     ref={logoInputRef}
                     type="file"
                     accept="image/*"
@@ -1144,7 +1152,7 @@ export function SettingsPage({
                       className="grid grid-cols-1 items-center gap-2.5 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-3 md:grid-cols-12 dark:border-white/8 dark:bg-[#141417]"
                     >
                       <div className="md:col-span-3">
-                        <input
+                        <FormInput
                           value={ep.name}
                           onChange={(e) =>
                             setExtraEndpoints((p) =>
@@ -1156,7 +1164,7 @@ export function SettingsPage({
                         />
                       </div>
                       <div className="md:col-span-4">
-                        <input
+                        <FormInput
                           value={ep.url}
                           onChange={(e) =>
                             setExtraEndpoints((p) =>
@@ -1168,7 +1176,7 @@ export function SettingsPage({
                         />
                       </div>
                       <div className="md:col-span-4">
-                        <input
+                        <FormInput
                           value={ep.description}
                           onChange={(e) =>
                             setExtraEndpoints((p) =>
@@ -1354,7 +1362,7 @@ export function SettingsPage({
                   ))}
                 </div>
                 <div className="flex gap-2">
-                  <input
+                  <FormInput
                     value={domainDraft}
                     onChange={(e) => setDomainDraft(e.target.value)}
                     onKeyDown={(e) => {
@@ -1382,7 +1390,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     新用户默认余额
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     step="0.1"
@@ -1395,7 +1403,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     新用户默认并发上限
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="1"
                     value={defaultConcurrency}
@@ -1407,7 +1415,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     默认密钥 RPM 限流 (0=不限)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     value={defaultRpm}
@@ -1450,7 +1458,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     SMTP 服务器地址
                   </label>
-                  <input
+                  <FormInput
                     value={smtpHost}
                     onChange={(e) => setSmtpHost(e.target.value)}
                     placeholder="smtp.qq.com / smtp.gmail.com"
@@ -1461,7 +1469,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     端口
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     value={smtpPort}
                     onChange={(e) => setSmtpPort(e.target.value)}
@@ -1487,7 +1495,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     SMTP 登录用户名
                   </label>
-                  <input
+                  <FormInput
                     value={smtpUsername}
                     onChange={(e) => setSmtpUsername(e.target.value)}
                     placeholder="noreply@example.com"
@@ -1498,7 +1506,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     SMTP 授权码 / 密码 {smtpPasswordSet ? '（已配置，留空保持不变）' : ''}
                   </label>
-                  <input
+                  <FormInput
                     type="password"
                     value={smtpPassword}
                     onChange={(e) => setSmtpPassword(e.target.value)}
@@ -1511,13 +1519,13 @@ export function SettingsPage({
                     发件人邮箱 & 署名
                   </label>
                   <div className="flex gap-2">
-                    <input
+                    <FormInput
                       value={smtpFromName}
                       onChange={(e) => setSmtpFromName(e.target.value)}
                       placeholder="Refract"
                       className="input-field h-9.5 w-28 text-xs"
                     />
-                    <input
+                    <FormInput
                       value={smtpFromEmail}
                       onChange={(e) => setSmtpFromEmail(e.target.value)}
                       placeholder="noreply@example.com"
@@ -1548,7 +1556,7 @@ export function SettingsPage({
                   ))}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <input
+                  <FormInput
                     type="email"
                     value={testEmailTo}
                     onChange={(e) => setTestEmailTo(e.target.value)}
@@ -1571,7 +1579,7 @@ export function SettingsPage({
         )}
 
         {/* 3. Payment Settings (Provider Management) */}
-        {section === 'payment' && (
+        {section === 'payment' && !operationsView && (
           <div className="space-y-5">
             <div className="surface-card space-y-5 rounded-2xl p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/70 pb-4 dark:border-white/8">
@@ -1613,7 +1621,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     单用户最大待支付订单数
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="1"
                     max="50"
@@ -1639,7 +1647,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     单笔最小充值金额 (¥)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0.01"
                     step="0.5"
@@ -1652,7 +1660,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     单笔最大充值金额 (¥)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="1"
                     value={paymentMaxCny}
@@ -1681,7 +1689,7 @@ export function SettingsPage({
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                   <span>每</span>
-                  <input
+                  <FormInput
                     type="number"
                     min="1"
                     value={cancelLimitWindowVal}
@@ -1700,7 +1708,7 @@ export function SettingsPage({
                     />
                   </div>
                   <span>最多</span>
-                  <input
+                  <FormInput
                     type="number"
                     min="1"
                     value={cancelLimitMaxCount}
@@ -1796,7 +1804,7 @@ export function SettingsPage({
                       )}
                     </div>
                     <div className="flex flex-col gap-2">
-                      <input
+                      <FormInput
                         ref={helpImgInputRef}
                         type="file"
                         accept="image/*"
@@ -1827,7 +1835,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     帮助文本
                   </label>
-                  <textarea
+                  <FormTextarea
                     rows={3}
                     value={paymentHelpText}
                     onChange={(e) => setPaymentHelpText(e.target.value)}
@@ -2009,7 +2017,29 @@ export function SettingsPage({
               )}
             </div>
 
-            {/* Payment Orders & LinkSyncx 2-Phase Admin Refund Table */}
+          </div>
+        )}
+
+        {operationsView === 'payment_overview' && (
+          <section className="space-y-4">
+            <div className="surface-card flex items-center justify-between rounded-2xl p-5">
+              <h2 className="text-sm font-semibold">支付概览</h2>
+              <button type="button" disabled={ordersLoading} onClick={() => void loadPaymentOrders()} className="btn-secondary h-8 px-3 text-xs">刷新</button>
+            </div>
+            {ordersLoading && paymentOrders.length === 0 ? <LoadingSkeleton layout="cards" label="正在加载支付概览" /> : (
+              <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
+                {[
+                  ['订单数', paymentOrders.length],
+                  ['待支付', paymentOrders.filter(({ order }) => order.status === 'pending').length],
+                  ['实收金额', formatCnyShort(paymentOrders.reduce((sum, { order }) => sum + (order.paid_at ? order.amount_nano_cny : 0), 0))],
+                  ['已退款', formatCnyShort(paymentOrders.reduce((sum, { order }) => sum + (order.status === 'refunded' ? order.refund_amount_nano_cny ?? order.amount_nano_cny : 0), 0))],
+                ].map(([label, value]) => <div key={label} className="surface-card rounded-2xl p-5"><div className="text-xs text-neutral-500">{label}</div><div className="mt-2 text-xl font-semibold">{value}</div></div>)}
+              </div>
+            )}
+          </section>
+        )}
+
+        {operationsView === 'payment_orders' && (
             <div className="surface-card overflow-hidden rounded-2xl">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/70 px-5 py-4 dark:border-white/8">
                 <div>
@@ -2029,7 +2059,7 @@ export function SettingsPage({
                   刷新订单
                 </button>
               </div>
-              {paymentOrders.length === 0 ? (
+              {ordersLoading && paymentOrders.length === 0 ? <LoadingSkeleton layout="table" label="正在加载支付订单" /> : paymentOrders.length === 0 ? (
                 <div className="py-10 text-center text-xs text-neutral-400">
                   暂无在线支付订单记录
                 </div>
@@ -2128,7 +2158,6 @@ export function SettingsPage({
                 </div>
               )}
             </div>
-          </div>
         )}
 
         {/* 4. Security: Panel Rate Limiter & Request Rectifier */}
@@ -2185,7 +2214,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     用户接口每分钟请求上限
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     value={rlUserRpm}
@@ -2198,7 +2227,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     重统计查询每分钟上限
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     value={rlHeavyRpm}
@@ -2211,7 +2240,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     公开接口单 IP 每分钟上限
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     value={rlPublicIpRpm}
@@ -2279,7 +2308,7 @@ export function SettingsPage({
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   自定义签名错误匹配关键词（逗号分隔）
                 </label>
-                <input
+                <FormInput
                   value={rectCustomPatterns}
                   onChange={(e) => setRectCustomPatterns(e.target.value)}
                   placeholder="例如：thinking_signature_invalid, invalid reasoning block"
@@ -2349,7 +2378,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     自动屏蔽持续时长（秒，默认 600 秒）
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="30"
                     max="86400"
@@ -2364,7 +2393,7 @@ export function SettingsPage({
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   扩展风控关键词
                 </label>
-                <input
+                <FormInput
                   value={cyberKeywords}
                   onChange={(e) => setCyberKeywords(e.target.value)}
                   placeholder="可选自定义拦截词"
@@ -2564,7 +2593,7 @@ export function SettingsPage({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="sm:col-span-2">
                     <label className="mb-1 block text-[11px] font-medium text-neutral-500">规则名称</label>
-                    <input
+                    <FormInput
                       value={rName}
                       onChange={(e) => setRName(e.target.value)}
                       placeholder="例如：透传上游 400 参数错误"
@@ -2573,7 +2602,7 @@ export function SettingsPage({
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-neutral-500">优先级 (越小越先)</label>
-                    <input
+                    <FormInput
                       type="number"
                       value={rPriority}
                       onChange={(e) => setRPriority(e.target.value)}
@@ -2586,7 +2615,7 @@ export function SettingsPage({
                     <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                       匹配状态码 (逗号分隔，留空全部)
                     </label>
-                    <input
+                    <FormInput
                       value={rCodes}
                       onChange={(e) => setRCodes(e.target.value)}
                       placeholder="400, 429"
@@ -2597,7 +2626,7 @@ export function SettingsPage({
                     <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                       匹配平台 (逗号分隔，留空全部)
                     </label>
-                    <input
+                    <FormInput
                       value={rPlatforms}
                       onChange={(e) => setRPlatforms(e.target.value)}
                       placeholder="openai, anthropic"
@@ -2610,7 +2639,7 @@ export function SettingsPage({
                     <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                       关键词匹配 (逗号分隔)
                     </label>
-                    <input
+                    <FormInput
                       value={rKeywords}
                       onChange={(e) => setRKeywords(e.target.value)}
                       placeholder="context_length_exceeded, content_policy"
@@ -2639,7 +2668,7 @@ export function SettingsPage({
                     <Switch size="sm" checked={rPassthroughCode} onChange={setRPassthroughCode} />
                   </div>
                   {!rPassthroughCode && (
-                    <input
+                    <FormInput
                       type="number"
                       value={rResponseCode}
                       onChange={(e) => setRResponseCode(e.target.value)}
@@ -2652,7 +2681,7 @@ export function SettingsPage({
                     <Switch size="sm" checked={rPassthroughBody} onChange={setRPassthroughBody} />
                   </div>
                   {!rPassthroughBody && (
-                    <input
+                    <FormInput
                       value={rCustomMsg}
                       onChange={(e) => setRCustomMsg(e.target.value)}
                       placeholder="自定义错误消息内容"
@@ -2743,7 +2772,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     上游倍率探测周期 (分钟)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="5"
                     max="1440"
@@ -2756,7 +2785,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     自动写入倍率安全上限
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="1"
                     max="100"
@@ -2847,7 +2876,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     管理员固定版本号（可选覆写，留空则跟随自动同步）
                   </label>
-                  <input
+                  <FormInput
                     type="text"
                     placeholder="留空自动跟随（示例：0.175.0）"
                     value={codexVersionOverride}
@@ -2887,7 +2916,7 @@ export function SettingsPage({
 
                 <div className="flex flex-wrap items-center gap-2.5">
                   <span className="text-xs text-neutral-500">保留天数</span>
-                  <input
+                  <FormInput
                     value={days}
                     onChange={(e) => setDays(e.target.value)}
                     className="input-field font-mono-num h-9 w-24 px-3 text-sm"
@@ -2952,7 +2981,7 @@ export function SettingsPage({
         {/* 7. AFF Config & Audit */}
         {section === 'aff' && (
           <div className="space-y-5">
-            <div className="surface-card space-y-4 rounded-2xl p-5 sm:p-6">
+            {!operationsView && <div className="surface-card space-y-4 rounded-2xl p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-200/70 pb-4 dark:border-white/8">
                 <div>
                   <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
@@ -2995,7 +3024,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     充值 / 兑换返利比例 (%)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     max="100"
@@ -3010,7 +3039,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     单名受邀用户返利上限 (¥，0 为不限)
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0"
                     step="1"
@@ -3020,12 +3049,12 @@ export function SettingsPage({
                   />
                 </div>
               </div>
-            </div>
+            </div>}
 
             <div className="surface-card overflow-hidden rounded-2xl">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/80 px-5 py-4 dark:border-white/8">
                 <div className="flex flex-wrap items-center gap-3">
-                  <SegmentedControl
+                  {operationsView ? <h2 className="text-sm font-semibold">{{ invites: "邀请记录", commissions: "返利记录", transfers: "提取记录" }[affAuditTab]}</h2> : <SegmentedControl
                     layoutId="admin-aff-audit-tab"
                     size="sm"
                     value={affAuditTab}
@@ -3035,7 +3064,7 @@ export function SettingsPage({
                       { value: 'commissions', label: `返利记录 (${affOverview?.commissions.length ?? 0})` },
                       { value: 'transfers', label: `提取记录 (${affOverview?.transfers.length ?? 0})` },
                     ]}
-                  />
+                  />}
                   <div className="font-mono-num flex items-center gap-3 text-[11px] text-neutral-500">
                     <span>
                       累计返利{' '}
@@ -3239,7 +3268,7 @@ export function SettingsPage({
                 <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
                   <div className="text-[11px] text-neutral-500">当前运行版本</div>
                   <div className="font-mono-num mt-1.5 text-lg font-semibold text-neutral-900 dark:text-white">
-                    v{versionInfo?.current_version || settings?.version || '0.1.2.6'}
+                    v{versionInfo?.current_version || settings?.version || '0.1.2.7'}
                   </div>
                 </div>
 
@@ -3247,7 +3276,7 @@ export function SettingsPage({
                   <div className="text-[11px] text-neutral-500">远端最新版本</div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <span className="font-mono-num text-lg font-semibold text-neutral-900 dark:text-white">
-                      v{versionInfo?.latest_version || settings?.version || '0.1.2.6'}
+                      v{versionInfo?.latest_version || settings?.version || '0.1.2.7'}
                     </span>
                     {versionInfo?.has_update ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -3379,7 +3408,7 @@ export function SettingsPage({
                 <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                   邮件标题
                 </label>
-                <input
+                <FormInput
                   value={currentTemplateConfig.subject}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -3425,7 +3454,7 @@ export function SettingsPage({
             </div>
 
             {templateViewMode === 'source' ? (
-              <textarea
+              <FormTextarea
                 rows={15}
                 value={currentTemplateConfig.html}
                 onChange={(e) => {
@@ -3468,7 +3497,7 @@ export function SettingsPage({
             )}
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-              <input
+              <FormInput
                 type="email"
                 value={testEmailTo}
                 onChange={(e) => setTestEmailTo(e.target.value)}
@@ -3551,7 +3580,7 @@ export function SettingsPage({
               <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                 实例名称
               </label>
-              <input
+              <FormInput
                 value={providerDraft.name}
                 onChange={(e) => setProviderDraft((p) => ({ ...p, name: e.target.value }))}
                 placeholder="支付宝官方"
@@ -3562,7 +3591,7 @@ export function SettingsPage({
               <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                 负载均衡权重
               </label>
-              <input
+              <FormInput
                 type="number"
                 min="1"
                 value={providerDraft.weight}
@@ -3583,7 +3612,7 @@ export function SettingsPage({
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   支付宝应用 APPID
                 </label>
-                <input
+                <FormInput
                   value={providerDraft.app_id}
                   onChange={(e) => setProviderDraft((p) => ({ ...p, app_id: e.target.value }))}
                   placeholder="202100..."
@@ -3595,7 +3624,7 @@ export function SettingsPage({
                   应用私钥 PKCS8 (RSA2){' '}
                   {providerDraft.private_key_set ? '（已安全保存，留空不修改）' : ''}
                 </label>
-                <textarea
+                <FormTextarea
                   rows={4}
                   value={providerDraft.private_key}
                   onChange={(e) =>
@@ -3611,7 +3640,7 @@ export function SettingsPage({
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   支付宝公钥 (RSA2 验签公钥)
                 </label>
-                <textarea
+                <FormTextarea
                   rows={3}
                   value={providerDraft.public_key}
                   onChange={(e) =>
@@ -3631,7 +3660,7 @@ export function SettingsPage({
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   网关地址
                 </label>
-                <input
+                <FormInput
                   value={providerDraft.endpoint_url}
                   onChange={(e) =>
                     setProviderDraft((p) => ({ ...p, endpoint_url: e.target.value }))
@@ -3645,7 +3674,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     商户 ID
                   </label>
-                  <input
+                  <FormInput
                     value={providerDraft.merchant_id}
                     onChange={(e) =>
                       setProviderDraft((p) => ({ ...p, merchant_id: e.target.value }))
@@ -3657,7 +3686,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     商户密钥 {providerDraft.merchant_key_set ? '（已保存，留空不变）' : ''}
                   </label>
-                  <input
+                  <FormInput
                     type="password"
                     value={providerDraft.merchant_key}
                     onChange={(e) =>
@@ -3764,7 +3793,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     退款金额
                   </label>
-                  <input
+                  <FormInput
                     type="number"
                     min="0.01"
                     max={refundModal.item.order.amount_cny}
@@ -3780,7 +3809,7 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     退款原因
                   </label>
-                  <input
+                  <FormInput
                     value={refundModal.reason}
                     onChange={(e) =>
                       setRefundModal((p) => (p ? { ...p, reason: e.target.value } : null))

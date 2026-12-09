@@ -35,6 +35,7 @@ import {
 import { formatCnyShort, formatMultiplier } from '../lib/format';
 import { sortResolutionTiers } from '../lib/pricing';
 import type { AccountWithHealth, GroupCategory, GroupConfig, ModelPriceRule } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -850,7 +851,7 @@ export function GroupsPage({
         >
           <div>
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">分组名称</label>
-            <input
+            <FormInput
               value={gName}
               onChange={(e) => setGName(e.target.value)}
               placeholder="例如：Claude 专线分组 / 生图高速组"
@@ -862,7 +863,7 @@ export function GroupsPage({
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
               分组描述
             </label>
-            <input
+            <FormInput
               value={gDesc}
               onChange={(e) => setGDesc(e.target.value)}
               placeholder="例如：官方高并发专线，支持 Prompt Cache 与思考链完整透传"
@@ -888,7 +889,7 @@ export function GroupsPage({
                 </div>
               </div>
               {gCat === 'custom' && (
-                <input
+                <FormInput
                   value={gCustomCat}
                   onChange={(e) => setGCustomCat(e.target.value)}
                   placeholder="输入自定义平台名称"
@@ -901,7 +902,7 @@ export function GroupsPage({
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 费率倍数（支持三位小数，0 = 免费）
               </label>
-              <input
+              <FormInput
                 type="number"
                 step="0.001"
                 min="0"
@@ -914,7 +915,7 @@ export function GroupsPage({
 
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">最低毛利率护栏 (%)</label>
-              <input
+              <FormInput
                 type="number"
                 step="1"
                 min="0"
@@ -930,7 +931,7 @@ export function GroupsPage({
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 分组联网搜索费 (元/次, 留空沿用模型默认 ¥0.07)
               </label>
-              <input
+              <FormInput
                 type="number"
                 step="0.01"
                 min="0"
@@ -979,7 +980,7 @@ export function GroupsPage({
               <Switch size="sm" checked={gSysPromptEnabled} onChange={setGSysPromptEnabled} />
             </div>
             {gSysPromptEnabled && (
-              <textarea
+              <FormTextarea
                 rows={3}
                 value={gSysPrompt}
                 onChange={(e) => setGSysPrompt(e.target.value)}
@@ -1028,7 +1029,7 @@ export function GroupsPage({
               </div>
               {gModelRoutingRows.map((row, idx) => (
                 <div key={idx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
-                  <input
+                  <FormInput
                     value={row.model}
                     onChange={(e) =>
                       setGModelRoutingRows((prev) =>
@@ -1038,7 +1039,7 @@ export function GroupsPage({
                     placeholder="claude-sonnet*"
                     className="input-field h-8 font-mono text-xs sm:col-span-5"
                   />
-                  <input
+                  <FormInput
                     value={row.accounts}
                     onChange={(e) =>
                       setGModelRoutingRows((prev) =>
@@ -1088,7 +1089,7 @@ export function GroupsPage({
                 <div className="flex flex-wrap gap-2">
                   <div className="relative flex-1">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                    <input
+                    <FormInput
                       value={modelSearch}
                       onChange={(e) => setModelSearch(e.target.value)}
                       placeholder="筛选模型目录..."
@@ -1096,7 +1097,7 @@ export function GroupsPage({
                     />
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <input
+                    <FormInput
                       value={customModelDraft}
                       onChange={(e) => setCustomModelDraft(e.target.value)}
                       placeholder="补充其他模型 ID"
@@ -1179,7 +1180,7 @@ export function GroupsPage({
                     }));
                     return (
                       <div key={rIdx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1.2fr_auto] sm:items-center">
-                        <input
+                        <FormInput
                           value={row.from}
                           onChange={(e) =>
                             setGMappingRows((prev) =>
@@ -1207,7 +1208,7 @@ export function GroupsPage({
                               options={options}
                             />
                           ) : (
-                            <input
+                            <FormInput
                               value={row.to}
                               onChange={(e) =>
                                 setGMappingRows((prev) =>
@@ -1278,7 +1279,7 @@ export function GroupsPage({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="relative min-w-[200px] flex-1">
                   <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                  <input
+                  <FormInput
                     value={groupModelSearch}
                     onChange={(e) => setGroupModelSearch(e.target.value)}
                     placeholder={`搜索该分组下的 ${allModels.length} 个模型...`}

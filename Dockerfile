@@ -28,10 +28,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     tzdata \
+    gzip \
   && rm -rf /var/lib/apt/lists/* \
   && useradd -m -u 10001 -s /bin/sh refract \
   && mkdir -p /app/data \
   && chown -R refract:refract /app
+
+# Per-node Clash transport. Keep its API and proxy listeners on loopback.
+RUN curl -fsSL https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz -o /tmp/mihomo.gz \
+  && echo '2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06  /tmp/mihomo.gz' | sha256sum -c - \
+  && gzip -dc /tmp/mihomo.gz > /usr/local/bin/mihomo \
+  && chmod 755 /usr/local/bin/mihomo \
+  && rm /tmp/mihomo.gz
 
 COPY --from=rust-builder /app/target/release/refract-server /app/refract-server
 COPY --from=web-builder /app/web/dist /app/web/dist

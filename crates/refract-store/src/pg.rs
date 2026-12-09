@@ -51,6 +51,8 @@ pub struct PgStore {
 #[derive(FromRow)]
 pub struct GroupMonitorLog {
     pub group_id: Uuid,
+    pub account_id: Option<Uuid>,
+    pub is_self_account: bool,
     pub created_at: DateTime<Utc>,
     pub status_code: i32,
     pub error_kind: Option<String>,
@@ -67,11 +69,11 @@ impl PgStore {
         mut visit: impl FnMut(GroupMonitorLog),
     ) -> Result<(), CanonicalError> {
         let mut rows = sqlx::query_as::<_, GroupMonitorLog>(
-            "SELECT group_id, created_at, status_code, error_kind, \
+            "SELECT group_id, account_id, is_self_account, created_at, status_code, error_kind, \
                     COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message, \
                     COALESCE(cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens \
                         + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0) AS cache_hit_rate, ttft_ms \
-             FROM request_logs WHERE created_at >= $1 AND created_at < $2 AND NOT is_self_account",
+             FROM request_logs WHERE created_at >= $1 AND created_at < $2",
         ).bind(start).bind(end).fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(pg_err)? {
             visit(row);

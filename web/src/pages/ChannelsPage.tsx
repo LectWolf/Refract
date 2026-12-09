@@ -31,8 +31,10 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wallet,
 } from 'lucide-react';
 import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
+import { ProxySelect } from '../components/ProxySelect';
 import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ModelIcon } from '../components/ModelIcon';
 import {
@@ -78,7 +80,7 @@ import {
   updateAccountProxy,
   upsertAccount,
 } from '../lib/api';
-import { formatCnyShort, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { compareAccountNames, formatCnyShort, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import type {
   AccountAdminRecord,
   AccountUsageStats,
@@ -91,6 +93,7 @@ import type {
   ProxyPoolState,
   TempUnschedulableRule,
 } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -111,19 +114,38 @@ interface Props {
 type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'command_code' | 'open_design' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
 
+function ChannelBalance({ account }: { account: AccountAdminRecord }) {
+  const balance = account.last_balance;
+  if (!balance && !account.balance_probe && !account.last_balance_error) return null;
+  const amount = balance?.remaining ?? balance?.limit;
+  const low = amount != null && account.balance_probe?.low_balance_threshold != null
+    && amount < account.balance_probe.low_balance_threshold;
+  const display = balance?.unlimited ? '∞' : amount == null ? '—' : `${balance?.currency === 'USD' ? '$' : ''}${amount.toFixed(2)}`;
+  return <span title={account.last_balance_error || '上游余额'} aria-label={`上游余额 ${display}`}
+    className={`font-mono-num inline-flex items-center gap-1 text-[11px] font-medium ${low || account.last_balance_error ? 'text-rose-500' : 'text-neutral-600 dark:text-neutral-300'}`}>
+    <Wallet aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />{display}
+  </span>;
+}
+
 function ChannelSubscription({ account }: { account: AccountWithHealth }) {
-  const { oauth_email: email, oauth_plan_type: plan, oauth_subscription_expires_at: expiresAt } = account;
-  const date = expiresAt ? new Date(expiresAt) : null;
+  const balance = account.account.last_balance;
+  const email = account.oauth_email || balance?.account_email;
+  const plan = account.oauth_plan_type;
+  const expiresAt = account.oauth_subscription_expires_at ?? balance?.subscription_expires_at;
+  const periodEnd = balance?.subscription_period_end;
+  const dateValue = expiresAt ?? periodEnd;
+  const date = dateValue ? new Date(dateValue) : null;
   const expiry = date && Number.isFinite(date.getTime()) ? date : null;
-  if (!plan && !expiry) return null;
-  const expired = expiry != null && expiry.getTime() <= Date.now();
+  if (!email && !plan && !expiry) return null;
+  const expired = Boolean(expiresAt && expiry && expiry.getTime() <= Date.now());
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]" title={email ?? undefined}>
+    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
+      {email && <span className="max-w-full truncate text-neutral-500 dark:text-neutral-400" title={email}>{email}</span>}
       {plan && <span className="rounded bg-violet-500/12 px-1.5 font-medium uppercase text-violet-600 dark:text-violet-300">{plan}</span>}
       {expiry && (
         <span className={`font-mono-num inline-flex items-center gap-1 ${expired ? 'text-rose-500' : 'text-neutral-500 dark:text-neutral-400'}`}>
           <CalendarClock className="h-3 w-3" />
-          {expired ? '订阅已到期' : '订阅到期'} {expiry.toLocaleDateString('sv-SE')}
+          {expiresAt ? expired ? '订阅已到期' : '订阅到期' : '本期至'} {expiry.toLocaleDateString('sv-SE')}
         </span>
       )}
     </div>
@@ -611,7 +633,7 @@ export function ChannelsPage({
         (acc.note || '').toLowerCase().includes(q) ||
         acc.runtime.endpoint.base_url.toLowerCase().includes(q)
       );
-    });
+    }).sort((a, b) => compareAccountNames(a.account, b.account));
   }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / pageSize));
@@ -637,14 +659,16 @@ export function ChannelsPage({
       a.account.balance_probe?.template === 'command_code' ||
       a.account.balance_probe?.template === 'open_design',
   );
+  const pendingCommandCodeBalance = accounts.some((row) => row.managed_command_code_balance
+    && row.account.enabled && !row.last_balance_checked_at);
 
   useEffect(() => {
     if (!hasOAuthChannels) return;
     const id = window.setInterval(() => {
       onRefresh();
-    }, 60_000);
+    }, pendingCommandCodeBalance ? 5_000 : 60_000);
     return () => window.clearInterval(id);
-  }, [hasOAuthChannels, onRefresh]);
+  }, [hasOAuthChannels, onRefresh, pendingCommandCodeBalance]);
 
   const parsedImportItems = useMemo(() => {
     if (!importText.trim()) return [];
@@ -1419,6 +1443,7 @@ export function ChannelsPage({
 
   function closeBalanceModal() {
     cancelDesignAuthorization();
+    setBalControlKey('');
     setBalTarget(null);
   }
 
@@ -1478,19 +1503,18 @@ export function ChannelsPage({
 
   function openBalanceModal(acc: AccountWithHealth['account']) {
     cancelDesignAuthorization();
-    setDesignAuthorized(false);
     setBalTarget(acc);
     const existing = acc.balance_probe;
-    const preset = !existing && (acc.platform === 'command_code' || acc.platform === 'open_design')
-      ? acc.platform : detectBalancePreset(existing);
+    const preset = !existing && acc.platform === 'open_design' ? acc.platform : detectBalancePreset(existing);
     setBalPreset(preset);
     const cfg = existing ?? buildBalancePreset(preset);
+    setDesignAuthorized(preset === 'open_design' && cfg.extra_headers.some(([name, value]) =>
+      name.toLowerCase() === 'authorization' && /^Bearer vela_ctrl_\S+$/.test(value.trim()),
+    ));
     setBalMethod(cfg.method || 'GET');
     setBalUrl(cfg.url_template || '');
     setBalHeaders(preset === 'open_design' ? '' : formatHeaderLines(cfg.extra_headers));
-    setBalControlKey(preset === 'open_design'
-      ? cfg.extra_headers.find(([name]) => name.toLowerCase() === 'authorization')?.[1].replace(/^Bearer /, '') ?? ''
-      : '');
+    setBalControlKey('');
     setBalUsedPath(cfg.used_path || '');
     setBalLimitPath(cfg.limit_path || '');
     setBalRemPath(cfg.remaining_path || '');
@@ -1521,20 +1545,36 @@ export function ChannelsPage({
   }
 
   function buildBalancePayload(): BalanceProbeConfig {
+    const isProviderPreset = balPreset === 'open_design' || balPreset === 'command_code';
+    const controlKey = balControlKey.trim().replace(/^Bearer\s+/i, '');
+    const interval = Number(balIntervalSecs);
+    const threshold = balLowThreshold.trim() ? Number(balLowThreshold) : null;
+    if (!Number.isSafeInteger(interval) || interval < 0) throw new Error('自动轮询间隔须为非负整数');
+    if (threshold !== null && !Number.isFinite(threshold)) throw new Error('低余额阈值须为有效数字');
     return {
-      url_template: balUrl.trim(),
+      url_template: isProviderPreset ? buildBalancePreset(balPreset).url_template : balUrl.trim(),
       method: balMethod,
       extra_headers: balPreset === 'open_design'
-        ? [['Authorization', `Bearer ${balControlKey.trim()}`]]
+        ? controlKey ? [['Authorization', `Bearer ${controlKey}`]] : []
         : parseHeaderLines(balHeaders),
       used_path: balUsedPath.trim() || null,
       limit_path: balLimitPath.trim() || null,
       remaining_path: balRemPath.trim() || null,
       unit_divisor: Number(balDivisor) || 1,
       template: balPreset,
-      interval_secs: Math.max(0, Number(balIntervalSecs) || 0),
-      low_balance_threshold: balLowThreshold.trim() ? Number(balLowThreshold) : null,
+      interval_secs: interval,
+      low_balance_threshold: threshold,
     };
+  }
+
+  function validateBalancePayload(payload: BalanceProbeConfig) {
+    if (!payload.url_template) throw new Error('请先填写请求 URL 模板');
+    if (payload.template === 'open_design') {
+      const auth = payload.extra_headers[0]?.[1];
+      if (auth ? !/^Bearer vela_ctrl_\S+$/.test(auth) : !designAuthorized) {
+        throw new Error('请输入 vela_ctrl_ 开头的 Open Design 控制密钥，或完成官方授权');
+      }
+    }
   }
 
   async function handleBatchProbeBalances() {
@@ -1589,20 +1629,17 @@ export function ChannelsPage({
   }
 
   async function handleTestBalance() {
-    if (!balTarget || !balUrl.trim()) {
-      onNotify('请先填写请求 URL 模板', 'error');
-      return;
-    }
-    const useSavedAuthorization = balPreset === 'open_design' && designAuthorized && !balControlKey.trim();
-    if (balPreset === 'open_design' && !useSavedAuthorization && !balControlKey.trim().startsWith('vela_ctrl_')) {
-      onNotify('请填写 Open Design 控制密钥', 'error');
-      return;
-    }
+    if (!balTarget) return;
     setBalTesting(true);
-    setBalResult(null);
     try {
-      const res = await probeAccountBalance(balTarget.id, useSavedAuthorization ? undefined : buildBalancePayload());
+      const payload = buildBalancePayload();
+      validateBalancePayload(payload);
+      const res = await probeAccountBalance(balTarget.id, payload);
       setBalResult(res);
+      if (balPreset === 'open_design') {
+        setDesignAuthorized(true);
+        setBalControlKey('');
+      }
       onNotify('余额协议探测成功', 'success');
       onRefresh();
     } catch (e) {
@@ -1614,17 +1651,11 @@ export function ChannelsPage({
 
   async function handleSaveBalance() {
     if (!balTarget) return;
-    if (!balUrl.trim()) {
-      onNotify('请填写请求 URL 模板或点击清除配置', 'error');
-      return;
-    }
-    if (balPreset === 'open_design' && !balControlKey.trim().startsWith('vela_ctrl_')) {
-      onNotify('请填写 Open Design 控制密钥', 'error');
-      return;
-    }
     setBalSaving(true);
     try {
-      await setAccountBalanceProbe(balTarget.id, buildBalancePayload());
+      const payload = buildBalancePayload();
+      validateBalancePayload(payload);
+      await setAccountBalanceProbe(balTarget.id, payload);
       closeBalanceModal();
       onNotify('上游余额协议配置已保存', 'success');
       onRefresh();
@@ -1720,7 +1751,9 @@ export function ChannelsPage({
       <div className="surface-card flex flex-wrap items-center gap-3 rounded-2xl p-3.5">
         <div className="relative min-w-0 w-full flex-1 sm:w-auto sm:min-w-[200px]">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-          <input
+          <FormInput
+            type="search"
+            aria-label="搜索渠道名称、备注或基准 URL"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索渠道名称、备注或基准 URL..."
@@ -1979,10 +2012,7 @@ export function ChannelsPage({
                                 {acc.role === 'primary' ? '主' : '备'}·P{acc.priority}
                               </span>
                             </div>
-                            <div className="mt-0.5 truncate font-mono text-[11px] text-neutral-400">
-                              {acc.note ? `${acc.note} · ` : ''}
-                              {acc.runtime.endpoint.base_url}
-                            </div>
+                            {acc.note && <div className="mt-0.5 truncate text-[11px] text-neutral-400" title={acc.note}>{acc.note}</div>}
                             <ChannelSubscription account={row} />
                           </div>
                         </div>
@@ -2051,27 +2081,7 @@ export function ChannelsPage({
                             </button>
                           )}
                         </div>
-                        <div
-                          className={`mt-0.5 font-mono-num text-[10px] ${
-                            acc.last_balance_error
-                              ? 'text-rose-500'
-                              : acc.balance_probe?.low_balance_threshold != null &&
-                                  acc.last_balance?.remaining != null &&
-                                  acc.last_balance.remaining < acc.balance_probe.low_balance_threshold
-                                ? 'font-semibold text-rose-500'
-                                : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          {acc.last_balance?.unlimited
-                            ? '余额不限额'
-                            : acc.last_balance?.remaining != null
-                            ? `余 ${acc.last_balance.currency === 'USD' ? '$' : ''}${acc.last_balance.remaining.toFixed(2)}`
-                            : acc.last_balance?.limit != null
-                              ? `额 ${acc.last_balance.limit.toFixed(2)}`
-                              : acc.last_balance_error
-                                ? '余额异常'
-                                : `${acc.upstream_models?.length ?? 0} 模型`}
-                        </div>
+                        <ChannelBalance account={acc} />
                         {acc.last_balance && <div className="mt-1"><BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} /></div>}
                         <div className="mt-1">
                           <AccountUsageWindow
@@ -2197,9 +2207,7 @@ export function ChannelsPage({
                             {platformDisplayName(spec.id)}
                           </span>
                         </div>
-                        <div className="mt-0.5 truncate font-mono text-[10px] text-neutral-400">
-                          {acc.runtime.endpoint.base_url}
-                        </div>
+                        {acc.note && <div className="mt-0.5 truncate text-[10px] text-neutral-400" title={acc.note}>{acc.note}</div>}
                         <ChannelSubscription account={row} />
                       </div>
                     </div>
@@ -2224,6 +2232,8 @@ export function ChannelsPage({
                     ))}
                   </div>
 
+                  <ChannelBalance account={acc} />
+                  {acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} />}
                   <div className="flex items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"
@@ -2347,7 +2357,7 @@ export function ChannelsPage({
                 <Play className="h-3.5 w-3.5 text-emerald-500" />
                 测试连接
               </button>
-              <button
+              {!item.managed_command_code_balance && <button
                 type="button"
                 onClick={() => {
                   setMoreMenuState(null);
@@ -2357,7 +2367,7 @@ export function ChannelsPage({
               >
                 <Coins className="h-3.5 w-3.5 text-neutral-400" />
                 余额协议
-              </button>
+              </button>}
               <button
                 type="button"
                 onClick={() => {
@@ -2506,9 +2516,8 @@ export function ChannelsPage({
             {/* Account Name & Note (matching LinkSyncx layout) */}
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">账号名称</label>
-              <input
+              <FormInput
                 name="refract_channel_name"
-                autoComplete="off"
                 value={aName}
                 onChange={(e) => setAName(e.target.value)}
                 placeholder="请输入账号名称"
@@ -2518,10 +2527,9 @@ export function ChannelsPage({
 
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">备注</label>
-              <textarea
+              <FormTextarea
                 rows={2}
                 name="refract_channel_note"
-                autoComplete="off"
                 value={aNote}
                 onChange={(e) => setANote(e.target.value)}
                 placeholder="请输入备注（可选，例如用途说明或账号标签）"
@@ -2679,10 +2687,9 @@ export function ChannelsPage({
                   输入 Refresh Token 快捷换取完整 OAuth 凭据
                 </label>
                 <div className="flex gap-2">
-                  <input
+                  <FormInput
                     type="password"
                     name="refract_oauth_refresh_quick"
-                    autoComplete="new-password"
                     value={aOauthRefresh}
                     onChange={(e) => setAOauthRefresh(e.target.value)}
                     placeholder="粘贴 Refresh Token..."
@@ -2708,7 +2715,7 @@ export function ChannelsPage({
                 <label className="block text-[11px] font-medium text-neutral-500">
                   粘贴 Codex CLI auth.json 内容（~/.codex/auth.json）
                 </label>
-                <textarea
+                <FormTextarea
                   rows={4}
                   value={aCodexJson}
                   onChange={(e) => setACodexJson(e.target.value)}
@@ -2720,10 +2727,9 @@ export function ChannelsPage({
               <div className="surface-subtle grid grid-cols-1 gap-2.5 rounded-xl p-3.5 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[10px] text-neutral-500">Access Token</label>
-                  <input
+                  <FormInput
                     type="password"
                     name="refract_oauth_access"
-                    autoComplete="new-password"
                     value={aOauthAccess}
                     onChange={(e) => setAOauthAccess(e.target.value)}
                     placeholder={editingAccId ? '留空保持原 Token' : '粘贴 Access Token'}
@@ -2732,10 +2738,9 @@ export function ChannelsPage({
                 </div>
                 <div>
                   <label className="mb-1 block text-[10px] text-neutral-500">Refresh Token（可选）</label>
-                  <input
+                  <FormInput
                     type="password"
                     name="refract_oauth_refresh"
-                    autoComplete="new-password"
                     value={aOauthRefresh}
                     onChange={(e) => setAOauthRefresh(e.target.value)}
                     className="input-field h-8 font-mono text-[11px]"
@@ -2743,9 +2748,8 @@ export function ChannelsPage({
                 </div>
                 <div>
                   <label className="mb-1 block text-[10px] text-neutral-500">Account ID / UUID（可选）</label>
-                  <input
+                  <FormInput
                     name="refract_oauth_acc_id"
-                    autoComplete="off"
                     value={aOauthAccountId}
                     onChange={(e) => setAOauthAccountId(e.target.value)}
                     className="input-field h-8 font-mono text-[11px]"
@@ -2753,9 +2757,8 @@ export function ChannelsPage({
                 </div>
                 <div>
                   <label className="mb-1 block text-[10px] text-neutral-500">Token 刷新端点</label>
-                  <input
+                  <FormInput
                     name="refract_oauth_token_url"
-                    autoComplete="off"
                     value={aOauthTokenUrl}
                     onChange={(e) => setAOauthTokenUrl(e.target.value)}
                     className="input-field h-8 font-mono text-[11px]"
@@ -2770,12 +2773,9 @@ export function ChannelsPage({
                     : '上游 API Key / 认证密钥'}
                 </label>
                 <div className="relative">
-                  <input
+                  <FormInput
                     type={showKey ? 'text' : 'password'}
                     name="refract_upstream_secret_token"
-                    autoComplete="new-password"
-                    data-1p-ignore="true"
-                    data-lpignore="true"
                     value={aKey}
                     onChange={(e) => setAKey(e.target.value)}
                     placeholder={editingAccId ? '留空表示保持原有密钥不变' : 'sk-...'}
@@ -2808,9 +2808,8 @@ export function ChannelsPage({
               </div>
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">优先级（越小越优先）</label>
-                <input
+                <FormInput
                   name="refract_channel_priority"
-                  autoComplete="off"
                   type="number"
                   value={aPriority}
                   onChange={(e) => setAPriority(e.target.value)}
@@ -2819,14 +2818,13 @@ export function ChannelsPage({
               </div>
               <label className="block">
                 <span className="mb-1.5 block text-[11px] font-medium text-neutral-500">同级权重</span>
-                <input type="number" min={1} step={1} value={aWeight}
+                <FormInput type="number" min={1} step={1} value={aWeight}
                   onChange={(e) => setAWeight(e.target.value)} className="input-field font-mono-num h-9 text-xs" />
               </label>
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">并发上限（留空不限）</label>
-                <input
+                <FormInput
                   name="refract_channel_conc"
-                  autoComplete="off"
                   type="number"
                   min="1"
                   value={aConcurrency}
@@ -2841,10 +2839,8 @@ export function ChannelsPage({
             <div className="space-y-2.5">
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">上游基准 URL</label>
-                <input
+                <FormInput
                   name="refract_base_endpoint_url"
-                  autoComplete="off"
-                  data-1p-ignore="true"
                   value={aBaseUrl}
                   onChange={(e) => setABaseUrl(e.target.value)}
                   placeholder="https://api.openai.com/v1"
@@ -2865,10 +2861,8 @@ export function ChannelsPage({
                 <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-neutral-200/80 p-3 sm:grid-cols-2 dark:border-white/10">
                   <div>
                     <label className="mb-1 block text-[10px] text-neutral-500">Chat Completions 覆盖</label>
-                    <input
+                    <FormInput
                       name="refract_ov_chat_endpoint"
-                      autoComplete="off"
-                      data-1p-ignore="true"
                       value={aOverrideChat}
                       onChange={(e) => setAOverrideChat(e.target.value)}
                       placeholder="留空则按基准 URL 自动拼接"
@@ -2877,10 +2871,8 @@ export function ChannelsPage({
                   </div>
                   <div>
                     <label className="mb-1 block text-[10px] text-neutral-500">Responses API 覆盖</label>
-                    <input
+                    <FormInput
                       name="refract_ov_resp_endpoint"
-                      autoComplete="off"
-                      data-1p-ignore="true"
                       value={aOverrideResp}
                       onChange={(e) => setAOverrideResp(e.target.value)}
                       placeholder="留空则按基准 URL 自动拼接"
@@ -2889,10 +2881,8 @@ export function ChannelsPage({
                   </div>
                   <div>
                     <label className="mb-1 block text-[10px] text-neutral-500">Anthropic 端点覆盖</label>
-                    <input
+                    <FormInput
                       name="refract_ov_anthropic_endpoint"
-                      autoComplete="off"
-                      data-1p-ignore="true"
                       value={aOverrideMessages}
                       onChange={(e) => setAOverrideMessages(e.target.value)}
                       placeholder="留空则按基准 URL 自动拼接"
@@ -2901,10 +2891,8 @@ export function ChannelsPage({
                   </div>
                   <div>
                     <label className="mb-1 block text-[10px] text-neutral-500">Gemini 端点覆盖</label>
-                    <input
+                    <FormInput
                       name="refract_ov_gemini_endpoint"
-                      autoComplete="off"
-                      data-1p-ignore="true"
                       value={aOverrideGemini}
                       onChange={(e) => setAOverrideGemini(e.target.value)}
                       placeholder="留空则按基准 URL 自动拼接"
@@ -2921,19 +2909,7 @@ export function ChannelsPage({
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                   绑定出站代理（来自统一代理池）
                 </label>
-                <Select
-                  size="sm"
-                  value={aProxyId}
-                  onChange={setAProxyId}
-                  options={[
-                    { value: '', label: '直连出站（不使用代理）' },
-                    ...poolItems.map((p) => ({
-                      value: p.id,
-                      label: `${p.country} · ${p.name}`,
-                      desc: `${p.server}:${p.port}${p.latency_ms ? ` · ${p.latency_ms}ms` : ''}`,
-                    })),
-                  ]}
-                />
+                <ProxySelect nodes={poolItems} value={aProxyId} onChange={setAProxyId} />
               </div>
 
               <div>
@@ -2990,7 +2966,7 @@ export function ChannelsPage({
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="relative min-w-0 w-full flex-1 sm:w-auto sm:min-w-[180px]">
                       <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                      <input
+                      <FormInput
                         value={modelSearch}
                         onChange={(e) => setModelSearch(e.target.value)}
                         placeholder="过滤可选模型..."
@@ -3012,7 +2988,7 @@ export function ChannelsPage({
                       清空
                     </button>
                     <div className="flex items-center gap-1.5">
-                      <input
+                      <FormInput
                         value={customModelDraft}
                         onChange={(e) => setCustomModelDraft(e.target.value)}
                         placeholder="补充模型 ID"
@@ -3105,7 +3081,7 @@ export function ChannelsPage({
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1fr_auto] sm:items-center">
-                <input
+                <FormInput
                   value={mapFromDraft}
                   onChange={(e) => setMapFromDraft(e.target.value)}
                   placeholder="请求模型名，如 deepseek-v4.1-flash"
@@ -3203,7 +3179,7 @@ export function ChannelsPage({
                         <div className="grid grid-cols-2 gap-2 pt-1">
                           <div>
                             <label className="mb-1 block text-[10px] text-neutral-500">同号重试次数</label>
-                            <input
+                            <FormInput
                               type="number"
                               value={aPoolRetryCount}
                               onChange={(e) => setAPoolRetryCount(e.target.value)}
@@ -3212,7 +3188,7 @@ export function ChannelsPage({
                           </div>
                           <div>
                             <label className="mb-1 block text-[10px] text-neutral-500">触发重试状态码</label>
-                            <input
+                            <FormInput
                               value={aPoolRetryCodes}
                               onChange={(e) => setAPoolRetryCodes(e.target.value)}
                               placeholder="401, 403, 429"
@@ -3231,7 +3207,7 @@ export function ChannelsPage({
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="mb-1 block text-[10px] text-neutral-500">5h 额度暂停阈值 (%)</label>
-                          <input
+                          <FormInput
                             type="number"
                             value={aAutoPause5h}
                             onChange={(e) => setAAutoPause5h(e.target.value)}
@@ -3241,7 +3217,7 @@ export function ChannelsPage({
                         </div>
                         <div>
                           <label className="mb-1 block text-[10px] text-neutral-500">7d 额度暂停阈值 (%)</label>
-                          <input
+                          <FormInput
                             type="number"
                             value={aAutoPause7d}
                             onChange={(e) => setAAutoPause7d(e.target.value)}
@@ -3257,7 +3233,7 @@ export function ChannelsPage({
                     <label className="mb-1 block text-[11px] font-medium text-neutral-500">
                       屏蔽 Anthropic / Codex Beta 特性 (逗号分隔)
                     </label>
-                    <input
+                    <FormInput
                       value={aBlockedBetas}
                       onChange={(e) => setABlockedBetas(e.target.value)}
                       placeholder="context-1m-2025-08-07, fine-grained-tool-streaming-2025-05-14"
@@ -3287,7 +3263,7 @@ export function ChannelsPage({
                     </div>
                     {aTempUnschedRules.map((rule, rIdx) => (
                       <div key={rIdx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
-                        <input
+                        <FormInput
                           type="number"
                           value={rule.error_code}
                           onChange={(e) =>
@@ -3298,7 +3274,7 @@ export function ChannelsPage({
                           placeholder="状态码"
                           className="input-field font-mono-num h-8 text-xs sm:col-span-2"
                         />
-                        <input
+                        <FormInput
                           value={rule.keywords.join(', ')}
                           onChange={(e) =>
                             setATempUnschedRules((prev) =>
@@ -3318,7 +3294,7 @@ export function ChannelsPage({
                           placeholder="关键词(逗号分隔)"
                           className="input-field h-8 font-mono text-xs sm:col-span-4"
                         />
-                        <input
+                        <FormInput
                           type="number"
                           value={rule.duration_minutes}
                           onChange={(e) =>
@@ -3331,7 +3307,7 @@ export function ChannelsPage({
                           placeholder="冷却分钟"
                           className="input-field font-mono-num h-8 text-xs sm:col-span-2"
                         />
-                        <input
+                        <FormInput
                           value={rule.description}
                           onChange={(e) =>
                             setATempUnschedRules((prev) =>
@@ -3473,7 +3449,7 @@ export function ChannelsPage({
               <label className="block text-[11px] font-medium text-neutral-500">
                 第二步：授权后把浏览器地址栏回调 URL（或页面显示的 Code#State）粘贴到下方
               </label>
-              <textarea
+              <FormTextarea
                 rows={3}
                 value={oauthCallbackInput}
                 onChange={(e) => setOauthCallbackInput(e.target.value)}
@@ -3525,7 +3501,6 @@ export function ChannelsPage({
                 { value: 'kimi', label: 'Kimi' },
                 { value: 'newapi', label: 'NewAPI' },
                 { value: 'sub2api', label: 'Sub2API' },
-                { value: 'command_code', label: 'Command Code' },
                 { value: 'open_design', label: 'Open Design' },
                 { value: 'custom', label: '自定义' },
               ]}
@@ -3556,7 +3531,7 @@ export function ChannelsPage({
               {designAuthError && <p role="status" className="text-amber-600 dark:text-amber-400">{designAuthError}</p>}
               <label className="block space-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
                 <span>手动输入控制密钥</span>
-                <input type="password" autoComplete="off" placeholder={designAuthorized ? '已保存控制密钥' : 'vela_ctrl_…'} value={balControlKey}
+                <FormInput type="password" name="refract_open_design_control_key" placeholder={designAuthorized ? '留空沿用已保存密钥' : 'vela_ctrl_…'} value={balControlKey}
                   disabled={designAuthorizing} onChange={(event) => setBalControlKey(event.target.value)} className="input-field h-9 font-mono text-xs" />
               </label>
             </div>
@@ -3590,7 +3565,7 @@ export function ChannelsPage({
             </div>
             <div className="sm:col-span-3">
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">请求 URL 模板</label>
-              <input
+              <FormInput
                 value={balUrl}
                 onChange={(e) => setBalUrl(e.target.value)}
                 placeholder="{{baseUrl}}/v1/dashboard/billing/subscription"
@@ -3603,7 +3578,7 @@ export function ChannelsPage({
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
               自定义请求头（每行 Header: Value，可留空自动复用渠道认证头）
             </label>
-            <textarea
+            <FormTextarea
               rows={2}
               value={balHeaders}
               onChange={(e) => setBalHeaders(e.target.value)}
@@ -3615,7 +3590,7 @@ export function ChannelsPage({
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">剩余额度 JSON 路径</label>
-              <input
+              <FormInput
                 value={balRemPath}
                 onChange={(e) => setBalRemPath(e.target.value)}
                 placeholder="data.remaining"
@@ -3624,7 +3599,7 @@ export function ChannelsPage({
             </div>
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">已用额度 JSON 路径</label>
-              <input
+              <FormInput
                 value={balUsedPath}
                 onChange={(e) => setBalUsedPath(e.target.value)}
                 placeholder="data.used_quota"
@@ -3633,7 +3608,7 @@ export function ChannelsPage({
             </div>
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">总额度 JSON 路径</label>
-              <input
+              <FormInput
                 value={balLimitPath}
                 onChange={(e) => setBalLimitPath(e.target.value)}
                 placeholder="hard_limit_usd"
@@ -3642,7 +3617,7 @@ export function ChannelsPage({
             </div>
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">单位换算除数</label>
-              <input
+              <FormInput
                 type="number"
                 step="any"
                 value={balDivisor}
@@ -3659,7 +3634,7 @@ export function ChannelsPage({
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 自动轮询间隔 (秒，0=仅手动刷新)
               </label>
-              <input
+              <FormInput
                 type="number"
                 min={0}
                 value={balIntervalSecs}
@@ -3672,7 +3647,7 @@ export function ChannelsPage({
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 低余额自动临时隔离阈值 (剩余低于此值自动暂停)
               </label>
-              <input
+              <FormInput
                 type="number"
                 step="any"
                 value={balLowThreshold}
@@ -3708,7 +3683,7 @@ export function ChannelsPage({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
             <button
               type="button"
-              disabled={balSaving || designAuthorizing}
+              disabled={balSaving || balTesting || designAuthorizing}
               onClick={handleClearBalance}
               className="btn-secondary h-9 px-3.5 text-xs text-rose-500"
             >
@@ -3717,7 +3692,7 @@ export function ChannelsPage({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={balTesting || designAuthorizing}
+                disabled={balTesting || balSaving || designAuthorizing}
                 onClick={handleTestBalance}
                 className="btn-secondary h-9 px-3.5 text-xs"
               >
@@ -3726,7 +3701,7 @@ export function ChannelsPage({
               </button>
               <button
                 type="button"
-                disabled={balSaving || designAuthorizing || (balPreset === 'open_design' && designAuthorized && !balControlKey.trim())}
+                disabled={balSaving || balTesting || designAuthorizing}
                 onClick={handleSaveBalance}
                 className="btn-primary h-9 px-4 text-xs"
               >
@@ -3763,7 +3738,7 @@ export function ChannelsPage({
                     <label className="mb-1.5 block text-xs font-medium text-neutral-500">
                       默认上游成本倍率 (x)
                     </label>
-                    <input
+                    <FormInput
                       type="number"
                       step="0.001"
                       min="0"
@@ -3815,7 +3790,7 @@ export function ChannelsPage({
                         }))}
                       />
                     </div>
-                    <input
+                    <FormInput
                       type="number"
                       step="0.001"
                       min="0"
@@ -3901,7 +3876,7 @@ export function ChannelsPage({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] text-neutral-500">支持系统导出的 JSON 文件或文本粘贴</span>
             <div>
-              <input
+              <FormInput
                 ref={importFileRef}
                 type="file"
                 accept=".json,application/json"
@@ -3925,7 +3900,7 @@ export function ChannelsPage({
             </div>
           </div>
 
-          <textarea
+          <FormTextarea
             rows={5}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
@@ -4254,7 +4229,7 @@ export function ChannelsPage({
                             />
                           </div>
                         ) : (
-                          <input
+                          <FormInput
                             value={detailProbeModel}
                             onChange={(e) => setDetailProbeModel(e.target.value)}
                             placeholder="探测模型 ID（留空自动发现）"
@@ -4333,18 +4308,7 @@ export function ChannelsPage({
                         上游声明倍率：{formatMultiplier(acc.declared_multiplier_bps)}
                       </span>
                     )}
-                    {acc.last_balance && (
-                      <span className="font-mono-num rounded-md bg-amber-500/10 px-2.5 py-1 text-amber-600 dark:text-amber-400">
-                        余额：
-                        {acc.last_balance.unlimited
-                          ? '不限额'
-                          : acc.last_balance.remaining != null
-                          ? `剩余 ${acc.last_balance.remaining.toFixed(2)}`
-                          : acc.last_balance.limit != null
-                            ? `总额 ${acc.last_balance.limit.toFixed(2)}`
-                            : '已探测'}
-                      </span>
-                    )}
+                    <ChannelBalance account={acc} />
                   </div>
                   {perModelEntries.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
@@ -4564,17 +4528,7 @@ export function ChannelsPage({
         <div className="space-y-4 text-xs">
           <div>
             <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">选择托管代理节点</label>
-            <Select
-              value={proxyDraftId}
-              onChange={setProxyDraftId}
-              options={[
-                { value: '', label: '直连出站（不使用代理）' },
-                ...(proxiesState.pool_items ?? []).map((p) => ({
-                  value: p.id,
-                  label: `${p.country ? `[${p.country}] ` : ''}${p.name} (${p.server}:${p.port})`,
-                })),
-              ]}
-            />
+            <ProxySelect nodes={proxiesState.pool_items ?? []} value={proxyDraftId} onChange={setProxyDraftId} />
           </div>
           <div className="flex justify-end gap-2 pt-1">
             <button

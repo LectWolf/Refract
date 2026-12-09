@@ -68,10 +68,13 @@ impl MihomoController {
     pub async fn list_proxies(&self) -> Result<Value, CanonicalError> {
         let url = format!("{}/proxies", self.cfg.controller_url.trim_end_matches('/'));
         let resp = self
-            .auth_req(self.client.get(url))
+            .auth_req(self.client.get(url).timeout(Duration::from_secs(3)))
             .send()
             .await
-            .map_err(|e| CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo error: {e}")))?;
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| {
+                CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo error: {e}"))
+            })?;
         resp.json::<Value>().await.map_err(|e| {
             CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo JSON error: {e}"))
         })
@@ -83,11 +86,13 @@ impl MihomoController {
             self.cfg.controller_url.trim_end_matches('/')
         );
         let resp = self
-            .auth_req(self.client.put(url))
+            .auth_req(self.client.put(url).timeout(Duration::from_secs(10)))
             .json(&json!({ "name": node }))
             .send()
             .await
-            .map_err(|e| CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo error: {e}")))?;
+            .map_err(|e| {
+                CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo error: {e}"))
+            })?;
         if !resp.status().is_success() {
             return Err(CanonicalError::new(
                 ErrorKind::Internal,
@@ -104,21 +109,40 @@ impl MihomoController {
         test_url: &str,
         timeout_ms: u64,
     ) -> Result<u64, CanonicalError> {
-        let url = format!(
-            "{}/proxies/{proxy_name}/delay?timeout={timeout_ms}&url={test_url}",
+        let mut url = reqwest::Url::parse(&format!(
+            "{}/proxies/",
             self.cfg.controller_url.trim_end_matches('/')
-        );
+        ))
+        .map_err(|_| CanonicalError::bad_request("invalid Mihomo controller URL"))?;
+        url.path_segments_mut()
+            .map_err(|_| CanonicalError::bad_request("invalid Mihomo controller path"))?
+            .pop_if_empty()
+            .push(proxy_name)
+            .push("delay");
+        url.query_pairs_mut()
+            .append_pair("timeout", &timeout_ms.to_string())
+            .append_pair("url", test_url);
         let resp = self
-            .auth_req(self.client.get(url))
+            .auth_req(
+                self.client
+                    .get(url)
+                    .timeout(Duration::from_millis(timeout_ms.saturating_add(2000))),
+            )
             .send()
             .await
-            .map_err(|e| CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo delay test error: {e}")))?;
+            .map_err(|e| {
+                CanonicalError::new(
+                    ErrorKind::Internal,
+                    502,
+                    format!("mihomo delay test error: {e}"),
+                )
+            })?;
         let val = resp.json::<Value>().await.map_err(|e| {
             CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo JSON error: {e}"))
         })?;
-        val.get("delay")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| CanonicalError::new(ErrorKind::UpstreamTimeout, 504, "proxy delay unavailable"))
+        val.get("delay").and_then(Value::as_u64).ok_or_else(|| {
+            CanonicalError::new(ErrorKind::UpstreamTimeout, 504, "proxy delay unavailable")
+        })
     }
 
     pub async fn reload_config(&self, config_path: &str) -> Result<(), CanonicalError> {
@@ -127,11 +151,17 @@ impl MihomoController {
             self.cfg.controller_url.trim_end_matches('/')
         );
         let resp = self
-            .auth_req(self.client.put(url))
+            .auth_req(self.client.put(url).timeout(Duration::from_secs(20)))
             .json(&json!({ "path": config_path }))
             .send()
             .await
-            .map_err(|e| CanonicalError::new(ErrorKind::Internal, 502, format!("mihomo reload error: {e}")))?;
+            .map_err(|e| {
+                CanonicalError::new(
+                    ErrorKind::Internal,
+                    502,
+                    format!("mihomo reload error: {e}"),
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(CanonicalError::new(
                 ErrorKind::Internal,
@@ -148,6 +178,7 @@ impl MihomoController {
 pub struct HttpClientPool {
     mihomo: Option<MihomoConfig>,
     clients: Arc<RwLock<HashMap<String, reqwest::Client>>>,
+    clash_nodes: std::sync::RwLock<Option<HashMap<String, String>>>,
 }
 
 impl Default for HttpClientPool {
@@ -161,19 +192,44 @@ impl HttpClientPool {
         Self {
             mihomo,
             clients: Arc::new(RwLock::new(HashMap::new())),
+            clash_nodes: Default::default(),
         }
     }
 
-    pub fn resolve_proxy_url(&self, cfg: &AccountProxyConfig) -> Result<Option<String>, CanonicalError> {
+    pub async fn set_managed_clash_nodes(&self, nodes: HashMap<String, String>) {
+        if let Ok(mut guard) = self.clash_nodes.write() {
+            *guard = Some(nodes);
+        }
+        self.clients.write().await.clear();
+    }
+
+    pub fn resolve_proxy_url(
+        &self,
+        cfg: &AccountProxyConfig,
+    ) -> Result<Option<String>, CanonicalError> {
         match cfg {
             AccountProxyConfig::Direct => Ok(None),
             AccountProxyConfig::StaticProxy { url } => {
                 if url.trim().is_empty() {
-                    return Err(CanonicalError::bad_request("static proxy URL cannot be empty"));
+                    return Err(CanonicalError::bad_request(
+                        "static proxy URL cannot be empty",
+                    ));
                 }
                 Ok(Some(url.trim().to_string()))
             }
             AccountProxyConfig::ClashNode { .. } | AccountProxyConfig::ClashGroup { .. } => {
+                if let AccountProxyConfig::ClashNode { proxy_name } = cfg
+                    && let Ok(guard) = self.clash_nodes.read()
+                    && let Some(nodes) = &*guard
+                {
+                    return nodes.get(proxy_name).cloned().map(Some).ok_or_else(|| {
+                        CanonicalError::new(
+                            ErrorKind::UpstreamUnavailable,
+                            503,
+                            "Clash 节点尚未加载到 Mihomo",
+                        )
+                    });
+                }
                 let m = self.mihomo.as_ref().ok_or_else(|| {
                     CanonicalError::new(
                         ErrorKind::Internal,
@@ -186,9 +242,14 @@ impl HttpClientPool {
         }
     }
 
-    pub async fn client_for(&self, cfg: &AccountProxyConfig) -> Result<reqwest::Client, CanonicalError> {
+    pub async fn client_for(
+        &self,
+        cfg: &AccountProxyConfig,
+    ) -> Result<reqwest::Client, CanonicalError> {
         let proxy_url = self.resolve_proxy_url(cfg)?;
-        let cache_key = proxy_url.clone().unwrap_or_else(|| "__direct__".to_string());
+        let cache_key = proxy_url
+            .clone()
+            .unwrap_or_else(|| "__direct__".to_string());
 
         if let Some(existing) = self.clients.read().await.get(&cache_key).cloned() {
             return Ok(existing);
@@ -207,7 +268,11 @@ impl HttpClientPool {
         }
 
         let built = builder.build().map_err(|e| {
-            CanonicalError::new(ErrorKind::Internal, 500, format!("failed to build HTTP client: {e}"))
+            CanonicalError::new(
+                ErrorKind::Internal,
+                500,
+                format!("failed to build HTTP client: {e}"),
+            )
         })?;
 
         self.clients.write().await.insert(cache_key, built.clone());
@@ -222,7 +287,10 @@ mod tests {
     #[tokio::test]
     async fn resolves_direct_static_and_mihomo_proxies_and_reuses_clients() {
         let pool = HttpClientPool::new(Some(MihomoConfig::default()));
-        assert_eq!(pool.resolve_proxy_url(&AccountProxyConfig::Direct).unwrap(), None);
+        assert_eq!(
+            pool.resolve_proxy_url(&AccountProxyConfig::Direct).unwrap(),
+            None
+        );
         assert_eq!(
             pool.resolve_proxy_url(&AccountProxyConfig::StaticProxy {
                 url: "socks5h://127.0.0.1:1080".into()

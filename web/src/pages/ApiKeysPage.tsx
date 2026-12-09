@@ -7,7 +7,6 @@ import {
   Coins,
   Copy,
   DatabaseZap,
-  Globe,
   Image as ImageIcon,
   Info,
   KeyRound,
@@ -45,6 +44,17 @@ import type {
   UserApiKeyItem,
   UserGroupOption,
 } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
+
+interface KeyModelPriceRow {
+  modelId: string;
+  groupName: string;
+  groupSlug: string;
+  origBps: number;
+  effBps: number;
+  rule?: ModelPriceRule;
+  isSelfFree: boolean;
+}
 
 function formatEndpointUrl(rawUrl: string, withV1: boolean): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
@@ -172,12 +182,16 @@ export function ApiKeysPage({ onNotify }: Props) {
     return list;
   }, [siteEndpoints, endpointWithV1]);
 
-  function findPriceRule(modelId: string): ModelPriceRule | undefined {
-    return pricingRules.find(
-      (r) =>
-        r.enabled &&
-        (r.model_id === modelId || (r.model_aliases ?? []).some((a) => a.trim() === modelId)),
-    );
+  function findPriceRule(modelId: string, groupId: string): ModelPriceRule | undefined {
+    const matches = (pattern: string) => {
+      const name = pattern.trim();
+      return name.endsWith('*') ? modelId.startsWith(name.slice(0, -1)) : name === modelId;
+    };
+    const candidates = pricingRules.filter((rule) => rule.enabled && rule.usage_scope !== 'upstream' &&
+      (matches(rule.model_id) || (rule.model_aliases ?? []).some(matches)));
+    const pick = (rules: ModelPriceRule[]) => rules.find((rule) => rule.model_id.trim() === modelId) ?? rules[0];
+    return pick(candidates.filter((rule) => rule.group_ids?.includes(groupId))) ??
+      pick(candidates.filter((rule) => !rule.group_ids?.length));
   }
 
   function getModelsForKey(keyItem: UserApiKeyItem) {
@@ -186,18 +200,9 @@ export function ApiKeysPage({ onNotify }: Props) {
     const isSelfOnly = mode === 'self_only';
     const isSelfFirst = mode === 'self_first';
 
-    const bestMap = new Map<
-      string,
-      {
-        modelId: string;
-        groupName: string;
-        groupSlug: string;
-        origBps: number;
-        effBps: number;
-        rule?: ModelPriceRule;
-        isSelfFree?: boolean;
-      }
-    >();
+    const bestMap = new Map<string, KeyModelPriceRow>();
+    const fallbackMap = new Map<string, KeyModelPriceRow>();
+    let selfWildcard = false;
 
     if (isSelfOnly || isSelfFirst) {
       const saFilter = keyItem.self_account_ids ?? [];
@@ -206,7 +211,6 @@ export function ApiKeysPage({ onNotify }: Props) {
           (sa.account.enabled ?? true) &&
           (saFilter.length === 0 || saFilter.includes(sa.account.id)),
       );
-      let selfWildcard = false;
       for (const sa of matchedSelf) {
         const acc = sa.account;
         const label = isSelfOnly ? `自建 · ${acc.name}` : `自建优先 · ${acc.name}`;
@@ -234,7 +238,6 @@ export function ApiKeysPage({ onNotify }: Props) {
               groupSlug: 'self',
               origBps: 0,
               effBps: 0,
-              rule: findPriceRule(modelId),
               isSelfFree: true,
             });
           }
@@ -272,15 +275,16 @@ export function ApiKeysPage({ onNotify }: Props) {
         const models = g.available_models ?? [];
         for (const modelId of models) {
           if (!modelId || modelId === '*') continue;
-          const prev = bestMap.get(modelId);
+          const targetMap = isSelfFirst ? fallbackMap : bestMap;
+          const prev = targetMap.get(modelId);
           if (!prev || (!prev.isSelfFree && effBps < prev.effBps)) {
-            bestMap.set(modelId, {
+            targetMap.set(modelId, {
               modelId,
               groupName: g.name,
               groupSlug: g.slug,
               origBps,
               effBps,
-              rule: findPriceRule(modelId),
+              rule: findPriceRule(modelId, g.id),
               isSelfFree: false,
             });
           }
@@ -288,12 +292,26 @@ export function ApiKeysPage({ onNotify }: Props) {
       }
     }
 
+    if (isSelfFirst && selfWildcard) {
+      for (const row of fallbackMap.values()) {
+        if (bestMap.has(row.modelId)) continue;
+        bestMap.set(row.modelId, {
+          modelId: row.modelId,
+          groupName: '自建 · 通配符模式',
+          groupSlug: 'self',
+          origBps: 0,
+          effBps: 0,
+          isSelfFree: true,
+        });
+      }
+    }
+
     const keyAllow = (keyItem.allowed_models ?? []).map((s) => s.trim()).filter(Boolean);
     const hasKeyRestriction = keyAllow.length > 0 && !keyAllow.includes('*');
 
-    return Array.from(bestMap.values())
+    return [...bestMap.values(), ...fallbackMap.values()]
       .filter((row) => !hasKeyRestriction || keyAllow.includes(row.modelId))
-      .sort((a, b) => a.modelId.localeCompare(b.modelId));
+      .sort((a, b) => Number(Boolean(b.isSelfFree)) - Number(Boolean(a.isSelfFree)) || a.modelId.localeCompare(b.modelId));
   }
 
   function renderKeyRoutingBadges(k: UserApiKeyItem, compact = false) {
@@ -515,11 +533,10 @@ export function ApiKeysPage({ onNotify }: Props) {
 
         {/* Compact Text-Hugging Endpoint Pills (Figure 1 Style) */}
         <div className="flex flex-wrap items-center gap-2 border-t border-neutral-200/70 pt-3.5 dark:border-white/8">
-          <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-2.5 py-1 text-xs dark:border-white/10 dark:bg-[#141417]">
-            <Globe className="h-3.5 w-3.5 text-emerald-500" />
             <SegmentedControl
               layoutId="api-endpoint-v1-toggle"
               size="sm"
+              className="h-8"
               value={endpointWithV1 ? 'v1' : 'bare'}
               onChange={(v) => setEndpointWithV1(v === 'v1')}
               options={[
@@ -527,14 +544,13 @@ export function ApiKeysPage({ onNotify }: Props) {
                 { value: 'v1', label: '含 /v1' },
               ]}
             />
-          </div>
 
           {resolvedEndpoints.map((ep) => (
             <button
               key={ep.id}
               type="button"
               onClick={() => copyText(`ep-${ep.id}`, ep.url, `接口地址 (${ep.name})`)}
-              className="group inline-flex w-fit max-w-full items-center gap-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 py-1.5 text-xs transition hover:border-emerald-500/45 hover:bg-emerald-500/[0.04] dark:border-white/10 dark:bg-[#141417] dark:hover:border-emerald-500/45"
+              className="group inline-flex h-8 w-fit max-w-full items-center gap-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 text-xs transition hover:border-emerald-500/45 hover:bg-emerald-500/[0.04] dark:border-white/10 dark:bg-[#141417] dark:hover:border-emerald-500/45"
             >
               <span className="font-medium text-neutral-600 dark:text-neutral-300">
                 {ep.isDefault ? 'API 端点' : ep.name}
@@ -882,7 +898,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                 {Array.from(keyName).length}/20
               </span>
             </div>
-            <input
+            <FormInput
               value={keyName}
               maxLength={20}
               onChange={(e) => setKeyName(e.target.value.slice(0, 20))}
@@ -994,7 +1010,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="mb-1 block text-[11px] text-neutral-500">总额度</label>
-                    <input
+                    <FormInput
                       type="number"
                       min="0"
                       step="0.1"
@@ -1006,7 +1022,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] text-neutral-500">RPM 速率上限</label>
-                    <input
+                    <FormInput
                       type="number"
                       min="1"
                       value={rpmLimit}
@@ -1021,7 +1037,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                     <label className="mb-1 block text-[11px] text-neutral-500">
                       模型白名单（逗号分隔，留空不限）
                     </label>
-                    <input
+                    <FormInput
                       value={allowedModels}
                       onChange={(e) => setAllowedModels(e.target.value)}
                       placeholder="例如：gpt-image-1, gpt-6-luna"
@@ -1030,7 +1046,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] text-neutral-500">有效天数</label>
-                    <input
+                    <FormInput
                       type="number"
                       min="1"
                       value={expiresInDays}
@@ -1104,7 +1120,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="relative flex-1 min-w-[200px]">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                    <input
+                    <FormInput
                       value={modelsSearch}
                       onChange={(e) => setModelsSearch(e.target.value)}
                       placeholder="按模型 ID 或分组名称搜索..."
@@ -1112,7 +1128,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                     />
                   </div>
                   <span className="font-mono-num text-[11px] text-neutral-400">
-                    共 {filtered.length} / {allRows.length} 个可用模型
+                    共 {new Set(filtered.map((row) => row.modelId)).size} / {new Set(allRows.map((row) => row.modelId)).size} 个可用模型
                   </span>
                 </div>
 
@@ -1136,7 +1152,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                           const rule = row.rule;
                           return (
                             <tr
-                              key={row.modelId}
+                              key={`${row.groupSlug}:${row.modelId}`}
                               className="hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]"
                             >
                               <td className="px-3.5 py-2.5">
@@ -1150,12 +1166,12 @@ export function ApiKeysPage({ onNotify }: Props) {
                               <td className="px-3 py-2.5">
                                 {row.isSelfFree ? (
                                   <span className="inline-flex w-fit items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                                    自建账号
+                                    {modelsModalKey.routing_mode === 'self_first' ? '优先自建' : '自建账号'}
                                   </span>
                                 ) : (
                                   <div className="inline-flex w-fit items-center gap-1.5 rounded-md bg-neutral-100 px-2 py-0.5 text-[11px] dark:bg-white/8">
                                     <span className="font-medium text-neutral-700 dark:text-neutral-200">
-                                      {row.groupName}
+                                      {modelsModalKey.routing_mode === 'self_first' && '回退 · '}{row.groupName}
                                     </span>
                                     <span className="font-mono-num text-[10px] font-semibold text-neutral-600 dark:text-neutral-300">
                                       {formatMultiplier(row.effBps)}

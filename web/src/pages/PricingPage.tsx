@@ -32,6 +32,7 @@ import type {
   ModelPriceRule,
   TimeWindowMultiplier,
 } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -1044,7 +1045,7 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">定价名称</label>
-              <input
+              <FormInput
                 value={ruleName}
                 onChange={(e) => setRuleName(e.target.value)}
                 placeholder="如 DeepSeek V4.1 Flash / GPT-6 Sol 系列"
@@ -1182,7 +1183,7 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
             )}
 
             <div className="flex gap-2">
-              <input
+              <FormInput
                 value={customModelInput}
                 onChange={(e) => setCustomModelInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -1208,7 +1209,7 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="relative min-w-[180px] flex-1">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                    <input
+                    <FormInput
                       value={modelPickerSearch}
                       onChange={(e) => setModelPickerSearch(e.target.value)}
                       placeholder={`从渠道已同步的 ${discoveredModels.length} 个模型中检索选择...`}
@@ -1414,7 +1415,7 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
                         <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-xs text-neutral-400">
                           ¥
                         </span>
-                        <input
+                        <FormInput
                           value={item.val}
                           onChange={(e) => item.set(e.target.value)}
                           placeholder={item.ph}
@@ -1645,7 +1646,7 @@ function PriceInput({
   return (
     <div>
       <label className="mb-1 block text-[11px] font-medium text-neutral-500">{label}</label>
-      <input
+      <FormInput
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

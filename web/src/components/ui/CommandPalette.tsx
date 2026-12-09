@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowRight, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { FormInput } from './FormField';
 
 export interface CommandAction {
   id: string;
@@ -72,7 +73,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
           >
             <div className="flex items-center gap-2.5 border-b border-neutral-200/80 px-4 py-3 dark:border-white/10">
               <Search className="h-4 w-4 shrink-0 text-neutral-400" />
-              <input
+              <FormInput
                 ref={inputRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}

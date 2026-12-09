@@ -5,6 +5,7 @@ import { Pagination } from '../components/ui/Pagination';
 import { generateRedeemCodes, normalizeErrorMessage } from '../lib/api';
 import { cnyToNano, formatCnyShort } from '../lib/format';
 import type { RedeemCodeRecord } from '../lib/types';
+import { FormInput } from '../components/ui/FormField';
 
 interface Props {
   redeemCodes: RedeemCodeRecord[];
@@ -201,7 +202,7 @@ export function RedeemPage({ redeemCodes, onRefresh, onNotify }: Props) {
           <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">前缀</label>
-              <input
+              <FormInput
                 value={prefix}
                 onChange={(e) => setPrefix(e.target.value)}
                 className="input-field font-mono-num h-10 px-3 text-sm"
@@ -209,7 +210,7 @@ export function RedeemPage({ redeemCodes, onRefresh, onNotify }: Props) {
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">数量 (张)</label>
-              <input
+              <FormInput
                 value={count}
                 onChange={(e) => setCount(e.target.value)}
                 className="input-field font-mono-num h-10 px-3 text-sm"
@@ -217,7 +218,7 @@ export function RedeemPage({ redeemCodes, onRefresh, onNotify }: Props) {
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">面额</label>
-              <input
+              <FormInput
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 className="input-field font-mono-num h-10 px-3 text-sm"

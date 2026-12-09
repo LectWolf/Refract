@@ -13,6 +13,7 @@ import {
   upsertAnnouncement,
 } from '../lib/api';
 import type { AnnouncementRecord } from '../lib/types';
+import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface Props {
   onRefreshPublic?: () => void;
@@ -275,7 +276,7 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">公告标题</label>
-              <input
+              <FormInput
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="例如：新增 GPT-6.2 上游极速线路与费率调整通知"
@@ -344,7 +345,7 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
 
             <div className={`grid gap-3 ${editorMode === 'split' ? 'md:grid-cols-2' : 'grid-cols-1'}`}>
               {editorMode !== 'preview' && (
-                <textarea
+                <FormTextarea
                   value={contentMarkdown}
                   onChange={(e) => setContentMarkdown(e.target.value)}
                   rows={9}

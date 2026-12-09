@@ -246,6 +246,10 @@ pub struct ManagedProxyRecord {
     pub last_checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub exit_ip: Option<String>,
+    #[serde(default)]
+    pub exit_country: Option<String>,
+    #[serde(default)]
+    pub platform_checks: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,6 +369,25 @@ pub struct AccountAdminRecord {
     #[serde(skip)]
     pub pool_failure_timestamps: Vec<DateTime<Utc>>,
     pub runtime: AccountRuntimeDto,
+}
+
+impl AccountAdminRecord {
+    pub fn manages_command_code_balance(&self) -> bool {
+        self.credential_kind == "api_key"
+            && refract_upstream::is_command_code_endpoint(&self.runtime.endpoint.base_url)
+    }
+
+    pub fn balance_probe_config(&self) -> Option<BalanceProbeConfig> {
+        let saved = self.balance_probe.as_ref();
+        if !self.manages_command_code_balance() {
+            return saved.cloned();
+        }
+        let mut config = refract_upstream::balance_probe_preset("command_code")?;
+        if let Some(saved) = saved.filter(|saved| saved.template.as_deref() == Some("command_code")) {
+            config.low_balance_threshold = saved.low_balance_threshold;
+        }
+        Some(config)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1469,6 +1492,7 @@ pub struct AppState {
     pub pg: Option<PgStore>,
     pub redis: Option<RedisCoordinator>,
     pub mihomo: Option<MihomoController>,
+    pub(crate) managed_clash: Option<Arc<crate::clash::ClashRuntime>>,
     pub admin_token: String,
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
@@ -1524,6 +1548,7 @@ impl AppState {
             pg: None,
             redis: None,
             mihomo: None,
+            managed_clash: None,
             admin_token: admin_token.into(),
             web_dir: None,
             site_state_path: None,
@@ -1750,6 +1775,15 @@ impl AppState {
                 }
             }
         }
+        let managed_clash = cfg.mihomo.is_none().then(crate::clash::ClashRuntime::bundled).flatten().map(Arc::new);
+        for account in records.accounts.values_mut() {
+            if let Some(proxy) = account.proxy_id.as_ref().and_then(|id| records.managed_proxies.iter().find(|p| &p.id == id)) {
+                account.runtime.proxy = crate::routes::resolve_proxy_config_for_record(proxy);
+                if let Some(runtime) = records.runtimes.get_mut(&account.id) {
+                    runtime.proxy = account.runtime.proxy.clone();
+                }
+            }
+        }
         sync_runtime_codex_version(&records.site_settings);
 
         let built = Self {
@@ -1765,6 +1799,7 @@ impl AppState {
             pg,
             redis,
             mihomo,
+            managed_clash,
             admin_token: cfg.admin_token.clone(),
             web_dir: cfg.web_dir.clone(),
             site_state_path,
@@ -2048,6 +2083,12 @@ impl AppState {
             handle.shutdown().await;
         }
         self.persist_site_state().await;
+    }
+
+    pub async fn flush_proxy_traffic(&self) {
+        if let Some(runtime) = &self.managed_clash {
+            runtime.flush().await;
+        }
     }
 
     pub async fn login_with_password(
@@ -2826,7 +2867,7 @@ pub fn sync_account_constraints_with_router(router: &RouterEngine, acc: &Account
 pub fn account_provider_quota(account: &AccountAdminRecord) -> refract_router::AccountProviderQuota {
     let mut preference = refract_router::AccountProviderQuota::default();
     if let Some(balance) = account.last_balance.as_ref() {
-        let command_code = account.balance_probe.as_ref().and_then(|probe| probe.template.as_deref()) == Some("command_code");
+        let command_code = account.manages_command_code_balance();
         preference.enforce_windows = command_code
             && refract_upstream::extract_json_number(&balance.raw, "credits.purchasedCredits") == Some(0.0);
         for window in &balance.windows {

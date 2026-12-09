@@ -137,7 +137,7 @@ pub fn spawn_upstream_rate_probe_loop(state: AppState) {
 /// updating `last_balance` and automatically toggling `upstream_balance_low` temporary isolation.
 pub fn spawn_balance_probe_loop(state: AppState) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
@@ -149,7 +149,7 @@ pub fn spawn_balance_probe_loop(state: AppState) {
                     .values()
                     .filter(|acc| acc.enabled)
                     .filter(|acc| {
-                        acc.balance_probe.as_ref().is_some_and(|cfg| {
+                        acc.balance_probe_config().is_some_and(|cfg| {
                             cfg.interval_secs > 0
                                 && acc.last_balance_checked_at.is_none_or(|t| {
                                     (now - t).num_seconds() >= cfg.interval_secs as i64
@@ -411,6 +411,21 @@ pub fn spawn_codex_version_sync_loop(state: AppState) {
             if let Err(e) = sync_openai_codex_client_version_once(&state, false).await {
                 warn!(error = %e.message, "scheduled openai codex client version sync failed");
             }
+        }
+    });
+}
+
+pub fn spawn_managed_clash_loop(state: AppState) {
+    let Some(runtime) = state.managed_clash.clone() else { return; };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if runtime.sync(&state).await.is_err() {
+                warn!("managed Mihomo configuration or startup failed");
+            }
+            runtime.flush().await;
         }
     });
 }

@@ -1,9 +1,15 @@
 type Layout = 'page' | 'table' | 'cards' | 'dialog';
 
 export function LoadingSkeleton({ layout = 'page', label = '正在加载' }: { layout?: Layout; label?: string }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 300);
+    return () => window.clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
   const bar = 'rounded-md bg-neutral-200/80 dark:bg-white/10';
   return (
-    <div role="status" aria-label={label} className="delayed-loading">
+    <div role="status" aria-label={label}>
       <div aria-hidden="true" className="space-y-4 motion-safe:animate-pulse">
         {layout === 'page' && (
           <div className="surface-card flex items-center justify-between gap-4 rounded-2xl p-5">
@@ -39,3 +45,4 @@ export function LoadingSkeleton({ layout = 'page', label = '正在加载' }: { l
     </div>
   );
 }
+import { useEffect, useState } from 'react';

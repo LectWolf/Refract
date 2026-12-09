@@ -15,7 +15,7 @@ pub use driver::{
     ByteChunkStream, NonStreamOutcome, StreamAuditReport, UpstreamAccountRuntime, UpstreamCall,
     UpstreamDriver, UpstreamRateLimitSnapshot, UpstreamStreamOutcome, map_http_error,
 };
-pub use command_code::command_code_model_protocols;
+pub use command_code::{command_code_model_protocols, is_command_code_endpoint};
 
 pub use probe::{
     BalanceProbeConfig, BalanceProbeResult, balance_probe_preset, execute_balance_probe, execute_health_probe,
