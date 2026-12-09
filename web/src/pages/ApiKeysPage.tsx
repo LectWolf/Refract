@@ -436,10 +436,34 @@ export function ApiKeysPage({ onNotify }: Props) {
     return <span className={`font-mono-num inline-flex min-w-7 justify-center rounded-md px-2 py-1 text-xs ${count ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-neutral-100 text-neutral-500 dark:bg-white/8 dark:text-neutral-400'}`}>{count ?? '—'}</span>;
   }
 
-  function renderUsage(key: UserApiKeyItem, month = false) {
+  function renderUsage(key: UserApiKeyItem) {
     const stats = activity[key.id];
-    if (!stats) return '—';
-    return <><span className="font-mono-num">{formatCnyShort(month ? stats.month_nano_cny : stats.today_nano_cny)}</span><span className="ml-1.5 text-[10px] text-neutral-500">{month ? stats.month_requests : stats.today_requests} 次</span></>;
+    const quota = key.quota_nano_cny;
+    const rows = [
+      { label: '今日', cost: stats?.today_nano_cny, requests: stats?.today_requests },
+      { label: '近 30 天', cost: stats?.month_nano_cny, requests: stats?.month_requests },
+    ];
+    return (
+      <dl className="grid grid-cols-[max-content_1fr] items-baseline gap-x-2.5 gap-y-0.5 whitespace-nowrap text-[11px] leading-5">
+        {rows.map(({ label, cost, requests }) => (
+          <div key={label} className="contents">
+            <dt className="text-neutral-500 dark:text-neutral-400">{label}</dt>
+            <dd className="font-mono-num text-neutral-700 dark:text-neutral-200">
+              {cost == null ? '—' : formatCnyShort(cost)}
+              {requests != null && <span className="ml-1.5 text-[10px] text-neutral-500 dark:text-neutral-400">{requests} 次</span>}
+            </dd>
+          </div>
+        ))}
+        {quota != null && (
+          <div className="contents">
+            <dt className="text-neutral-500 dark:text-neutral-400">已用 / 总额度</dt>
+            <dd className="font-mono-num text-neutral-700 dark:text-neutral-200">
+              {formatCnyShort(key.spent_nano_cny)} / {formatCnyShort(quota)}
+            </dd>
+          </div>
+        )}
+      </dl>
+    );
   }
 
   const modelOptions = modalOpen && showAdvanced ? [...new Set([
@@ -660,17 +684,15 @@ export function ApiKeysPage({ onNotify }: Props) {
                 <th className="whitespace-nowrap px-5 py-3.5 font-medium">名称 / 密钥</th>
                 <th className="whitespace-nowrap px-4 py-3.5 font-medium">状态</th>
                 <th className="whitespace-nowrap px-4 py-3.5 font-medium">路由策略与限制</th>
-                <th className="whitespace-nowrap px-4 py-3.5 font-medium">今日用量</th>
-                <th className="whitespace-nowrap px-4 py-3.5 font-medium">近 30 天</th>
+                <th className="whitespace-nowrap px-4 py-3.5 font-medium">用量</th>
                 <th className="whitespace-nowrap px-4 py-3.5 font-medium">当前并发</th>
-                <th className="whitespace-nowrap px-4 py-3.5 font-medium">已用 / 总额度</th>
                 <th className="whitespace-nowrap px-5 py-3.5 text-right font-medium">启停与操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {keys.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-neutral-400">
+                  <td colSpan={6} className="py-12 text-center text-neutral-400">
                     暂无已创建的密钥，点击右上角「创建密钥」立即签发。
                   </td>
                 </tr>
@@ -736,13 +758,8 @@ export function ApiKeysPage({ onNotify }: Props) {
                         </div>
                         <div className="mt-1 whitespace-nowrap text-[11px] text-neutral-500">{k.expires_at ? `到期 ${keyExpiryFormat.format(new Date(k.expires_at))}` : '长期有效'}</div>
                       </td>
-                      <td className="whitespace-nowrap px-4 py-4">{renderUsage(k)}</td>
-                      <td className="whitespace-nowrap px-4 py-4">{renderUsage(k, true)}</td>
+                      <td className="px-4 py-4">{renderUsage(k)}</td>
                       <td className="px-4 py-4">{renderConcurrency(k)}</td>
-                      <td className="whitespace-nowrap px-4 py-4 font-mono-num text-neutral-700 dark:text-neutral-200">
-                        {formatCnyShort(k.spent_nano_cny)}
-                        <span className="text-neutral-500"> / {k.quota_nano_cny == null ? '不限' : formatCnyShort(k.quota_nano_cny)}</span>
-                      </td>
                       <td className="whitespace-nowrap px-5 py-4 text-right">
                         <div className="inline-flex items-center gap-2">
                           <Switch size="sm" checked={k.active} onChange={() => handleToggle(k.id)} />
@@ -864,16 +881,14 @@ export function ApiKeysPage({ onNotify }: Props) {
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 text-[11px]">
-                    <div>今日 {renderUsage(k)}</div><div>近 30 天 {renderUsage(k, true)}</div>
-                    <div>当前并发 {renderConcurrency(k)}</div>
-                    <div className="self-center text-neutral-500">{k.expires_at ? `到期 ${keyExpiryFormat.format(new Date(k.expires_at))}` : '长期有效'}</div>
+                  <div className="flex flex-wrap items-start justify-between gap-2 text-[11px]">
+                    {renderUsage(k)}
+                    <div className="space-y-1">
+                      <div>当前并发 {renderConcurrency(k)}</div>
+                      <div className="text-neutral-500">{k.expires_at ? `到期 ${keyExpiryFormat.format(new Date(k.expires_at))}` : '长期有效'}</div>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <span className="font-mono-num text-[11px] text-neutral-600 dark:text-neutral-300">
-                      已用 {formatCnyShort(k.spent_nano_cny)}
-                      {` / ${k.quota_nano_cny == null ? '不限' : formatCnyShort(k.quota_nano_cny)}`}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"

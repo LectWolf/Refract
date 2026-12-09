@@ -325,7 +325,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
 
   const filteredModels = useMemo(() => {
     const list = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
-      (!rule.group_ids?.length || (activeGroup != null && rule.group_ids.includes(activeGroup.id))));
+      (!rule.group_ids?.length || (activeGroup?.id != null && rule.group_ids.includes(activeGroup.id))));
     const availSet = activeGroup ? new Set(activeGroup.available_models ?? []) : null;
     const applicable = list.filter((m: PublicCatalogModel) => {
       if (availSet) {
