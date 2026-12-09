@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Clock, KeyRound, RefreshCw } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
-import { formatCny, formatCnyShort, formatCompactTokens } from '../lib/format';
+import { formatCny, formatCompactTokens } from '../lib/format';
 import type { AccountQuotaWindowStats, AccountWithHealth, BalanceProbeResult, OAuthQuotaSnapshot } from '../lib/types';
 
 interface Props {
@@ -125,6 +125,12 @@ function WindowRow({
         : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300';
 
   const resetLabel = formatResetCountdown(resetsAt, utilization ?? 0, nowMs);
+  const resetDate = resetsAt ? new Date(resetsAt) : null;
+  const resetHint = resetDate && Number.isFinite(resetDate.getTime())
+    ? `${label}额度重置 · ${resetDate.toLocaleString('zh-CN', {
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+    })}`
+    : null;
   const estimateRatio = utilization != null && utilization > 0 && utilization <= 100 ? 100 / utilization : 0;
   const hasEstimate = Boolean(!stale && stats?.total_tokens && resetsAt && estimateRatio && new Date(resetsAt).getTime() > nowMs);
   const estimatedTokens = hasEstimate && stats ? Math.round(stats.total_tokens * estimateRatio) : null;
@@ -133,27 +139,33 @@ function WindowRow({
     : null;
 
   return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[10px]" title={resetsAt ? `重置 ${new Date(resetsAt).toLocaleString()}` : undefined}>
-      <div className="flex items-center gap-1 whitespace-nowrap">
-        <span className={`min-w-9 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
-          {label}
+    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[10px]">
+      <Tooltip content={resetHint} className="cursor-help">
+        <span className="flex items-center gap-1 whitespace-nowrap">
+          <span className={`min-w-9 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
+            {label}
+          </span>
+          {utilization != null && (
+            <>
+              <span role="progressbar" aria-label={`${label} 额度使用率`} aria-valuenow={Math.min(pct, 100)} className="h-1.5 w-7 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
+                <span className={`block h-full transition-all duration-300 ${barColor}`} style={{ width: barWidth }} />
+              </span>
+              <span className={`w-6 shrink-0 text-right font-semibold ${pctColor}`}>
+                {pct > 999 ? '>999%' : utilization > 0 && utilization < 1 ? '<1%' : `${pct}%`}
+              </span>
+              <span className="min-w-11 text-neutral-500 dark:text-neutral-400">{resetLabel}</span>
+            </>
+          )}
         </span>
-        {utilization != null && (
-          <>
-            <div role="progressbar" aria-label={`${label} 额度使用率`} aria-valuenow={Math.min(pct, 100)} className="h-1.5 w-7 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
-              <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: barWidth }} />
-            </div>
-            <span className={`w-6 shrink-0 text-right font-semibold ${pctColor}`}>
-              {pct > 999 ? '>999%' : utilization > 0 && utilization < 1 ? '<1%' : `${pct}%`}
-            </span>
-            <span className="min-w-11 text-neutral-500 dark:text-neutral-400">{resetLabel}</span>
-          </>
-        )}
-      </div>
+      </Tooltip>
       {amount && <span className="whitespace-nowrap text-neutral-500 dark:text-neutral-400">{amount}</span>}
       {stale && <span className="text-amber-600 dark:text-amber-400">上次数据</span>}
       {stats && stats.requests > 0 && (
-        <Tooltip content={`${stats.requests} 次请求 · ${stats.total_tokens.toLocaleString()} tokens${stats.value_nano_cny != null ? ` · 已用参考价值 ${formatCnyShort(stats.value_nano_cny)}` : ''}${estimatedTokens != null ? ' · 按 Refract 近期日志内的窗口用量与上游使用率线性估算' : ''}`}>
+        <Tooltip content={<>
+          {stats.requests.toLocaleString('zh-CN')} 次请求 · {stats.total_tokens.toLocaleString('zh-CN')} Token
+          {stats.value_nano_cny != null && ` · 参考价值 ${formatCny(stats.value_nano_cny, 2)}`}
+          {estimatedTokens != null && <span className="block text-[var(--text-secondary)]">按 Refract 用量估算</span>}
+        </>}>
           <span className="cursor-help whitespace-nowrap text-neutral-600 dark:text-neutral-300">
             {formatCompactTokens(stats.total_tokens)}
             {estimatedTokens == null ? ' tok' : (
@@ -200,7 +212,11 @@ export function BalanceUsageWindows({ result, stats }: {
           stale={window.period === 'monthly' && Boolean(result.window_error)}
         />
       ))}
-      {result.window_error && <span className="text-[10px] text-amber-600 dark:text-amber-400" title={result.window_error}>月度刷新失败</span>}
+      {result.window_error && (
+        <Tooltip content={result.window_error} className="cursor-help">
+          <span className="text-[10px] text-amber-600 dark:text-amber-400">月度刷新失败</span>
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -255,15 +271,14 @@ export function AccountUsageWindow({
       {(has5h || has7d) && (
         <div className="space-y-1">
           {quota?.window_5h_absent ? (
-            <div
-              className="flex items-center gap-1.5"
-              title="当前订阅档位上游未启用 5 小时滚动窗口限制"
-            >
-              <span className="w-7 shrink-0 rounded bg-indigo-500/12 px-1 text-center text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
-                5h
+            <Tooltip content="当前套餐没有 5 小时额度限制" className="cursor-help">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-7 shrink-0 rounded bg-indigo-500/12 px-1 text-center text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                  5h
+                </span>
+                <span className="text-[10px] text-neutral-400">无 5h 限制</span>
               </span>
-              <span className="text-[10px] text-neutral-400">无 5h 限制</span>
-            </div>
+            </Tooltip>
           ) : (
             has5h && (
               <WindowRow
@@ -350,8 +365,8 @@ export function AccountUsageWindow({
             <Tooltip
               content={
                 updatedTimeLabel
-                  ? `主动查询 5h/7d 窗口额度（后台每 5 分钟自动查询）· 上次更新 ${updatedTimeLabel}`
-                  : '主动查询 5h/7d 窗口额度（后台每 5 分钟自动查询）'
+                  ? `查询 5 小时和 7 天额度 · 上次更新 ${updatedTimeLabel}`
+                  : '查询 5 小时和 7 天额度'
               }
             >
               <button

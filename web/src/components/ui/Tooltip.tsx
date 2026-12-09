@@ -14,6 +14,7 @@ interface TooltipProps {
   children: ReactNode;
   maxWidth?: number;
   disabled?: boolean;
+  truncate?: boolean;
   className?: string;
 }
 
@@ -22,6 +23,7 @@ export function Tooltip({
   children,
   maxWidth = 360,
   disabled = false,
+  truncate = false,
   className = '',
 }: TooltipProps) {
   const [open, setOpen] = useState(false);
@@ -32,6 +34,11 @@ export function Tooltip({
     left: -9999,
     placeTop: true,
   });
+
+  function show() {
+    const trigger = triggerRef.current;
+    setOpen(!truncate || Boolean(trigger && trigger.scrollWidth > trigger.clientWidth));
+  }
 
   const updatePos = useCallback(() => {
     const tr = triggerRef.current;
@@ -82,11 +89,11 @@ export function Tooltip({
       <span
         ref={triggerRef}
         tabIndex={0}
-        onMouseEnter={() => setOpen(true)}
+        onMouseEnter={show}
         onMouseLeave={() => setOpen(false)}
-        onFocus={() => setOpen(true)}
+        onFocus={show}
         onBlur={() => setOpen(false)}
-        className={`inline-flex items-center ${className}`}
+        className={`${truncate ? 'block min-w-0 truncate' : 'inline-flex items-center'} ${className}`}
       >
         {children}
       </span>
@@ -109,7 +116,7 @@ export function Tooltip({
                   maxWidth: `min(${maxWidth}px, calc(100vw - 16px))`,
                   zIndex: 180,
                 }}
-                className="pointer-events-none rounded-xl border border-neutral-200/90 bg-white/98 px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-neutral-700 shadow-2xl shadow-black/15 backdrop-blur-xl dark:border-white/15 dark:bg-[#14151B]/98 dark:text-neutral-200 dark:shadow-black/75"
+                className="tooltip-surface px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
               >
                 {content}
               </motion.div>

@@ -114,17 +114,32 @@ interface Props {
 type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'command_code' | 'open_design' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
 
+function isUserOwnedChannel({ account, owner_tenant_id }: AccountWithHealth) {
+  return Boolean(owner_tenant_id ?? account.owner_tenant_id);
+}
+
+function formatBalanceAmount(amount: number, currency?: string) {
+  const magnitude = Math.abs(amount);
+  const number = magnitude !== 0 && magnitude < 0.005 ? String(magnitude) : magnitude.toFixed(2);
+  return `${amount < 0 ? '-' : ''}${currency === 'USD' ? '$' : ''}${number}`;
+}
+
 function ChannelBalance({ account }: { account: AccountAdminRecord }) {
   const balance = account.last_balance;
   if (!balance && !account.balance_probe && !account.last_balance_error) return null;
   const amount = balance?.remaining ?? balance?.limit;
   const low = amount != null && account.balance_probe?.low_balance_threshold != null
     && amount < account.balance_probe.low_balance_threshold;
-  const display = balance?.unlimited ? '∞' : amount == null ? '—' : `${balance?.currency === 'USD' ? '$' : ''}${amount.toFixed(2)}`;
-  return <span title={account.last_balance_error || '上游余额'} aria-label={`上游余额 ${display}`}
-    className={`font-mono-num inline-flex items-center gap-1 text-[11px] font-medium ${low || account.last_balance_error ? 'text-rose-500' : 'text-neutral-600 dark:text-neutral-300'}`}>
-    <Wallet aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />{display}
-  </span>;
+  const display = balance?.unlimited ? '∞' : amount == null ? '—' : formatBalanceAmount(amount, balance?.currency);
+  const hint = account.last_balance_error || (display === '—' ? balance ? '上游未返回余额' : '尚未获取余额' : '上游余额');
+  return (
+    <Tooltip content={hint}>
+      <span aria-label={`上游余额 ${display}`}
+        className={`font-mono-num inline-flex items-center gap-1 text-[11px] font-medium ${low || account.last_balance_error ? 'text-rose-500' : 'text-neutral-600 dark:text-neutral-300'}`}>
+        <Wallet aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />{display}
+      </span>
+    </Tooltip>
+  );
 }
 
 function ChannelSubscription({ account }: { account: AccountWithHealth }) {
@@ -611,8 +626,9 @@ export function ChannelsPage({
 
   const filteredAccounts = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return accounts.filter(({ account: acc, health, owner_tenant_id }) => {
-      const isSelf = Boolean(owner_tenant_id ?? acc.owner_tenant_id);
+    return accounts.filter((row) => {
+      const { account: acc, health } = row;
+      const isSelf = isUserOwnedChannel(row);
       if (ownerFilter === 'platform' && isSelf) return false;
       if (ownerFilter === 'self' && !isSelf) return false;
       const accPlat = resolvePlatformKey(acc.platform || 'custom');
@@ -633,7 +649,9 @@ export function ChannelsPage({
         (acc.note || '').toLowerCase().includes(q) ||
         acc.runtime.endpoint.base_url.toLowerCase().includes(q)
       );
-    }).sort((a, b) => compareAccountNames(a.account, b.account));
+    }).sort((a, b) =>
+      Number(isUserOwnedChannel(a)) - Number(isUserOwnedChannel(b)) || compareAccountNames(a.account, b.account),
+    );
   }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / pageSize));
@@ -1916,11 +1934,10 @@ export function ChannelsPage({
                     account: acc,
                     health,
                     active_concurrency,
-                    owner_tenant_id,
                     owner_username,
                   } = row;
                   const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
-                  const isUserOwned = Boolean(owner_tenant_id ?? acc.owner_tenant_id);
+                  const isUserOwned = isUserOwnedChannel(row);
                   const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
                   const isEnabled = acc.enabled ?? true;
                   const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
@@ -1991,9 +2008,9 @@ export function ChannelsPage({
                           <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <span className="truncate font-semibold text-neutral-900 dark:text-neutral-50">
+                              <Tooltip content={acc.name} truncate className="font-semibold text-neutral-900 dark:text-neutral-50">
                                 {acc.name}
-                              </span>
+                              </Tooltip>
                               <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
                                 {platformDisplayName(spec.id)}
                               </span>
@@ -2200,9 +2217,9 @@ export function ChannelsPage({
                       <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate font-semibold text-neutral-900 dark:text-neutral-50">
+                          <Tooltip content={acc.name} truncate className="font-semibold text-neutral-900 dark:text-neutral-50">
                             {acc.name}
-                          </span>
+                          </Tooltip>
                           <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
                             {platformDisplayName(spec.id)}
                           </span>
@@ -3663,14 +3680,14 @@ export function ChannelsPage({
               <div className="flex flex-wrap gap-3 text-[11px]">
                 {balResult.unlimited && <span>不限额</span>}
                 {balResult.remaining != null && (
-                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                    剩余：{balResult.currency === 'USD' ? '$' : ''}{balResult.remaining}
+                  <span className="font-semibold">
+                    剩余 {formatBalanceAmount(balResult.remaining, balResult.currency)}
                   </span>
                 )}
                 {balResult.used != null && <span>已用：{balResult.used}</span>}
                 {balResult.limit != null && <span>总额：{balResult.limit}</span>}
                 {!balResult.unlimited && balResult.remaining == null && balResult.used == null && balResult.limit == null && (
-                  <span className="text-neutral-500">上次探测未读取到余额，请重新测试。</span>
+                  <span className="text-neutral-500 dark:text-neutral-400">上游未返回余额</span>
                 )}
               </div>
               <BalanceUsageWindows result={balResult} stats={accounts.find((row) => row.account.id === balTarget?.id)?.balance_window_stats} />

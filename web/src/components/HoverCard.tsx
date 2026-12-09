@@ -126,7 +126,7 @@ export function HoverCard({
                   left: coords.left,
                   zIndex: 90,
                 }}
-                className={`pointer-events-none ${widthClass} rounded-xl border border-neutral-200/90 bg-white/95 p-3.5 text-left text-xs text-neutral-700 shadow-xl shadow-black/10 backdrop-blur-xl dark:border-neutral-800 dark:bg-[#16161A]/95 dark:text-neutral-200 dark:shadow-black/60`}
+                className={`tooltip-surface ${widthClass} p-3.5 text-left text-xs`}
               >
                 {children}
               </motion.div>

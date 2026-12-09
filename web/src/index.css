@@ -24,6 +24,7 @@
     --text-muted: #8a8a93;
     --border-hairline: rgba(17, 17, 19, 0.08);
     --border-strong: rgba(17, 17, 19, 0.14);
+    --shadow-tooltip: 0 6px 20px rgba(17, 17, 19, 0.14);
   }
 
   .dark {
@@ -37,6 +38,7 @@
     --text-muted: #71717a;
     --border-hairline: rgba(255, 255, 255, 0.08);
     --border-strong: rgba(255, 255, 255, 0.15);
+    --shadow-tooltip: 0 6px 20px rgba(0, 0, 0, 0.55);
   }
 
   html {
@@ -120,6 +122,15 @@
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.45),
     0 14px 32px -16px rgba(0, 0, 0, 0.7);
+}
+
+.tooltip-surface {
+  pointer-events: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 0.5rem;
+  background-color: var(--surface-subtle);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-tooltip);
 }
 
 @layer components {

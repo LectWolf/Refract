@@ -275,8 +275,8 @@ pub async fn execute_balance_probe(
                     .then_some(fallback)
                     .and_then(|paths| paths.iter().find_map(|p| extract_json_number(&raw, p)))
             })
-            .filter(|value| value.is_finite())
             .map(|value| value / div)
+            .filter(|value| value.is_finite())
     };
     let used = read_number(
         cfg.used_path.as_deref(),
@@ -296,7 +296,7 @@ pub async fn execute_balance_probe(
             "data.balance",
         ],
     )
-    .or_else(|| limit.zip(used).map(|(limit, used)| (limit - used).max(0.0)));
+    .or_else(|| limit.zip(used).map(|(limit, used)| limit - used).filter(|value| value.is_finite()));
     let unlimited = sub2api
         && raw["subscription"].is_object()
         && extract_json_number(&raw, "remaining") == Some(-1.0);

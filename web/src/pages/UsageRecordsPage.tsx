@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from 'recharts';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, XAxis, YAxis } from 'recharts';
+import { ChartTooltip, ChartTooltipPanel } from '../components/ui/ChartTooltip';
 import {
   Activity,
   AlertTriangle,
@@ -1927,17 +1928,16 @@ function UsageTrendChart({ series, metric, loading }: {
                 if (!active || !point) return null;
                 const inputs = point.cache_read_tokens + point.input_tokens + point.cache_write_tokens;
                 const timestamp = point.start_at ? new Date(point.start_at).toLocaleString('sv-SE').slice(0, 16) : label;
-                return <div className="surface-card min-w-40 rounded-xl border border-neutral-200 p-3 text-xs shadow-xl dark:border-white/12">
-                  <div className="font-mono-num mb-2 text-neutral-500 dark:text-neutral-400">{timestamp}</div>
-                  {segments.map(({ key, name, color }) => <div key={key} className="my-1 flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-[2px]" style={{ backgroundColor: color }} />
-                    <strong className="font-mono-num">{format(point[key])}</strong><span className="text-neutral-500 dark:text-neutral-400">{name}</span>
-                  </div>)}
-                  {metric === 'tokens' && <div className="mt-2 space-y-1 border-t border-neutral-200 pt-2 text-neutral-500 dark:border-white/10 dark:text-neutral-400">
-                    <div>合计 {format(point.total_tokens)}</div>
-                    <div>缓存命中率 {inputs > 0 ? formatPercent(point.cache_read_tokens / inputs) : '—'}</div>
-                  </div>}
-                </div>;
+                return (
+                  <ChartTooltipPanel
+                    title={timestamp}
+                    rows={segments.map(({ key, name, color }) => ({ id: key, label: name, value: format(point[key]), color }))}
+                    footer={metric === 'tokens' ? <>
+                      <div>合计 {format(point.total_tokens)}</div>
+                      <div>缓存命中率 {inputs > 0 ? formatPercent(point.cache_read_tokens / inputs) : '—'}</div>
+                    </> : undefined}
+                  />
+                );
               }}
             />
             {segments.map(({ key, name, color }) => (

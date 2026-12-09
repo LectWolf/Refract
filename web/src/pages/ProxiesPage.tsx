@@ -27,11 +27,11 @@ import {
   CartesianGrid,
   Cell,
   ResponsiveContainer,
-  Tooltip as RechartsTooltip,
   XAxis,
   YAxis,
 } from 'recharts';
 import { CountryFlag, countryDisplayName } from '../components/CountryFlag';
+import { ChartTooltip } from '../components/ui/ChartTooltip';
 import { Checkbox } from '../components/ui/Checkbox';
 import { Dialog } from '../components/ui/Dialog';
 import { Pagination } from '../components/ui/Pagination';
@@ -60,6 +60,38 @@ import type {
 } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
 
+function NodeTrafficTrend({ traffic }: {
+  traffic: NonNullable<ProxyPoolState['traffic']>[string];
+}) {
+  const [readout, setReadout] = useState<HTMLDivElement | null>(null);
+
+  return (
+    <div>
+      <div className="flex min-h-4 items-center gap-1.5 whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">
+        <span>近 7 天</span>
+        <div ref={setReadout} className="font-mono-num min-w-0 flex-1 text-right text-neutral-700 dark:text-neutral-200" />
+        <span>累计 {formatBytes(traffic.total_bytes)}</span>
+      </div>
+      <div className="mt-1 h-10" aria-label="近 7 天节点流量趋势">
+        <ResponsiveContainer>
+          <LineChart data={traffic.daily} margin={{ top: 3, right: 3, bottom: 3, left: 3 }}>
+            {readout && (
+              <ChartTooltip
+                portal={readout}
+                content={({ active, activeIndex }) => {
+                  const point = active ? traffic.daily[Number(activeIndex)] : undefined;
+                  return point ? <span className="block truncate">{point.date.slice(5)} · {formatBytes(point.bytes)}</span> : null;
+                }}
+              />
+            )}
+            <Line dataKey="bytes" type="linear" stroke="var(--color-emerald-500)" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+}
+
 function NodeTelemetry({ node, traffic }: {
   node: ManagedProxyRecord;
   traffic?: NonNullable<ProxyPoolState['traffic']>[string];
@@ -77,18 +109,7 @@ function NodeTelemetry({ node, traffic }: {
           <div className="font-mono-num mt-0.5 text-xs font-semibold">{value}</div>
         </div>)}
       </div>
-      {traffic ? <div>
-        <div className="flex justify-between text-[10px] text-neutral-500 dark:text-neutral-400"><span>近 7 天</span><span>累计 {formatBytes(traffic.total_bytes)}</span></div>
-        <div className="mt-1 h-10" aria-label="近 7 天节点流量趋势">
-          <ResponsiveContainer>
-            <LineChart data={traffic.daily} margin={{ top: 3, right: 3, bottom: 3, left: 3 }}>
-              <RechartsTooltip labelFormatter={(_label, payload) => payload[0]?.payload?.date || ''}
-                formatter={(value) => [formatBytes(Number(value)), '流量']} />
-              <Line dataKey="bytes" type="linear" stroke="var(--color-emerald-500)" strokeWidth={1.5} dot={false} isAnimationActive={false} />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </div> : <div className="text-[10px] text-neutral-400">近 7 天 · 暂无流量采集</div>}
+      {traffic ? <NodeTrafficTrend traffic={traffic} /> : <div className="text-[10px] text-neutral-400">近 7 天 · 暂无流量采集</div>}
       <div className="flex min-w-0 items-center gap-1.5 text-[10px] text-neutral-500 dark:text-neutral-400">
         <CountryFlag code={country} /><span className="truncate">{node.exit_ip || '出口 IP 待查询'} · {countryDisplayName(country)}</span>
       </div>
@@ -729,16 +750,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.16)" vertical={false} />
                   <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#71717a' }} axisLine={false} tickLine={false} />
                   <YAxis tick={{ fontSize: 10, fill: '#71717a' }} axisLine={false} tickLine={false} allowDecimals={false} />
-                  <RechartsTooltip
-                    cursor={{ fill: 'rgba(113,113,122,0.08)' }}
-                    contentStyle={{
-                      borderRadius: '10px',
-                      border: '1px solid rgba(113,113,122,0.22)',
-                      backgroundColor: 'rgba(17,17,20,0.92)',
-                      color: '#fafafa',
-                      fontSize: '11px',
-                    }}
-                  />
+                  <ChartTooltip cursor={{ fill: 'var(--border-hairline)' }} />
                   <Bar dataKey="count" name="节点数" radius={[6, 6, 0, 0]} maxBarSize={32}>
                     {latencyHealthChart.map((entry) => (
                       <Cell key={entry.label} fill={entry.fill} />
@@ -777,16 +789,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
                     <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.16)" vertical={false} />
                     <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#71717a' }} axisLine={false} tickLine={false} />
                     <YAxis tick={{ fontSize: 10, fill: '#71717a' }} axisLine={false} tickLine={false} allowDecimals={false} />
-                    <RechartsTooltip
-                      cursor={{ fill: 'rgba(113,113,122,0.08)' }}
-                      contentStyle={{
-                        borderRadius: '10px',
-                        border: '1px solid rgba(113,113,122,0.22)',
-                        backgroundColor: 'rgba(17,17,20,0.92)',
-                        color: '#fafafa',
-                        fontSize: '11px',
-                      }}
-                    />
+                    <ChartTooltip cursor={{ fill: 'var(--border-hairline)' }} />
                     <Bar
                       dataKey="count"
                       name="节点数"

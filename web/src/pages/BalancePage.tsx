@@ -23,10 +23,10 @@ import {
   AreaChart,
   CartesianGrid,
   ResponsiveContainer,
-  Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
+import { ChartTooltip } from '../components/ui/ChartTooltip';
 import { Dialog } from '../components/ui/Dialog';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
@@ -746,15 +746,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                   tickLine={false}
                   tickFormatter={(v) => `¥${v}`}
                 />
-                <Tooltip
-                  contentStyle={{
-                    borderRadius: '12px',
-                    border: '1px solid rgba(113,113,122,0.22)',
-                    backgroundColor: 'rgba(17,17,20,0.92)',
-                    color: '#fafafa',
-                    fontSize: '12px',
-                  }}
-                />
+                <ChartTooltip formatValue={(value) => `¥${value}`} />
                 <Area
                   type="monotone"
                   dataKey="cost_cny"

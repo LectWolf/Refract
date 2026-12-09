@@ -242,11 +242,15 @@ async fn get_json(client: &Client, url: Url, key: &str) -> Result<Value, Canonic
         .map_err(|_| CanonicalError::codec("Open Design 控制接口返回了无效 JSON"))
 }
 
+pub fn wallet_balance(value: &Value) -> Option<f64> {
+    extract_json_number(value, "balanceUsd").filter(|amount| amount.is_finite())
+}
+
 fn parse_preflight(value: &Value) -> Result<BalanceProbeResult, CanonicalError> {
     let number = |data: &Value, path: &str| {
         extract_json_number(data, path).filter(|n| n.is_finite() && *n >= 0.0)
     };
-    let balance = number(value, "balanceUsd");
+    let balance = wallet_balance(value);
     let mut windows: Vec<_> = value["codingPlan"]["windows"]
         .as_array()
         .into_iter()
@@ -353,5 +357,16 @@ mod tests {
             result.windows[1].starts_at.unwrap().to_rfc3339(),
             "2026-12-09T10:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn open_design_wallet_keeps_zero_and_debt() {
+        for (raw, expected) in [(json!(0), 0.0), (json!("-1.25"), -1.25)] {
+            let result = parse_preflight(&json!({"balanceUsd": raw})).unwrap();
+            assert_eq!(result.remaining, Some(expected));
+            assert_eq!(wallet_balance(&result.raw), Some(expected));
+        }
+        assert_eq!(wallet_balance(&json!({"balanceUsd": null})), None);
+        assert_eq!(wallet_balance(&json!({"balanceUsd": "NaN"})), None);
     }
 }

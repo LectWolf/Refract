@@ -140,9 +140,10 @@ async fn fetch_usage(
     }
     let query: Vec<_> = org_id.map(|id| ("orgId", id)).into_iter().collect();
     let credits = get_json(client, root, bearer, "/alpha/billing/credits", &query).await?;
-    let monthly_credits = number(&credits, "credits.monthlyCredits");
-    let purchased = number(&credits, "credits.purchasedCredits");
-    let free = number(&credits, "credits.freeCredits");
+    let wallet_credit = |path| extract_json_number(&credits, path).filter(|amount| amount.is_finite());
+    let monthly_credits = wallet_credit("credits.monthlyCredits");
+    let purchased = wallet_credit("credits.purchasedCredits");
+    let free = wallet_credit("credits.freeCredits");
     let remaining: f64 = monthly_credits
         .into_iter()
         .chain(purchased)

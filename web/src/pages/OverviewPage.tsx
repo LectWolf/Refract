@@ -4,10 +4,10 @@ import {
   AreaChart,
   CartesianGrid,
   ResponsiveContainer,
-  Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
+import { ChartTooltip } from '../components/ui/ChartTooltip';
 import { formatCny, formatPercent } from '../lib/format';
 import type { OverviewData } from '../lib/types';
 
@@ -15,57 +15,6 @@ interface Props {
   overview: OverviewData | null;
   onNavigate: (to: string) => void;
   onOpenModelLogs?: (model: string) => void;
-}
-
-interface TooltipPayloadEntry {
-  dataKey?: string;
-  name?: string;
-  value?: number;
-  color?: string;
-  payload?: {
-    label?: string;
-    requests?: number;
-  };
-}
-
-function ProfitChartTooltip({
-  active,
-  payload,
-  label,
-}: {
-  active?: boolean;
-  payload?: TooltipPayloadEntry[];
-  label?: string;
-}) {
-  if (!active || !payload || payload.length === 0) return null;
-  const reqCount = payload[0]?.payload?.requests ?? 0;
-
-  return (
-    <div className="min-w-[180px] rounded-xl border border-neutral-200/90 bg-white/95 p-3 text-xs shadow-xl backdrop-blur-md dark:border-white/12 dark:bg-[#141418]/95">
-      <div className="mb-2 flex items-center justify-between gap-4 border-b border-neutral-200/70 pb-1.5 dark:border-white/10">
-        <span className="font-semibold text-neutral-900 dark:text-neutral-100">{label}</span>
-        <span className="font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
-          {reqCount} 次请求
-        </span>
-      </div>
-      <div className="space-y-1.5">
-        {payload.map((entry) => (
-          <div key={entry.dataKey} className="flex items-center justify-between gap-4">
-            <span className="flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300">
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ backgroundColor: entry.color || '#10B981' }}
-              />
-              {entry.name}
-            </span>
-            <span className="font-mono-num font-semibold text-neutral-900 dark:text-neutral-50">
-              ¥{Number(entry.value ?? 0).toFixed(4)}
-            </span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
 }
 
 export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
@@ -239,7 +188,10 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
                     tickLine={false}
                     tickFormatter={(v) => `¥${Number(v).toFixed(2)}`}
                   />
-                  <Tooltip content={<ProfitChartTooltip />} />
+                  <ChartTooltip
+                    formatValue={(value) => `¥${Number(value).toFixed(4)}`}
+                    detail={(payload) => `${payload[0]?.payload?.requests ?? 0} 次请求`}
+                  />
                   <Area
                     type="monotone"
                     dataKey="revenue_cny"

@@ -1,9 +1,6 @@
 import type { ReactNode } from 'react';
 import type { GroupCategory, OAuthProvider } from '../lib/types';
 
-const commandCodeIcon = new URL('../assets/command-code.ico', import.meta.url).href;
-const openDesignIcon = new URL('../assets/open-design.svg', import.meta.url).href;
-
 export type PlatformKey =
   | 'anthropic'
   | 'openai'
@@ -169,7 +166,7 @@ export const PLATFORM_CATALOG: PlatformSpec[] = [
     label: 'Command Code',
     row: 2,
     accentText: 'text-blue-600 dark:text-blue-400',
-    badgeCls: 'bg-blue-500/12 text-blue-600 dark:text-blue-300',
+    badgeCls: 'bg-blue-500/12 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400',
     activeBorder: 'border-blue-500 bg-blue-500/8',
     activeIconBg: 'bg-blue-600 text-white',
     defaultBaseUrl: 'https://api.commandcode.ai/provider/v1',
@@ -182,7 +179,7 @@ export const PLATFORM_CATALOG: PlatformSpec[] = [
     label: 'Open Design',
     row: 2,
     accentText: 'text-violet-600 dark:text-violet-400',
-    badgeCls: 'bg-violet-500/12 text-violet-600 dark:text-violet-300',
+    badgeCls: 'bg-violet-500/12 text-violet-600 dark:bg-violet-500/15 dark:text-violet-400',
     activeBorder: 'border-violet-500 bg-violet-500/8',
     activeIconBg: 'bg-violet-600 text-white',
     defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
@@ -280,8 +277,17 @@ export function PlatformIcon({
   const key = spec.id;
 
   const svgs: Record<PlatformKey, ReactNode> = {
-    command_code: <img src={commandCodeIcon} alt="" width={size} height={size} className="rounded-sm" />,
-    open_design: <img src={openDesignIcon} alt="" width={size} height={size} className="rounded-sm bg-white" />,
+    command_code: (
+      <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round">
+        <path d="M8.5 8.5V5.75a2.75 2.75 0 1 0-2.75 2.75h12.5a2.75 2.75 0 1 0-2.75-2.75v12.5a2.75 2.75 0 1 0 2.75-2.75H5.75a2.75 2.75 0 1 0 2.75 2.75Z" />
+      </svg>
+    ),
+    open_design: (
+      <svg aria-hidden="true" width={size} height={size} viewBox="13 14 56 56" fill="currentColor">
+        <path fillRule="evenodd" d="M40.8906 16.4258C26.9164 16.4258 15.5879 27.7543 15.5879 41.7285V63.665C15.588 65.5281 17.091 67.0312 18.9541 67.0312H40.8906C54.8647 67.0311 66.1932 55.7026 66.1934 41.7285C66.1934 27.7544 54.8647 16.4259 40.8906 16.4258ZM40.8906 21.4863C52.0699 21.4864 61.1328 30.5492 61.1328 41.7285C61.1327 52.9078 52.0699 61.9706 40.8906 61.9707C29.7113 61.9707 20.6485 52.9078 20.6484 41.7285C20.6484 30.5491 29.7113 21.4863 40.8906 21.4863Z" />
+        <path d="M32.6445 32.2549C31.9921 32.0027 31.3503 32.6469 31.5996 33.3037L39.3145 53.6045C39.6345 54.4468 40.877 54.2162 40.877 53.3145V41.6836H52.665C53.5605 41.6836 53.7908 40.4368 52.9551 40.1133Z" />
+      </svg>
+    ),
     anthropic: (
       <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor">
         <path d="m3.127 10.604 3.135-1.76.053-.153-.053-.085H6.11l-.525-.032-1.791-.048-1.554-.065-1.505-.08-.38-.081L0 7.832l.036-.234.32-.214.455.04 1.009.069 1.513.105 1.097.064 1.626.17h.259l.036-.105-.089-.065-.068-.064-1.566-1.062-1.695-1.121-.887-.646-.48-.327-.243-.306-.104-.67.435-.48.585.04.15.04.593.456 1.267.981 1.654 1.218.242.202.097-.068.012-.049-.109-.181-.9-1.626-.96-1.655-.428-.686-.113-.411a2 2 0 0 1-.068-.484l.496-.674L4.446 0l.662.089.279.242.411.94.666 1.48 1.033 2.014.302.597.162.553.06.17h.105v-.097l.085-1.134.157-1.392.154-1.792.052-.504.25-.605.497-.327.387.186.319.456-.045.294-.19 1.23-.37 1.93-.243 1.29h.142l.161-.16.654-.868 1.097-1.372.484-.545.565-.601.363-.287h.686l.505.751-.226.775-.707.895-.585.759-.839 1.13-.524.904.048.072.125-.012 1.897-.403 1.024-.186 1.223-.21.553.258.06.263-.218.536-1.307.323-1.533.307-2.284.54-.028.02.032.04 1.029.098.44.024h1.077l2.005.15.525.346.315.424-.053.323-.807.411-3.631-.863-.872-.218h-.12v.073l.726.71 1.331 1.202 1.667 1.55.084.383-.214.302-.226-.032-1.464-1.101-.565-.497-1.28-1.077h-.084v.113l.295.432 1.557 2.34.08.718-.112.234-.404.141-.444-.08-.911-1.28-.94-1.44-.759-1.291-.093.053-.448 4.821-.21.246-.484.186-.403-.307-.214-.496.214-.98.258-1.28.21-1.016.19-1.263.112-.42-.008-.028-.092.012-.953 1.307-1.448 1.957-1.146 1.227-.274.109-.477-.247.045-.44.266-.39 1.586-2.018.956-1.25.617-.723-.004-.105h-.036l-4.212 2.736-.75.096-.324-.302.04-.496.154-.162 1.267-.871z" />

@@ -1777,6 +1777,12 @@ impl AppState {
         }
         let managed_clash = cfg.mihomo.is_none().then(crate::clash::ClashRuntime::bundled).flatten().map(Arc::new);
         for account in records.accounts.values_mut() {
+            if account.balance_probe.as_ref().and_then(|probe| probe.template.as_deref()) == Some("open_design")
+                && let Some(balance) = account.last_balance.as_mut()
+                && balance.remaining.is_none()
+            {
+                balance.remaining = refract_upstream::open_design::wallet_balance(&balance.raw);
+            }
             if let Some(proxy) = account.proxy_id.as_ref().and_then(|id| records.managed_proxies.iter().find(|p| &p.id == id)) {
                 account.runtime.proxy = crate::routes::resolve_proxy_config_for_record(proxy);
                 if let Some(runtime) = records.runtimes.get_mut(&account.id) {
