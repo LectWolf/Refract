@@ -52,6 +52,7 @@ export function formatHourWindow(startHour: number, endHour: number): string {
 }
 
 export function formatMultiplierBadge(bps: number): string {
+  if (bps === 0) return '免费';
   const ratio = bps / 10000;
   return `${Number(ratio.toFixed(2))}x`;
 }

@@ -20,9 +20,11 @@ import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon, getPlatformPillClass } from '../components/PlatformIcon';
 import { UseKeyModal } from '../components/UseKeyModal';
 import { Dialog } from '../components/ui/Dialog';
+import { DatePicker } from '../components/ui/DatePicker';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
+import { Select } from '../components/ui/Select';
 import { Switch } from '../components/ui/Switch';
 import { Tooltip } from '../components/ui/Tooltip';
 import {
@@ -52,6 +54,12 @@ const keyExpiryFormat = new Intl.DateTimeFormat('sv-SE', {
   dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai',
 });
 const keyExpiryInput = (date: Date) => keyExpiryFormat.format(date).replace(' ', 'T');
+const expiryTimeOptions = (length: number, unit: string) => Array.from({ length }, (_, index) => {
+  const value = String(index).padStart(2, '0');
+  return { value, label: `${value} ${unit}` };
+});
+const expiryHours = expiryTimeOptions(24, '时');
+const expiryMinutes = expiryTimeOptions(60, '分');
 
 interface KeyModelPriceRow {
   modelId: string;
@@ -1106,9 +1114,15 @@ export function ApiKeysPage({ onNotify }: Props) {
                   <input type="checkbox" checked={resetQuota} onChange={(event) => setResetQuota(event.target.checked)} />保存时重置已用额度，保留用量记录
                 </label>}
                 <div>
-                  <label className="mb-1 block text-[11px] text-neutral-500" htmlFor="key-expiry">到期时间（北京时间）</label>
+                  <span className="mb-1 block text-[11px] text-neutral-500" id="key-expiry">到期时间（北京时间）</span>
+                  <div className="mb-2 flex flex-wrap items-center gap-2" role="group" aria-labelledby="key-expiry">
+                    <DatePicker value={expiry.slice(0, 10)} onChange={(date) => setExpiry(`${date}T${expiry.slice(11) || '23:59'}`)} />
+                    {expiry && <>
+                      <Select size="xs" value={expiry.slice(11, 13)} options={expiryHours} onChange={(hour) => setExpiry(`${expiry.slice(0, 11)}${hour}${expiry.slice(13)}`)} />
+                      <Select size="xs" value={expiry.slice(14)} options={expiryMinutes} onChange={(minute) => setExpiry(`${expiry.slice(0, 14)}${minute}`)} />
+                    </>}
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <FormInput id="key-expiry" type="datetime-local" value={expiry} onChange={(event) => setExpiry(event.target.value)} className="input-field h-8 min-w-0 flex-1 text-xs" />
                     {[30, 90].map((days) => <button key={days} type="button" className="btn-secondary h-8 px-2 text-xs" onClick={() => {
                       const base = expiry ? Date.parse(`${expiry}:00+08:00`) : Date.now();
                       setExpiry(keyExpiryInput(new Date(base + days * 86_400_000)));

@@ -540,8 +540,8 @@ export async function getHealth(): Promise<{ status: string; service: string }> 
   return apiFetch('/healthz', {}, 'none');
 }
 
-export async function getOverview(): Promise<OverviewData> {
-  return apiFetch('/admin/overview');
+export async function getOverview(range?: '24h' | '7d' | '30d', signal?: AbortSignal): Promise<OverviewData> {
+  return apiFetch(range ? `/admin/overview?range=${range}` : '/admin/overview', { signal });
 }
 
 export function listSubscriptionCosts<T>(): Promise<T> {

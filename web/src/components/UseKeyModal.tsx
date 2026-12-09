@@ -145,7 +145,7 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
       open={open}
       onClose={onClose}
       title={keyItem ? `使用密钥 · ${keyItem.name}` : '使用密钥'}
-      description="单端口全协议兼容：同一个密钥可直接用于对话补全、Responses、Claude Messages、Gemini 与 GPT 生图。"
+      description="同一密钥支持对话补全、Responses、Claude Messages、Gemini 和 GPT 生图。"
       maxWidthClass="max-w-2xl"
     >
       {keyItem && (

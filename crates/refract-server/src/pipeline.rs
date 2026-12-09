@@ -25,6 +25,60 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+fn response_affinity_key(key: &ApiKeySnapshot, id: &str) -> String {
+    format!("response:{}:{}:{:x}", key.tenant_id, key.api_key_id, Sha256::digest(id.as_bytes()))
+}
+
+async fn remember_response(state: &AppState, key: &ApiKeySnapshot, group: Uuid, account: &str, id: &str) {
+    let key = response_affinity_key(key, id);
+    let destination = format!("{group}/{account}");
+    state.router.remember_session(key.clone(), destination.clone(), Instant::now());
+    if let Some(redis) = &state.redis {
+        let _ = redis.set_ephemeral(&key, &destination, 3600).await;
+    }
+}
+
+fn stored_response_id(value: &Value) -> Option<&str> {
+    if value["status"] != "completed" || value["store"] == false {
+        return None;
+    }
+    value["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 512)
+}
+
+fn track_response_stream(
+    stream: impl futures_util::Stream<Item = Result<Bytes, CanonicalError>>,
+    binding: Option<(AppState, ApiKeySnapshot, Uuid, String)>,
+) -> impl futures_util::Stream<Item = Result<Bytes, CanonicalError>> {
+    use refract_codec::sse::{SseEvent, SseParser};
+    let mut parser = SseParser::new();
+    let mut binding = binding;
+    stream.then(move |chunk| {
+        let found = if let (Some(_), Ok(bytes)) = (&binding, &chunk) {
+            parser.feed(bytes).into_iter().find_map(|event| {
+                let SseEvent::Frame(frame) = event else { return None; };
+                if frame.event.as_deref().is_some_and(|name| name != "response.completed") {
+                    return None;
+                }
+                let value: Value = serde_json::from_str(&frame.data).ok()?;
+                (value["type"] == "response.completed").then_some(())?;
+                stored_response_id(&value["response"]).map(str::to_owned)
+            })
+        } else { None };
+        let completed = if found.is_some() { found.zip(binding.take()) } else { None };
+        async move {
+            if let Some((id, (state, key, group, account))) = completed {
+                remember_response(&state, &key, group, &account, &id).await;
+            }
+            chunk
+        }
+    })
+}
+
+fn tracks_response(ingress: Protocol, upstream: Protocol, body: &Bytes, suffix: Option<&str>) -> bool {
+    ingress == Protocol::OpenAiResponses && upstream == ingress && suffix.is_none()
+        && serde_json::from_slice::<Value>(body).is_ok_and(|value| value["store"] != false)
+}
+
 #[derive(Debug, Clone, Default)]
 struct ImageRequestBillingMeta {
     reference_image_count: u32,
@@ -1846,6 +1900,7 @@ async fn try_self_accounts_chat(
     extra_headers: &[(String, String)],
     path_suffix: Option<&str>,
     sticky_key: Option<String>,
+    required_account_id: Option<&str>,
 ) -> Result<Response, Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiChat,
@@ -1863,6 +1918,7 @@ async fn try_self_accounts_chat(
             .filter(|a| {
                 a.owner_tenant_id == Some(key_snap.tenant_id)
                     && a.enabled
+                    && required_account_id.is_none_or(|id| id == a.id)
                     && self_account_available(a, model, now)
                     && (key_snap.self_account_ids.is_empty()
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
@@ -1874,6 +1930,7 @@ async fn try_self_accounts_chat(
             })
             .filter_map(|a| {
                 let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
+                if required_account_id.is_some() && path != ExecutionPath::FastPath { return None; }
                 Some((a.clone(), protocol, path))
             })
             .collect()
@@ -1914,6 +1971,12 @@ async fn try_self_accounts_chat(
             request_model_override: Some(upstream_model.clone()),
             ..DecodeContext::default()
         };
+        let track = tracks_response(ingress, upstream_protocol, &effective_body, path_suffix);
+        if required_account_id.is_some() && !serde_json::from_slice::<Value>(&effective_body)
+            .is_ok_and(|value| value["previous_response_id"].is_string())
+        {
+            continue;
+        }
 
         let call_started = Instant::now();
         let max_passes = if acc.pool_mode {
@@ -2027,7 +2090,7 @@ async fn try_self_accounts_chat(
                         });
 
                         let err_stream_model = model.to_string();
-                        let mapped_stream = outcome.stream.map(move |res| match res {
+                        let mapped_stream = track_response_stream(outcome.stream, track.then(|| (state.clone(), key_snap.clone(), key_snap.group_id, acc.id.clone()))).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -2056,6 +2119,11 @@ async fn try_self_accounts_chat(
                     .await
                 {
                     Ok(mut outcome) => {
+                        if track && let Ok(value) = serde_json::from_slice::<Value>(&outcome.body)
+                            && let Some(id) = stored_response_id(&value)
+                        {
+                            remember_response(state, key_snap, key_snap.group_id, &acc.id, id).await;
+                        }
                         attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
@@ -2438,10 +2506,36 @@ async fn execute_chat_request_inner(
         }
     }
 
+    let (required_group, required_account) = if ingress == Protocol::OpenAiResponses
+        && let Ok(value) = serde_json::from_slice::<Value>(&raw_body)
+        && let Some(previous) = value["previous_response_id"].as_str().filter(|id| !id.trim().is_empty())
+    {
+        let key = response_affinity_key(&key_snap, previous);
+        let mut account = state.router.session_account(&key, Instant::now());
+        if account.is_none() && let Some(redis) = &state.redis {
+            account = redis.get_ephemeral(&key).await.ok().flatten();
+        }
+        match account.as_deref().and_then(|destination| {
+            let (group, account) = destination.split_once('/')?;
+            Some((Uuid::parse_str(group).ok()?, account.to_owned()))
+        }) {
+            Some((group, account)) => (Some(group), Some(account)),
+            None => {
+                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                return error_to_http_response(&CanonicalError::bad_request(
+                    "无法找到 previous_response_id 的原渠道，请发送完整上下文开启新请求",
+                ), ingress);
+            }
+        }
+    } else { (None, None) };
+    let required_is_self = if let Some(id) = &required_account {
+        state.records.read().await.accounts.get(id).is_some_and(|account| account.owner_tenant_id.is_some())
+    } else { false };
+
     // 1.5 BYO Self-Account Routing (`self_only` or `self_first`): 0 CNY billing, full usage log.
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
-    if is_self_routing {
+    if is_self_routing && (required_account.is_none() || required_is_self) {
         let self_sticky = extract_sticky_key_8_tier(
             key_snap.api_key_id, key_snap.tenant_id, client_headers, &raw_body, &model, sticky_key.as_deref(),
         ).map(|key| format!("self:{key}"));
@@ -2464,11 +2558,12 @@ async fn execute_chat_request_inner(
             &forwarded_headers,
             path_suffix.as_deref(),
             self_sticky,
+            required_account.as_deref(),
         )
         .await
         {
             Ok(resp) => return resp,
-            Err(maybe_err) if key_snap.routing_mode == "self_only" => {
+            Err(maybe_err) if key_snap.routing_mode == "self_only" || required_is_self => {
                 release_redis_conc(&state, conc_acquired, &conc_scope).await;
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
@@ -2504,6 +2599,10 @@ async fn execute_chat_request_inner(
                 // `self_first`: fall through to paid platform group routing.
             }
         }
+    }
+    if required_account.is_some() && (required_is_self || key_snap.routing_mode == "self_only") {
+        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+        return error_to_http_response(&CanonicalError::bad_request("当前密钥无法续接原渠道"), ingress);
     }
 
     // 2. Hard price gate: unconfigured models are strictly blocked (403 ModelPriceNotConfigured).
@@ -2597,7 +2696,22 @@ async fn execute_chat_request_inner(
         }
     }
 
-    let (eff_group_id, eff_group_bps, eff_user_bps) = if key_snap.routing_mode == "auto_best_value" {
+    let (eff_group_id, eff_group_bps, eff_user_bps) = if let Some(group_id) = required_group {
+        let original = {
+            let guard = state.records.read().await;
+            let id = group_id.to_string();
+            guard.groups.iter().find(|g| g.id == id && g.enabled)
+                .zip(guard.tenants.get(&key_snap.tenant_id))
+                .filter(|(g, tenant)| crate::state::user_can_access_group(tenant, g))
+                .filter(|_| key_snap.routing_mode == "auto_best_value" || group_id == key_snap.group_id)
+                .map(|(g, tenant)| (group_id, g.rate_multiplier_bps, crate::state::resolve_user_group_multiplier_bps(tenant, g)))
+        };
+        let Some(original) = original else {
+            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            return error_to_http_response(&CanonicalError::bad_request("当前密钥无法访问原分组，请发送完整上下文开启新请求"), ingress);
+        };
+        original
+    } else if key_snap.routing_mode == "auto_best_value" {
         match state
             .select_best_value_group(key_snap.tenant_id, &model, ingress)
             .await
@@ -2662,6 +2776,7 @@ async fn execute_chat_request_inner(
         ingress_protocol: ingress,
         requested_model: model.clone(),
         sticky_key: sticky_key.clone(),
+        required_account_id: required_account.clone(),
         require_thinking: false,
         require_vision: false,
         require_image: false,
@@ -2850,7 +2965,7 @@ async fn execute_chat_request_inner(
         };
         let mut acc_conc_guard = Some(conc_guard);
 
-        if acc_intercept_warmup && is_warmup_request(&raw_body) {
+        if required_account.is_none() && acc_intercept_warmup && is_warmup_request(&raw_body) {
             drop(acc_conc_guard.take());
             release_redis_conc(&state, conc_acquired, &conc_scope).await;
             return synthetic_warmup_response(ingress, &model, stream, request_id);
@@ -2903,6 +3018,13 @@ async fn execute_chat_request_inner(
             request_model_override: Some(upstream_model.clone()),
             ..DecodeContext::default()
         };
+        let track = tracks_response(ingress, decision.upstream_protocol, &effective_body, path_suffix.as_deref());
+        if required_account.is_some() && !serde_json::from_slice::<Value>(&effective_body)
+            .is_ok_and(|value| value["previous_response_id"].is_string())
+        {
+            excluded.push(decision.account_id);
+            continue;
+        }
 
         let call_started = Instant::now();
         let max_passes = if acc_pool_mode {
@@ -3070,7 +3192,7 @@ async fn execute_chat_request_inner(
                         });
 
                         let err_stream_model = model.clone();
-                        let mapped_stream = outcome.stream.map(move |res| match res {
+                        let mapped_stream = track_response_stream(outcome.stream, track.then(|| (state.clone(), key_snap.clone(), eff_group_id, decision.account_id.clone()))).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -3098,6 +3220,11 @@ async fn execute_chat_request_inner(
                     .await
                 {
                     Ok(mut outcome) => {
+                        if track && let Ok(value) = serde_json::from_slice::<Value>(&outcome.body)
+                            && let Some(id) = stored_response_id(&value)
+                        {
+                            remember_response(&state, &key_snap, eff_group_id, &decision.account_id, id).await;
+                        }
                         attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
@@ -3721,6 +3848,7 @@ pub async fn execute_image_internal_with_ip(
         ingress_protocol: ingress,
         requested_model: model.clone(),
         sticky_key: None,
+        required_account_id: None,
         require_thinking: false,
         require_vision: false,
         require_image: true,

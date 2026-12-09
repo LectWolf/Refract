@@ -37,6 +37,7 @@ pub struct RouteRequest {
     pub ingress_protocol: Protocol,
     pub requested_model: String,
     pub sticky_key: Option<String>,
+    pub required_account_id: Option<String>,
     pub require_thinking: bool,
     pub require_vision: bool,
     pub require_image: bool,
@@ -321,6 +322,23 @@ impl RouterEngine {
             let weight = load_adjusted_weight(slot.weight, inflight, limit);
             Some((protocol, path, weight))
         };
+        if let Some(id) = &req.required_account_id {
+            return guard.accounts.get(id)
+                .filter(|slot| is_slot_ready(slot))
+                .and_then(|slot| {
+                    let (upstream_protocol, execution_path, _) = candidate(slot)?;
+                    (execution_path == ExecutionPath::FastPath).then(|| RouteDecision {
+                        account_id: slot.id.clone(),
+                        group_id: req.group_id.clone(),
+                        role: slot.role,
+                        upstream_protocol,
+                        execution_path,
+                        sticky_hit: true,
+                    })
+                })
+                .ok_or_else(|| CanonicalError::new(ErrorKind::UpstreamUnavailable, 503,
+                    "此次续接的原渠道暂不可用，请稍后重试，或发送完整上下文开启新请求"));
+        }
         let pick = |mut choices: Vec<(&AccountSlot, Protocol, ExecutionPath, u64)>| {
             choices.sort_unstable_by(|(a, _, path_a, _), (b, _, path_b, _)| {
                 a.priority.cmp(&b.priority)
@@ -623,6 +641,7 @@ mod tests {
             ingress_protocol: Protocol::OpenAiResponses,
             requested_model: "gpt-6-luna".into(),
             sticky_key: Some("sess_1".into()),
+            required_account_id: None,
             require_thinking: false,
             require_vision: false,
             require_image: false,

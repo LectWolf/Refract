@@ -2084,13 +2084,13 @@ function UsageHeatmapCard({
           所选时间范围内暂无统计样本
         </div>
       ) : (
-        <div className="overflow-x-auto pb-0.5 sm:overflow-visible">
-          <div className="min-w-[640px] sm:min-w-0">
-            <div className="grid grid-flow-col grid-rows-7 gap-[3px] sm:gap-[4px]">
+        <div className="pb-0.5">
+          <div className="min-w-0">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(7px,1fr))] gap-[3px] sm:grid-flow-col sm:grid-cols-none sm:grid-rows-7 sm:gap-[4px]">
               {displayCells.map((cell) => {
                 const isPad = !cell.date && cell.key.startsWith('pad-');
                 if (isPad) {
-                  return <div key={cell.key} className="aspect-square w-full" />;
+                  return <div key={cell.key} className="hidden aspect-square w-full sm:block" />;
                 }
                 const lvl = tileLevel(tileValue(cell, metric), maxVal);
                 return (
@@ -2107,17 +2107,18 @@ function UsageHeatmapCard({
                     onFocus={(e) =>
                       setHovered({ cell, rect: e.currentTarget.getBoundingClientRect() })
                     }
+                    onClick={(e) => setHovered({ cell, rect: e.currentTarget.getBoundingClientRect() })}
                     onBlur={() =>
                       setHovered((cur) => (cur?.cell.key === cell.key ? null : cur))
                     }
-                    className={`aspect-square w-full rounded-[3px] transition duration-150 hover:ring-2 hover:ring-blue-400/90 hover:brightness-125 focus:outline-none ${HEATMAP_LEVEL_CLASSES[lvl]}`}
+                    className={`aspect-square w-full min-w-0 rounded-[3px] transition duration-150 hover:ring-2 hover:ring-blue-400/90 hover:brightness-125 focus-visible:ring-2 focus-visible:ring-blue-400/90 ${HEATMAP_LEVEL_CLASSES[lvl]}`}
                   />
                 );
               })}
             </div>
 
             {displayTicks.length > 0 && (
-              <div className="font-mono-num mt-2.5 flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+              <div className="font-mono-num mt-2.5 hidden items-center justify-between gap-2 text-[11px] text-neutral-500 sm:flex">
                 {displayTicks.map((tick, idx) => (
                   <span key={`${tick}-${idx}`}>{tick}</span>
                 ))}

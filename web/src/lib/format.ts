@@ -67,6 +67,8 @@ export function formatDuration(ms: number | null | undefined): string {
 
 export function formatCompactTokens(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) return '0';
+  if (n >= 1_000_000_000_000) return `${(n / 1_000_000_000_000).toFixed(2)}T`;
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));

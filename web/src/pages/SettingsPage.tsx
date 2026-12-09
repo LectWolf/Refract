@@ -2739,7 +2739,7 @@ export function SettingsPage({
                     上游倍率定时探测与成本同步
                   </h3>
                   <p className="mt-0.5 text-xs text-neutral-400">
-                    周期性探测上游 `/v1/sub2api/billing` 声明的倍率，在安全上限内自动同步渠道成本倍率计算精确毛利
+                    仅为启用 Sub2API 余额协议的渠道探测并同步成本倍率
                   </p>
                 </div>
                 <div className="flex items-center gap-2.5">
@@ -2813,13 +2813,8 @@ export function SettingsPage({
 
               {probeStatus && probeStatus.results.length > 0 && (
                 <div className="space-y-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-3.5 text-xs dark:border-white/8 dark:bg-[#141417]">
-                  <div className="flex items-center justify-between text-[11px] text-neutral-500">
-                    <span>
-                      最近探测：{probeStatus.last_run_at ? new Date(probeStatus.last_run_at).toLocaleString('zh-CN') : '-'}
-                    </span>
-                    <span className="font-mono-num">
-                      已探测 {probeStatus.probed_count} 渠道 · 自动更新 {probeStatus.synced_count} 个
-                    </span>
+                  <div className="font-mono-num text-[11px] text-neutral-500">
+                    已探测 {probeStatus.probed_count} 个渠道 · 更新 {probeStatus.synced_count} 个
                   </div>
                   <div className="space-y-1.5">
                     {probeStatus.results.map((r) => (
@@ -2983,7 +2978,7 @@ export function SettingsPage({
               />
               <StatusCard
                 icon={<Globe className="h-4.5 w-4.5 text-cyan-500" />}
-                title="单端口统一网关"
+                title="API 接入地址"
                 status="运行中"
                 ok
                 desc={`同时承载 Web 控制台与 ${origin}/v1 API`}

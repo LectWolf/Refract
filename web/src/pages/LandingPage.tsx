@@ -5,7 +5,6 @@ import {
   Check,
   Copy,
   Cpu,
-  Play,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -14,7 +13,7 @@ import {
 import { PublicNavbar } from '../components/PublicNavbar';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
-import { getPublicCatalog, getUserApiKey, getV1Models } from '../lib/api';
+import { getPublicCatalog } from '../lib/api';
 import type { AuthUser, PublicCatalog } from '../lib/types';
 
 const ModelMarketplaceView = lazy(() => import('../components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
@@ -41,19 +40,13 @@ export function LandingPage({
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sdkTab, setSdkTab] = useState<SdkTab>('claude_code');
-  const [probeState, setProbeState] = useState<{
-    loading: boolean;
-    result: string | null;
-    error: string | null;
-  }>({ loading: false, result: null, error: null });
-
   const customPrimary = catalog?.site?.primary_api_url?.trim();
   const origin =
     (customPrimary && customPrimary.replace(/\/+$/, '')) ||
     (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:5173');
   const apiBaseV1 = `${origin}/v1`;
   const siteBrandName = catalog?.site?.site_name?.trim() || 'Refract';
-  const siteContactText = catalog?.site?.contact_text?.trim() || '';
+  const siteSubtitle = catalog?.site?.site_subtitle?.trim() || '全协议 AI 中转网关';
 
   useEffect(() => {
     getPublicCatalog()
@@ -71,7 +64,7 @@ export function LandingPage({
     claude_code: {
       label: 'Claude Code',
       badge: 'Anthropic Messages',
-      code: `# 与前端控制台共享同一端口直接接入 Messages 协议
+      code: `# 配置 Claude Code 的 API 地址和密钥
 export ANTHROPIC_BASE_URL="${origin}"
 export ANTHROPIC_AUTH_TOKEN="sk-your-api-key"
 claude`,
@@ -118,7 +111,7 @@ msg = client.messages.create(
     },
     curl: {
       label: 'cURL 验证',
-      badge: '单端口探测',
+      badge: 'HTTP 请求示例',
       code: `# 1. 拉取当前已启用定价的模型列表
 curl ${apiBaseV1}/models \\
   -H "Authorization: Bearer sk-your-api-key"
@@ -129,24 +122,6 @@ curl ${apiBaseV1}/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"Hi"}]}'`,
     },
-  };
-
-  const testLiveModels = async () => {
-    setProbeState({ loading: true, result: null, error: null });
-    try {
-      const res = await getV1Models(getUserApiKey());
-      setProbeState({
-        loading: false,
-        result: JSON.stringify(res, null, 2),
-        error: null,
-      });
-    } catch (e) {
-      setProbeState({
-        loading: false,
-        result: null,
-        error: e instanceof Error ? e.message : String(e),
-      });
-    }
   };
 
   const isModelsRoute = path === '/models';
@@ -177,7 +152,7 @@ curl ${apiBaseV1}/chat/completions \\
             >
               <div className="inline-flex items-center gap-2 rounded-full border border-neutral-200/90 bg-white/95 px-3 py-1 text-xs font-medium text-neutral-700 shadow-2xs dark:border-white/10 dark:bg-[#141417] dark:text-neutral-300">
                 <span className="status-dot-green" />
-                <span>单端口统一承载</span>
+                <span>统一 API 地址</span>
                 <span className="text-neutral-300 dark:text-neutral-600">|</span>
                 <span className="font-mono-num text-emerald-600 dark:text-emerald-400">
                   {apiBaseV1}
@@ -257,11 +232,11 @@ curl ${apiBaseV1}/chat/completions \\
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-emerald-500" />
                     <span className="text-xs font-semibold tracking-wide text-neutral-800 dark:text-neutral-100">
-                      双引擎折射调度拓扑
+                      API 请求如何转发
                     </span>
                   </div>
                   <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                    FastPath + Canonical IR
+                    协议转换与故障切换
                   </span>
                 </div>
 
@@ -291,32 +266,32 @@ curl ${apiBaseV1}/chat/completions \\
                   <div className="flex flex-col justify-between rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-3.5 dark:border-emerald-500/20 dark:bg-emerald-500/8">
                     <div>
                       <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                        Refract 网关核心
+                        Refract 网关
                       </div>
                       <div className="mt-1 text-sm font-semibold text-neutral-900 dark:text-white">
-                        智能分流核
+                        模型路由
                       </div>
                     </div>
                     <div className="my-3 space-y-2 text-[11px]">
                       <div className="rounded-lg border border-neutral-200/60 bg-white/95 px-2.5 py-2 dark:border-white/8 dark:bg-[#141417]">
                         <div className="font-medium text-emerald-700 dark:text-emerald-300">
-                          FastPath 零拷贝
+                          同协议直连
                         </div>
                         <div className="text-neutral-500 dark:text-neutral-400">
-                          同协议直通 + 旁路审计
+                          保留客户端的请求格式
                         </div>
                       </div>
                       <div className="rounded-lg border border-neutral-200/60 bg-white/95 px-2.5 py-2 dark:border-white/8 dark:bg-[#141417]">
                         <div className="font-medium text-indigo-600 dark:text-indigo-300">
-                          IR 跨协议转译
+                          跨协议转换
                         </div>
                         <div className="text-neutral-500 dark:text-neutral-400">
-                          Thinking / 工具流状态机
+                          转换对话、流式响应与工具调用
                         </div>
                       </div>
                     </div>
                     <div className="font-mono-num text-[10px] text-neutral-500 dark:text-neutral-400">
-                      403 未定价拦截 · 精确纳元计费
+                      按模型计费
                     </div>
                   </div>
 
@@ -324,7 +299,7 @@ curl ${apiBaseV1}/chat/completions \\
                     <div className="text-[11px] font-medium text-neutral-400">上游账户池</div>
                     <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-2.5">
                       <div className="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-200">
-                        <span>Primary Pool</span>
+                        <span>主用渠道</span>
                         <span className="status-dot-green" />
                       </div>
                       <div className="mt-0.5 text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
@@ -333,18 +308,18 @@ curl ${apiBaseV1}/chat/completions \\
                     </div>
                     <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-2.5 dark:border-white/8 dark:bg-[#16161A]">
                       <div className="text-xs font-medium text-neutral-800 dark:text-neutral-100">
-                        Backup 容灾池
+                        备用渠道
                       </div>
                       <div className="mt-0.5 text-[10px] text-neutral-500 dark:text-neutral-400">
-                        503/限流首字节前自动切换
+                        主用渠道响应前失败时切换
                       </div>
                     </div>
                     <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-2.5 dark:border-white/8 dark:bg-[#16161A]">
                       <div className="text-xs font-medium text-neutral-800 dark:text-neutral-100">
-                        5m → 10m 探测回切
+                        自动恢复
                       </div>
                       <div className="mt-0.5 text-[10px] text-neutral-500 dark:text-neutral-400">
-                        主号恢复自动切回 + Clash 出站
+                        主用渠道恢复后接收新请求
                       </div>
                     </div>
                   </div>
@@ -411,30 +386,21 @@ curl ${apiBaseV1}/chat/completions \\
       {!isModelsRoute && (
         <section className="mx-auto max-w-[1680px] px-4 pt-4 pb-16 sm:px-6 lg:px-8">
           <div className="surface-card overflow-hidden rounded-2xl">
-            <div className="border-b border-neutral-200/80 px-6 py-5 dark:border-white/8">
+            <div className="border-b border-neutral-200/80 px-4 py-5 sm:px-6 dark:border-white/8">
               <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                 <div>
                   <div className="flex items-center gap-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
                     <Terminal className="h-3.5 w-3.5" />
-                    <span>单端口统一接入</span>
+                    <span>接入文档</span>
                   </div>
                   <h2 className="mt-1 text-xl font-bold text-neutral-900 dark:text-white">
                     客户端与 SDK 快速接入指南
                   </h2>
                   <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                    控制台与 API 网关共享同一端口（{origin}），支持 /v1/models、/v1/chat/completions、/v1/responses、/v1/messages 与 /v1/images/generations。
+                    选择客户端，复制示例并替换 API 密钥与模型名。
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={testLiveModels}
-                  disabled={probeState.loading}
-                  className="btn-secondary h-9 shrink-0 px-3.5 text-xs"
-                >
-                  <Play className="h-3.5 w-3.5 text-emerald-500" />
-                  <span>{probeState.loading ? '探测中...' : '实时测试 GET /v1/models'}</span>
-                </button>
               </div>
 
               <div className="mt-4 overflow-x-auto">
@@ -452,7 +418,7 @@ curl ${apiBaseV1}/chat/completions \\
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12">
-              <div className="bg-[#0B0B0D] p-5 text-neutral-100 lg:col-span-7">
+              <div className="min-w-0 bg-[#0B0B0D] p-4 text-neutral-100 sm:p-5 lg:col-span-7">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="rounded-md border border-white/10 bg-white/6 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
                     {sdkSnippets[sdkTab].badge}
@@ -482,7 +448,7 @@ curl ${apiBaseV1}/chat/completions \\
 
               <div className="border-t border-neutral-200/80 p-5 lg:col-span-5 lg:border-t-0 lg:border-l dark:border-white/8">
                 <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
-                  单端口标准端点映射
+                  API 端点
                 </div>
                 <div className="mt-3 space-y-2">
                   {(catalog?.protocols ?? [
@@ -495,34 +461,19 @@ curl ${apiBaseV1}/chat/completions \\
                   ]).map((p) => (
                     <div
                       key={p.id}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-[#F8F9FA] px-3 py-2 text-xs dark:bg-[#141417]"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F9FA] px-3 py-2 text-xs dark:bg-[#141417]"
                     >
                       <span className="font-medium text-neutral-700 dark:text-neutral-200">
                         {p.name}
                       </span>
-                      <code className="font-mono-num truncate text-[11px] text-emerald-600 dark:text-emerald-400">
+                      <code className="font-mono-num wrap-anywhere text-[11px] text-emerald-600 dark:text-emerald-400">
                         {p.endpoint}
                       </code>
                     </div>
                   ))}
                 </div>
 
-                {(probeState.result || probeState.error) && (
-                  <div className="mt-4 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-3 dark:border-white/8 dark:bg-[#141417]">
-                    <div className="mb-1 text-[11px] font-medium text-neutral-500">
-                      GET /v1/models 实时响应
-                    </div>
-                    {probeState.error ? (
-                      <div className="text-xs text-rose-600 dark:text-rose-400">
-                        {probeState.error}
-                      </div>
-                    ) : (
-                      <pre className="font-mono-num max-h-40 overflow-auto text-[11px] text-emerald-700 dark:text-emerald-300">
-                        {probeState.result}
-                      </pre>
-                    )}
-                  </div>
-                )}
+
               </div>
             </div>
           </div>
@@ -530,15 +481,8 @@ curl ${apiBaseV1}/chat/completions \\
       )}
 
       <footer className="border-t border-neutral-200/80 py-6 text-center text-xs text-neutral-400 dark:border-white/8">
-        <span>
-          {siteBrandName} 全协议 AI API 商业中转网关 · 单端口模式运行于{' '}
-          <span className="font-mono-num">{origin}</span>
-        </span>
-        {siteContactText && (
-          <span className="ml-3 text-neutral-500 dark:text-neutral-300">
-            · 联系支持：{siteContactText}
-          </span>
-        )}
+        <span className="font-medium">{siteBrandName}</span>{' '}
+        <span className="ml-2">{siteSubtitle}</span>
       </footer>
     </div>
   );

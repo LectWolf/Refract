@@ -61,7 +61,54 @@ pub struct GroupMonitorLog {
     pub ttft_ms: Option<i32>,
 }
 
+#[derive(Default, FromRow)]
+pub struct OverviewTotals {
+    pub bucket: Option<DateTime<Utc>>,
+    pub model: Option<String>,
+    pub protocol: Option<String>,
+    pub requests: i64,
+    pub revenue: i64,
+    pub upstream_cost: i64,
+    pub tokens: i64,
+    pub avg_ttft_ms: Option<i64>,
+    pub cache_hit_rate: f64,
+    pub fast_paths: i64,
+    pub ir_paths: i64,
+    pub errors: i64,
+}
+
 impl PgStore {
+    pub async fn overview_totals(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        daily: bool,
+    ) -> Result<Vec<OverviewTotals>, CanonicalError> {
+        sqlx::query_as::<_, OverviewTotals>(
+            "SELECT date_bin(CASE WHEN $3 THEN interval '1 day' ELSE interval '1 hour' END,
+                        created_at, TIMESTAMPTZ '1970-01-01 00:00:00+08') AS bucket,
+                    model, ingress_protocol AS protocol, count(*) AS requests,
+                    coalesce(sum(cost_nano_cny), 0)::bigint AS revenue,
+                    coalesce(sum(upstream_cost_nano_cny), 0)::bigint AS upstream_cost,
+                    coalesce(sum(uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
+                        + cache_write_1h_tokens + output_tokens), 0)::bigint AS tokens,
+                    floor(avg(ttft_ms))::bigint AS avg_ttft_ms,
+                    coalesce(avg(coalesce(cache_read_tokens::float8 / nullif(uncached_input_tokens
+                        + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0)), 0) AS cache_hit_rate,
+                    count(*) FILTER (WHERE execution_path = 'FastPath') AS fast_paths,
+                    count(*) FILTER (WHERE execution_path = 'IrPath') AS ir_paths,
+                    count(*) FILTER (WHERE status_code >= 400 OR error_kind IS NOT NULL) AS errors
+             FROM request_logs WHERE created_at >= $1 AND created_at < $2
+             GROUP BY GROUPING SETS ((bucket), (model), (ingress_protocol), ())",
+        )
+        .bind(start)
+        .bind(end)
+        .bind(daily)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)
+    }
+
     pub async fn key_usage_totals(
         &self, tenant: Uuid, from: DateTime<Utc>, today: DateTime<Utc>,
     ) -> Result<Vec<(Uuid, i64, i64, i64, i64)>, sqlx::Error> {

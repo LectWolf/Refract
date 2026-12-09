@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Receipt } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { listSubscriptionCosts, normalizeErrorMessage, saveSubscriptionCost } from '../lib/api';
 import { cnyToNano, formatCnyShort, nanoToCnyNumber } from '../lib/format';
 import { Dialog } from './ui/Dialog';
@@ -86,11 +86,10 @@ export function SubscriptionCosts() {
   }), { paid: 0, used: 0, idle: 0 });
 
   return (
-    <section className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+    <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold"><Receipt className="h-4 w-4" />订阅成本账单</h3>
-          <p className="mt-1 text-xs text-neutral-500">按账期核算包月采购支出。可在渠道的成本设置里开启自动续期记账。</p>
+          <p className="text-xs text-neutral-500">可在渠道的成本设置里开启自动续期记账。</p>
         </div>
         <button type="button" onClick={() => edit()} disabled={!ledger} className="btn-secondary h-8 px-3 text-xs"><Plus className="h-4 w-4" />录入账单</button>
       </div>

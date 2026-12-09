@@ -365,13 +365,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
           <div className="font-mono-num mt-2.5 text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
             {profile ? `¥${Number(profile.balance_cny).toFixed(4)}` : '-'}
           </div>
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-neutral-400">
-            <span>
-              默认分组：
-              <strong className="font-mono-num text-neutral-700 dark:text-neutral-200">
-                {profile?.group_slug ?? '-'}
-              </strong>
-            </span>
+          <div className="mt-2.5 flex items-center justify-end text-[11px] text-neutral-400">
             <button
               type="button"
               onClick={() => void loadData()}
@@ -407,7 +401,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
             {profile ? formatCnyShort(profile.spent_nano_cny) : '-'}
           </div>
           <div className="mt-2.5 text-[11px] text-neutral-400">
-            近期统计周期 {analytics ? formatCnyShort(analytics.summary.total_cost_nano_cny) : '¥0.00'}
+            近 7 天 {analytics ? formatCnyShort(analytics.summary.total_cost_nano_cny) : '¥0.00'}
           </div>
         </div>
 
@@ -420,7 +414,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
             {analytics ? formatPercent(analytics.summary.avg_cache_hit_rate) : '0.0%'}
           </div>
           <div className="mt-2.5 text-[11px] text-neutral-400">
-            累计成功请求 {analytics?.summary.total_requests ?? 0} 次
+            近 7 天 · {analytics?.summary.total_requests ?? 0} 次成功请求
           </div>
         </div>
       </div>
@@ -646,9 +640,9 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
             暂无符合条件的充值或兑换流水记录
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-neutral-200/70 bg-[#F8F9FA] text-[11px] text-neutral-500 dark:border-white/8 dark:bg-[#141417]">
+          <div className="md:overflow-x-auto">
+            <table className="block w-full text-left text-xs md:table">
+              <thead className="hidden border-b border-neutral-200/70 bg-[#F8F9FA] text-[11px] text-neutral-500 md:table-header-group dark:border-white/8 dark:bg-[#141417]">
                 <tr>
                   <th className="px-6 py-3 font-medium">类型</th>
                   <th className="px-4 py-3 text-right font-medium">变动金额</th>
@@ -658,16 +652,16 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                   <th className="px-6 py-3 text-right font-medium">时间</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
+              <tbody className="block divide-y divide-neutral-200/60 md:table-row-group dark:divide-white/6">
                 {filteredRecords.map((rec) => {
                   const meta = billingKindMeta(rec.kind);
                   const positive = rec.delta_nano_cny >= 0;
                   return (
                     <tr
                       key={rec.id}
-                      className="transition hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]"
+                      className="grid grid-cols-2 items-start gap-x-4 gap-y-2 px-4 py-3 transition hover:bg-neutral-50/70 md:table-row dark:hover:bg-white/[0.02]"
                     >
-                      <td className="px-6 py-3">
+                      <td className="md:px-6 md:py-3">
                         <span
                           className={`inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium ${meta.cls}`}
                         >
@@ -675,7 +669,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                         </span>
                       </td>
                       <td
-                        className={`font-mono-num px-4 py-3 text-right font-semibold ${
+                        className={`font-mono-num text-right font-semibold md:px-4 md:py-3 ${
                           positive
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-rose-600 dark:text-rose-400'
@@ -684,16 +678,18 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                         {positive ? '+' : ''}
                         {formatCnyShort(rec.delta_nano_cny)}
                       </td>
-                      <td className="font-mono-num px-4 py-3 text-right text-neutral-700 dark:text-neutral-200">
+                      <td className="font-mono-num text-neutral-700 md:px-4 md:py-3 md:text-right dark:text-neutral-200">
+                        <span className="mr-1 text-[11px] text-neutral-500 md:hidden">变动后余额</span>
                         {formatCnyShort(rec.balance_after_nano_cny)}
                       </td>
-                      <td className="font-mono-num px-4 py-3 text-[11px] text-neutral-500">
+                      <td className="font-mono-num col-span-2 row-start-3 min-w-0 wrap-anywhere text-[11px] text-neutral-500 md:px-4 md:py-3">
+                        <span className="mr-1 md:hidden">流水凭证</span>
                         {rec.ref_id}
                       </td>
-                      <td className="px-4 py-3 text-neutral-600 dark:text-neutral-300">
+                      <td className="col-span-2 min-w-0 wrap-anywhere text-neutral-600 md:px-4 md:py-3 dark:text-neutral-300">
                         {rec.reason}
                       </td>
-                      <td className="font-mono-num px-6 py-3 text-right text-[11px] text-neutral-400">
+                      <td className="font-mono-num col-start-2 row-start-2 text-right text-[11px] text-neutral-500 md:px-6 md:py-3">
                         {new Date(rec.created_at).toLocaleString('zh-CN', { hour12: false })}
                       </td>
                     </tr>

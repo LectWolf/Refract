@@ -112,7 +112,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
   const [note, setNote] = useState('');
 
   // Row Overflow Menu (Portal)
-  const [moreMenu, setMoreMenu] = useState<{ user: TenantRecord; top: number; left: number } | null>(
+  const [moreMenu, setMoreMenu] = useState<{ user: TenantRecord; top?: number; bottom?: number; left: number; maxHeight: number } | null>(
     null,
   );
 
@@ -212,7 +212,10 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMoreMenu(null);
     };
-    const onScrollOrResize = () => setMoreMenu(null);
+    const onScrollOrResize = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('[data-user-more-popup]')) return;
+      setMoreMenu(null);
+    };
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
     window.addEventListener('resize', onScrollOrResize);
@@ -232,12 +235,15 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     }
     const rect = btnEl.getBoundingClientRect();
     const menuW = 164;
-    const menuH = 268;
     const vw = document.documentElement.clientWidth;
     const vh = window.innerHeight;
     const left = Math.max(8, Math.min(rect.right - menuW, vw - menuW - 8));
-    const top = rect.bottom + menuH + 10 <= vh ? rect.bottom + 6 : Math.max(8, rect.top - menuH - 6);
-    setMoreMenu({ user, top, left });
+    const below = vh - rect.bottom - 14;
+    const above = rect.top - 14;
+    const position = below >= 320 || below >= above
+      ? { top: rect.bottom + 6, maxHeight: below }
+      : { bottom: vh - rect.top + 6, maxHeight: above };
+    setMoreMenu({ user, left, ...position });
   }
 
   async function handleCreateUser() {
@@ -717,10 +723,17 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => openGroupConfig(u)}
+                      onClick={() => openEditUser(u)}
                       className="btn-secondary h-7 px-2 text-[11px]"
                     >
-                      分组
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleActive(u)}
+                      className="btn-secondary h-7 px-2 text-[11px]"
+                    >
+                      {u.active ? '禁用' : '启用'}
                     </button>
                     <button
                       type="button"
@@ -757,8 +770,9 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         createPortal(
           <div
             data-user-more-menu
-            style={{ top: moreMenu.top, left: moreMenu.left }}
-            className="fixed z-[120] w-[164px] rounded-xl border border-neutral-200/90 bg-white p-1.5 text-xs shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#191C24]"
+            data-user-more-popup
+            style={{ top: moreMenu.top, bottom: moreMenu.bottom, left: moreMenu.left, maxHeight: moreMenu.maxHeight }}
+            className="fixed z-[120] w-[164px] overflow-y-auto overscroll-contain rounded-xl border border-neutral-200/90 bg-white p-1.5 text-xs shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#191C24]"
           >
             <button
               type="button"

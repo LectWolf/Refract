@@ -21,6 +21,87 @@ async fn read_body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn responses_continuation_stays_with_the_original_account() {
+    use axum::{Json, Router, extract::Path, http::HeaderMap, response::IntoResponse, routing::post};
+    use bytes::Bytes;
+    use std::{convert::Infallible, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+
+    let continuations = Arc::new(AtomicUsize::new(0));
+    let upstream_calls = continuations.clone();
+    let mock = Router::new().route("/{account}/v1/responses", post(move |
+        Path(account): Path<String>, _: HeaderMap, Json(request): Json<Value>,
+    | {
+        let calls = upstream_calls.clone();
+        async move {
+            if let Some(id) = request["previous_response_id"].as_str() {
+                calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(account, "original");
+                assert_eq!(id, "resp_original");
+            }
+            let response = json!({
+                "id": format!("resp_{account}"), "object": "response", "status": "completed",
+                "model": request["model"], "output": [], "usage": {"input_tokens": 1, "output_tokens": 1},
+            });
+            if request["stream"] == true {
+                let payload = json!({"type": "response.completed", "response": response});
+                let frame = format!("event: response.completed\ndata: {payload}\n\n");
+                let chunks = [Bytes::copy_from_slice(&frame.as_bytes()[..43]), Bytes::copy_from_slice(&frame.as_bytes()[43..])];
+                let body = Body::from_stream(futures_util::stream::iter(chunks.map(Ok::<_, Infallible>)));
+                return ([ ("content-type", "text/event-stream") ], body).into_response();
+            }
+            Json(response).into_response()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app = build_app(AppState::new_local("admin-secret"));
+    let post = |path: &str, key: &str, payload: Value| {
+        Request::post(path).header("Authorization", format!("Bearer {key}"))
+            .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap()
+    };
+    let account = |name: &str, priority: u32, enabled: bool| post("/admin/accounts", "admin-secret", json!({
+        "id": name, "name": name, "priority": priority, "enabled": enabled,
+        "group_id": "01930000-0000-7000-8000-000000000001", "role": "primary",
+        "base_url": format!("http://{addr}/{name}"), "enabled_protocols": ["open_ai_responses"],
+        "credential": {"kind": "api_key", "key": "fixture"},
+    }));
+    let request = |previous: Option<&str>, stream: bool| {
+        let mut payload = json!({"model":"affinity-fixture", "input":"hello", "stream":stream});
+        if let Some(previous) = previous {
+            payload["previous_response_id"] = json!(previous);
+        }
+        post("/v1/responses", DEFAULT_LOCAL_DEV_KEY, payload)
+    };
+
+    let price = post("/admin/prices", "admin-secret", json!({
+        "model_id": "affinity-fixture", "enabled": true,
+        "mode": {"mode": "per_token", "input_per_m_nano": 0, "output_per_m_nano": 0,
+                 "cache_read_per_m_nano": 0, "cache_write_5m_per_m_nano": 0, "cache_write_1h_per_m_nano": 0},
+    }));
+    assert_eq!(app.clone().oneshot(price).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(account("original", 0, true)).await.unwrap().status(), StatusCode::OK);
+    let response = app.clone().oneshot(request(None, true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(read_body_string(response).await.contains("resp_original"));
+
+    assert_eq!(app.clone().oneshot(account("original", 5, true)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(account("replacement", 0, true)).await.unwrap().status(), StatusCode::OK);
+    let response = app.clone().oneshot(request(None, false)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(read_body_string(response).await.contains("resp_replacement"));
+
+    let response = app.clone().oneshot(request(Some("resp_original"), false)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(read_body_string(response).await.contains("resp_original"));
+    assert_eq!(app.clone().oneshot(account("original", 5, false)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(request(Some("resp_original"), false)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.clone().oneshot(request(Some("resp_unknown"), false)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(continuations.load(Ordering::Relaxed), 1);
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn e2e_fast_billing_uses_the_request_tier() {
     use axum::{Json, Router, response::IntoResponse, routing::post};
 

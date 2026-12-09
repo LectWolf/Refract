@@ -1,4 +1,5 @@
 import { Activity, AlertTriangle, Coins, Cpu, ShieldCheck, TrendingUp, Wallet } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -8,8 +9,9 @@ import {
   YAxis,
 } from 'recharts';
 import { ChartTooltip } from '../components/ui/ChartTooltip';
-import { SubscriptionCosts } from '../components/SubscriptionCosts';
-import { formatCny, formatPercent } from '../lib/format';
+import { SegmentedControl } from '../components/ui/SegmentedControl';
+import { getOverview } from '../lib/api';
+import { formatCompactTokens, formatPercent } from '../lib/format';
 import type { OverviewData } from '../lib/types';
 
 interface Props {
@@ -18,7 +20,24 @@ interface Props {
   onOpenModelLogs?: (model: string) => void;
 }
 
-export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
+type OverviewRange = '24h' | '7d' | '30d';
+
+export function OverviewPage({ overview: initialOverview, onNavigate, onOpenModelLogs }: Props) {
+  const [range, setRange] = useState<OverviewRange>('24h');
+  const [result, setResult] = useState<{ range: OverviewRange; data?: OverviewData; error?: string }>();
+  useEffect(() => {
+    if (range === '24h') return;
+    const controller = new AbortController();
+    void getOverview(range, controller.signal).then((data) => {
+      if (!controller.signal.aborted) setResult({ range, data });
+    }, (error) => {
+      if (!controller.signal.aborted) setResult({ range, error: error.message || '加载统计失败' });
+    });
+    return () => controller.abort();
+  }, [range, initialOverview]);
+  const overview = range === '24h' ? initialOverview : result?.range === range ? result.data : undefined;
+  const loading = range !== '24h' && result?.range !== range;
+  const error = range === result?.range ? result.error : undefined;
   const rawSeries = overview?.series ?? [];
   const series = rawSeries.map((pt) => {
     const rev = pt.revenue_cny ?? pt.cost_cny ?? 0;
@@ -46,25 +65,29 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
 
   return (
     <div className="space-y-6">
-      <SubscriptionCosts />
+      <div className="flex justify-end">
+        <SegmentedControl size="sm" value={range} onChange={(value) => setRange(value as OverviewRange)} options={[
+          { value: '24h', label: '近 24 小时' }, { value: '7d', label: '近 7 天' }, { value: '30d', label: '近 30 天' },
+        ]} />
+      </div>
       {/* KPI Cards: Revenue / Upstream Cost / Net Profit / Pool & Latency */}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-4 xl:grid-cols-4">
         <KpiCard
           title="总营收"
-          value={overview ? `¥${Number(revenueStr || 0).toFixed(4)}` : '¥0.0000'}
-          sub={`请求 ${overview?.total_requests ?? 0} 次 · Tokens ${((overview?.total_tokens ?? 0) / 1000).toFixed(1)}K`}
+          value={overview ? `¥${Number(revenueStr || 0).toFixed(4)}` : '—'}
+          sub={`请求 ${overview?.total_requests ?? 0} 次 · Tokens ${formatCompactTokens(overview?.total_tokens)}`}
           icon={<Wallet className="h-4 w-4 text-indigo-500" />}
         />
         <KpiCard
-          title="按量上游成本"
-          value={overview ? `¥${Number(upstreamStr || 0).toFixed(4)}` : '¥0.0000'}
-          sub={`缓存命中 ${overview ? formatPercent(overview.avg_cache_hit_rate) : '0.0%'} · 纳元 ${formatCny(upstreamNano, 4)}`}
+          title="上游成本"
+          value={overview ? `¥${Number(upstreamStr || 0).toFixed(4)}` : '—'}
+          sub={`含按量费用与包月成本 · 缓存命中 ${overview ? formatPercent(overview.avg_cache_hit_rate) : '—'}`}
           icon={<Coins className="h-4 w-4 text-amber-500" />}
         />
         <KpiCard
-          title="请求毛利"
-          value={overview ? `¥${Number(profitStr || 0).toFixed(4)}` : '¥0.0000'}
-          sub={`包月成本列于账单 · 异常 ${overview?.error_count ?? 0}`}
+          title="毛利"
+          value={overview ? `¥${Number(profitStr || 0).toFixed(4)}` : '—'}
+          sub={`异常请求 ${overview?.error_count ?? 0} 次`}
           badge={
             <span
               className={`font-mono-num rounded-full px-2 py-0.5 text-[11px] font-semibold ${
@@ -113,10 +136,10 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
-                实时营收、上游成本与毛利趋势
+                营收、上游成本与毛利趋势
               </h3>
               <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
-                按真实计费账本聚合 · 对接分组最低毛利防线与成本倍率
+                {range === '24h' ? '按小时' : '按天'}统计 · 北京时间
               </p>
             </div>
             <div className="flex items-center gap-4 text-[11px]">
@@ -142,7 +165,11 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
             </div>
           </div>
 
-          {series.length === 0 ? (
+          {loading || error ? (
+            <div role={error ? 'alert' : 'status'} className="flex h-72 items-center justify-center text-xs text-neutral-500">
+              {error || '正在加载统计'}
+            </div>
+          ) : series.length === 0 ? (
             <div className="flex h-72 flex-col items-center justify-center rounded-xl border border-dashed border-neutral-200 bg-[#F8F9FA] text-center dark:border-white/10 dark:bg-[#141417]">
               <Cpu className="h-7 w-7 text-neutral-300 dark:text-neutral-600" />
               <div className="mt-2.5 text-xs font-medium text-neutral-600 dark:text-neutral-300">
@@ -180,6 +207,7 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.18)" />
                   <XAxis
                     dataKey="label"
+                    tickFormatter={(value: string) => range === '24h' ? value.slice(-5) : value}
                     tick={{ fontSize: 11, fill: '#71717a' }}
                     axisLine={false}
                     tickLine={false}
@@ -230,9 +258,9 @@ export function OverviewPage({ overview, onNavigate, onOpenModelLogs }: Props) {
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">
-                  按模型营收与利润排行
+                  模型请求营收排行
                 </h3>
-                <p className="mt-0.5 text-[11px] text-neutral-400">按净营收降序展示各模型收益</p>
+                <p className="mt-0.5 text-[11px] text-neutral-400">各模型的营收与按量成本</p>
               </div>
               <button
                 type="button"

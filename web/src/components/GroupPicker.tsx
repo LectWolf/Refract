@@ -258,7 +258,7 @@ export function GroupPicker({
                                   </span>
                                 </>
                               ) : (
-                                <span>{formatRate(effBps)} 倍率</span>
+                                <span>{effBps === 0 ? '免费' : `${formatRate(effBps)} 倍率`}</span>
                               )}
                             </span>
                           </div>

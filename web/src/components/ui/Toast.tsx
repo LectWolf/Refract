@@ -70,7 +70,7 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
       {createPortal(
         <div
           aria-live="polite"
-          className="pointer-events-none fixed top-[74px] right-5 z-110 flex w-full max-w-sm flex-col gap-2.5"
+          className="pointer-events-none fixed inset-x-3 top-[74px] z-110 ml-auto flex max-w-sm flex-col gap-2.5 sm:right-5"
         >
           <AnimatePresence initial={false}>
             {items.map((item) => {
@@ -111,7 +111,7 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
                   <div className="flex items-start gap-3">
                     {badge}
                     <div className="min-w-0 flex-1 pt-0.5">
-                      <div className="line-clamp-3 break-words text-xs leading-relaxed font-medium text-neutral-800 dark:text-neutral-100">
+                      <div className="line-clamp-3 wrap-anywhere text-xs leading-relaxed font-medium text-neutral-800 dark:text-neutral-100">
                         {summary}
                       </div>
                       {(detail || item.action) && (
@@ -137,10 +137,10 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
                                 await item.action?.onClick();
                                 onDismiss(item.id);
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                              className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-left text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                             >
-                              <RotateCcw className="h-3 w-3" />
-                              {item.action.label}
+                              <RotateCcw className="h-3 w-3 shrink-0" />
+                              <span className="min-w-0 wrap-anywhere">{item.action.label}</span>
                             </button>
                           )}
                         </div>
@@ -148,6 +148,7 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
                     </div>
                     <button
                       type="button"
+                      aria-label="关闭通知"
                       onClick={() => onDismiss(item.id)}
                       className="shrink-0 rounded-lg p-1 text-neutral-400 transition hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-white/10 dark:hover:text-neutral-100"
                     >

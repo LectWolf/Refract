@@ -83,7 +83,8 @@ import {
   updateAccountProxy,
   upsertAccount,
 } from '../lib/api';
-import { compareAccountNames, formatCnyShort, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { compareAccountNames, formatCnyShort, formatCompactTokens, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { SubscriptionCosts } from '../components/SubscriptionCosts';
 import type {
   AccountAdminRecord,
   AccountCostSettings,
@@ -452,6 +453,7 @@ export function ChannelsPage({
   // Batch & Selective Import state
   const importFileRef = useRef<HTMLInputElement>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [costLedgerOpen, setCostLedgerOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importSelectedIdxs, setImportSelectedIdxs] = useState<number[]>([]);
 
@@ -1760,6 +1762,13 @@ export function ChannelsPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setCostLedgerOpen(true)}
+            className="btn-secondary h-9 px-3.5 text-xs"
+          >
+            包月账单
+          </button>
           <button
             type="button"
             disabled={batchProbingBalances}
@@ -3737,6 +3746,10 @@ export function ChannelsPage({
         </div>
       </Dialog>
 
+      <Dialog open={costLedgerOpen} onClose={() => setCostLedgerOpen(false)} title="渠道包月账单" maxWidthClass="max-w-5xl">
+        {costLedgerOpen && <SubscriptionCosts />}
+      </Dialog>
+
       <Dialog
         open={Boolean(costTarget)}
         onClose={() => { if (!savingCostMul) setCostTarget(null); }}
@@ -4454,7 +4467,7 @@ export function ChannelsPage({
                               <div className="text-[10px] text-neutral-400">Token / 缓存命中</div>
                               <div className="font-mono-num mt-0.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                                 {win.total_tokens >= 1000
-                                  ? `${(win.total_tokens / 1000).toFixed(1)}K`
+                                  ? formatCompactTokens(win.total_tokens)
                                   : win.total_tokens.toLocaleString()}
                               </div>
                               <div className="font-mono-num mt-0.5 text-[11px] text-sky-600 dark:text-sky-400">

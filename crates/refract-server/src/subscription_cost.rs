@@ -196,9 +196,8 @@ impl SubscriptionCost {
         self.closed_at.unwrap_or(self.ends_at).min(self.ends_at)
     }
 
-    pub fn view(&self, now: DateTime<Utc>, account_deleted: bool) -> Value {
+    fn used_cost(&self, now: DateTime<Utc>) -> i64 {
         let stop = self.coverage_end();
-        let settled = now >= stop || account_deleted;
         let fraction = if self.time_prorated {
             let span = (self.ends_at - self.starts_at).num_milliseconds().max(1);
             ((now.min(stop) - self.starts_at).num_milliseconds() as f64 / span as f64)
@@ -206,7 +205,30 @@ impl SubscriptionCost {
         } else {
             self.used_credits / self.total_credits
         };
-        let used = (self.amount_nano_cny as f64 * fraction).round() as i64;
+        (self.amount_nano_cny as f64 * fraction).round() as i64
+    }
+
+    pub fn accrued_cost(&self, from: DateTime<Utc>, to: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
+        let stop = self.coverage_end();
+        let through = now.min(stop);
+        let used = self.used_cost(now);
+        let accrued = |at: DateTime<Utc>| {
+            let elapsed = (at.min(through) - self.starts_at).num_milliseconds().max(0);
+            let span = (through - self.starts_at).num_milliseconds();
+            if span <= 0 {
+                return 0;
+            }
+            // Upstream reports cumulative credits. Spread their current cost over observed time.
+            (i128::from(used) * i128::from(elapsed) / i128::from(span)) as i64
+        };
+        let idle = if stop <= now && from <= stop && stop < to { self.amount_nano_cny - used } else { 0 };
+        accrued(to) - accrued(from) + idle
+    }
+
+    pub fn view(&self, now: DateTime<Utc>, account_deleted: bool) -> Value {
+        let stop = self.coverage_end();
+        let settled = now >= stop || account_deleted;
+        let used = self.used_cost(now);
         let remaining = self.amount_nano_cny - used;
         let mut view = json!(self);
         view["account_deleted"] = json!(account_deleted);
@@ -227,6 +249,20 @@ mod tests {
         DateTime::parse_from_rfc3339(&format!("{date}T00:00:00Z"))
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn overview_allocates_consumption_and_settles_unused_cost_once() {
+        let start = at("2026-12-01");
+        let close = at("2026-12-11");
+        let now = at("2026-12-12");
+        let mut bill = new_period("channel", "Channel", start, at("2026-12-31"), 30_000_000_000, None);
+        assert_eq!(bill.accrued_cost(start, close, close), 10_000_000_000);
+        bill.close(close);
+        assert_eq!(bill.accrued_cost(at("2026-12-10"), close, now), 1_000_000_000);
+        assert_eq!(bill.accrued_cost(close, now, now), 20_000_000_000);
+        assert_eq!(bill.accrued_cost(start, now, now), bill.amount_nano_cny);
+        assert_eq!(bill.accrued_cost(now, at("2026-12-13"), now), 0);
     }
 
     #[test]

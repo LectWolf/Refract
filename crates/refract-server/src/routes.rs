@@ -5501,12 +5501,19 @@ async fn user_analytics(State(state): State<AppState>, headers: HeaderMap) -> Re
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let batches = state.mem_logs.batches.lock().await;
-    let events: Vec<&RequestChargeEvent> = batches
-        .iter()
-        .flatten()
-        .filter(|ev| ev.tenant_id == snap.tenant_id)
-        .collect();
+    let now = Utc::now();
+    let start = now - chrono::Duration::days(7);
+    let records = if let Some(pg) = &state.pg {
+        match pg.load_request_events(Some(snap.tenant_id), Some(start), Some(now), None).await {
+            Ok(records) => records,
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        }
+    } else {
+        state.mem_logs.batches.lock().await.iter().flatten()
+            .filter(|ev| ev.tenant_id == snap.tenant_id && event_timestamp(ev) >= start)
+            .cloned().collect()
+    };
+    let events: Vec<_> = records.iter().filter(|ev| ev.status_code < 400 && ev.error_kind.is_none()).collect();
     let (summary, series, by_model, by_protocol) = aggregate_events(&events);
     Json(json!({
         "summary": summary,
@@ -6580,20 +6587,130 @@ async fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Respon
     }
 }
 
-async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct OverviewQuery {
+    range: Option<String>,
+}
+
+async fn admin_overview(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<OverviewQuery>) -> Response {
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
 
-    let batches = state.mem_logs.batches.lock().await;
-    let events: Vec<&RequestChargeEvent> = batches.iter().flatten().collect();
-    let (summary, series, by_model, by_protocol) = aggregate_events(&events);
-    drop(batches);
+    let (range, days) = match query.range.as_deref() {
+        Some("7d") => ("7d", 7),
+        Some("30d") => ("30d", 30),
+        _ => ("24h", 1),
+    };
+    let now = Utc::now();
+    let start = now - chrono::Duration::days(days);
+    let daily = days > 1;
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let step = chrono::Duration::hours(if daily { 24 } else { 1 });
+    let first_bin = start.timestamp() - (start.timestamp() + i64::from(offset.local_minus_utc())).rem_euclid(step.num_seconds());
+    let mut bucket_start = DateTime::from_timestamp(first_bin, 0).unwrap();
+    let cny = |nano: i64| nano as f64 / NANO_PER_CNY as f64;
+    let ratio = |profit: i64, revenue: i64| if revenue > 0 {
+        (profit as f64 / revenue as f64 * 1000.0).round() / 10.0
+    } else { 0.0 };
+
+    let mut buckets = BTreeMap::new();
+    let (mut summary, by_model, by_protocol) = if let Some(pg) = &state.pg {
+        let rows = match pg.overview_totals(start, now, daily).await {
+            Ok(rows) => rows,
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        };
+        let mut total = refract_store::pg::OverviewTotals::default();
+        let mut models = Vec::new();
+        let mut protocols = Vec::new();
+        for row in rows {
+            if let Some(bucket) = row.bucket {
+                buckets.insert(bucket, (row.requests, row.revenue, row.upstream_cost));
+            } else if let Some(model) = row.model {
+                let profit = row.revenue - row.upstream_cost;
+                models.push((row.revenue, json!({
+                    "model": model, "requests": row.requests, "cost_nano_cny": row.revenue,
+                    "cost_cny": cny(row.revenue), "revenue_cny": cny(row.revenue),
+                    "upstream_cost_cny": cny(row.upstream_cost), "profit_cny": cny(profit),
+                    "margin_pct": ratio(profit, row.revenue), "tokens": row.tokens,
+                    "avg_ttft_ms": row.avg_ttft_ms,
+                })));
+            } else if let Some(protocol) = row.protocol {
+                let protocol = match protocol.as_str() {
+                    "OpenAiChat" => "open_ai_chat",
+                    "OpenAiResponses" => "open_ai_responses",
+                    "AnthropicMessages" => "anthropic_messages",
+                    "GeminiGenAi" => "gemini_gen_ai",
+                    "OpenAiImage" => "open_ai_image",
+                    "GeminiImage" => "gemini_image",
+                    _ => &protocol,
+                };
+                protocols.push(json!({ "protocol": protocol, "count": row.requests }));
+            } else {
+                total = row;
+            }
+        }
+        models.sort_unstable_by_key(|(revenue, _)| std::cmp::Reverse(*revenue));
+        (json!({
+            "total_requests": total.requests,
+            "total_cost_nano_cny": total.revenue,
+            "total_cost_cny": nano_to_cny_string(total.revenue),
+            "total_revenue_nano_cny": total.revenue,
+            "total_revenue_cny": nano_to_cny_string(total.revenue),
+            "total_tokens": total.tokens,
+            "avg_ttft_ms": total.avg_ttft_ms,
+            "avg_cache_hit_rate": total.cache_hit_rate,
+            "fast_path_count": total.fast_paths,
+            "ir_path_count": total.ir_paths,
+            "error_count": total.errors,
+        }), models.into_iter().take(8).map(|(_, row)| row).collect(), protocols)
+    } else {
+        let batches = state.mem_logs.batches.lock().await;
+        let events: Vec<_> = batches.iter().flatten().filter(|event| {
+            let ts = event_timestamp(event);
+            ts >= start && ts < now
+        }).collect();
+        for event in &events {
+            let ts = event_timestamp(event).timestamp();
+            let bucket = first_bin + (ts - first_bin).div_euclid(step.num_seconds()) * step.num_seconds();
+            let entry = buckets.entry(DateTime::from_timestamp(bucket, 0).unwrap()).or_default();
+            entry.0 += 1;
+            entry.1 += event.cost.total_nano_cny;
+            entry.2 += event.upstream_cost_nano_cny;
+        }
+        let (summary, _, models, protocols) = aggregate_events(&events);
+        (summary, models, protocols)
+    };
 
     let guard = state.records.read().await;
     let mut healthy_primary = 0usize;
     let mut probing_failback = Vec::new();
     let mut backup_count = 0usize;
+    let mut series = Vec::new();
+    let mut total_upstream = 0i64;
+    while bucket_start < now {
+        let next = bucket_start + step;
+        let (requests, revenue, metered_cost) = buckets.get(&bucket_start).copied().unwrap_or_default();
+        let subscription_cost: i64 = guard.subscription_costs.iter()
+            .map(|bill| bill.accrued_cost(bucket_start.max(start), next.min(now), now))
+            .sum();
+        let upstream = metered_cost + subscription_cost;
+        total_upstream += upstream;
+        let label = bucket_start.with_timezone(&offset).format(if daily { "%m-%d" } else { "%m-%d %H:00" });
+        series.push(json!({
+            "label": label.to_string(), "requests": requests, "revenue_cny": cny(revenue),
+            "cost_cny": cny(revenue), "upstream_cost_cny": cny(upstream),
+            "profit_cny": cny(revenue - upstream),
+        }));
+        bucket_start = next;
+    }
+    let revenue = summary["total_revenue_nano_cny"].as_i64().unwrap_or_default();
+    let profit = revenue - total_upstream;
+    summary["total_upstream_cost_nano_cny"] = json!(total_upstream);
+    summary["total_upstream_cost_cny"] = json!(nano_to_cny_string(total_upstream));
+    summary["total_profit_nano_cny"] = json!(profit);
+    summary["total_profit_cny"] = json!(nano_to_cny_string(profit));
+    summary["profit_margin_pct"] = json!(ratio(profit, revenue));
 
     for acc in guard.accounts.values() {
         let slot = state.router.get_account(&acc.id);
@@ -6617,6 +6734,7 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     }
 
     Json(json!({
+        "range": range,
         "total_requests": summary["total_requests"],
         "total_cost_nano_cny": summary["total_cost_nano_cny"],
         "total_cost_cny": summary["total_cost_cny"],
@@ -11886,7 +12004,7 @@ fn extract_upstream_multiplier_from_json(val: &Value) -> Option<f64> {
     None
 }
 
-/// Probes enabled API-key upstream accounts for billing rate multiplier and safely updates `cost_multiplier_bps`.
+/// Syncs cost multipliers for enabled accounts using the Sub2API balance protocol.
 pub async fn probe_all_upstream_rates(state: &AppState) -> UpstreamProbeRuntimeStatus {
     let (probe_cfg, account_list) = {
         let guard = state.records.read().await;
@@ -11895,7 +12013,13 @@ pub async fn probe_all_upstream_rates(state: &AppState) -> UpstreamProbeRuntimeS
             guard
                 .accounts
                 .values()
-                .filter(|a| a.enabled)
+                .filter(|account| {
+                    account.enabled
+                        && matches!(
+                            account.balance_probe.as_ref().and_then(|probe| probe.template.as_deref()),
+                            Some("sub2api" | "linksyncx")
+                        )
+                })
                 .cloned()
                 .collect::<Vec<_>>(),
         )
