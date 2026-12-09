@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { Terminal } from 'lucide-react';
 import type { GroupCategory, OAuthProvider } from '../lib/types';
 
 export type PlatformKey =
@@ -10,7 +11,9 @@ export type PlatformKey =
   | 'deepseek'
   | 'kimi'
   | 'zhipu'
-  | 'minimax';
+  | 'minimax'
+  | 'command_code'
+  | 'open_design';
 
 export interface AccountTypeSpec {
   id: string;
@@ -159,6 +162,32 @@ export const PLATFORM_CATALOG: PlatformSpec[] = [
       { id: 'coding', title: 'Coding 订阅', subtitle: 'MiniMax Coding Plan', authMode: 'api_key', defaultBaseUrl: 'https://api.minimaxi.com/anthropic' },
     ],
   },
+  {
+    id: 'command_code',
+    label: 'Command Code',
+    row: 2,
+    accentText: 'text-blue-600 dark:text-blue-400',
+    badgeCls: 'bg-blue-500/12 text-blue-600 dark:text-blue-300',
+    activeBorder: 'border-blue-500 bg-blue-500/8',
+    activeIconBg: 'bg-blue-600 text-white',
+    defaultBaseUrl: 'https://api.commandcode.ai/provider/v1',
+    accountTypes: [
+      { id: 'api_key', title: 'API Key', subtitle: 'Chat Completions / Responses / Messages', authMode: 'api_key' },
+    ],
+  },
+  {
+    id: 'open_design',
+    label: 'Open Design',
+    row: 2,
+    accentText: 'text-violet-600 dark:text-violet-400',
+    badgeCls: 'bg-violet-500/12 text-violet-600 dark:text-violet-300',
+    activeBorder: 'border-violet-500 bg-violet-500/8',
+    activeIconBg: 'bg-violet-600 text-white',
+    defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+    accountTypes: [
+      { id: 'api_key', title: 'API Key', subtitle: 'Open Design 模型接口', authMode: 'api_key' },
+    ],
+  },
 ];
 
 export function resolvePlatformKey(
@@ -191,6 +220,8 @@ export function resolvePlatformKey(
   if (s === 'zhipu' || s === 'glm') return 'zhipu';
   if (s === 'deep_seek' || s === 'deepseek') return 'deepseek';
   if (s === 'minimax') return 'minimax';
+  if (s === 'command_code' || s === 'command-code' || s === 'commandcode') return 'command_code';
+  if (s === 'open_design' || s === 'open-design' || s === 'opendesign') return 'open_design';
   return 'custom';
 }
 
@@ -209,6 +240,10 @@ const PLATFORM_PILL_CLASSES: Record<PlatformKey, string> = {
     'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/25 dark:bg-indigo-500/15 dark:text-indigo-300',
   minimax:
     'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:border-rose-400/25 dark:bg-rose-500/15 dark:text-rose-300',
+  command_code:
+    'border-blue-500/30 bg-blue-500/10 text-blue-700 dark:border-blue-400/25 dark:bg-blue-500/15 dark:text-blue-300',
+  open_design:
+    'border-violet-500/30 bg-violet-500/10 text-violet-700 dark:border-violet-400/25 dark:bg-violet-500/15 dark:text-violet-300',
   image:
     'border-violet-500/30 bg-violet-500/10 text-violet-700 dark:border-violet-400/25 dark:bg-violet-500/15 dark:text-violet-300',
   custom:
@@ -243,6 +278,8 @@ export function PlatformIcon({
   const key = spec.id;
 
   const svgs: Record<PlatformKey, ReactNode> = {
+    command_code: <Terminal size={size} />,
+    open_design: <span aria-hidden="true" className="font-semibold">OD</span>,
     anthropic: (
       <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor">
         <path d="m3.127 10.604 3.135-1.76.053-.153-.053-.085H6.11l-.525-.032-1.791-.048-1.554-.065-1.505-.08-.38-.081L0 7.832l.036-.234.32-.214.455.04 1.009.069 1.513.105 1.097.064 1.626.17h.259l.036-.105-.089-.065-.068-.064-1.566-1.062-1.695-1.121-.887-.646-.48-.327-.243-.306-.104-.67.435-.48.585.04.15.04.593.456 1.267.981 1.654 1.218.242.202.097-.068.012-.049-.109-.181-.9-1.626-.96-1.655-.428-.686-.113-.411a2 2 0 0 1-.068-.484l.496-.674L4.446 0l.662.089.279.242.411.94.666 1.48 1.033 2.014.302.597.162.553.06.17h.105v-.097l.085-1.134.157-1.392.154-1.792.052-.504.25-.605.497-.327.387.186.319.456-.045.294-.19 1.23-.37 1.93-.243 1.29h.142l.161-.16.654-.868 1.097-1.372.484-.545.565-.601.363-.287h.686l.505.751-.226.775-.707.895-.585.759-.839 1.13-.524.904.048.072.125-.012 1.897-.403 1.024-.186 1.223-.21.553.258.06.263-.218.536-1.307.323-1.533.307-2.284.54-.028.02.032.04 1.029.098.44.024h1.077l2.005.15.525.346.315.424-.053.323-.807.411-3.631-.863-.872-.218h-.12v.073l.726.71 1.331 1.202 1.667 1.55.084.383-.214.302-.226-.032-1.464-1.101-.565-.497-1.28-1.077h-.084v.113l.295.432 1.557 2.34.08.718-.112.234-.404.141-.444-.08-.911-1.28-.94-1.44-.759-1.291-.093.053-.448 4.821-.21.246-.484.186-.403-.307-.214-.496.214-.98.258-1.28.21-1.016.19-1.263.112-.42-.008-.028-.092.012-.953 1.307-1.448 1.957-1.146 1.227-.274.109-.477-.247.045-.44.266-.39 1.586-2.018.956-1.25.617-.723-.004-.105h-.036l-4.212 2.736-.75.096-.324-.302.04-.496.154-.162 1.267-.871z" />

@@ -171,6 +171,14 @@ pub struct OAuthPkceSession {
     pub created_at: DateTime<Utc>,
 }
 
+pub(crate) struct OpenDesignDeviceSession {
+    pub id: Uuid,
+    pub device: refract_upstream::open_design::DeviceAuthorization,
+    pub next_poll: Option<Instant>,
+    pub interval_secs: u64,
+    pub low_balance_threshold: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuthQuotaSnapshot {
@@ -313,6 +321,8 @@ pub struct AccountAdminRecord {
     pub oauth_quota: Option<OAuthQuotaSnapshot>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_error: Option<String>,
     /// When `Some(tenant_id)`, this account is a user's BYO self-added account (excluded from platform pools).
     #[serde(default)]
     pub owner_tenant_id: Option<Uuid>,
@@ -1464,6 +1474,7 @@ pub struct AppState {
     pub site_state_path: Option<PathBuf>,
     pub account_inflight: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
+    pub(crate) open_design_sessions: Arc<std::sync::Mutex<HashMap<String, OpenDesignDeviceSession>>>,
     pub unsupported_models: Arc<std::sync::Mutex<HashMap<(String, String), Instant>>>,
     pub email_verify_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
     pub password_reset_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
@@ -1518,6 +1529,7 @@ impl AppState {
             site_state_path: None,
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unsupported_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
             password_reset_codes: Arc::new(RwLock::new(HashMap::new())),
@@ -1758,6 +1770,7 @@ impl AppState {
             site_state_path,
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unsupported_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
             password_reset_codes: Arc::new(RwLock::new(HashMap::new())),
@@ -1888,17 +1901,20 @@ impl AppState {
             return false;
         }
         map.insert(account_id.to_string(), cur + 1);
+        self.router.update_account_inflight(account_id, cur + 1);
         true
     }
 
     pub fn release_account_conc(&self, account_id: &str) {
         let mut map = self.account_inflight.lock().expect("account_inflight lock");
         if let Some(cur) = map.get_mut(account_id) {
-            if *cur <= 1 {
+            let remaining = cur.saturating_sub(1);
+            if remaining == 0 {
                 map.remove(account_id);
             } else {
-                *cur -= 1;
+                *cur = remaining;
             }
+            self.router.update_account_inflight(account_id, remaining);
         }
     }
 
@@ -2755,9 +2771,31 @@ impl AppState {
     pub fn sync_account_constraints_to_router(&self, acc: &AccountAdminRecord) {
         sync_account_constraints_with_router(&self.router, acc);
     }
+
+    pub async fn mark_revoked_openai_oauth(&self, id: &str, status: u16, detail: &str) -> bool {
+        let detail = detail.to_ascii_lowercase();
+        if status != 401 || !["token_invalidated", "token_revoked", "invalidated oauth token"]
+            .iter().any(|message| detail.contains(message)) {
+            return false;
+        }
+        {
+            let mut records = self.records.write().await;
+            let Some(account) = records.accounts.get_mut(id)
+                .filter(|account| account.credential_kind == "oauth:ChatGptCodex") else { return false };
+            if account.auth_error.is_some() { return true; }
+            account.auth_error = Some("OAuth 凭据已失效，请重新授权".to_string());
+            if account.owner_tenant_id.is_none() {
+                self.router.set_account_auth_error(id, true);
+            }
+        }
+        self.persist_site_state().await;
+        true
+    }
 }
 
 pub fn sync_account_constraints_with_router(router: &RouterEngine, acc: &AccountAdminRecord) {
+    router.set_account_auth_error(&acc.id, acc.auth_error.is_some());
+    router.set_provider_quota(&acc.id, account_provider_quota(acc));
     router.set_temp_unschedulable(
         &acc.id,
         acc.temp_unschedulable_until.map(|t| t.timestamp()),
@@ -2783,6 +2821,23 @@ pub fn sync_account_constraints_with_router(router: &RouterEngine, acc: &Account
             q.window_7d_reset_at.map(|t| t.timestamp()),
         );
     }
+}
+
+pub fn account_provider_quota(account: &AccountAdminRecord) -> refract_router::AccountProviderQuota {
+    let mut preference = refract_router::AccountProviderQuota::default();
+    if let Some(balance) = account.last_balance.as_ref() {
+        let command_code = account.balance_probe.as_ref().and_then(|probe| probe.template.as_deref()) == Some("command_code");
+        preference.enforce_windows = command_code
+            && refract_upstream::extract_json_number(&balance.raw, "credits.purchasedCredits") == Some(0.0);
+        for window in &balance.windows {
+            if window.period == "monthly" && balance.window_error.is_some() { continue; }
+            let reset = window.resets_at.map(|date| date.timestamp());
+            if window.limit > 0.0 {
+                preference.windows.push((window.used / window.limit * 100.0, reset));
+            }
+        }
+    }
+    preference
 }
 
 pub fn account_supports_model(acc: &AccountAdminRecord, model: &str) -> bool {
@@ -3274,6 +3329,7 @@ mod tests {
                     responses_websocket: false,
                     credential_kind: "api_key".to_string(),
                     balance_probe: None,
+                    auth_error: None,
                     last_balance: None,
                     probe_results: BTreeMap::new(),
                     cost_multiplier_bps: 10000,
@@ -3331,6 +3387,7 @@ mod tests {
                     responses_websocket: false,
                     credential_kind: "api_key".to_string(),
                     balance_probe: None,
+                    auth_error: None,
                     last_balance: None,
                     probe_results: BTreeMap::new(),
                     cost_multiplier_bps: 10000,

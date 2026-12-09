@@ -40,6 +40,30 @@ pub struct BalanceProbeConfig {
 /// Built-in LinkSyncx-style upstream balance probe presets.
 pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
     match template.trim().to_ascii_lowercase().as_str() {
+        "open_design" => Some(BalanceProbeConfig {
+            url_template: "https://amr-api.open-design.ai/api/v1/workspaces/current".to_string(),
+            method: "GET".to_string(),
+            extra_headers: Vec::new(),
+            used_path: None,
+            limit_path: None,
+            remaining_path: None,
+            unit_divisor: 1.0,
+            template: Some("open_design".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: None,
+        }),
+        "command_code" => Some(BalanceProbeConfig {
+            url_template: "https://api.commandcode.ai/alpha/billing/credits".to_string(),
+            method: "GET".to_string(),
+            extra_headers: Vec::new(),
+            used_path: None,
+            limit_path: None,
+            remaining_path: None,
+            unit_divisor: 1.0,
+            template: Some("command_code".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: None,
+        }),
         "deepseek" => Some(BalanceProbeConfig {
             url_template: "{{baseUrl}}/user/balance".to_string(),
             method: "GET".to_string(),
@@ -107,7 +131,25 @@ pub struct BalanceProbeResult {
     pub remaining: Option<f64>,
     #[serde(default)]
     pub unlimited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<BalanceQuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_error: Option<String>,
     pub raw: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceQuotaWindow {
+    pub period: String,
+    pub used: f64,
+    pub limit: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Renders `{{baseUrl}}` templates cleanly without producing double slashes.
@@ -147,6 +189,12 @@ pub async fn execute_balance_probe(
     base_url: &str,
     auth_headers: &[(String, String)],
 ) -> Result<BalanceProbeResult, CanonicalError> {
+    if cfg.template.as_deref() == Some("command_code") {
+        return crate::command_code::probe(client, base_url, auth_headers).await;
+    }
+    if cfg.template.as_deref() == Some("open_design") {
+        return crate::open_design::probe(client, base_url, &cfg.extra_headers).await;
+    }
     let base = base_url.trim_end_matches('/');
     let sub2api = matches!(cfg.template.as_deref(), Some("sub2api" | "linksyncx"));
     let mut url = render_probe_url(&cfg.url_template, base);
@@ -242,6 +290,9 @@ pub async fn execute_balance_probe(
         limit,
         remaining,
         unlimited,
+        windows: Vec::new(),
+        currency: None,
+        window_error: None,
         raw,
     })
 }

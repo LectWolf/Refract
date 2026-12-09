@@ -32,7 +32,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { AccountUsageWindow } from '../components/AccountUsageWindow';
+import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
 import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ModelIcon } from '../components/ModelIcon';
 import {
@@ -65,6 +65,7 @@ import {
   getAccountResetCredits,
   importAccounts,
   normalizeErrorMessage,
+  pollOpenDesignAuthorization,
   probeAccountBalance,
   probeAccountProtocols,
   probeAccountUsage,
@@ -73,6 +74,7 @@ import {
   refreshOAuthToken,
   replaceAccountOAuth,
   setAccountBalanceProbe,
+  startOpenDesignAuthorization,
   updateAccountProxy,
   upsertAccount,
 } from '../lib/api';
@@ -106,7 +108,7 @@ interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
-type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'custom';
+type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'command_code' | 'open_design' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
 
 function ChannelSubscription({ account }: { account: AccountWithHealth }) {
@@ -130,6 +132,26 @@ function ChannelSubscription({ account }: { account: AccountWithHealth }) {
 
 function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
   switch (preset) {
+    case 'open_design':
+      return {
+        url_template: 'https://amr-api.open-design.ai/api/v1/workspaces/current',
+        method: 'GET',
+        extra_headers: [],
+        unit_divisor: 1,
+        template: 'open_design',
+        interval_secs: 300,
+        low_balance_threshold: null,
+      };
+    case 'command_code':
+      return {
+        url_template: 'https://api.commandcode.ai/alpha/billing/credits',
+        method: 'GET',
+        extra_headers: [],
+        unit_divisor: 1,
+        template: 'command_code',
+        interval_secs: 300,
+        low_balance_threshold: null,
+      };
     case 'deepseek':
       return {
         url_template: '{{baseUrl}}/user/balance',
@@ -201,6 +223,8 @@ function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
 
 function detectBalancePreset(cfg?: BalanceProbeConfig | null): BalancePreset {
   if (!cfg) return 'general';
+  if (cfg.template === 'command_code') return 'command_code';
+  if (cfg.template === 'open_design') return 'open_design';
   if (cfg.template === 'deepseek' || cfg.url_template.includes('/user/balance')) return 'deepseek';
   if (cfg.template === 'kimi' || cfg.url_template.includes('/users/me/balance')) return 'kimi';
   if (cfg.template === 'newapi' || cfg.url_template.includes('/api/user/self')) return 'newapi';
@@ -297,6 +321,7 @@ export function ChannelsPage({
 
   const [aRole, setARole] = useState<'primary' | 'backup'>('primary');
   const [aPriority, setAPriority] = useState('0');
+  const [aWeight, setAWeight] = useState('100');
   const [aConcurrency, setAConcurrency] = useState('');
   const [aEnabled, setAEnabled] = useState(true);
   const [aBaseUrl, setABaseUrl] = useState('https://api.openai.com/v1');
@@ -371,6 +396,7 @@ export function ChannelsPage({
   const [balMethod, setBalMethod] = useState('GET');
   const [balUrl, setBalUrl] = useState('');
   const [balHeaders, setBalHeaders] = useState('');
+  const [balControlKey, setBalControlKey] = useState('');
   const [balUsedPath, setBalUsedPath] = useState('');
   const [balLimitPath, setBalLimitPath] = useState('');
   const [balRemPath, setBalRemPath] = useState('');
@@ -380,6 +406,12 @@ export function ChannelsPage({
   const [balTesting, setBalTesting] = useState(false);
   const [balSaving, setBalSaving] = useState(false);
   const [balResult, setBalResult] = useState<BalanceProbeResult | null>(null);
+  const [designDevice, setDesignDevice] = useState<Awaited<ReturnType<typeof startOpenDesignAuthorization>> | null>(null);
+  const [designAuthorizing, setDesignAuthorizing] = useState(false);
+  const [designAuthorized, setDesignAuthorized] = useState(false);
+  const [designAuthError, setDesignAuthError] = useState('');
+  const designAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => designAbort.current?.abort(), []);
 
   // Phase 1-3: Pool mode, temp unschedulable, protocol advanced & quick actions
   const [aPoolMode, setAPoolMode] = useState(false);
@@ -601,7 +633,9 @@ export function ChannelsPage({
   const hasOAuthChannels = accounts.some(
     (a) =>
       a.account.credential_kind?.startsWith('oauth') ||
-      a.account.account_type === 'oauth',
+      a.account.account_type === 'oauth' ||
+      a.account.balance_probe?.template === 'command_code' ||
+      a.account.balance_probe?.template === 'open_design',
   );
 
   useEffect(() => {
@@ -666,7 +700,8 @@ export function ChannelsPage({
     setAOauthMethod('browser');
     setARole('primary');
     setAPriority('0');
-    setAConcurrency('');
+    setAWeight('100');
+    setAConcurrency('5');
     setAEnabled(true);
     setABaseUrl(getPlatformSpec('custom').defaultBaseUrl);
     setShowOverrides(false);
@@ -737,6 +772,7 @@ export function ChannelsPage({
     setAOauthMethod(reauthorize ? 'browser' : 'token');
     setARole(acc.role);
     setAPriority(String(acc.priority));
+    setAWeight(String(Math.max(1, acc.weight ?? 100)));
     setAConcurrency(acc.concurrency_limit != null ? String(acc.concurrency_limit) : '');
     setAEnabled(acc.enabled ?? true);
     setABaseUrl(acc.runtime.endpoint.base_url);
@@ -844,6 +880,7 @@ export function ChannelsPage({
         extra_meta: costTarget.extra_meta ?? {},
         role: costTarget.role,
         priority: costTarget.priority,
+        weight: costTarget.weight,
         concurrency_limit: costTarget.concurrency_limit ?? null,
         responses_websocket: Boolean(costTarget.responses_websocket),
         base_url: costTarget.runtime.endpoint.base_url,
@@ -1035,6 +1072,12 @@ export function ChannelsPage({
       return;
     }
 
+    const weight = Number(aWeight);
+    if (!Number.isInteger(weight) || weight < 1 || weight > 0xffffffff) {
+      onNotify('同级权重须为正整数', 'error');
+      return;
+    }
+
     const overrides: Partial<Record<Protocol, string>> = {};
     if (aOverrideChat.trim()) overrides.open_ai_chat = aOverrideChat.trim();
     if (aOverrideResp.trim()) overrides.open_ai_responses = aOverrideResp.trim();
@@ -1065,6 +1108,7 @@ export function ChannelsPage({
       extra_meta: extraMeta,
       role: aRole,
       priority: Number(aPriority) || 0,
+      weight,
       concurrency_limit: aConcurrency.trim() ? Math.max(1, Number(aConcurrency) || 1) : null,
       responses_websocket: aResponsesWs,
       base_url: aBaseUrl.trim(),
@@ -1365,15 +1409,88 @@ export function ChannelsPage({
   }
 
   // Standalone Balance Protocol modal handlers
+  function cancelDesignAuthorization() {
+    designAbort.current?.abort();
+    designAbort.current = null;
+    setDesignDevice(null);
+    setDesignAuthorizing(false);
+    setDesignAuthError('');
+  }
+
+  function closeBalanceModal() {
+    cancelDesignAuthorization();
+    setBalTarget(null);
+  }
+
+  async function handleDesignAuthorization() {
+    if (!balTarget) return;
+    cancelDesignAuthorization();
+    const controller = new AbortController();
+    const { signal } = controller;
+    designAbort.current = controller;
+    setDesignAuthorizing(true);
+    try {
+      const { interval_secs, low_balance_threshold } = buildBalancePayload();
+      const accountId = balTarget.id;
+      const session = await startOpenDesignAuthorization(accountId, { interval_secs, low_balance_threshold }, signal);
+      if (signal.aborted) return;
+      setDesignDevice(session);
+      const poll = async () => {
+        if (signal.aborted) return;
+        if (Date.now() >= Date.parse(session.expires_at)) {
+          setDesignAuthError('授权已过期，请重新发起。');
+          setDesignDevice(null);
+          setDesignAuthorizing(false);
+          return;
+        }
+        try {
+          const result = await pollOpenDesignAuthorization(accountId, session.session_id, signal);
+          if (signal.aborted) return;
+          setDesignAuthError('');
+          if (result.status !== 'pending') {
+            setDesignDevice(null);
+            setDesignAuthorizing(false);
+            if (result.status === 'approved') {
+              setDesignAuthorized(true);
+              setBalControlKey('');
+              setBalResult(result.balance ?? null);
+              setDesignAuthError(result.balance_error ?? '');
+              onNotify(result.balance_error ? 'Open Design 已授权，额度查询失败' : 'Open Design 已授权并刷新额度', result.balance_error ? 'info' : 'success');
+              onRefresh();
+            } else {
+              setDesignAuthError('授权已结束，请重新发起。');
+            }
+            return;
+          }
+        } catch (e) {
+          if (signal.aborted) return;
+          setDesignAuthError(normalizeErrorMessage((e as Error).message));
+        }
+        window.setTimeout(poll, session.poll_interval_secs * 1000);
+      };
+      window.setTimeout(poll, session.poll_interval_secs * 1000);
+    } catch (e) {
+      if (signal.aborted) return;
+      setDesignAuthorizing(false);
+      setDesignAuthError(normalizeErrorMessage((e as Error).message));
+    }
+  }
+
   function openBalanceModal(acc: AccountWithHealth['account']) {
+    cancelDesignAuthorization();
+    setDesignAuthorized(false);
     setBalTarget(acc);
     const existing = acc.balance_probe;
-    const preset = detectBalancePreset(existing);
+    const preset = !existing && (acc.platform === 'command_code' || acc.platform === 'open_design')
+      ? acc.platform : detectBalancePreset(existing);
     setBalPreset(preset);
     const cfg = existing ?? buildBalancePreset(preset);
     setBalMethod(cfg.method || 'GET');
     setBalUrl(cfg.url_template || '');
-    setBalHeaders(formatHeaderLines(cfg.extra_headers));
+    setBalHeaders(preset === 'open_design' ? '' : formatHeaderLines(cfg.extra_headers));
+    setBalControlKey(preset === 'open_design'
+      ? cfg.extra_headers.find(([name]) => name.toLowerCase() === 'authorization')?.[1].replace(/^Bearer /, '') ?? ''
+      : '');
     setBalUsedPath(cfg.used_path || '');
     setBalLimitPath(cfg.limit_path || '');
     setBalRemPath(cfg.remaining_path || '');
@@ -1386,6 +1503,7 @@ export function ChannelsPage({
   }
 
   function applyBalPreset(next: BalancePreset) {
+    cancelDesignAuthorization();
     setBalPreset(next);
     if (next === 'custom') return;
     const cfg = buildBalancePreset(next);
@@ -1406,7 +1524,9 @@ export function ChannelsPage({
     return {
       url_template: balUrl.trim(),
       method: balMethod,
-      extra_headers: parseHeaderLines(balHeaders),
+      extra_headers: balPreset === 'open_design'
+        ? [['Authorization', `Bearer ${balControlKey.trim()}`]]
+        : parseHeaderLines(balHeaders),
       used_path: balUsedPath.trim() || null,
       limit_path: balLimitPath.trim() || null,
       remaining_path: balRemPath.trim() || null,
@@ -1473,10 +1593,15 @@ export function ChannelsPage({
       onNotify('请先填写请求 URL 模板', 'error');
       return;
     }
+    const useSavedAuthorization = balPreset === 'open_design' && designAuthorized && !balControlKey.trim();
+    if (balPreset === 'open_design' && !useSavedAuthorization && !balControlKey.trim().startsWith('vela_ctrl_')) {
+      onNotify('请填写 Open Design 控制密钥', 'error');
+      return;
+    }
     setBalTesting(true);
     setBalResult(null);
     try {
-      const res = await probeAccountBalance(balTarget.id, buildBalancePayload());
+      const res = await probeAccountBalance(balTarget.id, useSavedAuthorization ? undefined : buildBalancePayload());
       setBalResult(res);
       onNotify('余额协议探测成功', 'success');
       onRefresh();
@@ -1493,10 +1618,14 @@ export function ChannelsPage({
       onNotify('请填写请求 URL 模板或点击清除配置', 'error');
       return;
     }
+    if (balPreset === 'open_design' && !balControlKey.trim().startsWith('vela_ctrl_')) {
+      onNotify('请填写 Open Design 控制密钥', 'error');
+      return;
+    }
     setBalSaving(true);
     try {
       await setAccountBalanceProbe(balTarget.id, buildBalancePayload());
-      setBalTarget(null);
+      closeBalanceModal();
       onNotify('上游余额协议配置已保存', 'success');
       onRefresh();
     } catch (e) {
@@ -1511,7 +1640,7 @@ export function ChannelsPage({
     setBalSaving(true);
     try {
       await setAccountBalanceProbe(balTarget.id, null);
-      setBalTarget(null);
+      closeBalanceModal();
       onNotify('已清除该渠道的余额协议配置', 'info');
       onRefresh();
     } catch (e) {
@@ -1936,13 +2065,14 @@ export function ChannelsPage({
                           {acc.last_balance?.unlimited
                             ? '余额不限额'
                             : acc.last_balance?.remaining != null
-                            ? `余 ${acc.last_balance.remaining.toFixed(2)}`
+                            ? `余 ${acc.last_balance.currency === 'USD' ? '$' : ''}${acc.last_balance.remaining.toFixed(2)}`
                             : acc.last_balance?.limit != null
                               ? `额 ${acc.last_balance.limit.toFixed(2)}`
                               : acc.last_balance_error
                                 ? '余额异常'
                                 : `${acc.upstream_models?.length ?? 0} 模型`}
                         </div>
+                        {acc.last_balance && <div className="mt-1"><BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} /></div>}
                         <div className="mt-1">
                           <AccountUsageWindow
                             compact
@@ -2663,7 +2793,7 @@ export function ChannelsPage({
             )}
 
             {/* Schedule & Concurrency */}
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">调度角色</label>
                 <Select
@@ -2687,6 +2817,11 @@ export function ChannelsPage({
                   className="input-field font-mono-num h-9 text-xs"
                 />
               </div>
+              <label className="block">
+                <span className="mb-1.5 block text-[11px] font-medium text-neutral-500">同级权重</span>
+                <input type="number" min={1} step={1} value={aWeight}
+                  onChange={(e) => setAWeight(e.target.value)} className="input-field font-mono-num h-9 text-xs" />
+              </label>
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">并发上限（留空不限）</label>
                 <input
@@ -3372,7 +3507,7 @@ export function ChannelsPage({
       {/* Standalone Balance Protocol Modal */}
       <Dialog
         open={Boolean(balTarget)}
-        onClose={() => setBalTarget(null)}
+        onClose={closeBalanceModal}
         title={`余额协议配置 · ${balTarget?.name ?? ''}`}
         description="独立配置上游余额查询接口与 JSON 提取路径，与渠道编辑表单分离"
         maxWidthClass="max-w-2xl"
@@ -3390,11 +3525,42 @@ export function ChannelsPage({
                 { value: 'kimi', label: 'Kimi' },
                 { value: 'newapi', label: 'NewAPI' },
                 { value: 'sub2api', label: 'Sub2API' },
+                { value: 'command_code', label: 'Command Code' },
+                { value: 'open_design', label: 'Open Design' },
                 { value: 'custom', label: '自定义' },
               ]}
             />
           </div>
 
+          {balPreset === 'command_code' ? (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">使用渠道 API Key 从 Command Code 查询美元积分余额和周期限额。</p>
+          ) : balPreset === 'open_design' ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={() => void handleDesignAuthorization()} disabled={designAuthorizing || balTesting || balSaving}
+                  className="btn-secondary h-8 px-3 text-xs">
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {designDevice ? '等待批准' : designAuthorizing ? '正在发起授权…' : designAuthorized ? '重新授权' : '授权查询额度'}
+                </button>
+                {designDevice && (
+                  <>
+                    <a href={designDevice.activation_url} target="_blank" rel="noreferrer" className="btn-primary h-8 px-3 text-xs">
+                      <ExternalLink className="h-3.5 w-3.5" /> 打开官方授权页
+                    </a>
+                    <span>设备码 <code className="font-semibold">{designDevice.user_code}</code></span>
+                    <button type="button" onClick={cancelDesignAuthorization} className="btn-secondary h-8 px-3 text-xs">取消</button>
+                  </>
+                )}
+                {designAuthorized && <span className="text-emerald-600 dark:text-emerald-400">已授权</span>}
+              </div>
+              {designAuthError && <p role="status" className="text-amber-600 dark:text-amber-400">{designAuthError}</p>}
+              <label className="block space-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+                <span>手动输入控制密钥</span>
+                <input type="password" autoComplete="off" placeholder={designAuthorized ? '已保存控制密钥' : 'vela_ctrl_…'} value={balControlKey}
+                  disabled={designAuthorizing} onChange={(event) => setBalControlKey(event.target.value)} className="input-field h-9 font-mono text-xs" />
+              </label>
+            </div>
+          ) : <>
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-neutral-500">
             <span>可用模板变量：</span>
             {['{{baseUrl}}', '{{apiKey}}', '{{accessToken}}'].map((token) => (
@@ -3487,6 +3653,7 @@ export function ChannelsPage({
             </div>
           </div>
 
+          </>}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
@@ -3522,7 +3689,7 @@ export function ChannelsPage({
                 {balResult.unlimited && <span>不限额</span>}
                 {balResult.remaining != null && (
                   <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                    剩余：{balResult.remaining}
+                    剩余：{balResult.currency === 'USD' ? '$' : ''}{balResult.remaining}
                   </span>
                 )}
                 {balResult.used != null && <span>已用：{balResult.used}</span>}
@@ -3531,6 +3698,7 @@ export function ChannelsPage({
                   <span className="text-neutral-500">上次探测未读取到余额，请重新测试。</span>
                 )}
               </div>
+              <BalanceUsageWindows result={balResult} stats={accounts.find((row) => row.account.id === balTarget?.id)?.balance_window_stats} />
               <pre className="max-h-32 overflow-auto rounded-lg bg-black/5 p-2 font-mono text-[10px] text-neutral-600 dark:bg-black/30 dark:text-neutral-300">
                 {JSON.stringify(balResult.raw, null, 2)}
               </pre>
@@ -3540,7 +3708,7 @@ export function ChannelsPage({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
             <button
               type="button"
-              disabled={balSaving}
+              disabled={balSaving || designAuthorizing}
               onClick={handleClearBalance}
               className="btn-secondary h-9 px-3.5 text-xs text-rose-500"
             >
@@ -3549,7 +3717,7 @@ export function ChannelsPage({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={balTesting}
+                disabled={balTesting || designAuthorizing}
                 onClick={handleTestBalance}
                 className="btn-secondary h-9 px-3.5 text-xs"
               >
@@ -3558,7 +3726,7 @@ export function ChannelsPage({
               </button>
               <button
                 type="button"
-                disabled={balSaving}
+                disabled={balSaving || designAuthorizing || (balPreset === 'open_design' && designAuthorized && !balControlKey.trim())}
                 onClick={handleSaveBalance}
                 className="btn-primary h-9 px-4 text-xs"
               >
@@ -3995,7 +4163,7 @@ export function ChannelsPage({
                   <div>
                     <div className="text-[10px] text-neutral-400">调度角色 / 优先级</div>
                     <div className="font-mono-num mt-0.5 font-medium text-neutral-800 dark:text-neutral-200">
-                      {acc.role === 'primary' ? '主用' : '备用'} · P{acc.priority}
+                      {acc.role === 'primary' ? '主用' : '备用'} · P{acc.priority} · 权重 {Math.max(1, acc.weight ?? 100)}
                     </div>
                   </div>
                   <div>

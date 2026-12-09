@@ -32,6 +32,7 @@ import { MarkdownView } from './components/MarkdownView';
 import { PrismLogo } from './components/PrismLogo';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
 import { Dialog } from './components/ui/Dialog';
+import { LoadingSkeleton } from './components/ui/LoadingSkeleton';
 import { ToastViewport, type ToastItem } from './components/ui/Toast';
 import { Tooltip } from './components/ui/Tooltip';
 import {
@@ -94,7 +95,7 @@ const UsersPage = lazy(() => import('./pages/UsersPage').then((module) => ({ def
 const ModelMarketplaceView = lazy(() => import('./components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
 
 function PageLoading() {
-  return <div className="px-4 py-12 text-center text-xs text-neutral-500">正在加载页面…</div>;
+  return <LoadingSkeleton label="正在加载页面" />;
 }
 
 const BOOT_CACHE_KEY = 'refract_boot_cache';
@@ -261,7 +262,7 @@ export function App() {
 
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [version, setVersion] = useState<{ version: string; repo_url: string } | null>(null);
-  const adminRequests = useRef(new Map<string, { session: string; pending?: Promise<void>; fetchedAt?: number }>());
+  const adminRequests = useRef(new Map<string, { session: string; pending?: Promise<void>; fetchedAt?: number; settled?: boolean }>());
   const adminRefreshRun = useRef(0);
   const [groups, setGroups] = useState<GroupConfig[]>([]);
   const [accounts, setAccounts] = useState<AccountWithHealth[]>([]);
@@ -278,8 +279,15 @@ export function App() {
   });
 
   const isAdmin = currentUser?.role === 'admin' || (!currentUser && hasTokenAccess);
+  const canUseSelfAccounts = currentUser?.allow_self_accounts === true;
   const viewKey = pathToView(path, isAdmin);
   const isConsole = !['/', '/models', '/docs', '/login', '/register'].includes(path);
+  const adminViewData = ADMIN_VIEW_DATA[viewKey as keyof typeof ADMIN_VIEW_DATA];
+  const adminDataPending = isAdmin && adminViewData?.some((key) => {
+    if (key === 'overview' && overview) return false;
+    const entry = adminRequests.current.get(key);
+    return entry?.session !== getAdminToken() || !entry?.settled;
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -508,7 +516,10 @@ export function App() {
         if (cached.pending) return [cached.pending];
         if (cached.fetchedAt && Date.now() - cached.fetchedAt < 15_000) return [];
       }
-      const entry: { session: string; pending?: Promise<void>; fetchedAt?: number } = { session };
+      const entry: { session: string; pending?: Promise<void>; fetchedAt?: number; settled?: boolean } = {
+        session,
+        settled: cached?.session === session && cached.settled,
+      };
       const request = (async () => {
         // A refresh after a mutation must run after any earlier read of the same resource.
         if (cached?.session === session) await cached.pending;
@@ -522,6 +533,7 @@ export function App() {
           else notify(error instanceof Error ? error.message : '加载页面数据失败', 'error');
         } finally {
           entry.pending = undefined;
+          entry.settled = true;
         }
       })();
       entry.pending = request;
@@ -590,7 +602,7 @@ export function App() {
             label: 'API 密钥',
             icon: <KeyRound className="h-4 w-4" />,
           },
-          ...(currentUser?.allow_self_accounts
+          ...(canUseSelfAccounts
             ? [
                 {
                   path: '/portal/accounts',
@@ -700,7 +712,7 @@ export function App() {
         ],
       },
     ],
-    [],
+    [canUseSelfAccounts],
   );
 
   const visibleNavGroups = useMemo(
@@ -758,7 +770,7 @@ export function App() {
   if (path === '/' || path === '/models' || path === '/docs') {
     return (
       <>
-        <Suspense fallback={<PageLoading />}>
+        <Suspense fallback={<div className="mx-auto max-w-6xl p-5"><PageLoading /></div>}>
         <LandingPage
           path={path}
           navigate={navigate}
@@ -781,7 +793,7 @@ export function App() {
     }
     return (
       <>
-        <Suspense fallback={<PageLoading />}>
+        <Suspense fallback={<div className="mx-auto max-w-md px-5 pt-24"><LoadingSkeleton layout="dialog" label="正在加载登录页面" /></div>}>
         <LoginPage
           path={path}
           navigate={navigate}
@@ -804,8 +816,8 @@ export function App() {
 
   if (!authChecked) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F5F6F7] text-xs text-neutral-500 dark:bg-[#09090B]">
-        正在加载 Refract...
+      <div className="min-h-screen bg-[#F5F6F7] dark:bg-[#09090B]">
+        <div className="mx-auto max-w-[1680px] p-5 md:pl-[17rem]"><PageLoading /></div>
       </div>
     );
   }
@@ -870,7 +882,7 @@ export function App() {
     <div className="min-h-screen bg-[#F5F6F7] text-[#111113] dark:bg-[#09090B] dark:text-[#FAFAFA]">
       {/* Subtle background refresh bar during F5 SWR revalidation */}
       {loading && (
-        <div className="fixed inset-x-0 top-0 z-50 h-0.5 overflow-hidden bg-transparent">
+        <div className="delayed-loading fixed inset-x-0 top-0 z-50 h-0.5 overflow-hidden bg-transparent" aria-hidden="true">
           <div className="h-full w-1/3 animate-pulse bg-gradient-to-r from-emerald-500 via-cyan-400 to-emerald-500" />
         </div>
       )}
@@ -1333,6 +1345,7 @@ export function App() {
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               >
                 <Suspense fallback={<PageLoading />}>
+                {adminDataPending ? <PageLoading /> : <>
                 {viewKey === 'overview' && isAdmin && (
                   <OverviewPage
                     overview={overview}
@@ -1440,6 +1453,7 @@ export function App() {
                     onNotify={notify}
                   />
                 )}
+                </>}
                 </Suspense>
               </motion.div>
             </AnimatePresence>

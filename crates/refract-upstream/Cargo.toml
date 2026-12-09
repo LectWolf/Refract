@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 refract-codec.workspace = true
 refract-ir.workspace = true

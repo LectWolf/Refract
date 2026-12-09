@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures_util::TryStreamExt;
 use refract_ir::{CanonicalError, ErrorKind};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
@@ -47,7 +48,37 @@ pub struct PgStore {
     pool: PgPool,
 }
 
+#[derive(FromRow)]
+pub struct GroupMonitorLog {
+    pub group_id: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub status_code: i32,
+    pub error_kind: Option<String>,
+    pub upstream_message: Option<String>,
+    pub cache_hit_rate: f64,
+    pub ttft_ms: Option<i32>,
+}
+
 impl PgStore {
+    pub async fn visit_group_monitor_logs(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        mut visit: impl FnMut(GroupMonitorLog),
+    ) -> Result<(), CanonicalError> {
+        let mut rows = sqlx::query_as::<_, GroupMonitorLog>(
+            "SELECT group_id, created_at, status_code, error_kind, \
+                    COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message, \
+                    COALESCE(cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens \
+                        + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0) AS cache_hit_rate, ttft_ms \
+             FROM request_logs WHERE created_at >= $1 AND created_at < $2 AND NOT is_self_account",
+        ).bind(start).bind(end).fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(pg_err)? {
+            visit(row);
+        }
+        Ok(())
+    }
+
     pub async fn connect(database_url: &str, max_connections: u32) -> Result<Self, CanonicalError> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections.max(2))

@@ -28,6 +28,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Dialog } from '../components/ui/Dialog';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import {
   cancelPaymentOrder,
@@ -174,6 +175,7 @@ function formatCountdown(secs: number): string {
 export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   const [profile, setProfile] = useState<UserProfileData | null>(null);
   const [analytics, setAnalytics] = useState<UserAnalyticsData | null>(null);
+  const [loadingBalance, setLoadingBalance] = useState(true);
   const [redeemCode, setRedeemCode] = useState('');
   const [redeeming, setRedeeming] = useState(false);
 
@@ -194,13 +196,15 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
       const activeList = (p.payment_info?.active_providers ?? []).map((pr) => pr.provider_type);
       const fallbackTypes = p.payment_info?.enabled_provider_types ?? [];
       const merged = activeList.length > 0 ? activeList : fallbackTypes;
-      if (merged.length > 0 && !merged.includes(selectedProvider)) {
-        setSelectedProvider(merged[0]);
+      if (merged.length > 0) {
+        setSelectedProvider((current) => merged.includes(current) ? current : merged[0]);
       }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '加载账户余额失败', 'error');
+    } finally {
+      setLoadingBalance(false);
     }
-  }, [onNotify, selectedProvider]);
+  }, [onNotify]);
 
   useEffect(() => {
     void loadData();
@@ -345,6 +349,8 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
     if (recordFilter === 'payment') return all.filter((r) => r.kind === 'payment');
     return all.filter((r) => r.kind !== 'redeem' && r.kind !== 'payment');
   }, [profile?.billing_records, recordFilter]);
+
+  if (loadingBalance) return <LoadingSkeleton layout="cards" label="正在加载余额与用量" />;
 
   return (
     <div className="space-y-6">

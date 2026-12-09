@@ -3,6 +3,7 @@ import { getSelfAccountStats, normalizeErrorMessage } from '../lib/api';
 import { formatCompactTokens, formatDuration } from '../lib/format';
 import type { SelfAccountStatsRange, SelfAccountUsageStats } from '../lib/types';
 import { Dialog } from './ui/Dialog';
+import { LoadingSkeleton } from './ui/LoadingSkeleton';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { Tooltip } from './ui/Tooltip';
 
@@ -40,8 +41,11 @@ export function SelfAccountStatsDialog({
   const figures = stats ? [
     ['请求', stats.requests.toLocaleString()],
     ['成功率', stats.requests ? `${stats.success_rate.toFixed(1)}%` : '—'],
+    ['缓存命中率', stats.ok_requests ? `${(stats.cache_hit_rate * 100).toFixed(1)}%` : '—'],
     ['平均首字', formatDuration(stats.avg_ttft_ms)],
     ['Token', formatCompactTokens(stats.total_tokens)],
+    ['缓存读取', formatCompactTokens(stats.cache_read_tokens)],
+    ['缓存写入', formatCompactTokens(stats.cache_write_tokens)],
   ] : [];
 
   return (
@@ -57,7 +61,7 @@ export function SelfAccountStatsDialog({
         {error ? (
           <p className="py-6 text-center text-xs text-rose-500">{error}</p>
         ) : !data ? (
-          <p className="py-6 text-center text-xs text-neutral-400">正在加载使用数据…</p>
+          <LoadingSkeleton layout="dialog" label="正在加载使用数据" />
         ) : (
           <>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { PlatformIcon, getPlatformSpec } from '../components/PlatformIcon';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import {
   checkChannelMonitorAll,
   checkChannelMonitorOne,
@@ -64,6 +65,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
   const [range, setRange] = useState<RangeKey>('90m');
   const [nodeScope, setNodeScope] = useState<ChannelMonitorScope>('platform');
   const [groupItems, setGroupItems] = useState<GroupStatusItem[]>([]);
+  const [loadedRange, setLoadedRange] = useState<RangeKey | null>(null);
   const [nodeItems, setNodeItems] = useState<ChannelMonitorItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
@@ -81,7 +83,10 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
           if (!controller.signal.aborted) setNodeItems(items);
         } else {
           const result = await getGroupStatusMonitor(range, controller.signal);
-          if (!controller.signal.aborted) setGroupItems(result.items);
+          if (!controller.signal.aborted) {
+            setGroupItems(result.items);
+            setLoadedRange(range);
+          }
         }
       } catch (e) {
         if (!controller.signal.aborted) onNotify(normalizeErrorMessage((e as Error).message), 'error');
@@ -98,6 +103,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
   }
 
   const platformSections = useMemo(() => {
+    if (loadedRange !== range) return [];
     const ordered = [...groupItems].sort(
       (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name),
     );
@@ -112,7 +118,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
       }
     }
     return Array.from(map.values());
-  }, [groupItems]);
+  }, [groupItems, loadedRange, range]);
 
   const summary = useMemo(() => {
     const totalChannels = groupItems.reduce((s, g) => s + g.account_count, 0);
@@ -257,9 +263,11 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
       </div>}
 
       {!showNodes ? (
-        platformSections.length === 0 ? (
+        platformSections.length === 0 && loading ? (
+          <LoadingSkeleton layout="cards" label="正在加载渠道状态" />
+        ) : platformSections.length === 0 ? (
           <div className="surface-card rounded-2xl py-16 text-center text-xs text-neutral-400">
-            {loading ? '正在加载渠道状态数据...' : '当前暂无可见的路由分组。'}
+            当前暂无可见的路由分组。
           </div>
         ) : (
           <div className="space-y-6">
@@ -275,15 +283,13 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
                   {sec.items.map((grp) => {
                     const spec = getPlatformSpec(grp.category);
                     const hasRequests = grp.total_requests > 0;
                     const cacheDisplay =
                       grp.cache_hit_rate !== null && grp.cache_hit_rate !== undefined
-                        ? formatPercent(
-                            grp.cache_hit_rate <= 1 ? grp.cache_hit_rate : grp.cache_hit_rate / 100,
-                          )
+                        ? formatPercent(grp.cache_hit_rate)
                         : '—';
 
                     const onlineStatus =
@@ -331,16 +337,24 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                             </span>
                           </div>
 
-                          <div className="mt-3 flex items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
-                            <span>缓存率</span>
-                            <span className="font-mono-num font-semibold text-neutral-800 dark:text-neutral-100">{cacheDisplay}</span>
+                          <div className="mt-3 grid grid-cols-3 gap-1.5">
+                            {[
+                              ['缓存率', cacheDisplay],
+                              ['成功率', grp.success_rate == null ? '—' : `${grp.success_rate.toFixed(1)}%`],
+                              ['平均首字', formatDuration(grp.avg_ttft_ms)],
+                            ].map(([label, value]) => (
+                              <div key={label} className="min-w-0 rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2 py-2 dark:border-white/8 dark:bg-white/[0.025]">
+                                <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">{label}</div>
+                                <div className={`font-mono-num mt-1 whitespace-nowrap text-xs font-semibold ${label === '成功率' && hasRequests ? 'text-emerald-600 dark:text-emerald-400' : 'text-neutral-800 dark:text-neutral-100'}`}>{value}</div>
+                              </div>
+                            ))}
                           </div>
                         </div>
 
                         {/* 18-Bucket History Bars with Custom Portal Hover Card */}
                         <div className="mt-4 border-t border-neutral-200/70 pt-3 dark:border-white/8">
                           <div className="mb-2 flex items-center justify-between text-[10px] text-neutral-400">
-                            <span>近 18 时段（{RANGE_OPTIONS.find((r) => r.value === range)?.label}均值）</span>
+                            <span>{RANGE_OPTIONS.find((r) => r.value === range)?.label} · 18 个时段</span>
                             <span className="font-mono-num">
                               {hasRequests ? '实时统计' : '待采样'}
                             </span>
@@ -420,9 +434,11 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
               ]}
             />
           </div>
-          {nodeItems.length === 0 ? (
+          {nodeItems.length === 0 && loading ? (
+            <LoadingSkeleton layout="table" label="正在加载节点探测数据" />
+          ) : nodeItems.length === 0 ? (
             <div className="py-16 text-center text-xs text-neutral-400">
-              {loading ? '正在加载节点探测数据...' : nodeScope === 'platform' ? '暂无平台渠道节点' : '暂无用户自建节点'}
+              {nodeScope === 'platform' ? '暂无平台渠道节点' : '暂无用户自建节点'}
             </div>
           ) : (
             <div className="divide-y divide-neutral-200/70 dark:divide-white/8">

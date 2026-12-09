@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Check,
@@ -17,10 +17,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AccountUsageWindow } from '../components/AccountUsageWindow';
+import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon } from '../components/PlatformIcon';
 import { SelfAccountStatsDialog } from '../components/SelfAccountStatsDialog';
 import { Dialog } from '../components/ui/Dialog';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
 import { Switch } from '../components/ui/Switch';
@@ -38,7 +40,7 @@ import {
   upsertUserSelfAccount,
 } from '../lib/api';
 import { PROTOCOL_SHORT_LABELS } from '../lib/format';
-import type { AccountTestResult, AccountWithHealth, Protocol } from '../lib/types';
+import type { AccountWithHealth, Protocol } from '../lib/types';
 
 interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
@@ -89,6 +91,9 @@ const SELF_PLATFORMS: {
 export function MyAccountsPage({ onNotify }: Props) {
   const [items, setItems] = useState<AccountWithHealth[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const loadRun = useRef(0);
+  const manualLoading = useRef(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [statsTarget, setStatsTarget] = useState<{ id: string; name: string } | null>(null);
 
@@ -96,6 +101,10 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
+  const [note, setNote] = useState('');
+  const [accountPriority, setAccountPriority] = useState('0');
+  const [accountWeight, setAccountWeight] = useState('100');
+  const [accountConcurrency, setAccountConcurrency] = useState('5');
   const [platform, setPlatform] = useState('openai');
   const [authType, setAuthType] = useState<'api_key' | 'oauth'>('api_key');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com');
@@ -125,24 +134,29 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [saving, setSaving] = useState(false);
 
   // Test Modal
-  const [testTarget, setTestTarget] = useState<AccountWithHealth | null>(null);
-  const [testMode, setTestMode] = useState<'chat' | 'responses' | 'image' | 'anthropic' | 'gemini' | 'protocol'>('chat');
-  const [testModel, setTestModel] = useState('');
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<AccountTestResult | null>(null);
+  const [testTarget, setTestTarget] = useState<AccountWithHealth['account'] | null>(null);
 
   const load = useCallback(async (silent = false) => {
+    if (silent && manualLoading.current) return;
+    const run = ++loadRun.current;
     if (!silent) {
+      manualLoading.current = true;
       setLoading(true);
     }
     try {
-      setItems(await listUserSelfAccounts());
+      const accounts = await listUserSelfAccounts();
+      if (run !== loadRun.current) return;
+      setItems(accounts);
+      setLoadError('');
     } catch (e) {
-      if (!silent) {
-        onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (run === loadRun.current && !silent) {
+        const message = normalizeErrorMessage((e as Error).message);
+        setLoadError(message);
+        onNotify(message, 'error');
       }
     } finally {
-      if (!silent) {
+      if (run === loadRun.current && !silent) {
+        manualLoading.current = false;
         setLoading(false);
       }
     }
@@ -150,6 +164,7 @@ export function MyAccountsPage({ onNotify }: Props) {
 
   useEffect(() => {
     void load();
+    return () => { loadRun.current += 1; };
   }, [load]);
 
   const hasOAuthAccounts = items.some(
@@ -175,6 +190,10 @@ export function MyAccountsPage({ onNotify }: Props) {
   function openCreate() {
     setEditingId(null);
     setName('');
+    setNote('');
+    setAccountPriority('0');
+    setAccountWeight('100');
+    setAccountConcurrency('5');
     setPlatform('openai');
     setAuthType('api_key');
     setOauthMode('browser');
@@ -206,6 +225,10 @@ export function MyAccountsPage({ onNotify }: Props) {
     const acc = entry.account;
     setEditingId(acc.id);
     setName(acc.name);
+    setNote(acc.note ?? '');
+    setAccountPriority(String(acc.priority));
+    setAccountWeight(String(Math.max(1, acc.weight ?? 100)));
+    setAccountConcurrency(acc.concurrency_limit ? String(acc.concurrency_limit) : '');
     setPlatform(acc.platform || 'openai');
     setAuthType(acc.credential_kind.startsWith('oauth') ? 'oauth' : 'api_key');
     setOauthMode('browser');
@@ -399,6 +422,19 @@ export function MyAccountsPage({ onNotify }: Props) {
       return;
     }
 
+    const priority = Number(accountPriority);
+    const weight = Number(accountWeight);
+    const concurrency = accountConcurrency.trim() ? Number(accountConcurrency) : null;
+    const max = 0xffffffff;
+    if (!Number.isInteger(weight) || weight < 1 || weight > max) {
+      onNotify('同级权重须为正整数', 'error');
+      return;
+    }
+    if (!Number.isInteger(priority) || priority < 0 || priority > max ||
+      (concurrency != null && (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > max))) {
+      onNotify('优先级须为非负整数，并发上限须为正整数或留空', 'error');
+      return;
+    }
     const allowedModels = restrictModels ? selectedAllowedModels : [];
     const defaultProtocols: Protocol[] =
       platform === 'openai' && authType === 'oauth'
@@ -410,11 +446,13 @@ export function MyAccountsPage({ onNotify }: Props) {
       await upsertUserSelfAccount({
         ...(editingId ? { id: editingId } : {}),
         name: name.trim(),
+        note: note.trim(),
         platform,
         account_type: authType,
         role: 'primary',
-        priority: 0,
-        weight: 100,
+        priority,
+        concurrency_limit: concurrency,
+        weight,
         base_url: baseUrl.trim(),
         enabled_protocols: defaultProtocols,
         allowed_models: allowedModels,
@@ -443,6 +481,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         account_type: acc.account_type || 'api_key',
         role: acc.role,
         priority: acc.priority,
+        concurrency_limit: acc.concurrency_limit ?? null,
         weight: acc.weight,
         base_url: acc.runtime.endpoint.base_url,
         enabled_protocols: acc.runtime.endpoint.enabled_protocols,
@@ -469,23 +508,6 @@ export function MyAccountsPage({ onNotify }: Props) {
       await load();
     } catch (e) {
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
-  }
-
-  async function runTest() {
-    if (!testTarget) return;
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const res = await testUserSelfAccountConnection(testTarget.account.id, {
-        mode: testMode,
-        model: testModel.trim() || undefined,
-      });
-      setTestResult(res);
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      setTesting(false);
     }
   }
 
@@ -516,7 +538,13 @@ export function MyAccountsPage({ onNotify }: Props) {
         </div>
       </div>
 
-      {items.length === 0 ? (
+      {items.length === 0 && loading ? (
+        <LoadingSkeleton layout="cards" label="正在加载我的自建账号" />
+      ) : items.length === 0 && loadError ? (
+        <div role="alert" className="surface-card rounded-2xl p-8 text-center text-xs text-rose-500">
+          {loadError}
+        </div>
+      ) : items.length === 0 ? (
         <div className="surface-card rounded-2xl p-12 text-center">
           <KeyRound className="mx-auto h-9 w-9 text-neutral-400" />
           <p className="mt-3 text-sm font-medium text-neutral-800 dark:text-neutral-200">
@@ -531,6 +559,29 @@ export function MyAccountsPage({ onNotify }: Props) {
           {items.map((entry) => {
             const acc = entry.account;
             const enabledFlag = acc.enabled ?? true;
+            const now = Date.now();
+            const activeUntil = (date?: string | null) => date != null && Date.parse(date) > now;
+            const quotaReached = (used?: number | null, reset?: string | null, threshold = 100) =>
+              threshold > 0 && used != null && used >= threshold && (!reset || activeUntil(reset));
+            const quota = acc.oauth_quota;
+            const quotaLimited = Boolean(quota && (
+              (!quota.window_5h_absent && quotaReached(quota.window_5h_used_pct, quota.window_5h_reset_at, acc.auto_pause_5h_threshold ?? 100)) ||
+              quotaReached(quota.window_7d_used_pct, quota.window_7d_reset_at, acc.auto_pause_7d_threshold ?? 100)
+            ));
+            const accountStatus = acc.auth_error ? '凭据失效'
+              : !enabledFlag ? '已停用'
+              : activeUntil(acc.temp_unschedulable_until) ? '临时不可用'
+              : activeUntil(acc.rate_limit_reset_at) ? '限流'
+              : activeUntil(acc.overload_until) ? '过载'
+              : quotaLimited ? '额度已达上限'
+              : '正常';
+            const resumeAt = accountStatus === '临时不可用' ? acc.temp_unschedulable_until
+              : accountStatus === '限流' ? acc.rate_limit_reset_at
+              : accountStatus === '过载' ? acc.overload_until : undefined;
+            const statusTip = acc.auth_error || [
+              accountStatus === '临时不可用' ? acc.temp_unschedulable_reason : undefined,
+              resumeAt ? `预计恢复 ${new Date(resumeAt).toLocaleString()}` : undefined,
+            ].filter(Boolean).join(' · ') || undefined;
             const supportedProtos = Object.entries(acc.probe_results || {})
               .filter(([, st]) => st?.status === 'supported')
               .map(([p]) => PROTOCOL_SHORT_LABELS[p as Protocol] ?? p);
@@ -561,12 +612,27 @@ export function MyAccountsPage({ onNotify }: Props) {
                     />
                   </div>
 
+                  {acc.note && (
+                    <p title={acc.note} className="mt-2 line-clamp-2 whitespace-pre-wrap break-words text-xs text-neutral-600 dark:text-neutral-300">
+                      {acc.note}
+                    </p>
+                  )}
+
                   <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
+                    <span title={statusTip} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${accountStatus === '正常'
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : acc.auth_error ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                      : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'}`}>
+                      {accountStatus}
+                    </span>
                     <span className="rounded bg-cyan-500/12 px-2 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
                       {acc.credential_kind.startsWith('oauth') ? 'OAuth 授权' : 'API Key'}
                     </span>
                     <span className="rounded bg-neutral-100 px-2 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                       模型 {acc.allowed_models?.length ? acc.allowed_models.length : acc.upstream_models?.length || '全部'}
+                    </span>
+                    <span className="rounded bg-neutral-100 px-2 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
+                      P{acc.priority} · 权重 {Math.max(1, acc.weight ?? 100)} · 并发 {entry.active_concurrency ?? 0}/{acc.concurrency_limit || '∞'}
                     </span>
                     {supportedProtos.length > 0 ? (
                       supportedProtos.map((label) => (
@@ -628,21 +694,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const isCodex = (acc.runtime.endpoint.base_url || '')
-                        .toLowerCase()
-                        .includes('/backend-api/codex');
-                      const nonImage = (acc.upstream_models || []).find(
-                        (m) =>
-                          !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(
-                            m,
-                          ),
-                      );
-                      setTestTarget(entry);
-                      setTestMode(isCodex ? 'responses' : 'chat');
-                      setTestModel(nonImage || (isCodex ? 'gpt-5.4' : acc.upstream_models?.[0] || ''));
-                      setTestResult(null);
-                    }}
+                    onClick={() => setTestTarget(acc)}
                     className="btn-secondary h-7.5 px-2.5 text-[11px]"
                   >
                     <FlaskConical className="h-3 w-3 text-emerald-500" />
@@ -724,6 +776,38 @@ export function MyAccountsPage({ onNotify }: Props) {
                 }))}
               />
             </div>
+          </div>
+
+          <label className="block space-y-1.5 text-neutral-600 dark:text-neutral-300">
+            <span className="font-medium">备注（可选）</span>
+            <textarea
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              rows={2}
+              placeholder="例如：团队订阅、用途或续费日期"
+              className="input-field min-h-16 resize-y px-3 py-2 text-xs"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <label className="space-y-1.5">
+              <span className="block font-medium text-neutral-600 dark:text-neutral-300">优先级</span>
+              <input type="number" min={0} step={1} value={accountPriority} onChange={(event) => setAccountPriority(event.target.value)}
+                className="input-field h-9 px-3 text-xs" />
+              <span className="block text-[11px] text-neutral-500">数字越小越优先</span>
+            </label>
+            <label className="space-y-1.5">
+              <span className="block font-medium text-neutral-600 dark:text-neutral-300">同级权重</span>
+              <input type="number" min={1} step={1} value={accountWeight} onChange={(event) => setAccountWeight(event.target.value)}
+                className="input-field h-9 px-3 text-xs" />
+              <span className="block text-[11px] text-neutral-500">同级流量按权重和空闲并发分配</span>
+            </label>
+            <label className="space-y-1.5">
+              <span className="block font-medium text-neutral-600 dark:text-neutral-300">账号并发上限</span>
+              <input type="number" min={1} step={1} value={accountConcurrency} onChange={(event) => setAccountConcurrency(event.target.value)}
+                placeholder="不限" className="input-field h-9 px-3 text-xs" />
+              <span className="block text-[11px] text-neutral-500">留空表示不限</span>
+            </label>
           </div>
 
           {SELF_PLATFORMS.find((p) => p.id === platform)?.supportsOAuth && (
@@ -1106,85 +1190,18 @@ export function MyAccountsPage({ onNotify }: Props) {
         </div>
       </Dialog>
 
-      {/* Test Connection Modal */}
-      <Dialog
-        open={Boolean(testTarget)}
-        onClose={() => setTestTarget(null)}
-        title={`连接测试 · ${testTarget?.account.name || ''}`}
-        maxWidthClass="max-w-md"
-      >
-        {testTarget && (
-          <div className="space-y-4 text-xs">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1.5 block font-medium text-neutral-600 dark:text-neutral-300">
-                  测试模式
-                </label>
-                <Select
-                  size="sm"
-                  value={testMode}
-                  onChange={(v) => setTestMode(v as typeof testMode)}
-                  options={[
-                    { value: 'chat', label: 'Chat Completions' },
-                    { value: 'responses', label: 'Responses API' },
-                    { value: 'image', label: '图像生成 (Images)' },
-                    { value: 'anthropic', label: 'Anthropic Messages' },
-                    { value: 'gemini', label: 'Gemini GenAI' },
-                    { value: 'protocol', label: '自动协议探测' },
-                  ]}
-                />
-              </div>
-              <div>
-                <label className="mb-1.5 block font-medium text-neutral-600 dark:text-neutral-300">
-                  测试模型
-                </label>
-                <input
-                  value={testModel}
-                  onChange={(e) => setTestModel(e.target.value)}
-                  placeholder="留空自动挑选"
-                  className="input-field font-mono-num h-9 px-2.5 text-xs"
-                />
-              </div>
-            </div>
-            {testResult && (
-              <div
-                className={`rounded-xl border p-3 text-[11px] ${
-                  testResult.ok
-                    ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
-                    : 'border-rose-500/30 bg-rose-500/8 text-rose-700 dark:text-rose-300'
-                }`}
-              >
-                <div className="font-semibold">
-                  {testResult.ok ? '✓ 连接正常' : '✕ 测试失败'} · 耗时 {testResult.latency_ms}ms
-                </div>
-                {testResult.output_text && (
-                  <div className="mt-1 line-clamp-3 text-neutral-600 dark:text-neutral-300">
-                    {testResult.output_text}
-                  </div>
-                )}
-                {testResult.error && <div className="mt-1">{testResult.error}</div>}
-              </div>
-            )}
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setTestTarget(null)}
-                className="btn-secondary h-8.5 px-3.5 text-xs"
-              >
-                关闭
-              </button>
-              <button
-                type="button"
-                disabled={testing}
-                onClick={() => void runTest()}
-                className="btn-primary h-8.5 px-4 text-xs"
-              >
-                {testing ? '测试中...' : '开始测试'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Dialog>
+      {testTarget && (
+        <ChannelTestModal
+          account={testTarget}
+          open
+          accountLabel="自建账号"
+          onClose={() => setTestTarget(null)}
+          onProbed={() => void load(true)}
+          onNotify={onNotify}
+          testConnection={testUserSelfAccountConnection}
+          fetchModels={(id) => fetchUserAccountModels({ account_id: id })}
+        />
+      )}
     </div>
   );
 }

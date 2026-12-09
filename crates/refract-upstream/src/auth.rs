@@ -143,6 +143,7 @@ pub fn extract_openai_jwt_org_id(jwt: &str) -> Option<String> {
 }
 
 impl OAuthTokenState {
+
     pub fn is_expiring(&self, now_epoch_secs: i64) -> bool {
         now_epoch_secs + REFRESH_SKEW_SECS >= self.expires_at_epoch_secs
     }

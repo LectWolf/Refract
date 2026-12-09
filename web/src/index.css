@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+@keyframes show-loading {
+  from { visibility: visible; }
+  to { visibility: visible; }
+}
+
+.delayed-loading {
+  visibility: hidden;
+  animation: show-loading 0s 100ms forwards;
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {

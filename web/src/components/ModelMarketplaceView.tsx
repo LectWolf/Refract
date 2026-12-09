@@ -21,6 +21,7 @@ import { HoverCard } from './HoverCard';
 import { ModelIcon } from './ModelIcon';
 import { PlatformIcon } from './PlatformIcon';
 import { SegmentedControl } from './ui/SegmentedControl';
+import { LoadingSkeleton } from './ui/LoadingSkeleton';
 
 function VendorBadge({ vendor }: { vendor: string }) {
   const styles: Record<string, string> = {
@@ -294,6 +295,7 @@ interface ModelMarketplaceViewProps {
 
 export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketplaceViewProps) {
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
+  const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'chat' | 'image'>('all');
   const [selectedGroupSlug, setSelectedGroupSlug] = useState<string>('');
@@ -308,7 +310,8 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
           setSelectedGroupSlug((cur) => cur || preferred.slug);
         }
       })
-      .catch(() => setCatalog(null));
+      .catch(() => setCatalog(null))
+      .finally(() => setLoadingCatalog(false));
   }, []);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -353,6 +356,8 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
     onNotify?.(`已复制模型 ID：${text}`, 'success');
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
   };
+
+  if (loadingCatalog) return <LoadingSkeleton layout="cards" label="正在加载模型广场" />;
 
   return (
     <div className={compact ? 'space-y-5' : ''}>

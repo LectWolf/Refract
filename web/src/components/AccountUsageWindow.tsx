@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Clock, KeyRound, RefreshCw } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
 import { formatCny, formatCnyShort, formatCompactTokens } from '../lib/format';
-import type { AccountQuotaWindowStats, OAuthQuotaSnapshot } from '../lib/types';
+import type { AccountQuotaWindowStats, AccountWithHealth, BalanceProbeResult, OAuthQuotaSnapshot } from '../lib/types';
 
 interface Props {
   isOAuth: boolean;
@@ -95,16 +95,20 @@ function WindowRow({
   resetsAt,
   stats,
   nowMs,
+  amount,
+  stale = false,
 }: {
   label: string;
-  tone: 'indigo' | 'emerald';
+  tone: 'indigo' | 'emerald' | 'violet';
   utilization: number | null | undefined;
   resetsAt?: string | null;
   stats?: AccountQuotaWindowStats | null;
   nowMs: number;
+  amount?: string;
+  stale?: boolean;
 }) {
   const pct = Math.max(0, Math.round(utilization ?? 0));
-  const barWidth = `${Math.min(pct, 100)}%`;
+  const barWidth = `${Math.min(100, Math.max(0, utilization ?? 0))}%`;
   const barColor =
     pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-emerald-500';
   const pctColor =
@@ -116,35 +120,40 @@ function WindowRow({
   const badgeCls =
     tone === 'indigo'
       ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
-      : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300';
+      : tone === 'violet'
+        ? 'bg-violet-500/12 text-violet-600 dark:text-violet-300'
+        : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300';
 
-  const resetLabel = formatResetCountdown(resetsAt, pct, nowMs);
-  const hasEstimate = Boolean(stats?.total_tokens && resetsAt && pct > 0 && pct <= 100 && new Date(resetsAt).getTime() > nowMs);
-  const estimatedTokens = hasEstimate && stats ? Math.round(stats.total_tokens * 100 / pct) : null;
+  const resetLabel = formatResetCountdown(resetsAt, utilization ?? 0, nowMs);
+  const estimateRatio = utilization != null && utilization > 0 && utilization <= 100 ? 100 / utilization : 0;
+  const hasEstimate = Boolean(!stale && stats?.total_tokens && resetsAt && estimateRatio && new Date(resetsAt).getTime() > nowMs);
+  const estimatedTokens = hasEstimate && stats ? Math.round(stats.total_tokens * estimateRatio) : null;
   const estimatedValue = hasEstimate && stats?.value_nano_cny != null
-    ? Math.round(stats.value_nano_cny * 100 / pct)
+    ? Math.round(stats.value_nano_cny * estimateRatio)
     : null;
 
   return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[10px]">
+    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[10px]" title={resetsAt ? `重置 ${new Date(resetsAt).toLocaleString()}` : undefined}>
       <div className="flex items-center gap-1 whitespace-nowrap">
         <span className={`w-6 shrink-0 rounded px-1 text-center text-[10px] font-semibold ${badgeCls}`}>
           {label}
         </span>
         {utilization != null && (
           <>
-            <div className="h-1.5 w-7 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
+            <div role="progressbar" aria-label={`${label} 额度使用率`} aria-valuenow={Math.min(pct, 100)} className="h-1.5 w-7 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
               <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: barWidth }} />
             </div>
             <span className={`w-6 shrink-0 text-right font-semibold ${pctColor}`}>
-              {pct > 999 ? '>999%' : `${pct}%`}
+              {pct > 999 ? '>999%' : utilization > 0 && utilization < 1 ? '<1%' : `${pct}%`}
             </span>
             <span className="min-w-11 text-neutral-500 dark:text-neutral-400">{resetLabel}</span>
           </>
         )}
       </div>
+      {amount && <span className="whitespace-nowrap text-neutral-500 dark:text-neutral-400">{amount}</span>}
+      {stale && <span className="text-amber-600 dark:text-amber-400">上次数据</span>}
       {stats && stats.requests > 0 && (
-        <Tooltip content={`${stats.requests} 次请求 · ${stats.total_tokens.toLocaleString()} tokens${stats.value_nano_cny != null ? ` · 已用参考价值 ${formatCnyShort(stats.value_nano_cny)}` : ''}${estimatedTokens != null ? ' · 预估按当前窗口用量与上游使用率线性外推' : ''}`}>
+        <Tooltip content={`${stats.requests} 次请求 · ${stats.total_tokens.toLocaleString()} tokens${stats.value_nano_cny != null ? ` · 已用参考价值 ${formatCnyShort(stats.value_nano_cny)}` : ''}${estimatedTokens != null ? ' · 按 Refract 近期日志内的窗口用量与上游使用率线性估算' : ''}`}>
           <span className="cursor-help whitespace-nowrap text-neutral-600 dark:text-neutral-300">
             {formatCompactTokens(stats.total_tokens)}
             {estimatedTokens == null ? ' tok' : (
@@ -156,6 +165,42 @@ function WindowRow({
           </span>
         </Tooltip>
       )}
+    </div>
+  );
+}
+
+export function BalanceUsageWindows({ result, stats }: {
+  result: BalanceProbeResult;
+  stats?: AccountWithHealth['balance_window_stats'];
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasReset = Boolean(result.windows?.some((period) => period.resets_at));
+  useEffect(() => {
+    if (!hasReset) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [hasReset]);
+  if (!result.windows?.length && !result.window_error) return null;
+
+  const symbol = result.currency === 'USD' ? '$' : '';
+  return (
+    <div className="space-y-1">
+      {result.windows?.map((window) => (
+        <WindowRow
+          key={window.period}
+          label={window.period === 'monthly' ? '月' : window.period}
+          tone={window.period === '5h' ? 'indigo' : window.period === '7d' ? 'emerald' : 'violet'}
+          utilization={window.used / window.limit * 100}
+          resetsAt={window.resets_at}
+          nowMs={nowMs}
+          amount={window.unit === 'credits'
+            ? `${window.used.toLocaleString()} / ${window.limit.toLocaleString()} 积分`
+            : `${symbol}${window.used.toFixed(2)} / ${symbol}${window.limit.toFixed(2)}`}
+          stats={stats?.[window.period]}
+          stale={window.period === 'monthly' && Boolean(result.window_error)}
+        />
+      ))}
+      {result.window_error && <span className="text-[10px] text-amber-600 dark:text-amber-400" title={result.window_error}>月度刷新失败</span>}
     </div>
   );
 }

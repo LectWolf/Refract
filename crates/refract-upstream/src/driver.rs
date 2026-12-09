@@ -419,11 +419,20 @@ impl UpstreamDriver {
             .await?;
 
         let rate_limits = parse_rate_limit_headers(resp.headers());
-        let byte_stream = resp.bytes_stream();
+        let http_version = resp.version();
+        let byte_stream = resp.bytes_stream().map(move |item| {
+            item.map_err(|err| {
+                CanonicalError::new(
+                    ErrorKind::StreamInterrupted,
+                    502,
+                    format!("upstream {http_version:?} stream read error: {}", err.without_url()),
+                )
+            })
+        });
         let (audit_tx, audit_rx) = oneshot::channel();
         let warnings_clone = warnings.clone();
 
-        let out_stream: ByteChunkStream = match call.execution_path {
+        let mut out_stream: ByteChunkStream = match call.execution_path {
             ExecutionPath::FastPath => {
                 let tap = passthrough_tap(call.upstream)?;
                 Box::pin(async_stream_fast_path(
@@ -450,8 +459,23 @@ impl UpstreamDriver {
             }
         };
 
+        let first = match out_stream.next().await {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(mut err)) => {
+                if err.kind == ErrorKind::StreamInterrupted {
+                    err.kind = ErrorKind::UpstreamUnavailable;
+                }
+                return Err(err);
+            }
+            None => return Err(CanonicalError::new(
+                ErrorKind::UpstreamUnavailable,
+                502,
+                format!("upstream {http_version:?} stream ended before producing output"),
+            )),
+        };
+
         Ok(UpstreamStreamOutcome {
-            stream: out_stream,
+            stream: Box::pin(futures_util::stream::once(async move { Ok(first) }).chain(out_stream)),
             audit_rx,
             warnings,
             execution_path: call.execution_path,
@@ -741,7 +765,7 @@ impl UpstreamDriver {
 
 fn async_stream_fast_path(
     started: Instant,
-    mut upstream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+    mut upstream: impl Stream<Item = Result<Bytes, CanonicalError>> + Unpin + Send + 'static,
     mut tap: Box<dyn refract_codec::PassthroughTap>,
     warnings: Vec<DegradeWarning>,
     rate_limits: Option<UpstreamRateLimitSnapshot>,
@@ -766,12 +790,7 @@ fn async_stream_fast_path(
                         break;
                     }
                 }
-                Err(e) => {
-                    let err = CanonicalError::new(
-                        ErrorKind::StreamInterrupted,
-                        502,
-                        format!("upstream stream read error: {e}"),
-                    );
+                Err(err) => {
                     terminal_error = Some(err.clone());
                     let _ = tx.send(Err(err)).await;
                     break;
@@ -800,7 +819,7 @@ fn async_stream_fast_path(
 
 fn async_stream_ir_path(
     started: Instant,
-    mut upstream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+    mut upstream: impl Stream<Item = Result<Bytes, CanonicalError>> + Unpin + Send + 'static,
     mut decoder: Box<dyn refract_codec::StreamDecoder>,
     mut encoder: Box<dyn refract_codec::StreamEncoder>,
     warnings: Vec<DegradeWarning>,
@@ -814,11 +833,14 @@ fn async_stream_ir_path(
         let mut usage = NormalizedUsage::default();
         let mut stop_reason = None;
         let mut terminal_error = None;
+        let mut received_body = false;
 
         while let Some(item) = upstream.next().await {
             match item {
+                Ok(chunk) if chunk.is_empty() => continue,
                 Ok(chunk) => match decoder.feed(&chunk) {
                     Ok(events) => {
+                        received_body = true;
                         if !emit_ir_events(
                             &events,
                             &mut encoder,
@@ -841,12 +863,7 @@ fn async_stream_ir_path(
                         break;
                     }
                 },
-                Err(e) => {
-                    let err = CanonicalError::new(
-                        ErrorKind::StreamInterrupted,
-                        502,
-                        format!("upstream stream read error: {e}"),
-                    );
+                Err(err) => {
                     terminal_error = Some(err.clone());
                     let _ = tx.send(Err(err)).await;
                     break;
@@ -854,7 +871,7 @@ fn async_stream_ir_path(
             }
         }
 
-        if terminal_error.is_none()
+        if received_body && terminal_error.is_none()
             && let Ok(tail_events) = decoder.finish()
         {
             let _ = emit_ir_events(

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { PublicNavbar } from '../components/PublicNavbar';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { getPublicCatalog, getUserApiKey, getV1Models } from '../lib/api';
 import type { AuthUser, PublicCatalog } from '../lib/types';
 
@@ -400,7 +401,7 @@ curl ${apiBaseV1}/chat/completions \\
       {/* Model Marketplace */}
       {!isDocsRoute && (
         <section className="mx-auto max-w-[1680px] px-4 py-12 sm:px-6 lg:px-8">
-          <Suspense fallback={<p className="py-8 text-center text-xs text-neutral-500">正在加载模型广场…</p>}>
+          <Suspense fallback={<LoadingSkeleton layout="cards" label="正在加载模型广场" />}>
             <ModelMarketplaceView />
           </Suspense>
         </section>

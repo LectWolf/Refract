@@ -727,6 +727,29 @@ export async function setAccountBalanceProbe(
   });
 }
 
+export function startOpenDesignAuthorization(
+  id: string,
+  settings: Pick<BalanceProbeConfig, 'interval_secs' | 'low_balance_threshold'>,
+  signal: AbortSignal,
+): Promise<{ session_id: string; activation_url: string; user_code: string; expires_at: string; poll_interval_secs: number }> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/open-design/authorize`, {
+    method: 'POST',
+    body: JSON.stringify(settings),
+    signal,
+  });
+}
+
+export function pollOpenDesignAuthorization(
+  id: string,
+  sessionId: string,
+  signal: AbortSignal,
+): Promise<{ status: 'pending' | 'ended' } | { status: 'approved'; balance?: BalanceProbeResult; balance_error?: string }> {
+  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/open-design/authorize/${encodeURIComponent(sessionId)}`, {
+    method: 'POST',
+    signal,
+  });
+}
+
 export async function probeAllAccountBalances(accountIds?: string[]): Promise<{
   probed: number;
   ok_count: number;

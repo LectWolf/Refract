@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, Check, Coins, Copy, Gift, Users } from 'lucide-react';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import {
   getUserAff,
   normalizeErrorMessage,
@@ -195,7 +196,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
         </div>
 
         {loading ? (
-          <div className="p-8 text-center text-xs text-neutral-400">正在加载邀请返利明细...</div>
+          <LoadingSkeleton layout="table" label="正在加载邀请返利明细" />
         ) : tab === 'invites' ? (
           (data?.invites.length ?? 0) === 0 ? (
             <div className="p-10 text-center text-xs text-neutral-400">暂无邀请用户记录</div>

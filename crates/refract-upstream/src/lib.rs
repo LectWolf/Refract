@@ -1,4 +1,6 @@
 pub mod auth;
+mod command_code;
+pub mod open_design;
 pub mod probe;
 pub mod profile;
 pub mod proxy;
@@ -13,8 +15,10 @@ pub use driver::{
     ByteChunkStream, NonStreamOutcome, StreamAuditReport, UpstreamAccountRuntime, UpstreamCall,
     UpstreamDriver, UpstreamRateLimitSnapshot, UpstreamStreamOutcome, map_http_error,
 };
+pub use command_code::command_code_model_protocols;
+
 pub use probe::{
-    BalanceProbeConfig, BalanceProbeResult, execute_balance_probe, execute_health_probe,
+    BalanceProbeConfig, BalanceProbeResult, balance_probe_preset, execute_balance_probe, execute_health_probe,
     extract_json_number, probe_single_protocol, render_probe_url,
 };
 pub use profile::{

@@ -17,6 +17,82 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn interrupted_stream_fails_over_only_before_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for output in [
+            "",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{output}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+
+    let credentials = Arc::new(CredentialManager::new(Arc::new(
+        HttpOAuthRefresher::default(),
+    )));
+    credentials
+        .upsert(
+            "stream-test",
+            AccountCredential::ApiKey {
+                key: "test".into(),
+                header_style: None,
+            },
+        )
+        .await;
+    let driver = UpstreamDriver::new(Arc::new(HttpClientPool::default()), credentials);
+    let runtime = UpstreamAccountRuntime {
+        account_id: "stream-test".into(),
+        endpoint: ProtocolEndpointConfig::new(format!("http://{addr}"))
+            .with_enabled_protocol(Protocol::OpenAiChat),
+        capabilities: CapabilityFlags::default(),
+        proxy: AccountProxyConfig::Direct,
+        profile: ProfileKind::Generic,
+    };
+    let call = || UpstreamCall {
+        ingress: Protocol::OpenAiChat,
+        upstream: Protocol::OpenAiChat,
+        execution_path: ExecutionPath::FastPath,
+        model: "test".into(),
+        raw_body: Bytes::from_static(
+            br#"{"model":"test","stream":true,"messages":[{"role":"user","content":"hello"}]}"#,
+        ),
+        extra_headers: Vec::new(),
+        path_suffix: None,
+    };
+    let decode = DecodeContext::default();
+    let Err(early) = driver.send_chat_stream(&runtime, call(), &decode).await else {
+        panic!("a body interrupted before output must fail before committing the response");
+    };
+    assert!(early.message.contains("HTTP/1.1 stream read error"));
+    assert_eq!(
+        early.retry_disposition(FirstByteBarrier::PreFirstByte),
+        RetryDisposition::FailoverNextAccount
+    );
+
+    let mut output = driver
+        .send_chat_stream(&runtime, call(), &decode)
+        .await
+        .unwrap();
+    assert!(output.stream.next().await.unwrap().is_ok());
+    let late = output.stream.next().await.unwrap().unwrap_err();
+    assert_eq!(late.kind, ErrorKind::StreamInterrupted);
+    let audit = output.audit_rx.await.unwrap();
+    assert_eq!(
+        late.retry_disposition(audit.barrier),
+        RetryDisposition::PostFirstByteFatal
+    );
+}
+
+#[tokio::test]
 async fn driver_maps_503_api_error_for_pre_first_byte_failover() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -34,7 +110,9 @@ async fn driver_maps_503_api_error_for_pre_first_byte_failover() {
         sock.write_all(resp.as_bytes()).await.unwrap();
     });
 
-    let creds = Arc::new(CredentialManager::new(Arc::new(HttpOAuthRefresher::default())));
+    let creds = Arc::new(CredentialManager::new(Arc::new(
+        HttpOAuthRefresher::default(),
+    )));
     creds
         .upsert(
             "acc_pri",
@@ -110,7 +188,9 @@ async fn driver_executes_fast_path_and_cross_protocol_ir_path_streams() {
         }
     });
 
-    let creds = Arc::new(CredentialManager::new(Arc::new(HttpOAuthRefresher::default())));
+    let creds = Arc::new(CredentialManager::new(Arc::new(
+        HttpOAuthRefresher::default(),
+    )));
     creds
         .upsert(
             "acc_1",

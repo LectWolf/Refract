@@ -18,7 +18,6 @@ import {
   Image as ImageIcon,
   Info,
   Layers,
-  Loader2,
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -26,6 +25,7 @@ import { HoverCard } from '../components/HoverCard';
 import { ModelIcon } from '../components/ModelIcon';
 import { DatePicker } from '../components/ui/DatePicker';
 import { Dialog } from '../components/ui/Dialog';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
@@ -951,7 +951,7 @@ export function UsageRecordsPage({
         </div>
 
         {loading ? (
-          <div className="px-5 py-8 text-center text-xs text-neutral-400">正在加载使用记录...</div>
+          <LoadingSkeleton layout="table" label="正在加载使用记录" />
         ) : activeTab === 'details' ? (
           <>
             <div className="hidden overflow-x-auto md:block">
@@ -1790,10 +1790,7 @@ export function UsageRecordsPage({
         {userBillingModal && (
           <div className="space-y-4 text-xs">
             {userBillingModal.loading ? (
-              <div className="flex items-center gap-2 py-8 justify-center text-neutral-400">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在加载该用户充值与兑换明细...
-              </div>
+              <LoadingSkeleton layout="dialog" label="正在加载用户充值与兑换明细" />
             ) : userBillingModal.records.length === 0 ? (
               <div className="rounded-xl border border-neutral-200/80 py-8 text-center text-neutral-400 dark:border-white/10">
                 暂无充值或兑换记录
@@ -1943,9 +1940,11 @@ function UsageHeatmapCard({
         />
       </div>
 
-      {displayCells.length === 0 ? (
+      {displayCells.length === 0 && loading ? (
+        <LoadingSkeleton layout="dialog" label="正在生成用量热力图" />
+      ) : displayCells.length === 0 ? (
         <div className="flex h-36 items-center justify-center rounded-xl border border-dashed border-neutral-200 text-xs text-neutral-400 dark:border-white/10">
-          {loading ? '正在生成用量热力图...' : '所选时间范围内暂无统计样本'}
+          所选时间范围内暂无统计样本
         </div>
       ) : (
         <div className="overflow-x-auto pb-0.5 sm:overflow-visible">

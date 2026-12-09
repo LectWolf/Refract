@@ -21,6 +21,7 @@ import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon, getPlatformPillClass } from '../components/PlatformIcon';
 import { UseKeyModal } from '../components/UseKeyModal';
 import { Dialog } from '../components/ui/Dialog';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Switch } from '../components/ui/Switch';
@@ -62,6 +63,7 @@ interface Props {
 
 export function ApiKeysPage({ onNotify }: Props) {
   const [keys, setKeys] = useState<UserApiKeyItem[]>([]);
+  const [loadingKeys, setLoadingKeys] = useState(true);
   const [groups, setGroups] = useState<UserGroupOption[]>([]);
   const [pricingRules, setPricingRules] = useState<ModelPriceRule[]>([]);
   const [siteEndpoints, setSiteEndpoints] = useState<{
@@ -118,13 +120,15 @@ export function ApiKeysPage({ onNotify }: Props) {
           .then(setSelfAccounts)
           .catch(() => setSelfAccounts([]));
       }
-      if (res.groups.length > 0 && !res.groups.some((g) => g.slug === keyGroup)) {
-        setKeyGroup(res.groups[0].slug);
+      if (res.groups.length > 0) {
+        setKeyGroup((current) => res.groups.some((group) => group.slug === current) ? current : res.groups[0].slug);
       }
     } catch (e) {
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      setLoadingKeys(false);
     }
-  }, [onNotify, keyGroup]);
+  }, [onNotify]);
 
   useEffect(() => {
     void loadKeys();
@@ -579,7 +583,7 @@ export function ApiKeysPage({ onNotify }: Props) {
       )}
 
       {/* Keys Table (Desktop) + Card Rows (Mobile) */}
-      <div className="surface-card overflow-hidden rounded-2xl">
+      {loadingKeys ? <LoadingSkeleton label="正在加载 API 密钥" /> : <div className="surface-card overflow-hidden rounded-2xl">
         <div className="hidden overflow-x-auto md:block">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-neutral-200/80 bg-[#F8F9FA] text-[11px] uppercase tracking-wider text-neutral-400 dark:border-white/8 dark:bg-[#141417]">
@@ -860,7 +864,7 @@ export function ApiKeysPage({ onNotify }: Props) {
             }}
           />
         )}
-      </div>
+      </div>}
 
       {/* Create / Edit Key Dialog */}
       <Dialog

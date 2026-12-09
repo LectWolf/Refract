@@ -15,12 +15,12 @@ use crate::{
     group::GroupConfig,
     pool::{
         AccountHealth, AccountRole, AccountSchedulingConstraints, AccountSlot,
-        matches_model_pattern, resolve_wildcard_map,
+        load_adjusted_weight, matches_model_pattern, resolve_wildcard_map, weighted_index,
     },
     sticky::{InMemoryStickyStore, StickyStore},
 };
 
-const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(1800);
+pub const ACCOUNT_STICKY_TTL: Duration = Duration::from_secs(3600);
 
 fn current_epoch_secs() -> i64 {
     SystemTime::now()
@@ -29,12 +29,7 @@ fn current_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+
 
 #[derive(Debug, Clone)]
 pub struct RouteRequest {
@@ -64,7 +59,7 @@ struct RouterState {
     constraints: HashMap<String, AccountSchedulingConstraints>,
 }
 
-/// Layer 3 group/priority/primary-backup router with Fast-Path preference & auto-failback probing.
+/// Layer 3 group router with weighted priority pools and auto-failback probing.
 pub struct RouterEngine {
     state: RwLock<RouterState>,
     sticky: Arc<dyn StickyStore>,
@@ -123,6 +118,30 @@ impl RouterEngine {
             .read()
             .ok()
             .and_then(|g| g.constraints.get(account_id).cloned())
+    }
+
+    pub fn set_account_auth_error(&self, account_id: &str, auth_error: bool) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.constraints.entry(account_id.to_string()).or_default().auth_error = auth_error;
+        }
+    }
+
+    pub fn set_provider_quota(&self, account_id: &str, quota: crate::pool::AccountProviderQuota) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.constraints.entry(account_id.to_string()).or_default().provider_quota = quota;
+        }
+    }
+
+    pub fn next_routing_sequence(&self) -> u64 {
+        self.rr_counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn session_account(&self, key: &str, now: Instant) -> Option<String> {
+        self.sticky.get(key, now)
+    }
+
+    pub fn remember_session(&self, key: String, id: String, now: Instant) {
+        self.sticky.set(key, id, ACCOUNT_STICKY_TTL, now);
     }
 
     pub fn set_temp_unschedulable(
@@ -220,14 +239,6 @@ impl RouterEngine {
             entry.active_inflight = inflight;
         }
     }
-
-    pub fn mark_account_used(&self, account_id: &str) {
-        if let Ok(mut guard) = self.state.write() {
-            let entry = guard.constraints.entry(account_id.to_string()).or_default();
-            entry.last_used_epoch_ms = current_epoch_ms();
-        }
-    }
-
     pub fn has_healthy_account(&self, group_id: &str) -> bool {
         self.state.read().ok().is_some_and(|g| {
             g.accounts.values().any(|a| {
@@ -240,13 +251,23 @@ impl RouterEngine {
         })
     }
 
-    /// Selects the highest-priority healthy account (Layer 1 model routing -> Sticky -> Load/Weight/LRU pool),
-    /// respecting temporary unschedulable windows, 5h/7d quotas, and FastPath preference.
+    /// Selects a healthy account using model pinning, role, priority, session affinity,
+    /// and load-adjusted weights, subject to quota and availability limits.
     pub fn select_account(
         &self,
         req: &RouteRequest,
         excluded: &[String],
         now: Instant,
+    ) -> Result<RouteDecision, CanonicalError> {
+        self.select_account_with_sticky(req, excluded, now, None)
+    }
+
+    pub fn select_account_with_sticky(
+        &self,
+        req: &RouteRequest,
+        excluded: &[String],
+        now: Instant,
+        persisted_sticky: Option<&str>,
     ) -> Result<RouteDecision, CanonicalError> {
         let now_epoch = current_epoch_secs();
         let guard = self
@@ -291,48 +312,57 @@ impl RouterEngine {
                 .get(&slot.id)
                 .is_none_or(|c| c.is_available_for(&req.requested_model, now_epoch))
         };
+        let sequence = self.next_routing_sequence();
+        let candidate = |slot: &AccountSlot| {
+            let (protocol, path) = slot.endpoint
+                .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)?;
+            let (inflight, limit) = guard.constraints.get(&slot.id)
+                .map_or((0, 0), |c| (c.active_inflight, c.concurrency_limit));
+            let weight = load_adjusted_weight(slot.weight, inflight, limit);
+            Some((protocol, path, weight))
+        };
+        let pick = |mut choices: Vec<(&AccountSlot, Protocol, ExecutionPath, u64)>| {
+            choices.sort_unstable_by(|(a, _, path_a, _), (b, _, path_b, _)| {
+                a.priority.cmp(&b.priority)
+                    .then_with(|| (*path_a != ExecutionPath::FastPath).cmp(&(*path_b != ExecutionPath::FastPath)))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let priority = choices.first()?.0.priority;
+            let eligible = choices.iter().take_while(|(account, _, _, _)| account.priority == priority);
+            let index = weighted_index(eligible.map(|(_, _, _, weight)| *weight), sequence)?;
+            let (slot, upstream_protocol, execution_path, _) = choices[index];
+            Some(RouteDecision {
+                account_id: slot.id.clone(),
+                group_id: req.group_id.clone(),
+                role: slot.role,
+                upstream_protocol,
+                execution_path,
+                sticky_hit: false,
+            })
+        };
 
-        // Layer 1: Group model-to-account pinning (`model_routing`, supports prefix* wildcards).
-        if let Some(pinned_ids) = resolve_wildcard_map(&group.model_routing, &req.requested_model)
-            && !pinned_ids.is_empty()
+        // Explicit model pinning still limits the first pool of candidates.
+        if let Some(ids) = resolve_wildcard_map(&group.model_routing, &req.requested_model)
+            && let Some(decision) = pick(ids.iter()
+                .filter_map(|id| guard.accounts.get(id))
+                .filter(|slot| is_slot_ready(slot))
+                .filter_map(|slot| candidate(slot).map(|(protocol, path, weight)| (slot, protocol, path, weight)))
+                .collect())
         {
-            let mut pinned_candidates: Vec<(&AccountSlot, Protocol, ExecutionPath, u64, i64)> =
-                pinned_ids
-                    .iter()
-                    .filter_map(|aid| guard.accounts.get(aid))
-                    .filter(|slot| is_slot_ready(slot))
-                    .filter_map(|slot| {
-                        let c = guard.constraints.get(&slot.id);
-                        let load = c.map_or(0, |x| x.load_ratio_milli());
-                        let lru = c.map_or(0, |x| x.last_used_epoch_ms);
-                        slot.endpoint
-                            .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
-                            .map(|(proto, path)| (slot, proto, path, load, lru))
-                    })
-                    .collect();
-            if !pinned_candidates.is_empty() {
-                pinned_candidates.sort_by(|a, b| {
-                    a.3.cmp(&b.3)
-                        .then_with(|| a.0.priority.cmp(&b.0.priority))
-                        .then_with(|| a.4.cmp(&b.4))
-                });
-                let (slot, upstream_protocol, execution_path, _, _) = pinned_candidates[0];
-                return Ok(RouteDecision {
-                    account_id: slot.id.clone(),
-                    group_id: req.group_id.clone(),
-                    role: slot.role,
-                    upstream_protocol,
-                    execution_path,
-                    sticky_hit: false,
-                });
-            }
+            return Ok(decision);
         }
 
-        // Layer 2: Sticky Session affinity (with sliding renewal & full routability validation).
+        // Session affinity expires after an hour, including active sessions.
         if let Some(skey) = &req.sticky_key
-            && let Some(acc_id) = self.sticky.get(skey, now)
+            && let Some(acc_id) = persisted_sticky.map(str::to_owned).or_else(|| self.sticky.get(skey, now))
             && let Some(slot) = guard.accounts.get(&acc_id)
             && is_slot_ready(slot)
+            && !guard.accounts.values().any(|candidate| {
+                let higher = (slot.role == AccountRole::Backup && candidate.role == AccountRole::Primary)
+                    || (slot.role == candidate.role && candidate.priority < slot.priority);
+                higher && is_slot_ready(candidate) && candidate.endpoint
+                    .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols).is_some()
+            })
             && let Some((upstream_protocol, execution_path)) = slot
                 .endpoint
                 .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
@@ -347,74 +377,17 @@ impl RouterEngine {
             });
         }
 
-        // Layer 3: Primary pool before Backup pool, sorted by (priority, load_bucket, fast_path, lru_weight).
-        let rr_seed = self.rr_counter.fetch_add(1, Ordering::Relaxed);
-        for target_role in [AccountRole::Primary, AccountRole::Backup] {
-            let mut candidates: Vec<(&AccountSlot, Protocol, ExecutionPath, u64, i64)> = guard
-                .accounts
-                .values()
-                .filter(|slot| slot.role == target_role && is_slot_ready(slot))
-                .filter_map(|slot| {
-                    let c = guard.constraints.get(&slot.id);
-                    // Group load ratio into 10% buckets so LRU + weight spread evenly inside low load bands.
-                    let load_bucket = c.map_or(0, |x| x.load_ratio_milli() / 100);
-                    let lru = c.map_or(0, |x| x.last_used_epoch_ms);
-                    slot.endpoint
-                        .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
-                        .map(|(proto, path)| (slot, proto, path, load_bucket, lru))
-                })
+        for role in [AccountRole::Primary, AccountRole::Backup] {
+            let candidates = guard.accounts.values()
+                .filter(|slot| slot.role == role && is_slot_ready(slot))
+                .filter_map(|slot| candidate(slot).map(|(protocol, path, weight)| (slot, protocol, path, weight)))
                 .collect();
-
-            if candidates.is_empty() {
-                continue;
+            if let Some(decision) = pick(candidates) {
+                if let Some(key) = &req.sticky_key {
+                    self.remember_session(key.clone(), decision.account_id.clone(), now);
+                }
+                return Ok(decision);
             }
-
-            candidates.sort_by(|(a, _, path_a, load_a, lru_a), (b, _, path_b, load_b, lru_b)| {
-                let fast_a = usize::from(*path_a != ExecutionPath::FastPath);
-                let fast_b = usize::from(*path_b != ExecutionPath::FastPath);
-                a.priority
-                    .cmp(&b.priority)
-                    .then_with(|| load_a.cmp(load_b))
-                    .then_with(|| fast_a.cmp(&fast_b))
-                    .then_with(|| b.weight.cmp(&a.weight))
-                    .then_with(|| lru_a.cmp(lru_b))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-
-            // Among candidates tied at the best (priority, load_bucket, fast_path, weight), rotate cleanly or pick LRU.
-            let best_priority = candidates[0].0.priority;
-            let best_load = candidates[0].3;
-            let best_fast = candidates[0].2 == ExecutionPath::FastPath;
-            let best_weight = candidates[0].0.weight;
-            let tied_count = candidates
-                .iter()
-                .take_while(|(s, _, p, l, _)| {
-                    s.priority == best_priority
-                        && *l == best_load
-                        && (*p == ExecutionPath::FastPath) == best_fast
-                        && s.weight == best_weight
-                })
-                .count();
-            let chosen_idx = if candidates[0].4 != candidates[tied_count - 1].4 {
-                0 // Prefer least-recently-used when LRU timestamps differ.
-            } else {
-                (rr_seed as usize) % tied_count
-            };
-            let (slot, upstream_protocol, execution_path, _, _) = candidates[chosen_idx];
-
-            if let Some(skey) = &req.sticky_key {
-                self.sticky
-                    .set(skey.clone(), slot.id.clone(), DEFAULT_STICKY_TTL, now);
-            }
-
-            return Ok(RouteDecision {
-                account_id: slot.id.clone(),
-                group_id: req.group_id.clone(),
-                role: slot.role,
-                upstream_protocol,
-                execution_path,
-                sticky_hit: false,
-            });
         }
 
         Err(CanonicalError::new(
@@ -655,7 +628,7 @@ mod tests {
             require_image: false,
         };
 
-        // Same priority=1: prefers `pri_fast` because it enables FastPath on OpenAiResponses.
+        // The first draw selects the account that directly supports OpenAiResponses.
         let d1 = router.select_account(&req, &[], t0).unwrap();
         assert_eq!(d1.account_id, "pri_fast");
         assert_eq!(d1.execution_path, ExecutionPath::FastPath);
@@ -664,6 +637,21 @@ mod tests {
         let d_sticky = router.select_account(&req, &[], t0 + Duration::from_secs(10)).unwrap();
         assert!(d_sticky.sticky_hit);
         assert_eq!(d_sticky.account_id, "pri_fast");
+
+        // Both direct and convertible channels share traffic at the same priority.
+        let mut direct = make_slot("pri_fast", "grp_openai", AccountRole::Primary, 1, &[Protocol::OpenAiResponses]);
+        direct.weight = 300;
+        router.upsert_account(direct);
+        router.update_account_limits("pri_fast", 5, 100.0, 100.0);
+        let mut unbound = req.clone();
+        unbound.sticky_key = None;
+        let direct_share = || (0..1000).filter(|_| router.select_account(&unbound, &[], t0).unwrap().account_id == "pri_fast").count();
+        assert!((745..=755).contains(&direct_share()));
+        router.update_account_inflight("pri_fast", 4);
+        assert!((370..=380).contains(&direct_share()));
+        router.update_account_inflight("pri_fast", 5);
+        assert_eq!(router.select_account(&req, &[], t0).unwrap().account_id, "pri_1");
+        router.update_account_inflight("pri_fast", 0);
 
         // Simulate 503 Service temporarily unavailable on both Primary accounts before first byte.
         let err_503 = CanonicalError::new(

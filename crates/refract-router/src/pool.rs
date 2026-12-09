@@ -35,6 +35,7 @@ pub fn resolve_wildcard_map<'a, V>(map: &'a BTreeMap<String, V>, model: &str) ->
 /// Dynamic scheduling, temporary isolation, 5h/7d quota, and load tracking per account.
 #[derive(Debug, Clone)]
 pub struct AccountSchedulingConstraints {
+    pub auth_error: bool,
     pub temp_unschedulable_until_epoch: Option<i64>,
     pub temp_unschedulable_reason: Option<String>,
     pub rate_limit_reset_at_epoch: Option<i64>,
@@ -48,12 +49,75 @@ pub struct AccountSchedulingConstraints {
     pub pause_7d_threshold: f64,
     pub active_inflight: u32,
     pub concurrency_limit: u32,
-    pub last_used_epoch_ms: i64,
+    pub provider_quota: AccountProviderQuota,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountProviderQuota {
+    pub windows: Vec<(f64, Option<i64>)>,
+    pub enforce_windows: bool,
+}
+
+impl AccountProviderQuota {
+    pub fn is_exhausted(&self, now: i64) -> bool {
+        self.enforce_windows && self.active_windows(now).any(|pct| pct >= 100.0)
+    }
+
+    fn active_windows(&self, now: i64) -> impl Iterator<Item = f64> + '_ {
+        self.windows.iter().filter_map(move |(pct, resets)| {
+            (pct.is_finite() && resets.is_none_or(|reset| reset > now)).then_some(*pct)
+        })
+    }
+
+}
+
+pub fn load_adjusted_weight(weight: u32, inflight: u32, limit: u32) -> u64 {
+    let weight = u64::from(weight.max(1)) * 1000;
+    if limit == 0 {
+        return (weight / (1 + u64::from(inflight))).max(1);
+    }
+    let available = limit.saturating_sub(inflight);
+    if available == 0 {
+        return 0;
+    }
+    ((u128::from(weight) * u128::from(available) / u128::from(limit)) as u64).max(1)
+}
+
+pub fn weighted_index(weights: impl Iterator<Item = u64> + Clone, sequence: u64) -> Option<usize> {
+    let total = weights.clone().map(u128::from).sum::<u128>();
+    if total == 0 {
+        return None;
+    }
+    // Spread successive tickets over the pool instead of serving every weight block consecutively.
+    let ticket = (u128::from(sequence.wrapping_mul(0x9e37_79b9_7f4a_7c15)) * total) >> 64;
+    let mut cumulative = 0;
+    weights.enumerate().find_map(|(index, weight)| {
+        cumulative += u128::from(weight);
+        (ticket < cumulative).then_some(index)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_distribute_requests_and_decrease_as_concurrency_fills() {
+        let first_share = |inflight| {
+            let weights = [load_adjusted_weight(3, inflight, 5), load_adjusted_weight(1, 0, 5)];
+            (0..1000).filter(|sequence| weighted_index(weights.into_iter(), *sequence) == Some(0)).count()
+        };
+        assert!((745..=755).contains(&first_share(0)));
+        assert!((370..=380).contains(&first_share(4)));
+        assert_eq!(first_share(5), 0);
+        assert_eq!(load_adjusted_weight(u32::MAX, 0, u32::MAX), u64::from(u32::MAX) * 1000);
+    }
 }
 
 impl Default for AccountSchedulingConstraints {
     fn default() -> Self {
         Self {
+            auth_error: false,
             temp_unschedulable_until_epoch: None,
             temp_unschedulable_reason: None,
             rate_limit_reset_at_epoch: None,
@@ -67,13 +131,18 @@ impl Default for AccountSchedulingConstraints {
             pause_7d_threshold: 100.0,
             active_inflight: 0,
             concurrency_limit: 0,
-            last_used_epoch_ms: 0,
+            provider_quota: AccountProviderQuota::default(),
         }
     }
 }
 
 impl AccountSchedulingConstraints {
     pub fn is_available_for(&self, model: &str, now_epoch: i64) -> bool {
+        if self.auth_error || self.provider_quota.is_exhausted(now_epoch)
+            || (self.concurrency_limit > 0 && self.active_inflight >= self.concurrency_limit)
+        {
+            return false;
+        }
         if self
             .temp_unschedulable_until_epoch
             .is_some_and(|u| u > now_epoch)
@@ -112,12 +181,6 @@ impl AccountSchedulingConstraints {
         true
     }
 
-    pub fn load_ratio_milli(&self) -> u64 {
-        if self.concurrency_limit == 0 {
-            return (self.active_inflight as u64).min(100) * 10;
-        }
-        ((self.active_inflight as u64) * 1000) / (self.concurrency_limit as u64)
-    }
 }
 
 /// Role of an account inside a routing group.

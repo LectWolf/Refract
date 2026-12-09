@@ -18,7 +18,7 @@ use refract_router::RouteRequest;
 use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
 };
-use refract_upstream::{UpstreamAccountRuntime, UpstreamCall};
+use refract_upstream::{UpstreamAccountRuntime, UpstreamCall, command_code_model_protocols};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -683,8 +683,6 @@ struct AccountConcGuard {
 impl AccountConcGuard {
     fn acquire(state: &AppState, account_id: &str, limit: Option<u32>) -> Option<Self> {
         if state.try_acquire_account_conc(account_id, limit) {
-            let inflight = state.active_account_conc(account_id);
-            state.router.update_account_inflight(account_id, inflight);
             Some(Self {
                 state: state.clone(),
                 account_id: account_id.to_string(),
@@ -701,10 +699,6 @@ impl Drop for AccountConcGuard {
         if self.active {
             self.active = false;
             self.state.release_account_conc(&self.account_id);
-            let inflight = self.state.active_account_conc(&self.account_id);
-            self.state
-                .router
-                .update_account_inflight(&self.account_id, inflight);
         }
     }
 }
@@ -872,6 +866,9 @@ async fn handle_upstream_account_failure(
         state.apply_rate_limit_snapshot(account_id, &rl).await;
     }
     let raw_body = state.driver.take_raw_error_body(account_id);
+    if state.mark_revoked_openai_oauth(account_id, err.http_status, raw_body.as_deref().unwrap_or(&err.message)).await {
+        return (true, raw_body);
+    }
     let body_lower = raw_body
         .as_deref()
         .unwrap_or(&err.message)
@@ -935,7 +932,7 @@ async fn handle_upstream_account_failure(
                             .retain(|ts| (now - *ts).num_minutes() <= 180);
                         acc.openai_403_strikes.push(now);
                         let strikes = acc.openai_403_strikes.len();
-                        if strikes < 3 {
+                        if strikes < 3 || acc.owner_tenant_id.is_some() {
                             acc.temp_unschedulable_until =
                                 Some(now + chrono::Duration::minutes(10));
                             acc.temp_unschedulable_reason =
@@ -950,11 +947,11 @@ async fn handle_upstream_account_failure(
                         .temp_unschedulable_reason
                         .as_deref()
                         .is_some_and(|r| r.contains("401"));
-                    if !was_401 {
+                    if !was_401 || acc.owner_tenant_id.is_some() {
                         acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(5));
                         acc.temp_unschedulable_reason =
                             Some("Upstream 401 temporary cooldown (1/2)".to_string());
-                        if acc.credential_kind.starts_with("oauth") {
+                        if !was_401 && acc.credential_kind.starts_with("oauth") {
                             refresh_oauth = true;
                         }
                         handled_by_constraint = true;
@@ -1746,6 +1743,54 @@ struct SelfAccountFailure {
     path: ExecutionPath,
 }
 
+fn self_account_available(account: &crate::state::AccountAdminRecord, model: &str, now: DateTime<Utc>) -> bool {
+    if account.auth_error.is_some() || crate::state::account_provider_quota(account).is_exhausted(now.timestamp()) {
+        return false;
+    }
+    if [
+        account.temp_unschedulable_until,
+        account.rate_limit_reset_at,
+        account.overload_until,
+        account.model_rate_limits.get(model).copied(),
+    ].into_iter().flatten().any(|until| until > now) {
+        return false;
+    }
+    let Some(quota) = account.oauth_quota.as_ref() else { return true };
+    let exhausted = |used: Option<u32>, resets_at: Option<DateTime<Utc>>, threshold: Option<f64>| {
+        let threshold = threshold.unwrap_or(100.0);
+        threshold > 0.0
+            && used.is_some_and(|used| f64::from(used) >= threshold)
+            && resets_at.is_none_or(|reset| reset > now)
+    };
+    (quota.window_5h_absent || !exhausted(quota.window_5h_used_pct, quota.window_5h_reset_at, account.auto_pause_5h_threshold))
+        && !exhausted(quota.window_7d_used_pct, quota.window_7d_reset_at, account.auto_pause_7d_threshold)
+}
+
+fn sort_self_accounts(
+    state: &AppState,
+    candidates: Vec<(crate::state::AccountAdminRecord, Protocol, ExecutionPath)>,
+    sticky: Option<&str>,
+) -> Vec<(crate::state::AccountAdminRecord, Protocol, ExecutionPath)> {
+    let mut ranked: Vec<_> = candidates.into_iter().filter_map(|candidate| {
+        let account = &candidate.0;
+        let weight = refract_router::load_adjusted_weight(account.weight,
+            state.active_account_conc(&account.id), account.concurrency_limit.unwrap_or(0));
+        let tier = (account.role != refract_router::AccountRole::Primary, account.priority,
+            sticky != Some(account.id.as_str()));
+        (weight > 0).then_some((tier, weight, candidate))
+    }).collect();
+    ranked.sort_unstable_by(|(a, weight_a, (account_a, _, _)), (b, weight_b, (account_b, _, _))| {
+        a.cmp(b).then_with(|| weight_b.cmp(weight_a)).then_with(|| account_a.id.cmp(&account_b.id))
+    });
+    let sequence = state.router.next_routing_sequence();
+    for tier in ranked.chunk_by_mut(|a, b| a.0 == b.0) {
+        if let Some(index) = refract_router::weighted_index(tier.iter().map(|entry| entry.1), sequence) {
+            tier.swap(0, index);
+        }
+    }
+    ranked.into_iter().map(|(_, _, candidate)| candidate).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_self_accounts_chat(
     state: &AppState,
@@ -1765,6 +1810,7 @@ async fn try_self_accounts_chat(
     client_ip: Option<&str>,
     extra_headers: &[(String, String)],
     path_suffix: Option<&str>,
+    sticky_key: Option<String>,
 ) -> Result<Response, Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiChat,
@@ -1773,7 +1819,8 @@ async fn try_self_accounts_chat(
         Protocol::GeminiGenAi,
     ];
     let req_img_meta = extract_image_request_meta(raw_body, None);
-    let mut candidates = {
+    let now = Utc::now();
+    let candidates = {
         let guard = state.records.read().await;
         guard
             .accounts
@@ -1781,36 +1828,27 @@ async fn try_self_accounts_chat(
             .filter(|a| {
                 a.owner_tenant_id == Some(key_snap.tenant_id)
                     && a.enabled
+                    && self_account_available(a, model, now)
                     && (key_snap.self_account_ids.is_empty()
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
                     && crate::state::account_supports_model(a, model)
                     && !state.is_model_marked_unsupported(&a.id, model)
+                    && (a.model_mapping.contains_key(model)
+                        || a.allowed_models.is_empty()
+                        || a.allowed_models.iter().any(|m| m == "*" || m == model))
             })
-            .cloned()
-            .collect::<Vec<_>>()
+            .filter_map(|a| {
+                let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
+                Some((a.clone(), protocol, path))
+            })
+            .collect()
     };
-    candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+    let sticky = sticky_key.as_deref().and_then(|key| state.router.session_account(key, Instant::now()));
+    let candidates = sort_self_accounts(state, candidates, sticky.as_deref());
 
     let mut last_err = None;
-    for acc in candidates {
-        let has_explicit_mapping = acc.model_mapping.contains_key(model);
+    for (acc, upstream_protocol, execution_path) in candidates {
         let mapped = acc.model_mapping.get(model).cloned();
-        if !has_explicit_mapping
-            && !acc.allowed_models.is_empty()
-            && !acc
-                .allowed_models
-                .iter()
-                .any(|m| m == "*" || m == model || mapped.as_deref() == Some(m.as_str()))
-        {
-            continue;
-        }
-        let Some((upstream_protocol, execution_path)) = acc
-            .runtime
-            .endpoint
-            .select_upstream_protocol(ingress, &fallback_protocols)
-        else {
-            continue;
-        };
         let Some(conc_guard) =
             AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
         else {
@@ -2045,7 +2083,14 @@ async fn try_self_accounts_chat(
             };
 
             match call_res {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    if let Some(key) = sticky_key
+                        && sticky.as_deref() != Some(acc.id.as_str())
+                    {
+                        state.router.remember_session(key, acc.id.clone(), Instant::now());
+                    }
+                    return Ok(resp);
+                }
                 Err(err) => {
                     if risk_cfg.enabled
                         && risk_cfg.cyber_session_block_enabled
@@ -2118,11 +2163,15 @@ async fn try_self_accounts_chat(
                         state.mark_model_unsupported(&acc.id, model);
                     } else {
                         let err_kind_str = format!("{:?}", err.kind);
-                        if !is_client_availability_ignored_error(
+                        let ignored = is_client_availability_ignored_error(
                             err.http_status,
                             Some(&err_kind_str),
                             Some(&err.message),
-                        ) {
+                        );
+                        if !ignored || matches!(err.http_status, 401 | 403 | 429 | 529) {
+                            handle_upstream_account_failure(state, &acc.id, model, &err).await;
+                        }
+                        if !ignored {
                             state
                                 .record_channel_outcome(
                                     &acc.id,
@@ -2306,6 +2355,9 @@ pub async fn execute_chat_request_full(
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     if is_self_routing {
+        let self_sticky = extract_sticky_key_8_tier(
+            key_snap.api_key_id, key_snap.tenant_id, client_headers, &raw_body, &model, sticky_key.as_deref(),
+        ).map(|key| format!("self:{key}"));
         match try_self_accounts_chat(
             &state,
             &key_snap,
@@ -2324,6 +2376,7 @@ pub async fn execute_chat_request_full(
             client_ip.as_deref(),
             &forwarded_headers,
             path_suffix.as_deref(),
+            self_sticky,
         )
         .await
         {
@@ -2529,29 +2582,13 @@ pub async fn execute_chat_request_full(
 
     for attempt in 0..8 {
         let now = Instant::now();
-        let decision = match state.router.select_account(&route_req, &excluded, now) {
-            Ok(mut d) => {
-                if attempt == 0
-                    && let Some(ref sticky_aid) = redis_sticky_account
-                    && d.account_id != *sticky_aid
-                    && !excluded.contains(sticky_aid)
-                    && let Some(slot) = state.router.get_account(sticky_aid)
-                    && matches!(slot.health, refract_router::AccountHealth::Healthy)
-                    && slot.belongs_to_group(&eff_group_id.to_string())
+        let mut decision = match state.router.select_account_with_sticky(&route_req, &excluded, now, redis_sticky_account.as_deref()) {
+            Ok(d) => {
+                if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref())
+                    && redis_sticky_account.as_deref() != Some(d.account_id.as_str())
                 {
-                    let epoch_now = Utc::now().timestamp();
-                    let ok_constraints = state
-                        .router
-                        .get_constraints(sticky_aid)
-                        .is_none_or(|c| c.is_available_for(&model, epoch_now));
-                    if ok_constraints {
-                        d.account_id = sticky_aid.clone();
-                        d.sticky_hit = true;
-                    }
-                }
-                if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref()) {
                     let _ = redis
-                        .set_ephemeral(&format!("sticky:{eff_group_id}:{sk}"), &d.account_id, 1800)
+                        .set_ephemeral(&format!("sticky:{eff_group_id}:{sk}"), &d.account_id, 3600)
                         .await;
                 }
                 d
@@ -2723,7 +2760,6 @@ pub async fn execute_chat_request_full(
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
-        state.router.mark_account_used(&decision.account_id);
 
         if acc_intercept_warmup && is_warmup_request(&raw_body) {
             drop(acc_conc_guard.take());
@@ -2732,6 +2768,24 @@ pub async fn execute_chat_request_full(
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
+        if acc_platform == "command_code" {
+            let model_protocols = command_code_model_protocols(&upstream_model);
+            let enabled = &runtime.endpoint.enabled_protocols;
+            let native_ingress = model_protocols.contains(&ingress) && enabled.contains(&ingress);
+            let Some(protocol) = native_ingress.then_some(ingress).or_else(|| {
+                model_protocols.iter().copied().find(|protocol| enabled.contains(protocol))
+            })
+            else {
+                excluded.push(decision.account_id);
+                continue;
+            };
+            decision.upstream_protocol = protocol;
+            decision.execution_path = if protocol == ingress {
+                ExecutionPath::FastPath
+            } else {
+                ExecutionPath::IrPath
+            };
+        }
         let mut effective_body = if upstream_model != model {
             rewrite_body_model(&raw_body, &upstream_model)
         } else {
@@ -3160,11 +3214,12 @@ pub async fn execute_chat_request_full(
                     };
                     let err_kind_str = format!("{:?}", err.kind);
                     let raw_err_body: Option<String>;
-                    if !is_client_availability_ignored_error(
+                    let ignored = is_client_availability_ignored_error(
                         err.http_status,
                         Some(&err_kind_str),
                         Some(&err.message),
-                    ) {
+                    );
+                    if !ignored || matches!(err.http_status, 401 | 403 | 429 | 529) {
                         let (isolated, captured_raw) = handle_upstream_account_failure(
                             &state,
                             &decision.account_id,
@@ -3179,7 +3234,7 @@ pub async fn execute_chat_request_full(
                             raw_err_body.as_deref(),
                             &passthrough_rules,
                         );
-                        if !matched_rule.is_some_and(|r| r.skip_monitoring) {
+                        if !ignored && !matched_rule.is_some_and(|r| r.skip_monitoring) {
                             state
                                 .record_channel_outcome(
                                     &decision.account_id,
@@ -3329,7 +3384,8 @@ async fn try_self_accounts_image(
         Protocol::OpenAiChat,
         Protocol::GeminiGenAi,
     ];
-    let mut candidates = {
+    let now = Utc::now();
+    let candidates = {
         let guard = state.records.read().await;
         guard
             .accounts
@@ -3337,30 +3393,24 @@ async fn try_self_accounts_image(
             .filter(|a| {
                 a.owner_tenant_id == Some(key_snap.tenant_id)
                     && a.enabled
+                    && self_account_available(a, model, now)
                     && (key_snap.self_account_ids.is_empty()
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
                     && crate::state::account_supports_model(a, model)
                     && !state.is_model_marked_unsupported(&a.id, model)
+                    && (a.allowed_models.is_empty()
+                        || a.allowed_models.iter().any(|m| m == "*" || m == model))
             })
-            .cloned()
-            .collect::<Vec<_>>()
+            .filter_map(|a| {
+                let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
+                Some((a.clone(), protocol, path))
+            })
+            .collect()
     };
-    candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+    let candidates = sort_self_accounts(state, candidates, None);
 
     let mut last_err = None;
-    for acc in candidates {
-        if !acc.allowed_models.is_empty()
-            && !acc.allowed_models.iter().any(|m| m == "*" || m == model)
-        {
-            continue;
-        }
-        let Some((upstream_protocol, execution_path)) = acc
-            .runtime
-            .endpoint
-            .select_upstream_protocol(ingress, &fallback_protocols)
-        else {
-            continue;
-        };
+    for (acc, upstream_protocol, execution_path) in candidates {
         let Some(_acc_conc_guard) =
             AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
         else {
@@ -3442,11 +3492,15 @@ async fn try_self_accounts_image(
                     state.mark_model_unsupported(&acc.id, model);
                 } else {
                     let err_kind_str = format!("{:?}", err.kind);
-                    if !is_client_availability_ignored_error(
+                    let ignored = is_client_availability_ignored_error(
                         err.http_status,
                         Some(&err_kind_str),
                         Some(&err.message),
-                    ) {
+                    );
+                    if !ignored || matches!(err.http_status, 401 | 403 | 429 | 529) {
+                        handle_upstream_account_failure(state, &acc.id, model, &err).await;
+                    }
+                    if !ignored {
                         state
                             .record_channel_outcome(
                                 &acc.id,
@@ -3749,6 +3803,12 @@ pub async fn execute_image_internal_with_ip(
                 if is_model_unsupported_error(err.http_status, &err.message) {
                     state.mark_model_unsupported(&decision.account_id, &model);
                     saw_model_unsupported = true;
+                    excluded.push(decision.account_id);
+                    continue;
+                }
+                if matches!(err.http_status, 401 | 403 | 429 | 529)
+                    && handle_upstream_account_failure(&state, &decision.account_id, &model, &err).await.0
+                {
                     excluded.push(decision.account_id);
                     continue;
                 }
@@ -4123,6 +4183,7 @@ mod tests {
             responses_websocket: false,
             credential_kind: "api_key".to_string(),
             balance_probe: None,
+            auth_error: None,
             last_balance: None,
             probe_results: std::collections::BTreeMap::new(),
             cost_multiplier_bps: 10000,
@@ -4170,6 +4231,10 @@ mod tests {
             let mut guard = state.records.write().await;
             guard.accounts.insert("acc_std".into(), mk_acc("acc_std", false));
             guard.accounts.insert("acc_pool".into(), mk_acc("acc_pool", true));
+            let mut self_account = mk_acc("acc_self", false);
+            self_account.owner_tenant_id = Some(Uuid::now_v7());
+            self_account.credential_kind = "oauth:ChatGptCodex".to_string();
+            guard.accounts.insert("acc_self".into(), self_account);
         }
 
         // 1. CF 1010 immunity -> does NOT record strike
@@ -4188,6 +4253,25 @@ mod tests {
         assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
         // 3rd strike escalates (returns isolated = false so router marks AuthExpired)
         assert!(!handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
+
+        for _ in 0..3 {
+            assert!(handle_upstream_account_failure(&state, "acc_self", "gpt-4o", &err_403).await.0);
+        }
+        {
+            let guard = state.records.read().await;
+            let account = &guard.accounts["acc_self"];
+            let now = Utc::now();
+            assert!(!self_account_available(account, "gpt-4o", now));
+            assert!(self_account_available(account, "gpt-4o", now + chrono::Duration::minutes(11)));
+        }
+        let invalidated = CanonicalError::new(ErrorKind::UpstreamAuthExpired, 401, "Encountered invalidated oauth token for user, failing request");
+        assert!(handle_upstream_account_failure(&state, "acc_self", "gpt-4o", &invalidated).await.0);
+        {
+            let guard = state.records.read().await;
+            let account = &guard.accounts["acc_self"];
+            assert!(account.auth_error.is_some());
+            assert!(!self_account_available(account, "gpt-4o", Utc::now() + chrono::Duration::days(1)));
+        }
 
         // 3. Custom temp_unschedulable rule match
         let err_rule = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "upstream bad_gateway_kw");

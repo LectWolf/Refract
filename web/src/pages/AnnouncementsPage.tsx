@@ -3,6 +3,7 @@ import { BellRing, Calendar, Eye, Megaphone, Pencil, Plus, Trash2 } from 'lucide
 import { MarkdownView } from '../components/MarkdownView';
 import { DatePicker } from '../components/ui/DatePicker';
 import { Dialog } from '../components/ui/Dialog';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
 import {
@@ -178,10 +179,8 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
       </div>
 
       <div className="space-y-3">
-        {loading ? (
-          <div className="surface-card rounded-2xl p-10 text-center text-xs text-neutral-400">
-            正在加载公告列表...
-          </div>
+        {loading && items.length === 0 ? (
+          <LoadingSkeleton label="正在加载公告列表" />
         ) : filtered.length === 0 ? (
           <div className="surface-card rounded-2xl p-12 text-center">
             <Megaphone className="mx-auto h-7 w-7 text-neutral-300 dark:text-neutral-600" />

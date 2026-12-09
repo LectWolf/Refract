@@ -1,4 +1,4 @@
-import { CheckCircle2, Info, Loader2, Play, XCircle } from 'lucide-react';
+import { CheckCircle2, Info, Loader2, Play, RefreshCw, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { ModelIcon } from './ModelIcon';
 import { PlatformIcon } from './PlatformIcon';
@@ -9,6 +9,7 @@ import { Select } from './ui/Select';
 import { Tooltip } from './ui/Tooltip';
 import { normalizeErrorMessage, testAccountConnection } from '../lib/api';
 import { PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { isImageModelId } from '../lib/imageCapabilities';
 import type { AccountTestResult, AccountWithHealth, Protocol } from '../lib/types';
 
 interface ChannelTestModalProps {
@@ -17,9 +18,27 @@ interface ChannelTestModalProps {
   onClose: () => void;
   onProbed?: () => void;
   onNotify?: (msg: string, variant?: 'success' | 'error' | 'info') => void;
+  testConnection?: typeof testAccountConnection;
+  fetchModels?: (id: string) => Promise<{ models: string[] }>;
+  accountLabel?: string;
 }
 
 type TestTab = 'chat' | 'image' | 'protocol';
+type ChatMode = 'chat' | 'responses' | 'anthropic' | 'gemini';
+
+function defaultChatMode(account: NonNullable<ChannelTestModalProps['account']>): ChatMode {
+  if (account.runtime.endpoint.base_url.toLowerCase().includes('/backend-api/codex')) return 'responses';
+  const modes = [
+    ['open_ai_chat', 'chat'],
+    ['open_ai_responses', 'responses'],
+    ['anthropic_messages', 'anthropic'],
+    ['gemini_gen_ai', 'gemini'],
+  ] as const;
+  return modes.find(([proto]) => account.probe_results?.[proto]?.status === 'supported')?.[1]
+    ?? (account.platform === 'anthropic' ? 'anthropic' : account.platform === 'gemini' ? 'gemini' : undefined)
+    ?? modes.find(([proto]) => account.runtime.endpoint.enabled_protocols.includes(proto))?.[1]
+    ?? 'chat';
+}
 
 export function ChannelTestModal({
   account,
@@ -27,10 +46,15 @@ export function ChannelTestModal({
   onClose,
   onProbed,
   onNotify,
+  testConnection = testAccountConnection,
+  fetchModels,
+  accountLabel = '渠道',
 }: ChannelTestModalProps) {
   const [tab, setTab] = useState<TestTab>('chat');
-  const [chatProto, setChatProto] = useState<'chat' | 'responses' | 'anthropic' | 'gemini'>('chat');
+  const [chatProto, setChatProto] = useState<ChatMode>('chat');
   const [selectedModel, setSelectedModel] = useState('');
+  const [syncedModels, setSyncedModels] = useState<string[] | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
   const [customModel, setCustomModel] = useState('');
   const [prompt, setPrompt] = useState('');
   const [running, setRunning] = useState(false);
@@ -39,7 +63,7 @@ export function ChannelTestModal({
   const modelChoices = useMemo(() => {
     if (!account) return [];
     const set = new Set<string>();
-    for (const m of account.upstream_models ?? []) {
+    for (const m of syncedModels ?? account.upstream_models ?? []) {
       if (m && m !== '*') set.add(m);
     }
     for (const m of account.allowed_models ?? []) {
@@ -50,22 +74,21 @@ export function ChannelTestModal({
       if (v) set.add(v);
     }
     return Array.from(set).sort();
-  }, [account]);
+  }, [account, syncedModels]);
 
   useEffect(() => {
     if (!open || !account) return;
     setResult(null);
     setPrompt('');
     setCustomModel('');
-    if (account.platform === 'image') {
-      setTab('image');
-      const imgPick = modelChoices.find((m) => /image|flux|dall|recraft|imagen|midjourney/i.test(m));
-      setSelectedModel(imgPick || modelChoices[0] || '');
-    } else {
-      setTab('chat');
-      setSelectedModel(modelChoices[0] || '');
-    }
-  }, [open, account, modelChoices]);
+    setSyncedModels(null);
+    setChatProto(defaultChatMode(account));
+    setTab(account.platform === 'image' ? 'image' : 'chat');
+    setSelectedModel('');
+  }, [open, account]);
+
+  const preferredModel = tab === 'protocol' ? '' : modelChoices.find((model) => isImageModelId(model) === (tab === 'image')) ?? '';
+  const effectiveModel = modelChoices.includes(selectedModel) ? selectedModel : preferredModel;
 
   const effectiveMode: 'chat' | 'responses' | 'anthropic' | 'gemini' | 'image' | 'protocol' =
     tab === 'chat' ? chatProto : tab;
@@ -75,8 +98,8 @@ export function ChannelTestModal({
     setRunning(true);
     setResult(null);
     try {
-      const modelToSend = customModel.trim() || selectedModel.trim() || undefined;
-      const res = await testAccountConnection(account.id, {
+      const modelToSend = customModel.trim() || effectiveModel || undefined;
+      const res = await testConnection(account.id, {
         mode: effectiveMode,
         model: modelToSend,
         prompt: prompt.trim() || undefined,
@@ -88,8 +111,8 @@ export function ChannelTestModal({
       if (onNotify) {
         onNotify(
           res.ok
-            ? `渠道「${account.name}」测试成功 (${res.latency_ms} ms)`
-            : `渠道「${account.name}」测试未通过：${res.error || '请检查参数与模型'}`,
+            ? `${accountLabel}「${account.name}」测试成功 (${res.latency_ms} ms)`
+            : `${accountLabel}「${account.name}」测试未通过：${res.error || '请检查参数与模型'}`,
           res.ok ? 'success' : 'error',
         );
       }
@@ -106,12 +129,26 @@ export function ChannelTestModal({
     }
   };
 
+  const handleFetchModels = async () => {
+    if (!account || !fetchModels) return;
+    setFetchingModels(true);
+    try {
+      const { models } = await fetchModels(account.id);
+      setSyncedModels(models);
+      onNotify?.(`已拉取 ${models.length} 个上游模型`, 'success');
+    } catch (error) {
+      onNotify?.(normalizeErrorMessage((error as Error).message), 'error');
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
   return (
     <Dialog
       open={open}
       onClose={onClose}
       title={account ? `测试连接 · ${account.name}` : '测试连接'}
-      description="直接向该上游渠道发送实测请求（对话模型、生图接口或全协议探测），不扣减用户余额"
+      description={`直接向该${accountLabel}发起对话、生图或协议测试，测试请求免平台扣费。`}
       maxWidthClass="max-w-2xl"
     >
       {account && (
@@ -144,6 +181,7 @@ export function ChannelTestModal({
               value={tab}
               onChange={(v) => {
                 setTab(v as TestTab);
+                setSelectedModel('');
                 setResult(null);
               }}
               options={[
@@ -184,26 +222,32 @@ export function ChannelTestModal({
           {/* Model Selection */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
-                从已同步模型选择
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-neutral-500">
+                <span>从已同步模型选择</span>
+                {fetchModels && (
+                  <button type="button" disabled={fetchingModels} onClick={handleFetchModels} className="inline-flex items-center gap-1 text-emerald-600 hover:text-emerald-500 disabled:opacity-60 dark:text-emerald-400">
+                    <RefreshCw className={`h-3 w-3 ${fetchingModels ? 'animate-spin' : ''}`} />
+                    {fetchingModels ? '拉取中…' : '拉取上游模型'}
+                  </button>
+                )}
+              </div>
               <Select
                 size="sm"
                 searchable
                 menuMinWidth={340}
-                searchPlaceholder="搜索渠道模型..."
-                value={selectedModel}
+                searchPlaceholder="搜索模型..."
+                value={effectiveModel}
                 onChange={(v) => {
                   setSelectedModel(v);
                   setCustomModel('');
                 }}
-                placeholder={modelChoices.length > 0 ? '选择测试模型' : '该渠道尚未拉取模型'}
-                disabled={modelChoices.length === 0}
-                options={modelChoices.map((m) => ({
+                placeholder={modelChoices.length > 0 ? '选择测试模型' : '暂无已同步模型'}
+                disabled={fetchingModels || running || modelChoices.length === 0}
+                options={[...(tab === 'protocol' ? [{ value: '', label: '按协议自动选择' }] : []), ...modelChoices.map((m) => ({
                   value: m,
                   label: m,
                   icon: <ModelIcon model={m} size={14} />,
-                }))}
+                }))]}
               />
             </div>
 
@@ -213,7 +257,7 @@ export function ChannelTestModal({
               </label>
               <div className="relative">
                 <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2">
-                  <ModelIcon model={customModel || selectedModel} size={14} />
+                  <ModelIcon model={customModel || effectiveModel} size={14} />
                 </span>
                 <input
                   value={customModel}

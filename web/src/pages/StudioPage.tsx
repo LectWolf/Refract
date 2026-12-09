@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { ModelIcon } from '../components/ModelIcon';
 import { Dialog } from '../components/ui/Dialog';
 import { SafeImage } from '../components/ui/SafeImage';
@@ -183,8 +184,10 @@ function readPersistedStudioState(): {
 
 export function StudioPage({ notify }: Props) {
   const persistedInit = useMemo(() => readPersistedStudioState(), []);
-  const [studioKey, setStudioKeyState] = useState<string>(() => getStudioApiKey());
+  const [studioKey, setStudioKeyState] = useState('');
   const [checkingKey, setCheckingKey] = useState(true);
+  const [keyCheckError, setKeyCheckError] = useState('');
+  const [keyCheckAttempt, setKeyCheckAttempt] = useState(0);
   const [authorizingKey, setAuthorizingKey] = useState(false);
 
   const [tab, setTab] = useState<'gallery' | 'agent'>(persistedInit.tab);
@@ -544,30 +547,30 @@ export function StudioPage({ notify }: Props) {
       try {
         const stored = getStudioApiKey();
         const { items } = await listUserKeys();
-        const exactMatch = stored ? items.find((k) => k.raw_key === stored) : undefined;
-        const namedMatch = items.find((k) => k.name === '创作工作台专用 Key' && k.active);
-        const matched = exactMatch && exactMatch.active ? exactMatch : namedMatch;
-        if (!matched || !matched.active) {
-          if (stored) setStudioApiKey('');
-          if (active) setStudioKeyState('');
-        } else if (matched.raw_key && matched.raw_key !== stored) {
-          setStudioApiKey(matched.raw_key);
-          if (active) setStudioKeyState(matched.raw_key);
-        }
-      } catch {
-        // Keep current key if transient failure
+        if (!active) return;
+        const exactMatch = stored ? items.find((k) => k.active && k.raw_key === stored) : undefined;
+        const namedMatch = items.find((k) => k.active && k.raw_key && k.name === '创作工作台专用 Key');
+        const verifiedKey = (exactMatch ?? namedMatch)?.raw_key ?? '';
+        if (verifiedKey !== stored) setStudioApiKey(verifiedKey);
+        setStudioKeyState(verifiedKey);
+      } catch (error) {
+        if (active) setKeyCheckError(normalizeErrorMessage((error as Error).message));
       } finally {
         if (active) setCheckingKey(false);
       }
     })();
 
-    void loadGallery();
-    void syncServerJobs();
-
     return () => {
       active = false;
     };
-  }, [loadGallery, syncServerJobs]);
+  }, [keyCheckAttempt]);
+
+  const hasStudioAccess = Boolean(studioKey);
+  useEffect(() => {
+    if (!hasStudioAccess) return;
+    void loadGallery();
+    void syncServerJobs();
+  }, [hasStudioAccess, loadGallery, syncServerJobs]);
 
   useEffect(() => {
     if (pendingJobs.length === 0) return;
@@ -609,7 +612,6 @@ export function StudioPage({ notify }: Props) {
       });
       setStudioApiKey(created.raw_key);
       setStudioKeyState(created.raw_key);
-      void refreshPlatformModels(created.raw_key, true);
       notify('已为您授权并创建「创作工作台专用 Key」', 'success');
     } catch (e) {
       notify(normalizeErrorMessage((e as Error).message), 'error');
@@ -1360,8 +1362,25 @@ export function StudioPage({ notify }: Props) {
     setLightboxWork(null);
   };
 
-  // Full-area Consent Gate on first visit or when dedicated key is missing/deleted
-  if (!checkingKey && !studioKey) {
+  if (checkingKey) {
+    return <LoadingSkeleton label="正在验证生图工作台授权" />;
+  }
+
+  if (keyCheckError) {
+    return (
+      <div className="surface-card mx-auto mt-16 max-w-md rounded-2xl p-6 text-center">
+        <h2 className="text-sm font-semibold">暂时无法验证工作台授权</h2>
+        <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">{keyCheckError}</p>
+        <button type="button" className="btn-secondary mt-4" onClick={() => {
+          setKeyCheckError('');
+          setCheckingKey(true);
+          setKeyCheckAttempt((attempt) => attempt + 1);
+        }}>重试</button>
+      </div>
+    );
+  }
+
+  if (!studioKey) {
     return (
       <div className="flex min-h-[76vh] items-center justify-center">
         <div className="surface-card max-w-lg rounded-3xl p-8 text-center">

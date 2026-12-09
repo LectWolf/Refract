@@ -107,11 +107,16 @@ export interface BalanceProbeConfig {
   low_balance_threshold?: number | null;
 }
 
+export type BalanceQuotaPeriod = '5h' | '7d' | 'monthly';
+
 export interface BalanceProbeResult {
   used: number | null;
   limit: number | null;
   remaining: number | null;
   unlimited?: boolean;
+  currency?: string;
+  window_error?: string;
+  windows?: { period: BalanceQuotaPeriod; used: number; limit: number; unit?: 'credits'; starts_at?: string | null; resets_at: string | null }[];
   raw: unknown;
 }
 
@@ -233,6 +238,7 @@ export interface AccountAdminRecord {
   temp_unschedulable_rules?: TempUnschedulableRule[];
   temp_unschedulable_until?: string | null;
   temp_unschedulable_reason?: string | null;
+  auth_error?: string | null;
   rate_limit_reset_at?: string | null;
   overload_until?: string | null;
   model_rate_limits?: Record<string, string>;
@@ -284,6 +290,7 @@ export interface AccountWithHealth {
   oauth_plan_type?: string | null;
   oauth_subscription_expires_at?: string | null;
   window_5h_stats?: AccountQuotaWindowStats | null;
+  balance_window_stats?: Partial<Record<BalanceQuotaPeriod, AccountQuotaWindowStats>> | null;
   window_7d_stats?: AccountQuotaWindowStats | null;
 }
 
