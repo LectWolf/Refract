@@ -313,6 +313,22 @@ impl UpstreamDriver {
                 url.trim_end_matches("/images/generations")
             );
         }
+        // ChatGPT Codex `/backend-api/codex/responses` rejects `"stream": false`; transparently
+        // send `"stream": true` and aggregate the terminal `response.completed` SSE payload back
+        // into a single JSON response when the caller requested non-streaming mode.
+        let codex_force_stream = is_codex_backend_url(&url)
+            && call.upstream == Protocol::OpenAiResponses
+            && call.path_suffix.as_deref() != Some("/compact");
+        let outbound_body = if codex_force_stream
+            && let Ok(mut val) = serde_json::from_slice::<Value>(&outbound_body)
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("stream".to_string(), Value::Bool(true));
+            serde_json::to_vec(&val).map(Bytes::from).unwrap_or(outbound_body)
+        } else {
+            outbound_body
+        };
+
         let resp = self
             .send_with_auth_retry_timeout(
                 account,
@@ -325,13 +341,25 @@ impl UpstreamDriver {
             .await?;
 
         let rate_limits = parse_rate_limit_headers(resp.headers());
-        let raw_resp = resp.bytes().await.map_err(|e| {
+        let is_sse_ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
+        let raw_bytes = resp.bytes().await.map_err(|e| {
             CanonicalError::new(
                 ErrorKind::StreamInterrupted,
                 502,
                 format!("failed reading upstream response body: {e}"),
             )
         })?;
+        let raw_resp = if (codex_force_stream || is_sse_ct)
+            && call.upstream == Protocol::OpenAiResponses
+        {
+            extract_completed_response_from_sse(&raw_bytes).unwrap_or(raw_bytes)
+        } else {
+            raw_bytes
+        };
         let total_ms = started.elapsed().as_millis() as u64;
 
         let out_codec = outbound_codec(call.upstream)?;
@@ -971,10 +999,75 @@ pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> C
     )
 }
 
+/// Extracts the final OpenAI Responses JSON object from a terminal Codex/Responses SSE stream
+/// (`response.completed` / `response.done` / `response.incomplete` / `response.failed`).
+pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut best: Option<Value> = None;
+    let mut current_event: Option<&str> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            current_event = None;
+            continue;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            current_event = Some(ev.trim());
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        let ev_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(current_event)
+            .unwrap_or("");
+        match ev_type {
+            "response.completed" | "response.done" | "response.incomplete" => {
+                best = Some(val.get("response").cloned().unwrap_or(val));
+            }
+            "response.failed" if best.is_none() => {
+                best = Some(val.get("response").cloned().unwrap_or(val));
+            }
+            "error" if best.is_none() => {
+                best = Some(val);
+            }
+            _ => {}
+        }
+    }
+    best.and_then(|v| serde_json::to_vec(&v).ok().map(Bytes::from))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn extract_completed_response_from_sse_unwraps_codex_terminal_payload() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let bytes = extract_completed_response_from_sse(sse.as_bytes()).unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["id"], "resp_1");
+        assert_eq!(val["model"], "gpt-6.2-sol");
+        assert_eq!(val["output"][0]["content"][0]["text"], "OK");
+    }
 
     #[test]
     fn codex_swapped_window_minutes_maps_7d_and_5h_strictly_and_computes_429_reset() {

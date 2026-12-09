@@ -116,6 +116,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [customModelDraft, setCustomModelDraft] = useState('');
   const [upstreamModels, setUpstreamModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [responsesWs, setResponsesWs] = useState(true);
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -192,6 +193,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setModelSearch('');
     setCustomModelDraft('');
     setUpstreamModels([]);
+    setResponsesWs(true);
     setEnabled(true);
     setModalOpen(true);
   }
@@ -223,6 +225,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setModelSearch('');
     setCustomModelDraft('');
     setUpstreamModels(acc.upstream_models || []);
+    setResponsesWs(acc.responses_websocket ?? true);
     setEnabled(acc.enabled ?? true);
     setModalOpen(true);
   }
@@ -412,6 +415,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         enabled_protocols: defaultProtocols,
         allowed_models: allowedModels,
         upstream_models: upstreamModels,
+        responses_websocket: responsesWs,
         enabled,
         ...(credential ? { credential } : {}),
       });
@@ -440,6 +444,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         enabled_protocols: acc.runtime.endpoint.enabled_protocols,
         allowed_models: acc.allowed_models ?? [],
         upstream_models: acc.upstream_models ?? [],
+        responses_websocket: acc.responses_websocket ?? true,
         enabled: !(acc.enabled ?? true),
       });
       await load();
@@ -1031,6 +1036,16 @@ export function MyAccountsPage({ onNotify }: Props) {
                 已选中 {selectedAllowedModels.length} 个允许模型（仅限白名单模型走此账号）
               </div>
             )}
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl border border-neutral-200/80 px-3.5 py-2.5 dark:border-white/10">
+            <div>
+              <div>支持 Responses WebSocket 透传</div>
+              <div className="text-[11px] text-neutral-400">
+                允许通过 WebSocket 持久连接调用 `/v1/responses`（默认开启）
+              </div>
+            </div>
+            <Switch size="sm" checked={responsesWs} onChange={setResponsesWs} />
           </div>
 
           <div className="flex items-center justify-between rounded-xl border border-neutral-200/80 px-3.5 py-2.5 dark:border-white/10">

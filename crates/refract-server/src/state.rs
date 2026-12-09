@@ -1926,22 +1926,7 @@ impl AppState {
             };
         }
 
-        if let Some(pg) = &self.pg
-            && let Some(snap) = pg.lookup_api_key(&key_hash).await?
-        {
-            self.cache.put_api_key(key_hash, snap.clone(), now).await;
-            return if snap.active {
-                Ok(snap)
-            } else {
-                Err(CanonicalError::new(
-                    ErrorKind::Unauthorized,
-                    401,
-                    "该 API 密钥或用户账号已被停用",
-                ))
-            };
-        }
-
-        // Local memory fallback lookup.
+        // Runtime `records.api_keys` (backed by `refract_runtime_state`) is authoritative.
         let guard = self.records.read().await;
         if let Some(rec) = guard.api_keys.get(&key_hash)
             && !rec.deleted
@@ -1984,6 +1969,22 @@ impl AppState {
                 self_account_ids: rec.self_account_ids.clone(),
             };
             drop(guard);
+            self.cache.put_api_key(key_hash, snap.clone(), now).await;
+            return if snap.active {
+                Ok(snap)
+            } else {
+                Err(CanonicalError::new(
+                    ErrorKind::Unauthorized,
+                    401,
+                    "该 API 密钥或用户账号已被停用",
+                ))
+            };
+        }
+        drop(guard);
+
+        if let Some(pg) = &self.pg
+            && let Some(snap) = pg.lookup_api_key(&key_hash).await?
+        {
             self.cache.put_api_key(key_hash, snap.clone(), now).await;
             return if snap.active {
                 Ok(snap)

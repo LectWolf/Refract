@@ -139,6 +139,27 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/images/batches/{batch_id}", get(handle_get_image_batch))
         .route("/v1/alpha/search", post(handle_alpha_search))
         .route("/alpha/search", post(handle_alpha_search))
+        .route("/v1/usage", get(handle_api_key_usage))
+        .route("/usage", get(handle_api_key_usage))
+        .route("/v1/sub2api/billing", get(handle_api_key_sub2api_billing))
+        .route("/sub2api/billing", get(handle_api_key_sub2api_billing))
+        .route(
+            "/v1/dashboard/billing/subscription",
+            get(handle_dashboard_billing_subscription),
+        )
+        .route(
+            "/dashboard/billing/subscription",
+            get(handle_dashboard_billing_subscription),
+        )
+        .route(
+            "/v1/dashboard/billing/usage",
+            get(handle_dashboard_billing_usage),
+        )
+        .route(
+            "/dashboard/billing/usage",
+            get(handle_dashboard_billing_usage),
+        )
+        .route("/api/v1/user/balance", get(handle_api_key_user_balance))
         // Auth & User Portal APIs
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/register", post(auth_register))
@@ -1556,8 +1577,18 @@ async fn handle_openai_responses_ws(
     OptionalPeerIp(peer): OptionalPeerIp,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
+    let Ok(ws) = ws else {
+        return error_to_http_response(
+            &CanonicalError::new(
+                ErrorKind::BadRequest,
+                405,
+                "GET /v1/responses 仅支持 WebSocket 升级连接；普通调用请使用 POST https://...（若通过 http:// 请求被 301 重定向为 GET，请改为 https://）",
+            ),
+            Protocol::OpenAiResponses,
+        );
+    };
     let key_snap =
         match authenticate_ingress_with_query(&state, &headers, &query, Protocol::OpenAiResponses)
             .await
@@ -1668,6 +1699,529 @@ async fn run_openai_responses_ws_loop(
     }
 }
 
+struct ApiKeyBalanceContext {
+    api_key_id: Uuid,
+    is_valid: bool,
+    status: &'static str,
+    quota_cny: Option<f64>,
+    spent_cny: f64,
+    tenant_balance_cny: f64,
+    remaining_cny: f64,
+    total_limit_cny: f64,
+    is_quota_limited: bool,
+    expires_at: Option<DateTime<Utc>>,
+    days_until_expiry: Option<i64>,
+    group_rate_multiplier: f64,
+    user_rate_multiplier: Option<f64>,
+    resolved_rate_multiplier: f64,
+    effective_rate_multiplier: f64,
+    plan_name: String,
+}
+
+fn round_cny(val: f64) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    (val * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn nano_to_f64_cny(nano: i64) -> f64 {
+    round_cny(nano as f64 / NANO_PER_CNY as f64)
+}
+
+async fn resolve_api_key_balance_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<ApiKeyBalanceContext, Response> {
+    let raw_key = extract_bearer_or_api_key(headers)
+        .or_else(|| {
+            query
+                .get("key")
+                .or_else(|| query.get("api_key"))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| {
+            error_to_http_response(
+                &CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥"),
+                Protocol::OpenAiChat,
+            )
+        })?;
+
+    let key_hash = hash_secret(raw_key.trim());
+    let guard = state.records.read().await;
+    let rec = guard
+        .api_keys
+        .get(&key_hash)
+        .filter(|r| !r.deleted)
+        .ok_or_else(|| {
+            error_to_http_response(
+                &CanonicalError::new(ErrorKind::Unauthorized, 401, "无效的 API 密钥"),
+                Protocol::OpenAiChat,
+            )
+        })?;
+    let tenant = guard.tenants.get(&rec.tenant_id).ok_or_else(|| {
+        error_to_http_response(
+            &CanonicalError::new(ErrorKind::Unauthorized, 401, "无效的 API 密钥关联账户"),
+            Protocol::OpenAiChat,
+        )
+    })?;
+
+    let now = Utc::now();
+    let expired = rec.expires_at.is_some_and(|exp| exp <= now);
+    let quota_cny = rec.quota_nano_cny.filter(|&q| q > 0).map(nano_to_f64_cny);
+    let spent_cny = nano_to_f64_cny(rec.spent_nano_cny.max(0));
+    let tenant_balance_cny = nano_to_f64_cny(tenant.balance_nano_cny);
+    let is_quota_limited = quota_cny.is_some_and(|q| q > 0.0);
+    let quota_exhausted = rec
+        .quota_nano_cny
+        .filter(|&q| q > 0)
+        .is_some_and(|q| rec.spent_nano_cny >= q);
+
+    let active_pair = rec.active && tenant.active;
+    let status = if !active_pair {
+        "disabled"
+    } else if expired {
+        "expired"
+    } else if quota_exhausted {
+        "quota_exhausted"
+    } else {
+        "active"
+    };
+    let is_valid = matches!(status, "active" | "quota_exhausted" | "expired");
+
+    let remaining_cny = if let Some(q) = quota_cny {
+        round_cny((q - spent_cny).max(0.0))
+    } else {
+        round_cny(tenant_balance_cny.max(0.0))
+    };
+    let total_limit_cny = if let Some(q) = quota_cny {
+        q
+    } else {
+        round_cny(tenant_balance_cny.max(0.0) + spent_cny)
+    };
+    let days_until_expiry = rec
+        .expires_at
+        .map(|exp| ((exp - now).num_seconds().max(0)) / 86_400);
+
+    let matched_grp = guard
+        .groups
+        .iter()
+        .find(|g| g.id == rec.group_id.to_string() || g.slug == rec.group_slug);
+    let (group_rate_multiplier, resolved_rate_multiplier) = if let Some(g) = matched_grp {
+        let gm = g.rate_multiplier_bps as f64 / 10_000.0;
+        let rm = resolve_user_group_multiplier_bps(tenant, g) as f64 / 10_000.0;
+        (gm, rm)
+    } else {
+        let tm = tenant.rate_multiplier_bps as f64 / 10_000.0;
+        (tm, tm)
+    };
+    let user_rate_multiplier = if (resolved_rate_multiplier - group_rate_multiplier).abs() > 1e-9 {
+        Some(resolved_rate_multiplier)
+    } else {
+        None
+    };
+
+    let plan_name = if let Some(g) = matched_grp {
+        g.name.clone()
+    } else if rec.routing_mode == "self_only" {
+        "仅用自建（免扣费）".to_string()
+    } else if rec.routing_mode == "auto_best_value" {
+        "全模型智能路由".to_string()
+    } else {
+        "钱包余额".to_string()
+    };
+
+    Ok(ApiKeyBalanceContext {
+        api_key_id: rec.id,
+        is_valid,
+        status,
+        quota_cny,
+        spent_cny,
+        tenant_balance_cny,
+        remaining_cny,
+        total_limit_cny,
+        is_quota_limited,
+        expires_at: rec.expires_at,
+        days_until_expiry,
+        group_rate_multiplier,
+        user_rate_multiplier,
+        resolved_rate_multiplier,
+        effective_rate_multiplier: resolved_rate_multiplier,
+        plan_name,
+    })
+}
+
+async fn handle_api_key_usage(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match resolve_api_key_balance_context(&state, &headers, &query).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let days: i64 = match query.get("days").map(String::as_str).map(str::trim) {
+        None | Some("") => 7,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(d) if (1..=90).contains(&d) => d,
+            _ => {
+                return error_to_http_response(
+                    &CanonicalError::bad_request("Invalid days, allowed range is 1-90"),
+                    Protocol::OpenAiChat,
+                );
+            }
+        },
+    };
+
+    let now = Utc::now();
+    let today_date = Local::now().date_naive();
+    let start_cutoff = now - chrono::Duration::days(days);
+    let rpm_cutoff = now - chrono::Duration::minutes(1);
+
+    let mut today_reqs = 0u64;
+    let mut today_in = 0u64;
+    let mut today_out = 0u64;
+    let mut today_cache_write = 0u64;
+    let mut today_cache_read = 0u64;
+    let mut today_cost_nano = 0i64;
+
+    let mut total_reqs = 0u64;
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let mut total_cache_write = 0u64;
+    let mut total_cache_read = 0u64;
+    let mut total_cost_nano = 0i64;
+    let mut dur_sum_ms = 0u64;
+    let mut rpm_count = 0u64;
+    let mut tpm_tokens = 0u64;
+
+    #[derive(Default)]
+    struct DailyAgg {
+        requests: u64,
+        tokens: u64,
+        cost_nano: i64,
+    }
+    #[derive(Default)]
+    struct ModelAgg {
+        requests: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_read_tokens: u64,
+        cost_nano: i64,
+    }
+    let mut daily_map: BTreeMap<String, DailyAgg> = BTreeMap::new();
+    let mut model_map: BTreeMap<String, ModelAgg> = BTreeMap::new();
+
+    {
+        let batches = state.mem_logs.batches.lock().await;
+        for ev in batches.iter().flatten() {
+            if ev.api_key_id != ctx.api_key_id {
+                continue;
+            }
+            let ts = event_timestamp(ev);
+            let local_date = ts.with_timezone(&Local).date_naive();
+            let cw = ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens;
+            let cr = ev.usage.cache_read_tokens;
+            let req_tokens = ev.usage.uncached_input_tokens + ev.usage.output_tokens + cw + cr;
+
+            total_reqs += 1;
+            total_in += ev.usage.uncached_input_tokens;
+            total_out += ev.usage.output_tokens;
+            total_cache_write += cw;
+            total_cache_read += cr;
+            total_cost_nano += ev.cost.total_nano_cny;
+            dur_sum_ms += ev.metrics.total_duration_ms;
+
+            if local_date == today_date {
+                today_reqs += 1;
+                today_in += ev.usage.uncached_input_tokens;
+                today_out += ev.usage.output_tokens;
+                today_cache_write += cw;
+                today_cache_read += cr;
+                today_cost_nano += ev.cost.total_nano_cny;
+            }
+            if ts >= rpm_cutoff {
+                rpm_count += 1;
+                tpm_tokens += req_tokens;
+            }
+            if ts >= start_cutoff {
+                let d_entry = daily_map
+                    .entry(local_date.format("%Y-%m-%d").to_string())
+                    .or_default();
+                d_entry.requests += 1;
+                d_entry.tokens += req_tokens;
+                d_entry.cost_nano += ev.cost.total_nano_cny;
+
+                let m_entry = model_map.entry(ev.model.clone()).or_default();
+                m_entry.requests += 1;
+                m_entry.input_tokens += ev.usage.uncached_input_tokens;
+                m_entry.output_tokens += ev.usage.output_tokens;
+                m_entry.cache_creation_tokens += cw;
+                m_entry.cache_read_tokens += cr;
+                m_entry.cost_nano += ev.cost.total_nano_cny;
+            }
+        }
+    }
+
+    let today_cost = nano_to_f64_cny(today_cost_nano);
+    let total_cost = nano_to_f64_cny(total_cost_nano);
+    let avg_duration_ms = dur_sum_ms.checked_div(total_reqs).unwrap_or(0);
+    let usage_data = json!({
+        "today": {
+            "requests": today_reqs,
+            "input_tokens": today_in,
+            "output_tokens": today_out,
+            "cache_creation_tokens": today_cache_write,
+            "cache_read_tokens": today_cache_read,
+            "total_tokens": today_in + today_out + today_cache_write + today_cache_read,
+            "cost": today_cost,
+            "actual_cost": today_cost,
+        },
+        "total": {
+            "requests": total_reqs,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "cache_creation_tokens": total_cache_write,
+            "cache_read_tokens": total_cache_read,
+            "total_tokens": total_in + total_out + total_cache_write + total_cache_read,
+            "cost": total_cost,
+            "actual_cost": total_cost,
+        },
+        "average_duration_ms": avg_duration_ms,
+        "rpm": rpm_count,
+        "tpm": tpm_tokens,
+    });
+    let daily_usage: Vec<Value> = daily_map
+        .into_iter()
+        .map(|(date, agg)| {
+            let cost = nano_to_f64_cny(agg.cost_nano);
+            json!({
+                "date": date,
+                "requests": agg.requests,
+                "tokens": agg.tokens,
+                "cost": cost,
+                "actual_cost": cost,
+            })
+        })
+        .collect();
+    let model_stats: Vec<Value> = model_map
+        .into_iter()
+        .map(|(model, agg)| {
+            let cost = nano_to_f64_cny(agg.cost_nano);
+            json!({
+                "model": model,
+                "requests": agg.requests,
+                "input_tokens": agg.input_tokens,
+                "output_tokens": agg.output_tokens,
+                "cache_creation_tokens": agg.cache_creation_tokens,
+                "cache_read_tokens": agg.cache_read_tokens,
+                "cost": cost,
+                "actual_cost": cost,
+            })
+        })
+        .collect();
+
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "mode".to_string(),
+        json!(if ctx.is_quota_limited {
+            "quota_limited"
+        } else {
+            "unrestricted"
+        }),
+    );
+    out.insert("isValid".to_string(), json!(ctx.is_valid));
+    out.insert("status".to_string(), json!(ctx.status));
+    out.insert("planName".to_string(), json!(ctx.plan_name));
+    out.insert("remaining".to_string(), json!(ctx.remaining_cny));
+    out.insert("balance".to_string(), json!(ctx.tenant_balance_cny));
+    out.insert("unit".to_string(), json!("CNY"));
+    out.insert("currency".to_string(), json!("CNY"));
+    if let Some(limit) = ctx.quota_cny {
+        out.insert(
+            "quota".to_string(),
+            json!({
+                "limit": limit,
+                "used": ctx.spent_cny,
+                "remaining": ctx.remaining_cny,
+                "unit": "CNY",
+            }),
+        );
+    }
+    if let Some(exp) = ctx.expires_at {
+        out.insert("expires_at".to_string(), json!(exp.to_rfc3339()));
+    }
+    if let Some(days_left) = ctx.days_until_expiry {
+        out.insert("days_until_expiry".to_string(), json!(days_left));
+    }
+    out.insert("usage".to_string(), usage_data);
+    if !daily_usage.is_empty() {
+        out.insert("daily_usage".to_string(), json!(daily_usage));
+    }
+    if !model_stats.is_empty() {
+        out.insert("model_stats".to_string(), json!(model_stats));
+    }
+    Json(Value::Object(out)).into_response()
+}
+
+async fn handle_api_key_sub2api_billing(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match resolve_api_key_balance_context(&state, &headers, &query).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("object".to_string(), json!("sub2api.key_billing"));
+    out.insert("schema_version".to_string(), json!(1));
+    out.insert("billing_scope".to_string(), json!("token"));
+    out.insert("group_rate_multiplier".to_string(), json!(ctx.group_rate_multiplier));
+    if let Some(um) = ctx.user_rate_multiplier {
+        out.insert("user_rate_multiplier".to_string(), json!(um));
+    }
+    out.insert(
+        "resolved_rate_multiplier".to_string(),
+        json!(ctx.resolved_rate_multiplier),
+    );
+    out.insert("peak_rate_enabled".to_string(), json!(false));
+    out.insert(
+        "effective_rate_multiplier".to_string(),
+        json!(ctx.effective_rate_multiplier),
+    );
+    out.insert("observed_at".to_string(), json!(Utc::now().to_rfc3339()));
+
+    let mut resp = Json(Value::Object(out)).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn handle_dashboard_billing_subscription(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match resolve_api_key_balance_context(&state, &headers, &query).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "object": "billing_subscription",
+        "has_payment_method": true,
+        "soft_limit_usd": ctx.total_limit_cny,
+        "hard_limit_usd": ctx.total_limit_cny,
+        "system_hard_limit_usd": ctx.total_limit_cny,
+        "access_until": ctx.expires_at.map(|d| d.timestamp()).unwrap_or(0),
+        "remaining": ctx.remaining_cny,
+        "balance": ctx.tenant_balance_cny,
+        "unit": "CNY",
+    }))
+    .into_response()
+}
+
+async fn handle_dashboard_billing_usage(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match resolve_api_key_balance_context(&state, &headers, &query).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "object": "list",
+        "total_usage": round_cny(ctx.spent_cny * 100.0),
+        "unit": "CNY",
+    }))
+    .into_response()
+}
+
+async fn handle_api_key_user_balance(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match resolve_api_key_balance_context(&state, &headers, &query).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "code": 0,
+        "data": {
+            "used": ctx.spent_cny,
+            "total": ctx.total_limit_cny,
+            "balance": ctx.remaining_cny,
+            "remaining": ctx.remaining_cny,
+            "wallet_balance": ctx.tenant_balance_cny,
+            "unit": "CNY",
+        }
+    }))
+    .into_response()
+}
+
+fn select_aux_candidates(
+    guard: &crate::state::LocalRuntimeRecords,
+    key_snap: &ApiKeySnapshot,
+    proto: Protocol,
+    model: Option<&str>,
+) -> Vec<AccountAdminRecord> {
+    let is_self_routing = key_snap.allow_self_accounts
+        && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
+    let mut self_cands = Vec::new();
+    let mut group_cands = Vec::new();
+
+    for acc in guard.accounts.values() {
+        if !acc.enabled || !acc.runtime.endpoint.enabled_protocols.contains(&proto) {
+            continue;
+        }
+        if let Some(m) = model
+            && !crate::state::account_supports_model(acc, m)
+        {
+            continue;
+        }
+        if let Some(owner) = acc.owner_tenant_id {
+            if is_self_routing
+                && owner == key_snap.tenant_id
+                && (key_snap.self_account_ids.is_empty()
+                    || key_snap.self_account_ids.iter().any(|id| id == &acc.id))
+            {
+                self_cands.push(acc.clone());
+            }
+            continue;
+        }
+        if key_snap.routing_mode != "self_only"
+            && (acc.group_id == key_snap.group_id.to_string()
+                || acc
+                    .group_ids
+                    .iter()
+                    .any(|g| g == &key_snap.group_id.to_string()))
+        {
+            group_cands.push(acc.clone());
+        }
+    }
+
+    self_cands.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+    group_cands.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+    if key_snap.routing_mode == "self_only" && key_snap.allow_self_accounts {
+        self_cands
+    } else if is_self_routing {
+        self_cands.extend(group_cands);
+        self_cands
+    } else {
+        group_cands
+    }
+}
+
 async fn handle_anthropic_count_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1685,22 +2239,12 @@ async fn handle_anthropic_count_tokens(
 
     let candidates = {
         let guard = state.records.read().await;
-        guard
-            .accounts
-            .values()
-            .filter(|a| {
-                a.enabled
-                    && a.owner_tenant_id.is_none()
-                    && (a.group_id == key_snap.group_id.to_string()
-                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
-                    && a.runtime
-                        .endpoint
-                        .enabled_protocols
-                        .contains(&Protocol::AnthropicMessages)
-                    && crate::state::account_supports_model(a, &req_model)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
+        select_aux_candidates(
+            &guard,
+            &key_snap,
+            Protocol::AnthropicMessages,
+            Some(&req_model),
+        )
     };
 
     for acc in candidates.into_iter().take(2) {
@@ -1750,28 +2294,21 @@ async fn handle_responses_input_tokens(
 
     let candidates = {
         let guard = state.records.read().await;
-        guard
-            .accounts
-            .values()
-            .filter(|a| {
-                a.enabled
-                    && a.owner_tenant_id.is_none()
-                    && (a.group_id == key_snap.group_id.to_string()
-                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
-                    && a.runtime
-                        .endpoint
-                        .enabled_protocols
-                        .contains(&Protocol::OpenAiResponses)
-                    && crate::state::account_supports_model(a, &req_model)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
+        select_aux_candidates(
+            &guard,
+            &key_snap,
+            Protocol::OpenAiResponses,
+            Some(&req_model),
+        )
     };
 
     for acc in candidates.into_iter().take(2) {
         if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
-            let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
-            let url = format!("{base}/v1/responses/input_tokens");
+            let responses_url =
+                acc.runtime
+                    .endpoint
+                    .resolve_url(Protocol::OpenAiResponses, Some(&req_model), false);
+            let url = format!("{}/input_tokens", responses_url.trim_end_matches('/'));
             let auth = state
                 .creds
                 .resolve_auth_headers(&acc.id, Protocol::OpenAiResponses, false)
@@ -1782,6 +2319,12 @@ async fn handle_responses_input_tokens(
                 .header("Content-Type", "application/json")
                 .body(body.clone())
                 .timeout(std::time::Duration::from_secs(15));
+            if is_codex_backend_url(&url) {
+                rb = rb
+                    .header("User-Agent", current_codex_user_agent())
+                    .header("Originator", CODEX_ORIGINATOR)
+                    .header("Version", current_codex_client_version());
+            }
             for (k, v) in auth {
                 rb = rb.header(k, v);
             }
@@ -1813,27 +2356,16 @@ async fn handle_get_response_by_id(
         };
     let candidates = {
         let guard = state.records.read().await;
-        guard
-            .accounts
-            .values()
-            .filter(|a| {
-                a.enabled
-                    && a.owner_tenant_id.is_none()
-                    && (a.group_id == key_snap.group_id.to_string()
-                        || a.group_ids.iter().any(|g| g == &key_snap.group_id.to_string()))
-                    && a.runtime
-                        .endpoint
-                        .enabled_protocols
-                        .contains(&Protocol::OpenAiResponses)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
+        select_aux_candidates(&guard, &key_snap, Protocol::OpenAiResponses, None)
     };
 
     for acc in candidates.into_iter().take(3) {
         if let Ok(client) = state.clients.client_for(&acc.runtime.proxy).await {
-            let base = acc.runtime.endpoint.base_url.trim_end_matches('/');
-            let url = format!("{base}/v1/responses/{response_id}");
+            let responses_url =
+                acc.runtime
+                    .endpoint
+                    .resolve_url(Protocol::OpenAiResponses, None, false);
+            let url = format!("{}/{}", responses_url.trim_end_matches('/'), response_id);
             let auth = state
                 .creds
                 .resolve_auth_headers(&acc.id, Protocol::OpenAiResponses, false)
@@ -1842,6 +2374,12 @@ async fn handle_get_response_by_id(
             let mut rb = client
                 .get(&url)
                 .timeout(std::time::Duration::from_secs(15));
+            if is_codex_backend_url(&url) {
+                rb = rb
+                    .header("User-Agent", current_codex_user_agent())
+                    .header("Originator", CODEX_ORIGINATOR)
+                    .header("Version", current_codex_client_version());
+            }
             for (k, v) in auth {
                 rb = rb.header(k, v);
             }
@@ -4808,19 +5346,20 @@ async fn user_redeem(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    if let Some(pg) = &state.pg {
-        return match pg.redeem_code(snap.tenant_id, &req.code).await {
-            Ok(res) => {
-                state.cache.invalidate_all().await;
-                Json(res).into_response()
-            }
-            Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
-        };
-    }
 
     let code_hash = hash_secret(req.code.trim());
     let mut guard = state.records.write().await;
     let Some(code_rec) = guard.redeem_codes.get_mut(&code_hash) else {
+        drop(guard);
+        if let Some(pg) = &state.pg {
+            return match pg.redeem_code(snap.tenant_id, &req.code).await {
+                Ok(res) => {
+                    state.cache.invalidate_all().await;
+                    Json(res).into_response()
+                }
+                Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+            };
+        }
         return error_to_http_response(
             &CanonicalError::bad_request("兑换码不存在，请核对后重试"),
             Protocol::OpenAiChat,
@@ -4861,6 +5400,9 @@ async fn user_redeem(
     credit_aff_commission_if_applicable(&mut guard, snap.tenant_id, amount, "redeem");
     let site_for_mail = guard.site_settings.clone();
     drop(guard);
+    if let Some(pg) = &state.pg {
+        let _ = pg.redeem_code(snap.tenant_id, &req.code).await;
+    }
     state.persist_site_state().await;
     state.cache.invalidate_all().await;
     if let Some(email) = tenant_email {
@@ -6136,7 +6678,7 @@ struct UpsertAccountReq {
     #[serde(default)]
     concurrency_limit: Option<u32>,
     #[serde(default)]
-    responses_websocket: bool,
+    responses_websocket: Option<bool>,
     base_url: String,
     #[serde(default)]
     protocol_overrides: BTreeMap<Protocol, String>,
@@ -6331,7 +6873,9 @@ async fn admin_upsert_account(
         priority: req.priority,
         weight: req.weight,
         concurrency_limit: req.concurrency_limit,
-        responses_websocket: req.responses_websocket,
+        responses_websocket: req
+            .responses_websocket
+            .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.responses_websocket)),
         credential_kind: cred_kind,
         balance_probe,
         last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
@@ -6741,7 +7285,7 @@ async fn admin_import_accounts(
             priority: item.priority,
             weight: item.weight,
             concurrency_limit: item.concurrency_limit,
-            responses_websocket: item.responses_websocket,
+            responses_websocket: item.responses_websocket.unwrap_or(false),
             credential_kind: cred_kind,
             balance_probe: item.balance_probe,
             last_balance: None,
@@ -9472,22 +10016,22 @@ async fn admin_adjust_tenant_balance(
         .unwrap_or_else(|| format!("admin:{}", Uuid::now_v7()));
     let reason = req.reason.unwrap_or_else(|| "admin_adjust".to_string());
 
-    if let Some(pg) = &state.pg {
-        return match pg
-            .admin_adjust_balance(id, req.delta_nano_cny, &ref_id, &reason)
-            .await
-        {
-            Ok(res) => {
-                state.cache.invalidate_all().await;
-                Json(res).into_response()
-            }
-            Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
-        };
-    }
-
     let (bal, kind, tenant_email, tenant_username) = {
         let mut guard = state.records.write().await;
         let Some(t) = guard.tenants.get_mut(&id) else {
+            drop(guard);
+            if let Some(pg) = &state.pg {
+                return match pg
+                    .admin_adjust_balance(id, req.delta_nano_cny, &ref_id, &reason)
+                    .await
+                {
+                    Ok(res) => {
+                        state.cache.invalidate_all().await;
+                        Json(res).into_response()
+                    }
+                    Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+                };
+            }
             return error_to_http_response(
                 &CanonicalError::bad_request("未找到该用户"),
                 Protocol::OpenAiChat,
@@ -9517,6 +10061,11 @@ async fn admin_adjust_tenant_balance(
         }
         (bal, kind, tenant_email, tenant_username)
     };
+    if let Some(pg) = &state.pg {
+        let _ = pg
+            .admin_adjust_balance(id, req.delta_nano_cny, &ref_id, &reason)
+            .await;
+    }
     let site_for_mail = state.records.read().await.site_settings.clone();
     state.persist_site_state().await;
     state.cache.invalidate_all().await;
@@ -13583,7 +14132,9 @@ async fn user_upsert_account(
         priority: req.priority,
         weight: req.weight,
         concurrency_limit: req.concurrency_limit,
-        responses_websocket: req.responses_websocket,
+        responses_websocket: req
+            .responses_websocket
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.responses_websocket)),
         credential_kind: cred_kind,
         balance_probe: req.balance_probe,
         last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
@@ -14120,5 +14671,272 @@ mod tests {
         );
         assert_eq!(primary3, "grp-1");
         assert_eq!(ids3, vec!["grp-1", "grp-2"]);
+    }
+
+    #[tokio::test]
+    async fn non_ws_get_responses_returns_clear_405_and_self_account_defaults_ws_true() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let app = super::build_app(state.clone());
+
+        // Plain GET /v1/responses (e.g. after 301 http->https downgrade) returns 405 JSON guidance
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/responses")
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        let body_bytes = axum::body::to_bytes(get_resp.into_body(), 16384).await.unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(body_str.contains("WebSocket"));
+        assert!(body_str.contains("POST"));
+
+        // Self account created without responses_websocket defaults to true
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/user/accounts")
+            .header(
+                "Authorization",
+                format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+            )
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                r#"{"name":"SelfWSDefault","platform":"openai","role":"primary","priority":1,"base_url":"https://chatgpt.com/backend-api/codex","credential":{"kind":"api_key","key":"sk-self-test"}}"#,
+            ))
+            .unwrap();
+        let create_resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), axum::http::StatusCode::OK);
+        let acc_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        let acc_id = acc_val["id"].as_str().unwrap();
+        assert_eq!(acc_val["responses_websocket"], serde_json::json!(true));
+        let guard = state.records.read().await;
+        assert!(guard.accounts.get(acc_id).unwrap().responses_websocket);
+    }
+
+    #[tokio::test]
+    async fn api_key_balance_endpoints_return_sub2api_and_openai_schemas() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let app = super::build_app(state);
+
+        // Unauthorized without key
+        let no_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/usage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_key.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        // /v1/usage
+        let usage_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/usage")
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage_resp.status(), axum::http::StatusCode::OK);
+        let usage_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(usage_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(usage_val["isValid"], serde_json::json!(true));
+        assert_eq!(usage_val["mode"], serde_json::json!("unrestricted"));
+        assert!(usage_val["remaining"].as_f64().is_some());
+        assert!(usage_val["balance"].as_f64().is_some());
+
+        // /v1/sub2api/billing
+        let billing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/sub2api/billing")
+                    .header("x-api-key", crate::state::DEFAULT_LOCAL_DEV_KEY)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(billing_resp.status(), axum::http::StatusCode::OK);
+        let billing_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(billing_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(billing_val["object"], serde_json::json!("sub2api.key_billing"));
+        assert!(billing_val["effective_rate_multiplier"].as_f64().is_some());
+
+        // /v1/dashboard/billing/subscription & /api/v1/user/balance
+        let sub_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/dashboard/billing/subscription")
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), axum::http::StatusCode::OK);
+        let sub_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sub_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sub_val["object"], serde_json::json!("billing_subscription"));
+        assert!(sub_val["hard_limit_usd"].as_f64().is_some());
+
+        let bal_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/user/balance")
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bal_resp.status(), axum::http::StatusCode::OK);
+        let bal_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bal_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bal_val["code"], serde_json::json!(0));
+        assert!(bal_val["data"]["remaining"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn admin_adjust_balance_and_redeem_update_runtime_tenant_and_usage_balance() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let app = super::build_app(state.clone());
+
+        let tid = {
+            let guard = state.records.read().await;
+            *guard.tenants.keys().next().unwrap()
+        };
+        let initial_bal = state.records.read().await.tenants.get(&tid).unwrap().balance_nano_cny;
+
+        // 1. Admin recharge +12.5 CNY
+        let delta: i64 = 12_500_000_000;
+        let adj_req = Request::builder()
+            .method("POST")
+            .uri(format!("/admin/tenants/{tid}/adjust-balance"))
+            .header("Authorization", "Bearer adm-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(format!(r#"{{"delta_nano_cny":{delta},"reason":"test_topup"}}"#)))
+            .unwrap();
+        let adj_resp = app.clone().oneshot(adj_req).await.unwrap();
+        assert_eq!(adj_resp.status(), axum::http::StatusCode::OK);
+        let adj_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(adj_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(adj_val["balance_after_nano_cny"], initial_bal + delta);
+
+        // 2. Verify /v1/usage sees updated balance immediately
+        let usage_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/usage")
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage_resp.status(), axum::http::StatusCode::OK);
+        let usage_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(usage_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        let expected_cny = (initial_bal + delta) as f64 / 1_000_000_000.0;
+        assert!((usage_val["balance"].as_f64().unwrap() - expected_cny).abs() < 1e-6);
+
+        // 3. Generate & redeem a 5 CNY code
+        let gen_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/redeem-codes")
+                    .header("Authorization", "Bearer adm-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"count":1,"amount_nano_cny":5000000000}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), axum::http::StatusCode::OK);
+        let gen_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(gen_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        let code = gen_val["codes"][0]["code"].as_str().unwrap();
+
+        let redeem_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/user/redeem")
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY),
+                    )
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redeem_resp.status(), axum::http::StatusCode::OK);
+        let after_redeem = state.records.read().await.tenants.get(&tid).unwrap().balance_nano_cny;
+        assert_eq!(after_redeem, initial_bal + delta + 5_000_000_000);
     }
 }
