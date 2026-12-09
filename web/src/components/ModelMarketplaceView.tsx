@@ -324,10 +324,10 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const activeMultiplierRatio = activeGroup ? activeGroup.rate_multiplier_bps / 10000 : 1;
 
   const filteredModels = useMemo(() => {
-    const list = catalog?.models ?? [];
-    // Critical: when a specific group is selected, strictly restrict to that group's available_models (even if empty!).
+    const list = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
+      (!rule.group_ids?.length || (activeGroup != null && rule.group_ids.includes(activeGroup.id))));
     const availSet = activeGroup ? new Set(activeGroup.available_models ?? []) : null;
-    return list.filter((m: PublicCatalogModel) => {
+    const applicable = list.filter((m: PublicCatalogModel) => {
       if (availSet) {
         const covered = [m.model_id, ...(m.rule.model_aliases ?? [])];
         if (!covered.some((id) => availSet.has(id))) return false;
@@ -349,6 +349,9 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
       if (categoryFilter === 'image' && m.category !== 'image') return false;
       return true;
     });
+    const groupModels = new Set(applicable.filter(({ rule }) => rule.group_ids?.length)
+      .flatMap(({ model_id, rule }) => [model_id, ...(rule.model_aliases ?? [])]));
+    return applicable.filter(({ model_id, rule }) => rule.group_ids?.length || !groupModels.has(model_id));
   }, [catalog, search, categoryFilter, activeGroup]);
 
   const copyText = (id: string, text: string) => {
@@ -459,10 +462,10 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
             : '当前没有匹配的已启用定价模型。'}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div key={selectedGroupSlug} className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
           {filteredModels.map((item, idx) => (
             <motion.div
-              key={item.model_id}
+              key={item.rule.id || item.model_id}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.24, delay: Math.min(idx * 0.04, 0.25) }}
@@ -487,7 +490,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                       <span className="truncate">{item.rule.name?.trim() || item.model_id}</span>
                     </h3>
                     <div className="mt-1.5 flex flex-wrap gap-1">
-                      {[item.model_id, ...(item.rule.model_aliases ?? [])].map((alias) => (
+                      {[item.model_id, ...(item.rule.model_aliases ?? [])].filter((id) => !activeGroup || activeGroup.available_models?.includes(id)).map((alias) => (
                         <span
                           key={alias}
                           className="font-mono-num rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] text-neutral-500 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400"

@@ -125,8 +125,8 @@ function formatBalanceAmount(amount: number, currency?: string) {
 }
 
 function ChannelBalance({ account }: { account: AccountAdminRecord }) {
+  if (!account.balance_probe) return null;
   const balance = account.last_balance;
-  if (!balance && !account.balance_probe && !account.last_balance_error) return null;
   const amount = balance?.remaining ?? balance?.limit;
   const low = amount != null && account.balance_probe?.low_balance_threshold != null
     && amount < account.balance_probe.low_balance_threshold;
@@ -2099,7 +2099,7 @@ export function ChannelsPage({
                           )}
                         </div>
                         <ChannelBalance account={acc} />
-                        {acc.last_balance && <div className="mt-1"><BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} /></div>}
+                        {acc.balance_probe && acc.last_balance && <div className="mt-1"><BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} /></div>}
                         <div className="mt-1">
                           <AccountUsageWindow
                             compact
@@ -2250,7 +2250,7 @@ export function ChannelsPage({
                   </div>
 
                   <ChannelBalance account={acc} />
-                  {acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} />}
+                  {acc.balance_probe && acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} />}
                   <div className="flex items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"

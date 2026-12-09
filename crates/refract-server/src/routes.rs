@@ -9764,23 +9764,23 @@ async fn admin_set_account_balance_probe(
         Ok(config) => config,
         Err(err) => return error_to_http_response(&err, Protocol::OpenAiChat),
     };
-    let previous_design_key = open_design_balance_key(rec.balance_probe.as_ref());
-    let next_design_key = open_design_balance_key(cfg.as_ref());
-    if previous_design_key != next_design_key {
+    if cfg.is_none() || rec.balance_probe != cfg {
         rec.last_balance = None;
         rec.last_balance_checked_at = None;
         rec.last_balance_error = None;
+        if rec.temp_unschedulable_reason.as_deref().is_some_and(|reason| reason.starts_with("upstream_balance_low")) {
+            rec.temp_unschedulable_until = None;
+            rec.temp_unschedulable_reason = None;
+        }
     }
     rec.balance_probe = cfg;
     let record = rec.clone();
     drop(guard);
+    if record.owner_tenant_id.is_none() {
+        state.sync_account_constraints_to_router(&record);
+    }
     state.persist_site_state().await;
     Json(record).into_response()
-}
-
-fn open_design_balance_key(config: Option<&BalanceProbeConfig>) -> Option<&str> {
-    let config = config.filter(|config| config.template.as_deref() == Some("open_design"))?;
-    refract_upstream::open_design::control_key(&config.extra_headers)
 }
 
 fn resolve_balance_probe_config(
