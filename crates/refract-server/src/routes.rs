@@ -10498,9 +10498,9 @@ async fn admin_list_tenants(State(state): State<AppState>, headers: HeaderMap) -
     }
     drop(batches);
 
-    let items: Vec<Value> = guard
-        .tenants
-        .values()
+    let mut tenants: Vec<_> = guard.tenants.values().collect();
+    tenants.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    let items: Vec<Value> = tenants.into_iter()
         .map(|t| {
             let key_count = guard
                 .api_keys
@@ -10540,6 +10540,7 @@ struct CreateTenantReq {
     email: Option<String>,
     password: Option<String>,
     legacy_bcrypt_hash: Option<String>,
+    created_at: Option<DateTime<Utc>>,
     role: Option<String>,
     balance_nano_cny: Option<i64>,
     rate_multiplier_bps: Option<u32>,
@@ -10586,7 +10587,7 @@ async fn admin_create_tenant(
         balance_nano_cny: req.balance_nano_cny.unwrap_or(0),
         rate_multiplier_bps: req.rate_multiplier_bps.unwrap_or(10000),
         active: true,
-        created_at: chrono::Utc::now(),
+        created_at: req.created_at.unwrap_or_else(Utc::now),
         allowed_exclusive_groups: req.allowed_exclusive_groups,
         restrict_public_groups: false,
         allowed_public_groups: Vec::new(),
@@ -10630,6 +10631,7 @@ struct UpdateTenantReq {
     note: Option<String>,
     concurrency_limit: Option<u32>,
     allow_self_accounts: Option<bool>,
+    created_at: Option<DateTime<Utc>>,
 }
 
 async fn admin_update_tenant(
@@ -10648,6 +10650,9 @@ async fn admin_update_tenant(
             Protocol::OpenAiChat,
         );
     };
+    if let Some(created_at) = req.created_at {
+        t.created_at = created_at;
+    }
     if let Some(u) = req.username {
         let clean = u.trim();
         if !clean.is_empty() {

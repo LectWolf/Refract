@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { MarkdownView } from './components/MarkdownView';
+import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
 import { PrismLogo } from './components/PrismLogo';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
 import { Dialog } from './components/ui/Dialog';
@@ -1382,6 +1383,7 @@ export function App() {
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               >
+                <ConsoleErrorBoundary>
                 <Suspense fallback={viewKey === 'studio' ? null : <PageLoading />}>
                 {adminDataPending ? <PageLoading /> : <>
                 {viewKey === 'overview' && isAdmin && (
@@ -1495,6 +1497,7 @@ export function App() {
                 )}
                 </>}
                 </Suspense>
+                </ConsoleErrorBoundary>
               </motion.div>
             </AnimatePresence>
           </main>

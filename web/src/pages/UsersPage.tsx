@@ -189,7 +189,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         (u.note?.toLowerCase().includes(q) ?? false) ||
         u.id.toLowerCase().includes(q)
       );
-    });
+    }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || a.id.localeCompare(b.id));
   }, [users, query, statusFilter, roleFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
