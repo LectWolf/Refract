@@ -4740,8 +4740,52 @@ fn execution_path_slug(path: ExecutionPath) -> &'static str {
 fn event_timestamp(ev: &RequestChargeEvent) -> DateTime<Utc> {
     ev.request_id
         .get_timestamp()
-        .and_then(|ts| DateTime::from_timestamp(ts.to_unix().0 as i64, 0))
+        .and_then(|ts| {
+            let (seconds, nanos) = ts.to_unix();
+            DateTime::from_timestamp(seconds as i64, nanos)
+        })
         .unwrap_or_else(Utc::now)
+}
+
+const MAX_HEATMAP_CELLS: i64 = 364;
+
+struct HeatmapRange {
+    start: i64,
+    end: i64,
+    first_boundary: i64,
+    interval: i64,
+    count: usize,
+}
+
+impl HeatmapRange {
+    fn new(start: DateTime<Utc>, end: DateTime<Utc>, timezone_seconds: i64) -> Self {
+        let end = end.timestamp_millis();
+        let start = start.timestamp_millis().min(end);
+        let span = end - start;
+        let (interval, first_boundary) = [
+            1, 5, 15, 30, 60, 120, 180, 240, 300, 600, 900, 1200, 1800, 3600, 7200,
+            14400, 21600, 43200, 86400,
+        ].into_iter().map(|seconds| seconds * 1000)
+            .chain(std::iter::once((1 + span / (86_400_000 * (MAX_HEATMAP_CELLS - 1))) * 86_400_000))
+            .find_map(|interval| {
+                let shift = timezone_seconds * 1000;
+                let first = (start + shift).div_euclid(interval) * interval - shift;
+                (end - first <= interval * MAX_HEATMAP_CELLS).then_some((interval, first))
+            })
+            .expect("heatmap interval covers the selected range");
+        let count = ((end - first_boundary + interval - 1) / interval).max(1) as usize;
+        Self { start, end, first_boundary, interval, count }
+    }
+
+    fn index(&self, at: DateTime<Utc>) -> usize {
+        let offset = at.timestamp_millis().clamp(self.start, self.end) - self.first_boundary;
+        ((offset / self.interval) as usize).min(self.count - 1)
+    }
+
+    fn boundary(&self, index: usize) -> DateTime<Utc> {
+        let at = (self.first_boundary + index as i64 * self.interval).clamp(self.start, self.end);
+        DateTime::from_timestamp_millis(at).expect("clamped to valid heatmap range")
+    }
 }
 
 const SELF_ACCOUNT_USAGE_GROUP: &str = "self_account";
@@ -5050,10 +5094,8 @@ async fn user_usage(
             series_map.insert(instant, SeriesAgg::default());
         }
     }
-    let total_span_secs = (eff_end - eff_start).num_seconds().max(364) as f64;
-    const HEATMAP_CELLS: usize = 364;
-    let cell_secs = total_span_secs / HEATMAP_CELLS as f64;
-    let mut heatmap_buckets = vec![SeriesAgg::default(); HEATMAP_CELLS];
+    let heatmap_range = HeatmapRange::new(raw_start, raw_end, trend_offset);
+    let mut heatmap_buckets = vec![SeriesAgg::default(); heatmap_range.count];
 
     for &ev in &filtered {
         let in_t = ev.usage.uncached_input_tokens;
@@ -5125,8 +5167,7 @@ async fn user_usage(
         s.total_tokens += ev_tokens;
         s.actual_nano += ev.cost.total_nano_cny;
 
-        let offset_secs = (event_timestamp(ev) - eff_start).num_seconds().max(0) as f64;
-        let idx = ((offset_secs / cell_secs).floor() as usize).min(HEATMAP_CELLS - 1);
+        let idx = heatmap_range.index(event_timestamp(ev));
         let hb = &mut heatmap_buckets[idx];
         hb.requests += 1;
         hb.total_tokens += ev_tokens;
@@ -5233,14 +5274,14 @@ async fn user_usage(
         })
         .collect();
 
-    // Continuous 7x52 (364 equal-slice) tile matrix matching compact reference heatmap
-    let use_date_tick = total_span_secs > 48.0 * 3600.0;
-    let mut heatmap: Vec<Value> = Vec::with_capacity(HEATMAP_CELLS);
+    let use_date_tick = (raw_end - raw_start).num_hours() >= 48;
+    let heatmap_offset = chrono::FixedOffset::east_opt(trend_offset as i32).expect("bounded timezone offset");
+    let mut heatmap: Vec<Value> = Vec::with_capacity(heatmap_range.count);
     for (idx, cell) in heatmap_buckets.iter().enumerate() {
-        let b_start = eff_start + chrono::Duration::milliseconds((idx as f64 * cell_secs * 1000.0).round() as i64);
-        let b_end = eff_start + chrono::Duration::milliseconds(((idx + 1) as f64 * cell_secs * 1000.0).round() as i64);
-        let b_start_local: DateTime<Local> = b_start.into();
-        let b_end_local: DateTime<Local> = b_end.into();
+        let b_start = heatmap_range.boundary(idx);
+        let b_end = heatmap_range.boundary(idx + 1);
+        let b_start_local = b_start.with_timezone(&heatmap_offset);
+        let b_end_local = b_end.with_timezone(&heatmap_offset);
         let date = b_start_local.format("%Y-%m-%d").to_string();
         let label = if use_date_tick {
             format!(
@@ -5267,11 +5308,12 @@ async fn user_usage(
             "actual_cost_cny": (cell.actual_nano as f64 / NANO_PER_CNY as f64 * 10000.0).round() / 10000.0,
         }));
     }
-    let heatmap_ticks: Vec<String> = [0.0f64, 0.25, 0.5, 0.75, 1.0]
-        .iter()
-        .map(|frac| {
-            let t = eff_start + chrono::Duration::milliseconds((frac * total_span_secs * 1000.0).round() as i64);
-            let local_t: DateTime<Local> = t.into();
+    let heatmap_tick_times: Vec<_> = (0..=4)
+        .map(|step| heatmap_range.boundary((heatmap_range.count * step + 2) / 4))
+        .collect();
+    let heatmap_ticks: Vec<String> = heatmap_tick_times.iter()
+        .map(|instant| {
+            let local_t = instant.with_timezone(&heatmap_offset);
             if use_date_tick {
                 local_t.format("%m-%d %H:%M").to_string()
             } else {
@@ -5427,6 +5469,7 @@ async fn user_usage(
         "by_user": by_user_ranked.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "heatmap": heatmap,
         "heatmap_ticks": heatmap_ticks,
+        "heatmap_tick_times": heatmap_tick_times,
         "heatmap_granularity": if use_date_tick { "day" } else { "hour" },
         "filter_options": {
             "models": avail_models.into_iter().collect::<Vec<_>>(),
@@ -15423,6 +15466,24 @@ async fn user_probe_account_usage(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn heatmap_uses_actual_bounds_and_includes_the_end_of_the_range() {
+        let utc = |value: &str| chrono::DateTime::parse_from_rfc3339(value).unwrap().to_utc();
+        let start = utc("2026-12-09T23:58:29+08:00");
+        let end = utc("2026-12-10T00:02:52+08:00");
+        let range = super::HeatmapRange::new(start, end, 8 * 3600);
+        assert_eq!(range.boundary(0), start);
+        assert_eq!(range.boundary(range.count), end);
+        assert!(range.count <= super::MAX_HEATMAP_CELLS as usize);
+        assert_eq!(range.index(end), range.count - 1);
+        let midnight = utc("2026-12-10T00:00:00+08:00");
+        assert_eq!(range.boundary(range.index(midnight)), midnight);
+
+        let short = super::HeatmapRange::new(midnight, midnight + chrono::Duration::seconds(12), 8 * 3600);
+        assert_eq!(short.boundary(0), midnight);
+        assert_eq!(short.count, 12);
+    }
+
     #[tokio::test]
     async fn responses_websocket_probe_requires_a_completed_turn() {
         use axum::{Router, extract::ws::{Message, WebSocketUpgrade}, routing::get};

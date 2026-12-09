@@ -456,6 +456,7 @@ export async function getUserAnalytics(): Promise<UserAnalyticsData> {
 export async function getUsageReport(params: {
   start?: string;
   end?: string;
+  timezone_offset_minutes?: number;
   granularity?: 'hour' | 'day';
   scope?: 'self' | 'all';
   limit?: number;
@@ -474,7 +475,7 @@ export async function getUsageReport(params: {
   if (params.start) sp.set('start', params.start);
   if (params.end) sp.set('end', params.end);
   if (params.granularity) sp.set('granularity', params.granularity);
-  sp.set('timezone_offset_minutes', String(-new Date(params.start ?? Date.now()).getTimezoneOffset()));
+  sp.set('timezone_offset_minutes', String(params.timezone_offset_minutes ?? -new Date(params.start ?? Date.now()).getTimezoneOffset()));
   if (params.scope) sp.set('scope', params.scope);
   if (params.limit) sp.set('limit', String(params.limit));
   if (params.user_q) sp.set('user_q', params.user_q);

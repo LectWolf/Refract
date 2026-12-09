@@ -83,6 +83,12 @@ const RANGE_PRESETS: Array<{ value: Exclude<PresetRange, 'custom'>; label: strin
   { value: 'last_month', label: '上月' },
 ];
 
+const USAGE_TIMEZONE = 'Asia/Shanghai';
+const USAGE_OFFSET_MINUTES = 480;
+const dayFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: USAGE_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit' });
+const minuteFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: USAGE_TIMEZONE, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const secondFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: USAGE_TIMEZONE, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+
 function computePresetBounds(preset: Exclude<PresetRange, 'custom'>): { start: Date; end: Date } {
   const now = new Date();
   if (preset === '24h') {
@@ -97,33 +103,34 @@ function computePresetBounds(preset: Exclude<PresetRange, 'custom'>): { start: D
   if (preset === '30d') {
     return { start: new Date(now.getTime() - 30 * 24 * 3600_000), end: now };
   }
+  const [year, month, day] = dayFormat.format(now).split('-').map(Number);
+  const midnight = (monthNumber: number, dayNumber: number) => Date.UTC(year, monthNumber - 1, dayNumber) - USAGE_OFFSET_MINUTES * 60_000;
   if (preset === 'today') {
     return {
-      start: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0),
+      start: new Date(midnight(month, day)),
       end: now,
     };
   }
   if (preset === 'yesterday') {
     return {
-      start: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0, 0),
-      end: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999),
+      start: new Date(midnight(month, day - 1)),
+      end: new Date(midnight(month, day) - 1),
     };
   }
   if (preset === 'this_month') {
     return {
-      start: new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0),
+      start: new Date(midnight(month, 1)),
       end: now,
     };
   }
   return {
-    start: new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0),
-    end: new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999),
+    start: new Date(midnight(month - 1, 1)),
+    end: new Date(midnight(month, 1) - 1),
   };
 }
 
 function toDateInputVal(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return dayFormat.format(d);
 }
 
 function formatLatencyFigure(ms: number | null | undefined): string {
@@ -266,8 +273,8 @@ export function UsageRecordsPage({
       let start: string | undefined;
       let end: string | undefined;
       if (preset === 'custom' && appliedCustom) {
-        const s = new Date(`${appliedCustom.startDate}T00:00:00`);
-        const e = new Date(`${appliedCustom.endDate}T23:59:59.999`);
+        const s = new Date(`${appliedCustom.startDate}T00:00:00+08:00`);
+        const e = new Date(`${appliedCustom.endDate}T23:59:59.999+08:00`);
         if (!Number.isNaN(s.getTime())) start = s.toISOString();
         if (!Number.isNaN(e.getTime())) end = e.toISOString();
       } else if (preset !== 'custom') {
@@ -278,6 +285,7 @@ export function UsageRecordsPage({
       const res = await getUsageReport({
         start,
         end,
+        timezone_offset_minutes: USAGE_OFFSET_MINUTES,
         granularity,
         scope: isAdmin ? scope : 'self',
         limit: 1000,
@@ -394,8 +402,8 @@ export function UsageRecordsPage({
 
   const handleApplyCustomDates = () => {
     if (!draftStartDate || !draftEndDate) return;
-    const s = new Date(`${draftStartDate}T00:00:00`);
-    const e = new Date(`${draftEndDate}T23:59:59`);
+    const s = new Date(`${draftStartDate}T00:00:00+08:00`);
+    const e = new Date(`${draftEndDate}T23:59:59.999+08:00`);
     if (s > e) {
       onNotify('开始日期不能晚于结束日期', 'error');
       return;
@@ -863,6 +871,7 @@ export function UsageRecordsPage({
       <UsageHeatmapCard
         cells={report?.heatmap ?? []}
         ticks={report?.heatmap_ticks ?? []}
+        tickTimes={report?.heatmap_tick_times ?? []}
         series={report?.series ?? []}
         metric={heatmapMetric}
         onMetricChange={setHeatmapMetric}
@@ -1927,7 +1936,7 @@ function UsageTrendChart({ series, metric, loading }: {
                 const point = payload?.[0]?.payload as UsageSeriesPoint | undefined;
                 if (!active || !point) return null;
                 const inputs = point.cache_read_tokens + point.input_tokens + point.cache_write_tokens;
-                const timestamp = point.start_at ? new Date(point.start_at).toLocaleString('sv-SE').slice(0, 16) : label;
+                const timestamp = point.start_at ? new Date(point.start_at).toLocaleString('sv-SE', { timeZone: USAGE_TIMEZONE }).slice(0, 16) : label;
                 return (
                   <ChartTooltipPanel
                     title={timestamp}
@@ -1965,9 +1974,35 @@ function tileLevel(val: number, maxVal: number): number {
   return 1;
 }
 
+function heatmapDayFormatter(now: number) {
+  const today = dayFormat.format(now);
+  const yesterday = dayFormat.format(now - 86_400_000);
+  const dayBeforeYesterday = dayFormat.format(now - 172_800_000);
+  return (date: number) => {
+    const day = dayFormat.format(date);
+    if (day === today) return '今天';
+    if (day === yesterday) return '昨天';
+    if (day === dayBeforeYesterday) return '前天';
+    return day.slice(0, 4) === today.slice(0, 4) ? day.slice(5) : day;
+  };
+}
+
+function heatmapRangeLabel(cell: UsageHeatmapCell, relativeDay: (date: number) => string) {
+  const start = Date.parse(cell.start_at ?? '');
+  const end = Date.parse(cell.end_at ?? '');
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return cell.label;
+  const clock = end - start < 60_000 || start % 60_000 >= 1000 || end % 60_000 >= 1000 ? secondFormat : minuteFormat;
+  const startDay = relativeDay(start);
+  const endDay = relativeDay(end);
+  const prefix = startDay === '今天' ? '' : `${startDay} `;
+  const endPrefix = endDay === startDay ? '' : `${endDay} `;
+  return `${prefix}${clock.format(start)} – ${endPrefix}${clock.format(end)}`;
+}
+
 function UsageHeatmapCard({
   cells,
   ticks,
+  tickTimes,
   series,
   metric,
   onMetricChange,
@@ -1975,6 +2010,7 @@ function UsageHeatmapCard({
 }: {
   cells: UsageHeatmapCell[];
   ticks: string[];
+  tickTimes: string[];
   series: UsageSeriesPoint[];
   metric: 'tokens' | 'requests' | 'cost';
   onMetricChange: (m: 'tokens' | 'requests' | 'cost') => void;
@@ -1982,12 +2018,18 @@ function UsageHeatmapCard({
 }) {
   const [view, setView] = useState<'heatmap' | 'trend'>('heatmap');
   const [hovered, setHovered] = useState<{ cell: UsageHeatmapCell; rect: DOMRect } | null>(null);
+  const relativeDay = heatmapDayFormatter(Date.now());
+  const displayTicks = tickTimes.length ? [...new Set(tickTimes)].map((iso) => {
+    const at = Date.parse(iso);
+    const day = relativeDay(at);
+    return day === '今天' ? minuteFormat.format(at) : `${day} ${minuteFormat.format(at)}`;
+  }) : ticks;
   const maxVal = useMemo(
     () => cells.reduce((mx, c) => Math.max(mx, tileValue(c, metric)), 0),
     [cells, metric],
   );
 
-  // Ensure a smooth 7-row x 52-col grid (364 slots)
+  // Keep the seven-row layout when the chosen range needs fewer than 364 slots.
   const displayCells = useMemo(() => {
     if (cells.length === 0) return [];
     if (cells.length === 364) return cells;
@@ -2010,7 +2052,7 @@ function UsageHeatmapCard({
   return (
     <div className="surface-card rounded-2xl p-5">
       <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2.5">
-        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">{view === 'heatmap' ? '用量热力图' : '用量趋势'}</h3>
+        <div className="flex items-baseline gap-2"><h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">{view === 'heatmap' ? '用量热力图' : '用量趋势'}</h3><span className="text-[11px] text-neutral-500">北京时间</span></div>
 
         <div className="flex flex-wrap gap-2">
           <SegmentedControl
@@ -2055,7 +2097,7 @@ function UsageHeatmapCard({
                   <button
                     key={cell.key}
                     type="button"
-                    aria-label={cell.label}
+                    aria-label={heatmapRangeLabel(cell, relativeDay)}
                     onMouseEnter={(e) =>
                       setHovered({ cell, rect: e.currentTarget.getBoundingClientRect() })
                     }
@@ -2074,9 +2116,9 @@ function UsageHeatmapCard({
               })}
             </div>
 
-            {ticks.length > 0 && (
-              <div className="font-mono-num mt-2.5 flex items-center justify-between text-[11px] text-neutral-400">
-                {ticks.map((tick, idx) => (
+            {displayTicks.length > 0 && (
+              <div className="font-mono-num mt-2.5 flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+                {displayTicks.map((tick, idx) => (
                   <span key={`${tick}-${idx}`}>{tick}</span>
                 ))}
               </div>
@@ -2106,7 +2148,7 @@ function UsageHeatmapCard({
             }}
           >
             <div className="font-mono-num mb-1.5 border-b border-neutral-200/70 pb-1 font-semibold text-neutral-900 dark:border-white/8 dark:text-neutral-100">
-              {hovered.cell.label}
+              {heatmapRangeLabel(hovered.cell, relativeDay)}
             </div>
             <div className="space-y-1 text-neutral-600 dark:text-neutral-300">
               <div className="flex items-center justify-between gap-2">

@@ -1058,6 +1058,7 @@ export interface UsageReportData {
   by_user?: UsageUserRankItem[];
   heatmap?: UsageHeatmapCell[];
   heatmap_ticks?: string[];
+  heatmap_tick_times?: string[];
   heatmap_granularity?: 'hour' | 'day';
   filter_options?: {
     models: string[];
