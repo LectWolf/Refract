@@ -709,6 +709,7 @@ export interface UpstreamProbeRuntimeStatus {
 
 export interface SiteSettings {
   site_name: string;
+  site_title?: string;
   site_subtitle: string;
   site_logo_data_url: string;
   contact_text: string;

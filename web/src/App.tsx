@@ -261,6 +261,11 @@ export function App() {
     undefined,
   );
   const [siteSettings, setSiteSettings] = useState<SiteSettings | null>(null);
+  useEffect(() => {
+    if (!siteSettings) return;
+    const brand = siteSettings.site_name?.trim() || 'Refract';
+    document.title = siteSettings.site_title?.trim() || `${brand} — 全协议 AI API 商业中转网关`;
+  }, [siteSettings]);
   const [publicAnnouncements, setPublicAnnouncements] = useState<AnnouncementRecord[]>([]);
   const [announcementsOpen, setAnnouncementsOpen] = useState(false);
   const [popupAnnouncement, setPopupAnnouncement] = useState<AnnouncementRecord | null>(null);

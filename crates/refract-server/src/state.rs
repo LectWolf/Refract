@@ -779,6 +779,8 @@ pub struct SiteSettings {
     #[serde(default)]
     pub site_name: String,
     #[serde(default)]
+    pub site_title: String,
+    #[serde(default)]
     pub site_subtitle: String,
     #[serde(default)]
     pub site_logo_data_url: String,
@@ -836,6 +838,7 @@ impl Default for SiteSettings {
     fn default() -> Self {
         Self {
             site_name: "Refract".to_string(),
+            site_title: String::new(),
             site_subtitle: "全协议 AI 中转网关".to_string(),
             site_logo_data_url: String::new(),
             contact_text: String::new(),
@@ -889,6 +892,7 @@ pub fn sync_runtime_codex_version(settings: &SiteSettings) {
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicSiteSettings {
     pub site_name: String,
+    pub site_title: String,
     pub site_subtitle: String,
     pub site_logo_data_url: String,
     pub contact_text: String,
@@ -918,6 +922,7 @@ impl From<&SiteSettings> for PublicSiteSettings {
         let payment_enabled = s.payment.enabled && (has_active_provider || !s.payment.alipay_app_id.trim().is_empty());
         Self {
             site_name: s.site_name.clone(),
+            site_title: s.site_title.clone(),
             site_subtitle: s.site_subtitle.clone(),
             site_logo_data_url: s.site_logo_data_url.clone(),
             contact_text: s.contact_text.clone(),
@@ -945,6 +950,7 @@ impl From<&SiteSettings> for PublicSiteSettings {
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminSiteSettingsView {
     pub site_name: String,
+    pub site_title: String,
     pub site_subtitle: String,
     pub site_logo_data_url: String,
     pub contact_text: String,
@@ -1009,6 +1015,7 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
 
         Self {
             site_name: s.site_name.clone(),
+            site_title: s.site_title.clone(),
             site_subtitle: s.site_subtitle.clone(),
             site_logo_data_url: s.site_logo_data_url.clone(),
             contact_text: s.contact_text.clone(),

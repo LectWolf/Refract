@@ -11216,6 +11216,7 @@ struct PaymentUpdateReq {
 #[derive(Deserialize)]
 struct UpdateGeneralSettingsReq {
     site_name: Option<String>,
+    site_title: Option<String>,
     site_subtitle: Option<String>,
     site_logo_data_url: Option<String>,
     contact_text: Option<String>,
@@ -11250,6 +11251,9 @@ async fn admin_set_general_settings(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
+    if req.site_title.as_deref().is_some_and(|title| title.trim().chars().count() > 120 || title.chars().any(char::is_control)) {
+        return error_to_http_response(&CanonicalError::bad_request("站点标题最多 120 个字符，请使用单行文本"), Protocol::OpenAiChat);
+    }
     let updated = {
         let mut guard = state.records.write().await;
         let s = &mut guard.site_settings;
@@ -11261,6 +11265,9 @@ async fn admin_set_general_settings(
         }
         if let Some(v) = req.site_subtitle {
             s.site_subtitle = v.trim().to_string();
+        }
+        if let Some(title) = req.site_title {
+            s.site_title = title.trim().to_string();
         }
         if let Some(v) = req.site_logo_data_url {
             s.site_logo_data_url = v;

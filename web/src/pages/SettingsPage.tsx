@@ -242,6 +242,7 @@ export function SettingsPage({
 
   // 1. General & Site
   const [siteName, setSiteName] = useState('Refract');
+  const [siteTitle, setSiteTitle] = useState('');
   const [siteSubtitle, setSiteSubtitle] = useState('全协议 AI 中转网关');
   const [siteLogoDataUrl, setSiteLogoDataUrl] = useState('');
   const [contactText, setContactText] = useState('');
@@ -394,6 +395,7 @@ export function SettingsPage({
     if (!s) return;
 
     setSiteName(s.site_name || 'Refract');
+    setSiteTitle(s.site_title ?? '');
     setSiteSubtitle(s.site_subtitle || '全协议 AI 中转网关');
     setSiteLogoDataUrl(s.site_logo_data_url || '');
     setContactText(s.contact_text || '');
@@ -999,6 +1001,7 @@ export function SettingsPage({
                     void savePartialSettings(
                       {
                         site_name: siteName.trim() || 'Refract',
+                        site_title: siteTitle.trim(),
                         site_subtitle: siteSubtitle.trim() || '全协议 AI 中转网关',
                         site_logo_data_url: siteLogoDataUrl,
                         contact_text: contactText.trim(),
@@ -1023,6 +1026,12 @@ export function SettingsPage({
               </div>
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="md:col-span-2">
+                  <label htmlFor="site-title" className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">站点标题</label>
+                  <FormInput id="site-title" value={siteTitle} onChange={(event) => setSiteTitle(event.target.value)}
+                    maxLength={120} placeholder={`${siteName.trim() || 'Refract'} — 全协议 AI API 商业中转网关`} className="input-field h-9.5 text-xs" />
+                  <p className="mt-1 text-[11px] text-neutral-500">显示在浏览器标签页，留空使用默认标题。</p>
+                </div>
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     站点名称
@@ -3273,7 +3282,7 @@ export function SettingsPage({
                 <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
                   <div className="text-[11px] text-neutral-500">当前运行版本</div>
                   <div className="font-mono-num mt-1.5 text-lg font-semibold text-neutral-900 dark:text-white">
-                    v{versionInfo?.current_version || settings?.version || '0.1.2.14'}
+                    v{versionInfo?.current_version || settings?.version || '0.1.2.15'}
                   </div>
                 </div>
 
@@ -3281,7 +3290,7 @@ export function SettingsPage({
                   <div className="text-[11px] text-neutral-500">远端最新版本</div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <span className="font-mono-num text-lg font-semibold text-neutral-900 dark:text-white">
-                      v{versionInfo?.latest_version || settings?.version || '0.1.2.14'}
+                      v{versionInfo?.latest_version || settings?.version || '0.1.2.15'}
                     </span>
                     {versionInfo?.has_update ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
