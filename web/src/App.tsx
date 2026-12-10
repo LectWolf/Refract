@@ -7,7 +7,6 @@ import {
   ChevronDown,
   Coins,
   ClipboardList,
-  ExternalLink,
   FileText,
   Gift,
   Home,
@@ -985,11 +984,15 @@ export function App() {
               </div>
             </button>
 
-            {/* Search Trigger (spicyapi style) */}
+            {version && (
+              <p className="mt-2 px-2 font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
+                v{version.version}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              className="pill-btn mt-4 h-9 w-full shrink-0 justify-between px-3 text-xs"
+              className="pill-btn mt-2.5 h-9 w-full shrink-0 justify-between px-3 text-xs"
             >
               <span className="inline-flex items-center gap-2">
                 <Search className="h-3.5 w-3.5 text-neutral-400" />
@@ -1050,18 +1053,6 @@ export function App() {
               <Home className="h-3.5 w-3.5" />
               返回首页
             </button>
-            <a
-              href={version?.repo_url || 'https://github.com/LectWolf/Refract'}
-              target="_blank"
-              rel="noreferrer"
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11px] font-medium text-neutral-500 transition hover:bg-neutral-200/50 hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/6 dark:hover:text-neutral-200"
-            >
-              <span className="font-mono-num">{version ? `v${version.version}` : 'Refract'}</span>
-              <span className="inline-flex items-center gap-1">
-                GitHub
-                <ExternalLink className="h-3 w-3" />
-              </span>
-            </a>
           </div>
         </aside>
 
@@ -1343,13 +1334,18 @@ export function App() {
                       </button>
                     </div>
 
+                    {version && (
+                      <p className="mt-2 px-2 font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
+                        v{version.version}
+                      </p>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
                         setMobileNavOpen(false);
                         setCmdOpen(true);
                       }}
-                      className="pill-btn mt-4 h-9 w-full justify-between px-3 text-xs"
+                      className="pill-btn mt-2.5 h-9 w-full justify-between px-3 text-xs"
                     >
                       <span className="inline-flex items-center gap-2">
                         <Search className="h-3.5 w-3.5 text-neutral-400" />
