@@ -1043,6 +1043,19 @@ async fn handle_upstream_account_failure(
         if apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, acc.pool_mode) {
             persist = true;
             handled_by_constraint = true;
+        } else if body_lower.contains("currently overloaded")
+            || body_lower.contains("servers are overloaded")
+            || body_lower.contains("server is overloaded")
+            || msg_lower.contains("currently overloaded")
+        {
+            let until = now + chrono::Duration::minutes(5);
+            if acc.overload_until.is_none_or(|current| until > current) {
+                acc.overload_until = Some(until);
+                acc.temp_unschedulable_reason =
+                    Some("上游服务过载 · 暂停 5 分钟".to_string());
+                persist = true;
+            }
+            handled_by_constraint = true;
         } else if acc.pool_mode {
             acc.pool_failure_timestamps
                 .retain(|ts| (now - *ts).num_seconds() <= 60);

@@ -397,6 +397,7 @@ impl AccountAdminRecord {
         let mut config = refract_upstream::balance_probe_preset("command_code")?;
         if let Some(saved) = saved.filter(|saved| saved.template.as_deref() == Some("command_code")) {
             config.low_balance_threshold = saved.low_balance_threshold;
+            config.follow_upstream_multiplier = saved.follow_upstream_multiplier;
         }
         Some(config)
     }

@@ -532,6 +532,7 @@ export function ChannelsPage({
   const [balRemPath, setBalRemPath] = useState('');
   const [balDivisor, setBalDivisor] = useState('1');
   const [balIntervalSecs, setBalIntervalSecs] = useState('0');
+  const [balFollowMultiplier, setBalFollowMultiplier] = useState(true);
   const [balLowThreshold, setBalLowThreshold] = useState('');
   const [balTesting, setBalTesting] = useState(false);
   const [balSaving, setBalSaving] = useState(false);
@@ -1602,6 +1603,7 @@ export function ChannelsPage({
     setBalRemPath(cfg.remaining_path || '');
     setBalDivisor(String(cfg.unit_divisor ?? 1));
     setBalIntervalSecs(String(cfg.interval_secs ?? 0));
+    setBalFollowMultiplier(cfg.follow_upstream_multiplier !== false);
     setBalLowThreshold(
       cfg.low_balance_threshold != null ? String(cfg.low_balance_threshold) : '',
     );
@@ -1621,6 +1623,7 @@ export function ChannelsPage({
     setBalRemPath(cfg.remaining_path || '');
     setBalDivisor(String(cfg.unit_divisor));
     setBalIntervalSecs(String(cfg.interval_secs ?? 0));
+    setBalFollowMultiplier(cfg.follow_upstream_multiplier !== false);
     setBalLowThreshold(
       cfg.low_balance_threshold != null ? String(cfg.low_balance_threshold) : '',
     );
@@ -1646,6 +1649,7 @@ export function ChannelsPage({
       template: balPreset,
       interval_secs: interval,
       low_balance_threshold: threshold,
+      follow_upstream_multiplier: balFollowMultiplier,
     };
   }
 
@@ -3713,6 +3717,18 @@ export function ChannelsPage({
               />
             </div>
           </div>
+          {balPreset === 'sub2api' && (
+            <label className="mt-3 flex items-center gap-2 text-[11px] text-neutral-500">
+              <input
+                type="checkbox"
+                checked={balFollowMultiplier}
+                onChange={(e) => setBalFollowMultiplier(e.target.checked)}
+                className="h-3.5 w-3.5 accent-emerald-500"
+              />
+              <span>跟随上游倍率</span>
+              <span className="text-neutral-400">关闭后保留渠道手动成本倍率</span>
+            </label>
+          )}
 
           {balResult && (
             <div className="surface-subtle space-y-2 rounded-xl p-3">

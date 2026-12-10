@@ -8651,6 +8651,73 @@ fn pick_probe_model_for_account(
     }
 }
 
+fn group_probe_models_for_account(
+    acc: &AccountAdminRecord,
+    groups: &[GroupConfig],
+) -> Vec<String> {
+    let group_ids: Vec<&str> = if acc.group_ids.is_empty() {
+        if acc.group_id.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![acc.group_id.as_str()]
+        }
+    } else {
+        acc.group_ids.iter().map(String::as_str).collect()
+    };
+    let mut models = Vec::new();
+    for group in groups
+        .iter()
+        .filter(|group| group_ids.contains(&group.id.as_str()))
+    {
+        let mut configured = group.supported_models.clone();
+        if group.allows_all_models() {
+            configured.extend(acc.upstream_models.iter().cloned());
+        }
+        for model in configured {
+            let model = model.trim();
+            if model.is_empty() || model == "*" {
+                continue;
+            }
+            let target = group.mapped_model(model).unwrap_or(model);
+            if crate::state::account_supports_group_model(acc, model, Some(target))
+                && !models.iter().any(|candidate| candidate == target)
+            {
+                models.push(target.to_string());
+            }
+        }
+    }
+    models
+}
+
+fn pick_probe_model_for_bound_groups(
+    acc: &AccountAdminRecord,
+    groups: &[GroupConfig],
+    proto: Protocol,
+    override_model: Option<&str>,
+    per_proto: Option<&HashMap<Protocol, String>>,
+) -> Option<String> {
+    if let Some(explicit) = per_proto
+        .and_then(|models| models.get(&proto))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+    if let Some(explicit) = override_model.map(str::trim).filter(|model| !model.is_empty()) {
+        return Some(explicit.to_string());
+    }
+    let candidates = group_probe_models_for_account(acc, groups);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut scoped = acc.clone();
+    scoped.upstream_models = candidates;
+    scoped.allowed_models.clear();
+    scoped.model_mapping.clear();
+    Some(pick_probe_model_for_account(&scoped, proto, None, None))
+}
+
 fn is_pure_image_account(
     acc: &AccountAdminRecord,
     groups: &[GroupConfig],
@@ -8763,7 +8830,30 @@ async fn probe_account_protocols_internal(
             );
             continue;
         }
-        let model = pick_probe_model_for_account(&acc, proto, override_model, per_proto);
+        let model = match pick_probe_model_for_bound_groups(
+            &acc,
+            &groups,
+            proto,
+            override_model,
+            per_proto,
+        ) {
+            Some(model) => model,
+            None => {
+                results.insert(
+                    proto,
+                    ProtocolProbeStatus::Untested,
+                );
+                continue;
+            }
+        };
+        if acc.platform == "command_code"
+            && per_proto.is_none()
+            && override_model.is_none()
+            && !command_code_model_protocols(&model).contains(&proto)
+        {
+            results.insert(proto, ProtocolProbeStatus::Untested);
+            continue;
+        }
         used_models.insert(proto, model.clone());
         let auth_headers = state
             .creds
@@ -12065,10 +12155,11 @@ pub async fn probe_all_upstream_rates(state: &AppState) -> UpstreamProbeRuntimeS
                 .values()
                 .filter(|account| {
                     account.enabled
-                        && matches!(
-                            account.balance_probe.as_ref().and_then(|probe| probe.template.as_deref()),
-                            Some("sub2api" | "linksyncx")
-                        )
+                        && account.platform != "image"
+                        && account.balance_probe.as_ref().is_some_and(|probe| {
+                            probe.follow_upstream_multiplier
+                                && matches!(probe.template.as_deref(), Some("sub2api" | "linksyncx"))
+                        })
                 })
                 .cloned()
                 .collect::<Vec<_>>(),

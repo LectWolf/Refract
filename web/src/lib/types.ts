@@ -129,6 +129,7 @@ export interface BalanceProbeConfig {
   template?: string | null;
   interval_secs?: number;
   low_balance_threshold?: number | null;
+  follow_upstream_multiplier?: boolean;
 }
 
 export type BalanceQuotaPeriod = '5h' | '7d' | 'monthly';

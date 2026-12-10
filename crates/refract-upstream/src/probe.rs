@@ -35,8 +35,14 @@ pub struct BalanceProbeConfig {
     pub interval_secs: u64,
     #[serde(default)]
     pub low_balance_threshold: Option<f64>,
+    #[serde(default = "default_follow_upstream_multiplier")]
+    pub follow_upstream_multiplier: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized_email: Option<String>,
+}
+
+fn default_follow_upstream_multiplier() -> bool {
+    true
 }
 
 /// Built-in LinkSyncx-style upstream balance probe presets.
@@ -53,6 +59,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("open_design".to_string()),
             interval_secs: 300,
             low_balance_threshold: None,
+            follow_upstream_multiplier: true,
             authorized_email: None,
         }),
         "command_code" => Some(BalanceProbeConfig {
@@ -66,6 +73,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("command_code".to_string()),
             interval_secs: 300,
             low_balance_threshold: None,
+            follow_upstream_multiplier: true,
             authorized_email: None,
         }),
         "deepseek" => Some(BalanceProbeConfig {
@@ -79,6 +87,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("deepseek".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            follow_upstream_multiplier: true,
             authorized_email: None,
         }),
         "kimi" | "moonshot" => Some(BalanceProbeConfig {
@@ -92,6 +101,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("kimi".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            follow_upstream_multiplier: true,
             authorized_email: None,
         }),
         "newapi" | "oneapi" => Some(BalanceProbeConfig {
@@ -105,6 +115,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("newapi".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            follow_upstream_multiplier: true,
             authorized_email: None,
         }),
         "sub2api" | "linksyncx" => Some(BalanceProbeConfig {
@@ -118,6 +129,7 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             template: Some("sub2api".to_string()),
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
+            follow_upstream_multiplier: true,
             authorized_email: None,
         }),
         _ => None,
@@ -614,6 +626,7 @@ mod tests {
             template: None,
             interval_secs: 0,
             low_balance_threshold: None,
+            follow_upstream_multiplier: true,
             authorized_email: None,
         };
 
