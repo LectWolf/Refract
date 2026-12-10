@@ -674,6 +674,7 @@ interface AccountTestRequest {
   mode: 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini' | 'image' | 'protocol';
   model?: string;
   prompt?: string;
+  system_prompt?: string;
   model_sample?: boolean;
 }
 

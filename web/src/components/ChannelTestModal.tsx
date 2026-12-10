@@ -63,6 +63,7 @@ export function ChannelTestModal({
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountTestResult | null>(null);
   const [samplePrompts, setSamplePrompts] = useState(['', '', '']);
+  const [sampleSystemPrompt, setSampleSystemPrompt] = useState('');
   const [sampleResults, setSampleResults] = useState<SampleResult[]>([]);
   const runVersion = useRef(0);
   const sampleAbort = useRef<AbortController | null>(null);
@@ -88,6 +89,7 @@ export function ChannelTestModal({
     setResult(null);
     setPrompt('');
     setSamplePrompts(['', '', '']);
+    setSampleSystemPrompt('');
     setSampleResults([]);
     setRunning(false);
     setCustomModel('');
@@ -147,6 +149,7 @@ export function ChannelTestModal({
               mode: effectiveMode,
               model,
               prompt: text,
+              system_prompt: sampleSystemPrompt.trim() ? sampleSystemPrompt : undefined,
               model_sample: true,
             }, {
               signal: controller.signal,
@@ -367,56 +370,71 @@ export function ChannelTestModal({
           )}
 
           {tab === 'model' && (
-            <div className="grid gap-3 md:grid-cols-3">
-              {SAMPLE_SLOTS.map((index) => {
-                const sample = sampleResults[index];
-                const pending = sample && 'pending' in sample;
-                const outcome = sample && 'ok' in sample ? sample : undefined;
-                const output = sample?.output_text;
-                return (
-                  <section key={index} className="min-w-0 space-y-3 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="font-semibold text-neutral-900 dark:text-neutral-100">样本 {index + 1}</h3>
-                      <span className={outcome && !outcome.ok ? 'text-rose-600 dark:text-rose-400' : 'text-neutral-500 dark:text-neutral-400'}>
-                        {pending ? '生成中…' : outcome ? (outcome.ok ? `${outcome.latency_ms} ms` : '失败') : '待测'}
-                      </span>
-                    </div>
-                    <textarea
-                      aria-label={`样本 ${index + 1} 提示词`}
-                      placeholder="粘贴样本提示词"
-                      value={samplePrompts[index]}
-                      disabled={running}
-                      onChange={(event) => {
-                        const text = event.target.value;
-                        setSamplePrompts((current) => current.map((value, slot) => slot === index ? text : value));
-                        setSampleResults((current) => current.map((value, slot) => slot === index ? undefined : value));
-                      }}
-                      className="input-field min-h-32 w-full resize-y p-2.5 text-xs"
-                    />
-                    <div className="space-y-2 border-t border-neutral-200 pt-3 dark:border-white/10">
-                      <div className="flex items-center justify-between gap-2 text-neutral-500 dark:text-neutral-400">
-                        <span>回复</span>
-                        {output && (
-                          <button type="button" onClick={() => void handleCopyOutput(output)} className="inline-flex items-center gap-1 text-emerald-700 hover:underline dark:text-emerald-300">
-                            <Copy className="h-3.5 w-3.5" />复制
+            <div className="space-y-3">
+              <label className="block space-y-1.5 text-xs text-neutral-600 dark:text-neutral-300">
+                <span>系统提示词（可选，三个样本共用）</span>
+                <textarea
+                  value={sampleSystemPrompt}
+                  disabled={running}
+                  onChange={(event) => {
+                    setSampleSystemPrompt(event.target.value);
+                    setSampleResults([]);
+                  }}
+                  rows={2}
+                  className="input-field w-full resize-y p-2.5 text-xs"
+                />
+              </label>
+              <div className="grid gap-3 md:grid-cols-3">
+                {SAMPLE_SLOTS.map((index) => {
+                  const sample = sampleResults[index];
+                  const pending = sample && 'pending' in sample;
+                  const outcome = sample && 'ok' in sample ? sample : undefined;
+                  const output = sample?.output_text;
+                  return (
+                    <section key={index} className="min-w-0 space-y-3 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-semibold text-neutral-900 dark:text-neutral-100">样本 {index + 1}</h3>
+                        <span className={outcome && !outcome.ok ? 'text-rose-600 dark:text-rose-400' : 'text-neutral-500 dark:text-neutral-400'}>
+                          {pending ? '生成中…' : outcome ? (outcome.ok ? `${outcome.latency_ms} ms` : '失败') : '待测'}
+                        </span>
+                      </div>
+                      <textarea
+                        aria-label={`样本 ${index + 1} 提示词`}
+                        placeholder="粘贴样本提示词"
+                        value={samplePrompts[index]}
+                        disabled={running}
+                        onChange={(event) => {
+                          const text = event.target.value;
+                          setSamplePrompts((current) => current.map((value, slot) => slot === index ? text : value));
+                          setSampleResults((current) => current.map((value, slot) => slot === index ? undefined : value));
+                        }}
+                        className="input-field min-h-32 w-full resize-y p-2.5 text-xs"
+                      />
+                      <div className="space-y-2 border-t border-neutral-200 pt-3 dark:border-white/10">
+                        <div className="flex items-center justify-between gap-2 text-neutral-500 dark:text-neutral-400">
+                          <span>回复</span>
+                          {output && (
+                            <button type="button" onClick={() => void handleCopyOutput(output)} className="inline-flex items-center gap-1 text-emerald-700 hover:underline dark:text-emerald-300">
+                              <Copy className="h-3.5 w-3.5" />复制
+                            </button>
+                          )}
+                        </div>
+                        {outcome?.error && <p className="break-words text-rose-600 dark:text-rose-400">{outcome.error}</p>}
+                        {outcome && !outcome.ok && (
+                          <button type="button" disabled={running} onClick={() => void handleRunTest(index)} className="btn-secondary h-7 px-2 text-xs">
+                            <RefreshCw className="h-3 w-3" />重试此样本
                           </button>
                         )}
+                        {output && (
+                          <div className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-neutral-100 p-2.5 text-neutral-800 dark:bg-white/5 dark:text-neutral-100">
+                            {output}
+                          </div>
+                        )}
                       </div>
-                      {outcome?.error && <p className="break-words text-rose-600 dark:text-rose-400">{outcome.error}</p>}
-                      {outcome && !outcome.ok && (
-                        <button type="button" disabled={running} onClick={() => void handleRunTest(index)} className="btn-secondary h-7 px-2 text-xs">
-                          <RefreshCw className="h-3 w-3" />重试此样本
-                        </button>
-                      )}
-                      {output && (
-                        <div className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-neutral-100 p-2.5 text-neutral-800 dark:bg-white/5 dark:text-neutral-100">
-                          {output}
-                        </div>
-                      )}
-                    </div>
-                  </section>
-                );
-              })}
+                    </section>
+                  );
+                })}
+              </div>
             </div>
           )}
 

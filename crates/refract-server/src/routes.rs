@@ -9100,6 +9100,7 @@ struct TestAccountConnectionReq {
     mode: Option<String>,
     model: Option<String>,
     prompt: Option<String>,
+    system_prompt: Option<String>,
     #[serde(default)]
     model_sample: bool,
     #[serde(default)]
@@ -9179,11 +9180,13 @@ async fn test_account_connection_inner(
         .get(&requested_model)
         .cloned()
         .unwrap_or(requested_model);
-    let auth_headers = state
-        .creds
-        .resolve_auth_headers(&id, proto, false)
-        .await
-        .unwrap_or_default();
+    let auth_headers = match state.creds.resolve_auth_headers(&id, proto, false).await {
+        Ok(headers) => headers,
+        Err(mut error) => {
+            error.message = crate::pipeline::redact_sensitive_text(&error.message);
+            return error_to_http_response(&error, Protocol::OpenAiChat);
+        }
+    };
 
     let prompt_text = req
         .prompt
@@ -9214,9 +9217,10 @@ async fn test_account_connection_inner(
 
     if req.model_sample && req.stream_sample {
         let (_, builder) = account_test_request(
-            &client, &runtime, &auth_headers, proto, &effective_model, prompt_text, AccountTestKind::StreamingSample,
+            &client, &runtime, &auth_headers, proto, &effective_model,
+            AccountTestPrompt::new(prompt_text, req.system_prompt.as_deref()), AccountTestKind::StreamingSample,
         );
-        return stream_account_model_sample(state, id, builder, proto, mode, effective_model, started).await;
+        return stream_account_model_sample(id, builder, proto, mode, effective_model, started).await;
     }
 
     let primary_attempt = run_single_account_test(
@@ -9225,7 +9229,7 @@ async fn test_account_connection_inner(
         &auth_headers,
         proto,
         &effective_model,
-        prompt_text,
+        AccountTestPrompt::new(prompt_text, req.system_prompt.as_deref().filter(|_| req.model_sample)),
         req.model_sample,
     )
     .await;
@@ -9249,18 +9253,20 @@ async fn test_account_connection_inner(
             .enabled_protocols
             .contains(&Protocol::OpenAiResponses)
     {
-        let resp_auth = state
-            .creds
-            .resolve_auth_headers(&id, Protocol::OpenAiResponses, false)
-            .await
-            .unwrap_or_default();
+        let resp_auth = match state.creds.resolve_auth_headers(&id, Protocol::OpenAiResponses, false).await {
+            Ok(headers) => headers,
+            Err(mut error) => {
+                error.message = crate::pipeline::redact_sensitive_text(&error.message);
+                return error_to_http_response(&error, Protocol::OpenAiChat);
+            }
+        };
         let fallback_attempt = run_single_account_test(
             &client,
             &runtime,
             &resp_auth,
             Protocol::OpenAiResponses,
             &effective_model,
-            prompt_text,
+            AccountTestPrompt::new(prompt_text, None),
             false,
         )
         .await;
@@ -9301,9 +9307,6 @@ async fn test_account_connection_inner(
     };
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    if let (Some(status), Some(error)) = (status_code, error_msg.as_deref()) {
-        state.mark_revoked_openai_oauth(&id, status, error).await;
-    }
     Json(json!({
         "ok": ok,
         "mode": mode,
@@ -9456,25 +9459,38 @@ enum AccountTestKind {
     StreamingSample,
 }
 
+#[derive(Clone, Copy)]
+struct AccountTestPrompt<'a> {
+    text: &'a str,
+    system: Option<&'a str>,
+}
+
+impl<'a> AccountTestPrompt<'a> {
+    fn new(text: &'a str, system: Option<&'a str>) -> Self {
+        Self { text, system: system.filter(|value| !value.trim().is_empty()) }
+    }
+}
+
 fn account_test_request(
     client: &reqwest::Client,
     runtime: &UpstreamAccountRuntime,
     auth_headers: &[(String, String)],
     proto: Protocol,
     effective_model: &str,
-    prompt_text: &str,
+    prompt: AccountTestPrompt<'_>,
     kind: AccountTestKind,
 ) -> (String, reqwest::RequestBuilder) {
     use refract_upstream::probe::CONNECTION_TEST_OUTPUT_TOKENS;
 
     let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
+    let prompt_text = prompt.text;
     let model_sample = kind != AccountTestKind::Connection;
     let is_stream = kind == AccountTestKind::StreamingSample || proto == Protocol::OpenAiResponses;
     let output_tokens = if model_sample { 4096 } else { CONNECTION_TEST_OUTPUT_TOKENS };
     let url = runtime
         .endpoint
         .resolve_url(proto, Some(effective_model), is_stream);
-    let payload = match proto {
+    let mut payload = match proto {
         Protocol::OpenAiImage if is_codex => json!({
             "model": effective_model,
             "prompt": prompt_text,
@@ -9495,12 +9511,10 @@ fn account_test_request(
                 "stream": true,
                 "store": false,
             });
-            if !model_sample || is_codex {
-                payload["instructions"] = json!(if model_sample {
-                    "Follow the user's instructions."
-                } else {
-                    "You are a helpful coding assistant."
-                });
+            if !model_sample {
+                payload["instructions"] = json!("You are a helpful coding assistant.");
+            } else if is_codex {
+                payload["instructions"] = json!("");
             }
             if model_sample && !is_codex {
                 payload["max_output_tokens"] = json!(output_tokens);
@@ -9524,6 +9538,20 @@ fn account_test_request(
             "stream": is_stream,
         }),
     };
+    if let Some(system) = prompt.system {
+        match proto {
+            Protocol::OpenAiResponses => payload["instructions"] = json!(system),
+            Protocol::AnthropicMessages => payload["system"] = json!(system),
+            Protocol::GeminiGenAi => payload["systemInstruction"] = json!({"parts": [{"text": system}]}),
+            Protocol::OpenAiChat => {
+                payload["messages"] = json!([
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt_text},
+                ]);
+            }
+            Protocol::OpenAiImage | Protocol::GeminiImage => {}
+        }
+    }
 
     let ua = if proto == Protocol::OpenAiResponses || is_codex {
         current_codex_user_agent()
@@ -9569,7 +9597,7 @@ async fn run_single_account_test(
     auth_headers: &[(String, String)],
     proto: Protocol,
     effective_model: &str,
-    prompt_text: &str,
+    prompt: AccountTestPrompt<'_>,
     model_sample: bool,
 ) -> SingleAccountTestOutcome {
     let kind = if model_sample { AccountTestKind::ModelSample } else { AccountTestKind::Connection };
@@ -9579,7 +9607,7 @@ async fn run_single_account_test(
         auth_headers,
         proto,
         effective_model,
-        prompt_text,
+        prompt,
         kind,
     );
     let resp = match builder.send().await {
@@ -9691,15 +9719,7 @@ async fn run_single_account_test(
             None
         }
     } else {
-        Some(
-            parsed
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map(|m| format!("HTTP {status_code}: {m}"))
-                .unwrap_or_else(|| format!("HTTP {status_code}: {text}")),
-        )
+        Some(account_test_http_error(status_code, &text))
     };
 
     SingleAccountTestOutcome {
@@ -9722,8 +9742,18 @@ fn account_test_reply_text(reply: refract_ir::CanonicalResponse) -> Option<Strin
     (!output.trim().is_empty()).then_some(output)
 }
 
+fn account_test_http_error(status: u16, body: &str) -> String {
+    let error = refract_upstream::map_http_error(status, body, None);
+    let message = crate::pipeline::redact_sensitive_text(&error.message);
+    match (status, error.upstream_code.as_deref()) {
+        (401, Some(code @ ("token_invalidated" | "token_revoked"))) => {
+            format!("HTTP 401 · {code}：上游报告 OAuth 凭据已失效，请检查授权")
+        }
+        _ => format!("HTTP {status}：{message}"),
+    }
+}
+
 async fn stream_account_model_sample(
-    state: AppState,
     account_id: String,
     builder: reqwest::RequestBuilder,
     proto: Protocol,
@@ -9745,14 +9775,18 @@ async fn stream_account_model_sample(
         let result: Result<(), String> = tokio::select! {
             _ = sender.closed() => return,
             result = async {
-                let mut response = builder.send().await.map_err(|_| "连接上游失败".to_string())?;
+                let mut response = builder.send().await.map_err(|error| {
+                    if error.is_timeout() { "模型测试超时".to_string() } else { "连接上游失败".to_string() }
+                })?;
                 status = Some(response.status().as_u16());
                 if !response.status().is_success() {
                     let code = response.status().as_u16();
                     let body = response.text().await.unwrap_or_default();
-                    let error = refract_upstream::map_http_error(code, &body, None);
-                    state.mark_revoked_openai_oauth(&account_id, code, &error.message).await;
-                    return Err(format!("HTTP {code}：{}", crate::pipeline::redact_sensitive_text(&error.message)));
+                    let message = account_test_http_error(code, &body);
+                    if code == 401 {
+                        tracing::warn!(%account_id, status = code, "model sample upstream rejected authorization");
+                    }
+                    return Err(message);
                 }
                 let codec = refract_codec::registry::outbound_codec(proto).map_err(|error| error.message)?;
                 let mut decoder = codec.new_stream_decoder();
@@ -9770,7 +9804,9 @@ async fn stream_account_model_sample(
                 let mut stopped = false;
                 let mut responses_fallback = (proto == Protocol::OpenAiResponses).then(SseParser::new);
                 while !stopped {
-                    let chunk = response.chunk().await.map_err(|_| "读取上游响应失败".to_string())?;
+                    let chunk = response.chunk().await.map_err(|error| {
+                        if error.is_timeout() { "模型测试超时".to_string() } else { "读取上游响应失败".to_string() }
+                    })?;
                     let events = match &chunk {
                         Some(bytes) => decoder.feed(bytes),
                         None => decoder.finish(),
@@ -16294,7 +16330,8 @@ mod tests {
         )
         .route(
             "/v1/responses",
-            post(|| async {
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["instructions"], "sample system");
                 (
                     [("Content-Type", "text/event-stream")],
                     concat!(
@@ -16324,7 +16361,7 @@ mod tests {
                 &[],
                 refract_ir::Protocol::OpenAiChat,
                 "gpt-4o",
-                "fixture",
+                super::AccountTestPrompt::new("fixture", None),
                 model_sample,
             )
             .await;
@@ -16339,11 +16376,10 @@ mod tests {
                 &[],
                 proto,
                 "gpt-4o",
-                prompt,
+                super::AccountTestPrompt::new(prompt, None),
                 super::AccountTestKind::StreamingSample,
             );
             let response = super::stream_account_model_sample(
-                crate::state::AppState::new_local("test-admin"),
                 runtime.account_id.clone(),
                 builder,
                 proto,
@@ -16382,11 +16418,10 @@ mod tests {
             &[],
             proto,
             "gpt-4o",
-            "fixture",
+            super::AccountTestPrompt::new("fixture", Some("sample system")),
             super::AccountTestKind::StreamingSample,
         );
         let response = super::stream_account_model_sample(
-            crate::state::AppState::new_local("test-admin"),
             runtime.account_id.clone(),
             builder,
             proto,
@@ -16398,6 +16433,68 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let text = std::str::from_utf8(&body).unwrap();
         assert!(text.contains("complete reply") && text.contains("\"ok\":true"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn model_test_reports_revoked_oauth_without_disabling_the_channel() {
+        use axum::{
+            Json, Router,
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+            routing::post,
+        };
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let upstream = Router::new().route(
+            "/backend-api/codex/responses",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["instructions"], "");
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["store"], false);
+                assert!(body.get("max_output_tokens").is_none());
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": {"code": "token_revoked", "message": "Invalid credentials"}})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let state = crate::state::AppState::new_local("test-admin");
+        let app = super::build_app(state.clone());
+        let request = |path: &str, body: serde_json::Value| {
+            Request::post(path)
+                .header("Authorization", "Bearer test-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request("/admin/accounts", json!({
+            "id":"oauth-test-fixture", "name":"OAuth fixture", "platform":"openai",
+            "role":"primary", "priority":5,
+            "base_url": format!("http://{address}/backend-api/codex"),
+            "enabled_protocols":["open_ai_responses"],
+            "credential":{"kind":"oauth","provider":"chat_gpt_codex","state":{
+                "access_token":"fixture-token","refresh_token":"fixture-refresh",
+                "expires_at_epoch_secs":chrono::Utc::now().timestamp()+7200,
+                "token_url": "https://example.invalid/token"
+            }}
+        }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for stream in [true, false] {
+            let response = app.clone().oneshot(request("/admin/accounts/oauth-test-fixture/test", json!({
+                "mode":"responses", "model":"fixture-gpt", "prompt":"sample",
+                "model_sample":true, "stream_sample":stream
+            }))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(body.contains("\"ok\":false") && body.contains("token_revoked"), "{body}");
+            assert!(state.records.read().await.accounts["oauth-test-fixture"].auth_error.is_none());
+        }
         task.abort();
     }
 
