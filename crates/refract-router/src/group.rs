@@ -23,6 +23,18 @@ pub enum GroupVisibility {
     Exclusive,
 }
 
+impl GroupConfig {
+    pub fn supports_model(&self, model: &str) -> bool {
+        self.supported_models.is_empty()
+            || self.supported_models.iter().any(|pattern| crate::pool::matches_model_pattern(pattern, model))
+            || self.mapped_model(model).is_some()
+    }
+
+    pub fn mapped_model(&self, model: &str) -> Option<&str> {
+        crate::pool::resolve_wildcard_map(&self.model_mapping, model).map(String::as_str)
+    }
+}
+
 /// Step-backoff active probe schedule for failed Primary accounts (auto-failback).
 /// Default: first probe at 5 minutes (300s), then every 10 minutes (600s) continuously.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

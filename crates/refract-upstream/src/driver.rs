@@ -512,10 +512,9 @@ impl UpstreamDriver {
             }
         };
 
-        let is_edit_op = serde_json::from_slice::<Value>(&outbound_body)
-            .ok()
-            .and_then(|v| v.get("image").cloned())
-            .is_some();
+        let is_edit_op = call.path_suffix.as_deref() == Some("/edits")
+            || serde_json::from_slice::<Value>(&outbound_body)
+                .is_ok_and(|value| value.get("image").is_some());
         let mut url = account
             .endpoint
             .resolve_url(call.upstream, Some(&call.model), false);
@@ -703,11 +702,10 @@ impl UpstreamDriver {
                 );
             }
 
-            let mut req = client
-                .post(url)
-                .timeout(timeout)
-                .header("Content-Type", "application/json")
-                .body(effective_body.clone());
+            let mut req = client.post(url).timeout(timeout).body(effective_body.clone());
+            if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+                req = req.header("Content-Type", "application/json");
+            }
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
             }

@@ -170,7 +170,8 @@ const ERROR_CATEGORY_LABELS: Record<string, string> = {
 };
 
 const LEDGER_KIND_LABELS: Record<string, string> = {
-  recharge: '余额充值',
+  recharge: '人工调整',
+  payment: '在线支付',
   refund: '人工退款',
   redeem: '兑换码兑换',
 };
@@ -202,8 +203,10 @@ export function UsageRecordsPage({
   const [userQuery, setUserQuery] = useState(() => initialUserQuery || '');
   const [apiKeyQuery, setApiKeyQuery] = useState('');
   const [modelFilter, setModelFilter] = useState('all');
-  const [groupFilter, setGroupFilter] = useState('all');
+  const [selectedGroup, setSelectedGroup] = useState({ value: 'all', label: '全部分组' });
+  const groupFilter = selectedGroup.value;
   const [accountQuery, setAccountQuery] = useState('');
+  const textFilters = useRef({ userQuery, apiKeyQuery, accountQuery });
   const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'err'>('all');
   const [requestTypeFilter, setRequestTypeFilter] = useState<'all' | 'chat' | 'image'>('all');
   const [billingTypeFilter, setBillingTypeFilter] = useState<'all' | 'token' | 'image'>('all');
@@ -331,14 +334,19 @@ export function UsageRecordsPage({
     setLoading(true);
     setReport(null);
     setSelectedError(null);
-    const t = window.setTimeout(() => {
-      void load(controller.signal);
-    }, 180);
+    const previous = textFilters.current;
+    const typing = previous.userQuery !== userQuery
+      || previous.apiKeyQuery !== apiKeyQuery || previous.accountQuery !== accountQuery;
+    textFilters.current = { userQuery, apiKeyQuery, accountQuery };
+    const timer = typing
+      ? window.setTimeout(() => { void load(controller.signal); }, 180)
+      : undefined;
+    if (!typing) void load(controller.signal);
     return () => {
-      window.clearTimeout(t);
+      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [load]);
+  }, [load, userQuery, apiKeyQuery, accountQuery]);
 
   useEffect(() => {
     setPage(1);
@@ -432,7 +440,7 @@ export function UsageRecordsPage({
     setUserQuery('');
     setApiKeyQuery('');
     setModelFilter('all');
-    setGroupFilter('all');
+    setSelectedGroup({ value: 'all', label: '全部分组' });
     setAccountQuery('');
     setStatusFilter('all');
     setRequestTypeFilter('all');
@@ -475,11 +483,15 @@ export function UsageRecordsPage({
 
   const groupOptions = useMemo(() => {
     const groups = report?.filter_options?.groups ?? [];
-    return [
+    const options = [
       { value: 'all', label: '全部分组' },
       ...groups.map((g) => ({ value: g.id, label: g.name })),
     ];
-  }, [report?.filter_options?.groups]);
+    if (!options.some((option) => option.value === selectedGroup.value)) {
+      options.push(selectedGroup);
+    }
+    return options;
+  }, [report?.filter_options?.groups, selectedGroup]);
 
   const sortedUserRanking = useMemo(() => {
     const rows = [...(report?.by_user ?? [])];
@@ -668,7 +680,10 @@ export function UsageRecordsPage({
               searchable
               menuMinWidth={200}
               value={groupFilter}
-              onChange={setGroupFilter}
+              onChange={(value) => {
+                const option = groupOptions.find((group) => group.value === value);
+                if (option) setSelectedGroup(option);
+              }}
               options={groupOptions}
             />
           </div>
@@ -1244,6 +1259,26 @@ export function UsageRecordsPage({
                                 <div className="border-b border-neutral-200/80 pb-1 font-semibold dark:border-white/10">
                                   {item.is_self_account ? '自建账号直连免计费' : '计费计算方式'}
                                 </div>
+                                {!item.is_self_account && item.billing_type !== 'image' && (
+                                  <div className="space-y-1 rounded-lg bg-neutral-100 px-2.5 py-1.5 dark:bg-white/5">
+                                    <div className="flex justify-between gap-3">
+                                      <span>输入单价</span>
+                                      <span className="font-mono-num font-semibold">
+                                        {item.input_unit_price_per_m_nano_cny == null
+                                          ? '—'
+                                          : `${formatCnyShort(item.input_unit_price_per_m_nano_cny)} /M`}
+                                      </span>
+                                    </div>
+                                    <div className="flex justify-between gap-3">
+                                      <span>输出单价</span>
+                                      <span className="font-mono-num font-semibold">
+                                        {item.output_unit_price_per_m_nano_cny == null
+                                          ? '—'
+                                          : `${formatCnyShort(item.output_unit_price_per_m_nano_cny)} /M`}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )}
                                 <div className="flex justify-between">
                                   <span className="text-neutral-400">标准输入费</span>
                                   <span className="font-mono-num">

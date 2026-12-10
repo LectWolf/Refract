@@ -1359,6 +1359,19 @@ pub struct BalanceLedgerEntry {
     pub created_at: DateTime<Utc>,
 }
 
+impl BalanceLedgerEntry {
+    pub(crate) fn display_kind(&self) -> &str {
+        if self.kind == "recharge"
+            && self.delta_nano_cny > 0
+            && (self.ref_id.starts_with("pay:") || self.ref_id.starts_with("alipay:"))
+        {
+            "payment"
+        } else {
+            &self.kind
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub tenant_id: Uuid,
@@ -1420,6 +1433,8 @@ pub struct ApiKeyRecord {
     pub concurrency_limit: Option<u32>,
     pub rpm_limit: Option<u32>,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
     #[serde(default = "default_fixed_routing")]
     pub routing_mode: String,
     #[serde(default)]
@@ -1433,6 +1448,15 @@ pub struct ApiKeyRecord {
     /// Optional explicit self-added account IDs when `routing_mode` is `"self_only"` or `"self_first"`.
     #[serde(default)]
     pub self_account_ids: Vec<String>,
+}
+
+impl ApiKeyRecord {
+    pub fn creation_time(&self) -> Option<DateTime<Utc>> {
+        self.created_at.or_else(|| {
+            let (seconds, nanos) = self.id.get_timestamp()?.to_unix();
+            DateTime::from_timestamp(i64::try_from(seconds).ok()?, nanos)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1552,6 +1576,7 @@ pub struct AppState {
     pub ledger: Arc<RwLock<Option<LedgerWorkerHandle>>>,
     pub mem_logs: Arc<InMemoryLedgerSink>,
     pub(crate) group_status_samples: Arc<tokio::sync::Mutex<HashMap<&'static str, Arc<crate::routes::GroupStatusSample>>>>,
+    pub(crate) group_picker_cache: Arc<RwLock<HashMap<Uuid, crate::group_cache::CacheSnapshot>>>,
     pub records: Arc<RwLock<LocalRuntimeRecords>>,
     pub pg: Option<PgStore>,
     pub redis: Option<RedisCoordinator>,
@@ -1610,6 +1635,7 @@ impl AppState {
             ledger: Arc::new(RwLock::new(Some(ledger_handle))),
             mem_logs,
             group_status_samples: Default::default(),
+            group_picker_cache: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg: None,
             redis: None,
@@ -1775,6 +1801,20 @@ impl AppState {
                 }
             }
             records.api_keys = blob.api_keys;
+            if let Some(store) = &pg {
+                match store.load_runtime_state_json("api_key_created_at_v1").await {
+                    Ok(Some(value)) => match serde_json::from_value::<HashMap<Uuid, DateTime<Utc>>>(value) {
+                        Ok(dates) => {
+                            for key in records.api_keys.values_mut().filter(|key| !key.deleted) {
+                                key.created_at = key.created_at.or_else(|| dates.get(&key.id).copied());
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "invalid imported API key creation times"),
+                    },
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "failed to load imported API key creation times"),
+                }
+            }
             records.revoked_sessions = blob.revoked_sessions;
             records.revoked_sessions.retain(|_, expires| *expires > Utc::now().timestamp());
             if !blob.accounts.is_empty() {
@@ -1885,6 +1925,7 @@ impl AppState {
             ledger: Arc::new(RwLock::new(Some(ledger_handle))),
             mem_logs,
             group_status_samples: Default::default(),
+            group_picker_cache: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg,
             redis,
@@ -2645,6 +2686,7 @@ impl AppState {
                 concurrency_limit: Some(def_concurrency),
                 rpm_limit: def_rpm,
                 active: true,
+                created_at: Some(Utc::now()),
                 routing_mode: "auto_best_value".to_string(),
                 allowed_models: Vec::new(),
                 expires_at: None,
@@ -2674,12 +2716,14 @@ impl AppState {
         model: &str,
         ingress: Protocol,
     ) -> Result<(Uuid, String, u32, u32), CanonicalError> {
+        let catalog = self.cache.pricing_snapshot().await;
         let guard = self.records.read().await;
         let tenant = guard.tenants.get(&tenant_id).ok_or_else(|| {
             CanonicalError::new(ErrorKind::Unauthorized, 401, "未找到该用户账号")
         })?;
 
         struct BestValueCandidate {
+            unpriced: bool,
             no_proto_healthy: bool,
             no_explicit_model: bool,
             no_healthy: bool,
@@ -2694,11 +2738,7 @@ impl AppState {
             if !g.enabled || !user_can_access_group(tenant, g) {
                 continue;
             }
-            let model_ok = g.supported_models.is_empty()
-                || g.supported_models
-                    .iter()
-                    .any(|m| m == "*" || m == model);
-            if !model_ok {
+            if !g.supports_model(model) {
                 continue;
             }
             let gid = Uuid::parse_str(&g.id).unwrap_or_else(|_| Uuid::nil());
@@ -2707,16 +2747,17 @@ impl AppState {
 
             let mut has_supporting_account = false;
             let mut has_proto_healthy = false;
-            let mut has_explicit_model = g.model_mapping.contains_key(model);
+            let mapped_model = g.mapped_model(model);
+            let mut has_explicit_model = mapped_model.is_some();
             for acc in guard.accounts.values() {
-                if !acc.enabled {
+                if !acc.enabled || acc.owner_tenant_id.is_some() {
                     continue;
                 }
                 let in_group = acc.group_id == g.id || acc.group_ids.iter().any(|x| x == &g.id);
                 if !in_group {
                     continue;
                 }
-                if !account_supports_model(acc, model)
+                if !account_supports_group_model(acc, model, mapped_model)
                     || self.is_model_marked_unsupported(&acc.id, model)
                 {
                     continue;
@@ -2768,6 +2809,7 @@ impl AppState {
             }
             let has_healthy = self.router.has_healthy_account(&g.id);
             candidates.push(BestValueCandidate {
+                unpriced: group_billing_model(&catalog, Some(g), &g.id, model).is_err(),
                 no_proto_healthy: !has_proto_healthy,
                 no_explicit_model: !has_explicit_model,
                 no_healthy: !has_healthy,
@@ -2779,7 +2821,7 @@ impl AppState {
             });
         }
 
-        candidates.sort_by_key(|c| (c.no_proto_healthy, c.no_explicit_model, c.no_healthy, c.eff_bps));
+        candidates.sort_by_key(|c| (c.unpriced, c.no_proto_healthy, c.no_explicit_model, c.no_healthy, c.eff_bps));
         if let Some(best) = candidates.into_iter().next() {
             Ok((best.gid, best.slug, best.rate_bps, best.user_bps))
         } else {
@@ -2995,8 +3037,40 @@ pub fn account_supports_model(acc: &AccountAdminRecord, model: &str) -> bool {
     true
 }
 
-pub fn resolve_account_model_mapping(acc: &AccountAdminRecord, model: &str) -> Option<String> {
-    refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned()
+pub(crate) fn account_supports_group_model(
+    account: &AccountAdminRecord,
+    model: &str,
+    group_target: Option<&str>,
+) -> bool {
+    resolve_group_channel_mapping(account, model, group_target).is_some()
+        || account_supports_model(account, group_target.unwrap_or(model))
+        || (!account.allowed_models.is_empty() && account_supports_model(account, model))
+}
+
+pub(crate) fn resolve_group_channel_mapping<'a>(
+    account: &'a AccountAdminRecord,
+    model: &str,
+    group_target: Option<&str>,
+) -> Option<&'a str> {
+    refract_router::resolve_wildcard_map(&account.model_mapping, model)
+        .or_else(|| {
+            group_target.and_then(|target| refract_router::resolve_wildcard_map(&account.model_mapping, target))
+        })
+        .map(String::as_str)
+}
+
+pub(crate) fn group_billing_model<'a>(
+    catalog: &refract_store::PricingCatalog,
+    group: Option<&'a GroupConfig>,
+    group_id: &str,
+    model: &'a str,
+) -> Result<&'a str, CanonicalError> {
+    match catalog.resolve_user_rule(model, Some(group_id)) {
+        Ok(_) => Ok(model),
+        Err(error) => group.and_then(|group| group.mapped_model(model))
+            .filter(|target| catalog.resolve_user_rule(target, Some(group_id)).is_ok())
+            .ok_or(error),
+    }
 }
 
 pub fn credit_aff_commission_if_applicable(
@@ -3254,6 +3328,7 @@ fn guard_insert_local_key(
             concurrency_limit: Some(32),
             rpm_limit: None,
             active: true,
+            created_at: None,
             routing_mode: "fixed_group".to_string(),
             allowed_models: Vec::new(),
             expires_at: None,

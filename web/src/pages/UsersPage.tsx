@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import { createPortal } from 'react-dom';
 import {
   Ban,
@@ -94,7 +95,9 @@ function formatRateNum(bps: number): string {
   return String(Number((bps / 10000).toFixed(4)));
 }
 
+
 export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: Props) {
+  const pending = usePendingDeletions();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [roleFilter, setRoleFilter] = useState<'all' | 'admin' | 'user'>('all');
@@ -178,6 +181,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return users.filter((u) => {
+      if (pending.has(`user:${u.id}`)) return false;
       if (statusFilter === 'active' && !u.active) return false;
       if (statusFilter === 'disabled' && u.active) return false;
       if (roleFilter === 'admin' && u.role !== 'admin') return false;
@@ -190,7 +194,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         u.id.toLowerCase().includes(q)
       );
     }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || a.id.localeCompare(b.id));
-  }, [users, query, statusFilter, roleFilter]);
+  }, [users, query, statusFilter, roleFilter, pending]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -450,14 +454,11 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     }
   }
 
-  async function performDeleteUser(victim: TenantRecord) {
-    try {
-      await deleteTenant(victim.id);
-      onRefresh();
-      onNotify(`已删除用户「${victim.username}」`, 'info');
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+  function performDeleteUser(victim: TenantRecord) {
+    scheduleDeletion({
+      keys: [`user:${victim.id}`], label: `用户「${victim.username}」`,
+      remove: () => deleteTenant(victim.id), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   function groupAccessMatch(list: string[], g: GroupConfig): boolean {
@@ -1417,8 +1418,12 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
           <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
             {detailLedger.map((item) => {
               const isPositive = item.delta_nano_cny >= 0;
-              const kindLabel =
-                item.kind === 'redeem' ? '卡密兑换' : item.kind === 'refund' ? '管理员退款' : '管理员充值';
+              const kindLabel = {
+                payment: '在线支付',
+                redeem: '卡密兑换',
+                refund: '余额退款',
+                aff_transfer: '返利转入',
+              }[item.kind] ?? '人工调整';
               return (
                 <div
                   key={item.id}

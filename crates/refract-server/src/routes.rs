@@ -8,12 +8,12 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        ConnectInfo, DefaultBodyLimit, Path, Query, Request, State,
+        ConnectInfo, DefaultBodyLimit, OriginalUri, Path, Query, Request, State,
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header::CACHE_CONTROL},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE}},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post, put},
 };
 use bytes::Bytes;
@@ -52,9 +52,9 @@ use uuid::Uuid;
 use crate::{
     payment,
     pipeline::{
-        check_key_policies, error_to_http_response, execute_chat_request_full,
-        execute_image_internal, execute_image_internal_with_ip, execute_image_request_with_ip,
-        extract_bearer_or_api_key, summarize_charge_event,
+        ImageRequest, check_key_policies, error_to_http_response, execute_chat_request_full,
+        execute_image_internal, execute_image_internal_with_ip, execute_prepared_image_with_ip,
+        extract_bearer_or_api_key, image_http_response, summarize_charge_event,
     },
     state::{
         AccountAdminRecord, AccountRuntimeDto, AdminSiteSettingsView, AffTransferRecord,
@@ -81,7 +81,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/aff/validate", get(public_validate_aff))
         // Data-plane LLM, Models & Image endpoints
         .route("/v1/models", get(handle_v1_models))
-        .route("/models", get(handle_v1_models))
+        .route("/models", get(handle_models_entry))
         .route("/v1/models/{model_id}", get(handle_v1_model_detail))
         .route("/models/{model_id}", get(handle_v1_model_detail))
         .route("/v1/chat/completions", post(handle_openai_chat))
@@ -131,9 +131,9 @@ pub fn build_app(state: AppState) -> Router {
             get(handle_gemini_model_detail).post(handle_gemini),
         )
         .route("/v1/images/generations", post(handle_openai_image))
-        .route("/v1/images/generations/async", post(handle_image_generation_async))
+        .route("/v1/images/generations/async", post(handle_image_async))
         .route("/v1/images/edits", post(handle_openai_image))
-        .route("/v1/images/edits/async", post(handle_image_edit_async))
+        .route("/v1/images/edits/async", post(handle_image_async))
         .route("/v1/images/tasks/{task_id}", get(handle_get_image_task))
         .route("/v1/images/batches", post(handle_create_image_batch))
         .route("/v1/images/batches/{batch_id}", get(handle_get_image_batch))
@@ -342,6 +342,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/settings", get(admin_get_settings))
         .route("/admin/system/version-check", get(admin_check_version))
         .route("/admin/settings/general", put(admin_set_general_settings))
+        .route("/admin/settings/payment-providers/{id}", delete(admin_delete_payment_provider))
         .route(
             "/admin/settings/codex-version/sync",
             post(admin_sync_codex_version),
@@ -664,8 +665,30 @@ fn is_versioned_asset(path: &str) -> bool {
             })
 }
 
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers.get(ACCEPT).and_then(|value| value.to_str().ok()).is_some_and(|accept| {
+        accept.split(',').any(|value| {
+            value.split(';').next().is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/html"))
+        })
+    })
+}
+
+async fn handle_models_entry(State(state): State<AppState>, req: Request<Body>) -> Response {
+    if accepts_html(req.headers()) {
+        spa_or_api_fallback(State(state), req).await
+    } else {
+        handle_v1_models(State(state), req.into_parts().0.headers).await
+    }
+}
+
 async fn spa_or_api_fallback(State(state): State<AppState>, req: Request<Body>) -> Response {
     let path = req.uri().path();
+    if (path == "/admin" || path.starts_with("/admin/"))
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && accepts_html(req.headers())
+    {
+        return Redirect::to("/").into_response();
+    }
     if is_api_path(path) {
         return (
             StatusCode::NOT_FOUND,
@@ -760,10 +783,10 @@ fn compute_group_available_models(
 ) -> Vec<String> {
     let mut priced_all = Vec::new();
     for rule in catalog.list_rules() {
-        if rule.enabled {
+        if rule.enabled && rule.applies_to_user() {
             for id in rule.all_model_ids() {
                 let s = id.to_string();
-                if !priced_all.contains(&s) {
+                if !s.ends_with('*') && !priced_all.contains(&s) {
                     priced_all.push(s);
                 }
             }
@@ -772,34 +795,35 @@ fn compute_group_available_models(
 
     let mut candidate_set = std::collections::BTreeSet::new();
     let mut has_wildcard_acc = false;
-    for acc in accounts.values() {
-        if !acc.enabled {
-            continue;
-        }
-        let in_group = !grp.id.is_empty()
-            && (acc.group_id == grp.id || acc.group_ids.iter().any(|g| g == &grp.id));
-        if !in_group {
-            continue;
-        }
+    let group_accounts: Vec<_> = accounts
+        .values()
+        .filter(|account| {
+            account.enabled
+                && account.owner_tenant_id.is_none()
+                && !grp.id.is_empty()
+                && (account.group_id == grp.id || account.group_ids.contains(&grp.id))
+        })
+        .collect();
+    for acc in &group_accounts {
         let has_explicit_whitelist = !acc.allowed_models.is_empty()
             && !acc.allowed_models.iter().any(|m| m.trim() == "*");
         for k in acc.model_mapping.keys() {
             let trimmed = k.trim();
-            if !trimmed.is_empty() && trimmed != "*" {
+            if !trimmed.is_empty() && !trimmed.ends_with('*') {
                 candidate_set.insert(trimmed.to_string());
             }
         }
         if has_explicit_whitelist {
             for m in &acc.allowed_models {
                 let trimmed = m.trim();
-                if !trimmed.is_empty() && trimmed != "*" {
+                if !trimmed.is_empty() && !trimmed.ends_with('*') {
                     candidate_set.insert(trimmed.to_string());
                 }
             }
         } else {
             for m in &acc.upstream_models {
                 let trimmed = m.trim();
-                if !trimmed.is_empty() && trimmed != "*" {
+                if !trimmed.is_empty() && !trimmed.ends_with('*') {
                     candidate_set.insert(trimmed.to_string());
                 }
             }
@@ -811,7 +835,7 @@ fn compute_group_available_models(
 
     for k in grp.model_mapping.keys() {
         let trimmed = k.trim();
-        if !trimmed.is_empty() && trimmed != "*" {
+        if !trimmed.is_empty() && !trimmed.ends_with('*') {
             candidate_set.insert(trimmed.to_string());
         }
     }
@@ -824,18 +848,28 @@ fn compute_group_available_models(
         .collect();
     let grp_all = grp_whitelist.is_empty() || grp_whitelist.contains(&"*");
 
-    if candidate_set.is_empty() && has_wildcard_acc {
+    if has_wildcard_acc {
         for m in &priced_all {
             candidate_set.insert(m.clone());
         }
     }
 
     let mut result: Vec<String> = if candidate_set.is_empty() && !grp_all {
-        grp_whitelist.into_iter().map(str::to_string).collect()
+        grp_whitelist.into_iter().filter(|id| !id.ends_with('*')).map(str::to_string).collect()
     } else {
         candidate_set
             .into_iter()
-            .filter(|m| grp_all || grp_whitelist.iter().any(|w| w == m))
+            .filter(|model| {
+                grp.supports_model(model)
+                    && (group_accounts.is_empty()
+                        || group_accounts.iter().any(|account| {
+                            crate::state::account_supports_group_model(
+                                account,
+                                model,
+                                grp.mapped_model(model),
+                            )
+                        }))
+            })
             .collect()
     };
     result.sort();
@@ -845,7 +879,7 @@ fn compute_group_available_models(
 
 async fn public_catalog(State(state): State<AppState>) -> Response {
     let catalog = state.cache.pricing_snapshot().await;
-    let models: Vec<Value> = catalog
+    let mut models: Vec<Value> = catalog
         .list_rules()
         .into_iter()
         .filter(|r| r.enabled)
@@ -868,6 +902,26 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
         .into_iter()
         .map(|g| {
             let available_models = compute_group_available_models(g, &guard.accounts, &catalog);
+            for alias in &available_models {
+                if let Some(target) = g.mapped_model(alias)
+                    && catalog.resolve_user_rule(alias, Some(&g.id)).is_err()
+                    && let Ok(rule) = catalog.resolve_user_rule(target, Some(&g.id))
+                {
+                    let mut public_rule = rule.clone();
+                    public_rule.id = format!("{}:{alias}", g.id);
+                    public_rule.model_id = alias.clone();
+                    public_rule.model_aliases.clear();
+                    public_rule.name = alias.clone();
+                    public_rule.group_ids = vec![g.id.clone()];
+                    public_rule.account_ids.clear();
+                    models.push(json!({
+                        "model_id": alias,
+                        "vendor": infer_vendor(target),
+                        "category": pricing_category(&rule.mode),
+                        "rule": public_rule,
+                    }));
+                }
+            }
             json!({
                 "id": g.id,
                 "slug": g.slug,
@@ -906,285 +960,149 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn authenticate_v1_read(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(raw) = extract_bearer_or_api_key(headers) else {
-        let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥");
-        return Err(error_to_http_response(&err, Protocol::OpenAiChat));
-    };
-    if state.verify_session(&raw).await.is_some() {
-        return Ok(());
-    }
-    state
-        .authenticate_api_key(&raw)
-        .await
-        .map(|_| ())
-        .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))
-}
-
-fn collect_account_advertised_models(acc: &AccountAdminRecord) -> (HashSet<String>, bool) {
-    let mut ids = HashSet::new();
-    let mut wildcard = false;
-    for k in acc.model_mapping.keys() {
-        let trimmed = k.trim();
-        if !trimmed.is_empty() && trimmed != "*" {
-            ids.insert(trimmed.to_string());
-        }
-    }
-    if !acc.allowed_models.is_empty() {
-        for m in &acc.allowed_models {
-            let trimmed = m.trim();
-            if trimmed == "*" {
-                wildcard = true;
-            } else if !trimmed.is_empty() {
-                ids.insert(trimmed.to_string());
-            }
-        }
-    } else if !acc.upstream_models.is_empty() {
-        for m in &acc.upstream_models {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() && trimmed != "*" {
-                ids.insert(trimmed.to_string());
-            }
-        }
+fn account_advertised_models(account: &AccountAdminRecord) -> impl Iterator<Item = &str> {
+    let models = if account.allowed_models.is_empty() {
+        &account.upstream_models
     } else {
-        wildcard = true;
-    }
-    (ids, wildcard)
+        &account.allowed_models
+    };
+    account.model_mapping.keys().chain(models).map(|model| model.trim())
+        .filter(|model| !model.is_empty() && !model.ends_with('*'))
 }
 
-fn collect_self_account_models(
-    accounts: &HashMap<String, AccountAdminRecord>,
-    snap: &ApiKeySnapshot,
-) -> (HashSet<String>, bool, usize) {
-    let mut ids = HashSet::new();
-    let mut wildcard = false;
-    let mut matched_count = 0usize;
-    for acc in accounts.values() {
-        if !acc.enabled || acc.owner_tenant_id != Some(snap.tenant_id) {
-            continue;
+async fn discover_models(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_key: Option<&str>,
+    ingress: Protocol,
+    requested: Option<&str>,
+) -> Result<BTreeMap<String, Option<&'static str>>, Response> {
+    let raw = extract_bearer_or_api_key(headers)
+        .or_else(|| query_key.filter(|key| !key.is_empty()).map(str::to_owned))
+        .ok_or_else(|| error_to_http_response(
+            &CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥"), ingress,
+        ))?;
+    let session = if ingress == Protocol::OpenAiChat {
+        state.verify_session(&raw).await
+    } else {
+        None
+    };
+    let key = if session.is_none() {
+        Some(state.authenticate_api_key(&raw).await.map_err(|error| error_to_http_response(&error, ingress))?)
+    } else {
+        None
+    };
+    let tenant_id = key.as_ref().map(|key| key.tenant_id).or(session.map(|session| session.tenant_id));
+    let catalog = state.cache.pricing_snapshot().await;
+    let guard = state.records.read().await;
+    let tenant = tenant_id.and_then(|id| guard.tenants.get(&id));
+    let allowed_by_key = |model: &str| key.as_ref().is_none_or(|key| check_key_policies(key, model).is_ok());
+    let mut candidates = std::collections::BTreeSet::new();
+    if let Some(model) = requested {
+        candidates.insert(model.to_owned());
+    } else {
+        for rule in catalog.list_rules().iter().filter(|rule| rule.enabled && rule.applies_to_user()) {
+            candidates.extend(rule.all_model_ids().into_iter().filter(|id| !id.ends_with('*')).map(str::to_owned));
         }
-        if !snap.self_account_ids.is_empty() && !snap.self_account_ids.iter().any(|id| id == &acc.id)
-        {
-            continue;
+        if let Some(key) = &key {
+            candidates.extend(key.allowed_models.iter().filter(|id| !id.is_empty() && id.as_str() != "*").cloned());
         }
-        matched_count += 1;
-        let (acc_ids, acc_wild) = collect_account_advertised_models(acc);
-        ids.extend(acc_ids);
-        wildcard |= acc_wild;
     }
-    (ids, wildcard, matched_count)
+
+    let mut models = BTreeMap::new();
+    if let Some(ref key) = key
+        && key.allow_self_accounts
+        && matches!(key.routing_mode.as_str(), "self_only" | "self_first")
+    {
+        let accounts: Vec<_> = guard.accounts.values().filter(|account| {
+            account.enabled && account.owner_tenant_id == Some(key.tenant_id)
+                && (key.self_account_ids.is_empty() || key.self_account_ids.contains(&account.id))
+        }).collect();
+        let mut self_candidates = candidates.clone();
+        if requested.is_none() {
+            self_candidates.extend(accounts.iter().flat_map(|account| account_advertised_models(account)).map(str::to_owned));
+        }
+        for model in self_candidates.into_iter().filter(|model| allowed_by_key(model)
+            && accounts.iter().any(|account| crate::state::account_supports_model(account, model))) {
+            let category = catalog.require_rule(&model).ok().map(|rule| pricing_category(&rule.mode));
+            models.insert(model, category);
+        }
+    }
+    if key.as_ref().is_some_and(|key| key.routing_mode == "self_only" && key.allow_self_accounts) {
+        return Ok(models);
+    }
+
+    let fixed_group_id = key.as_ref().filter(|key| key.routing_mode != "auto_best_value")
+        .map(|key| key.group_id.to_string());
+    let groups: Vec<_> = guard.groups.iter().filter(|group| group.enabled
+        && fixed_group_id.as_ref().is_none_or(|id| group.id == *id)
+        && tenant.is_none_or(|tenant| user_can_access_group(tenant, group)))
+    .map(|group| {
+        let accounts: Vec<_> = guard.accounts.values().filter(|account| account.enabled
+            && account.owner_tenant_id.is_none()
+            && (account.group_id == group.id || account.group_ids.contains(&group.id))).collect();
+        (group, accounts)
+    }).collect();
+    let has_connected_group = groups.iter().any(|(_, accounts)| !accounts.is_empty());
+    let mut fallback = BTreeMap::new();
+    for (group, accounts) in groups {
+        if has_connected_group && accounts.is_empty() {
+            continue;
+        }
+        let supports_model = |model: &str| group.supports_model(model) && allowed_by_key(model)
+            && (accounts.is_empty() || accounts.iter().any(|account| {
+                crate::state::account_supports_group_model(account, model, group.mapped_model(model))
+            }));
+        let mut group_candidates = candidates.clone();
+        if requested.is_none() {
+            group_candidates.extend(group.supported_models.iter().chain(group.model_mapping.keys())
+                .map(|id| id.trim()).filter(|id| !id.is_empty() && !id.ends_with('*')).map(str::to_owned));
+            group_candidates.extend(accounts.iter().flat_map(|account| account_advertised_models(account)).map(str::to_owned));
+        }
+        for model in group_candidates.into_iter().filter(|model| supports_model(model)) {
+            if let Ok(billing_model) = crate::state::group_billing_model(&catalog, Some(group), &group.id, &model)
+                && let Ok(rule) = catalog.resolve_user_rule(billing_model, Some(&group.id))
+            {
+                let category = pricing_category(&rule.mode);
+                models.entry(model).and_modify(|existing| {
+                    if existing.is_none() || category == "image" {
+                        *existing = Some(category);
+                    }
+                }).or_insert(Some(category));
+            } else if catalog.require_rule(&model).is_err()
+                && group.mapped_model(&model).is_none()
+                && (!accounts.is_empty() || (ingress == Protocol::GeminiGenAi && requested.is_some()))
+            {
+                fallback.insert(model, None);
+            }
+        }
+    }
+    if models.is_empty() && (requested.is_none() || ingress == Protocol::GeminiGenAi) {
+        models = fallback;
+    }
+    Ok(models)
+}
+
+fn openai_model(id: String, category: Option<&str>) -> Value {
+    let mut model = json!({ "owned_by": infer_vendor(&id), "id": id, "object": "model", "created": 1735689600u64 });
+    if let Some(category) = category {
+        model["category"] = json!(category);
+    }
+    model
 }
 
 async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authenticate_v1_read(&state, &headers).await {
-        return resp;
+    match discover_models(&state, &headers, None, Protocol::OpenAiChat, None).await {
+        Ok(models) => Json(json!({ "object": "list", "data": models.into_iter().map(|(id, category)| openai_model(id, category)).collect::<Vec<_>>() })).into_response(),
+        Err(response) => response,
     }
+}
 
-    let key_snap = match extract_bearer_or_api_key(&headers) {
-        Some(raw) => state.authenticate_api_key(&raw).await.ok(),
-        None => None,
-    };
-
-    let catalog = state.cache.pricing_snapshot().await;
-    let mut data: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    let key_whitelist: Option<HashSet<String>> = key_snap.as_ref().and_then(|snap| {
-        if snap.allowed_models.is_empty() || snap.allowed_models.iter().any(|m| m == "*") {
-            None
-        } else {
-            Some(snap.allowed_models.iter().cloned().collect())
-        }
-    });
-
-    if let Some(ref snap) = key_snap
-        && snap.allow_self_accounts
-        && snap.routing_mode == "self_only"
-    {
-        let (mut self_ids, self_wild, _) = {
-            let guard = state.records.read().await;
-            collect_self_account_models(&guard.accounts, snap)
-        };
-        if self_wild {
-            for r in catalog.list_rules() {
-                if r.enabled {
-                    for id in r.all_model_ids() {
-                        self_ids.insert(id.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(ref wl) = key_whitelist {
-            self_ids.retain(|id| wl.contains(id));
-        }
-        let mut sorted: Vec<String> = self_ids.into_iter().collect();
-        sorted.sort();
-        for id in sorted {
-            if seen.insert(id.clone()) {
-                data.push(json!({
-                    "id": id,
-                    "object": "model",
-                    "created": 1735689600u64,
-                    "owned_by": infer_vendor(&id),
-                }));
-            }
-        }
-        return Json(json!({
-            "object": "list",
-            "data": data,
-        }))
-        .into_response();
-    }
-
-    // Determine models actually routable through accessible enabled accounts (fallback to all priced models only if no enabled accounts exist).
-    let (restrict_set, has_enabled_accounts, self_extra_ids) = {
-        let guard = state.records.read().await;
-        let accessible_group_ids: HashSet<String> = match &key_snap {
-            Some(snap) if snap.routing_mode != "auto_best_value" => {
-                HashSet::from([snap.group_id.to_string()])
-            }
-            Some(snap) => {
-                let tenant = guard.tenants.get(&snap.tenant_id);
-                guard
-                    .groups
-                    .iter()
-                    .filter(|g| g.enabled && tenant.is_none_or(|t| user_can_access_group(t, g)))
-                    .map(|g| g.id.clone())
-                    .collect()
-            }
-            None => guard
-                .groups
-                .iter()
-                .filter(|g| g.enabled)
-                .map(|g| g.id.clone())
-                .collect(),
-        };
-
-        let mut wildcard_routable = false;
-        let mut routable_ids: HashSet<String> = HashSet::new();
-        let mut enabled_acc_count = 0usize;
-
-        for acc in guard.accounts.values() {
-            if !acc.enabled || acc.owner_tenant_id.is_some() {
-                continue;
-            }
-            let acc_gids: Vec<&str> = if acc.group_ids.is_empty() {
-                if acc.group_id.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![acc.group_id.as_str()]
-                }
-            } else {
-                acc.group_ids.iter().map(String::as_str).collect()
-            };
-            let matches_group = acc_gids.iter().any(|gid| accessible_group_ids.contains(*gid));
-            if !matches_group {
-                continue;
-            }
-            enabled_acc_count += 1;
-            let (acc_ids, acc_wild) = collect_account_advertised_models(acc);
-            routable_ids.extend(acc_ids);
-            wildcard_routable |= acc_wild;
-        }
-
-        let mut self_extra: HashSet<String> = HashSet::new();
-        if let Some(ref snap) = key_snap
-            && snap.allow_self_accounts
-            && snap.routing_mode == "self_first"
-        {
-            let (s_ids, s_wild, _) = collect_self_account_models(&guard.accounts, snap);
-            self_extra = s_ids;
-            wildcard_routable |= s_wild;
-        }
-
-        if let Some(ref key_set) = key_whitelist {
-            if wildcard_routable {
-                routable_ids = key_set.clone();
-                wildcard_routable = false;
-            } else {
-                routable_ids.retain(|id| key_set.contains(id));
-            }
-            self_extra.retain(|id| key_set.contains(id));
-        }
-
-        (
-            if enabled_acc_count == 0 || wildcard_routable {
-                None
-            } else {
-                Some(routable_ids)
-            },
-            enabled_acc_count > 0,
-            self_extra,
-        )
-    };
-
-    for r in catalog.list_rules() {
-        if !r.enabled {
-            continue;
-        }
-        for id in r.all_model_ids() {
-            if let Some(ref wl) = key_whitelist
-                && !wl.contains(id)
-            {
-                continue;
-            }
-            let in_self = self_extra_ids.contains(id);
-            if !in_self
-                && let Some(ref set) = restrict_set
-                && !set.contains(id)
-            {
-                continue;
-            }
-            if !seen.insert(id.to_string()) {
-                continue;
-            }
-            let vendor = infer_vendor(id);
-            data.push(json!({
-                "id": id,
-                "object": "model",
-                "created": 1735689600u64,
-                "owned_by": vendor,
-            }));
-        }
-    }
-
-    // Add self_first models that don't need admin pricing
-    if !self_extra_ids.is_empty() {
-        let mut sorted_self: Vec<&String> = self_extra_ids.iter().collect();
-        sorted_self.sort();
-        for id in sorted_self {
-            if seen.insert(id.clone()) {
-                data.push(json!({
-                    "id": id,
-                    "object": "model",
-                    "created": 1735689600u64,
-                    "owned_by": infer_vendor(id),
-                }));
-            }
-        }
-    }
-
-    // If enabled accounts advertise specific upstream/mapped models that aren't in catalog only when restrict_set is active, ignore unpriced models unless admin didn't price any yet.
-    if has_enabled_accounts && data.is_empty() && let Some(ref set) = restrict_set {
-        let mut sorted: Vec<&String> = set.iter().collect();
-        sorted.sort();
-        for id in sorted {
-            if seen.insert(id.clone()) {
-                data.push(json!({
-                    "id": id,
-                    "object": "model",
-                    "created": 1735689600u64,
-                    "owned_by": infer_vendor(id),
-                }));
-            }
-        }
-    }
-
-    Json(json!({
-        "object": "list",
-        "data": data,
-    }))
-    .into_response()
+fn model_not_visible(model: &str, ingress: Protocol) -> Response {
+    error_to_http_response(
+        &CanonicalError::new(ErrorKind::ModelNotFound, 404, format!("当前密钥不可访问模型「{model}」")),
+        ingress,
+    )
 }
 
 async fn handle_v1_model_detail(
@@ -1192,85 +1110,28 @@ async fn handle_v1_model_detail(
     Path(model_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authenticate_v1_read(&state, &headers).await {
-        return resp;
-    }
-    let key_snap = match extract_bearer_or_api_key(&headers) {
-        Some(raw) => state.authenticate_api_key(&raw).await.ok(),
-        None => None,
-    };
-    if let Some(ref snap) = key_snap
-        && snap.allow_self_accounts
-        && (snap.routing_mode == "self_only" || snap.routing_mode == "self_first")
-        && check_key_policies(snap, &model_id).is_ok()
-    {
-        let guard = state.records.read().await;
-        let supported_by_self = guard.accounts.values().any(|a| {
-            a.enabled
-                && a.owner_tenant_id == Some(snap.tenant_id)
-                && (snap.self_account_ids.is_empty()
-                    || snap.self_account_ids.iter().any(|id| id == &a.id))
-                && crate::state::account_supports_model(a, &model_id)
-        });
-        if supported_by_self {
-            return Json(json!({
-                "id": model_id,
-                "object": "model",
-                "created": 1735689600u64,
-                "owned_by": infer_vendor(&model_id),
-            }))
-            .into_response();
-        }
-    }
-    let catalog = state.cache.pricing_snapshot().await;
-    match catalog.require_rule(&model_id) {
-        Ok(_) => Json(json!({
-            "id": model_id,
-            "object": "model",
-            "created": 1735689600u64,
-            "owned_by": infer_vendor(&model_id),
-        }))
-        .into_response(),
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "error": {
-                    "message": format!("模型「{model_id}」不存在或尚未配置定价"),
-                    "type": "invalid_request_error",
-                    "code": "model_not_found"
-                }
-            })),
-        )
-            .into_response(),
+    match discover_models(&state, &headers, None, Protocol::OpenAiChat, Some(&model_id)).await {
+        Ok(models) => match models.get(&model_id) {
+            Some(category) => Json(openai_model(model_id, *category)).into_response(),
+            None => model_not_visible(&model_id, Protocol::OpenAiChat),
+        },
+        Err(response) => response,
     }
 }
 
-async fn handle_gemini_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authenticate_v1_read(&state, &headers).await {
-        return resp;
+async fn handle_gemini_models(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let query_key = query.get("key").or_else(|| query.get("api_key")).map(|key| key.trim());
+    match discover_models(&state, &headers, query_key, Protocol::GeminiGenAi, None).await {
+        Ok(models) => Json(json!({ "models": models.into_keys().map(|id| json!({
+            "name": format!("models/{id}"), "displayName": id,
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+        })).collect::<Vec<_>>() })).into_response(),
+        Err(response) => response,
     }
-    let catalog = state.cache.pricing_snapshot().await;
-    let mut seen: HashSet<String> = HashSet::new();
-    let models: Vec<Value> = catalog
-        .list_rules()
-        .into_iter()
-        .filter(|r| r.enabled)
-        .flat_map(|r| {
-            r.all_model_ids()
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|id| seen.insert(id.clone()))
-        .map(|id| {
-            json!({
-                "name": format!("models/{id}"),
-                "displayName": id,
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
-            })
-        })
-        .collect();
-    Json(json!({ "models": models })).into_response()
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<Value> {
@@ -1572,6 +1433,7 @@ async fn handle_gemini(
 async fn handle_openai_image(
     State(state): State<AppState>,
     OptionalPeerIp(peer): OptionalPeerIp,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1580,8 +1442,14 @@ async fn handle_openai_image(
         Err(resp) => return resp,
     };
     let client_ip = extract_client_ip(&headers, peer);
-    execute_image_request_with_ip(state, key_snap, Protocol::OpenAiImage, body, Some(client_ip))
-        .await
+    let content_type = headers.get(CONTENT_TYPE).and_then(|header| header.to_str().ok());
+    let outcome = match ImageRequest::parse(body, content_type, uri.path().ends_with("/edits")).await {
+        Ok(request) => execute_prepared_image_with_ip(
+            state, key_snap, Protocol::OpenAiImage, request, Some(client_ip),
+        ).await,
+        Err(error) => Err(error),
+    };
+    image_http_response(outcome, Protocol::OpenAiImage)
 }
 
 async fn handle_alpha_search(
@@ -2635,17 +2503,18 @@ async fn handle_gemini_model_detail(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_ingress_with_query(&state, &headers, &query, Protocol::GeminiGenAi).await
-    {
-        return resp;
-    }
     let id = model_action
         .split(':')
         .next()
         .unwrap_or(model_action.as_str())
         .trim()
         .to_string();
+    let query_key = query.get("key").or_else(|| query.get("api_key")).map(|key| key.trim());
+    match discover_models(&state, &headers, query_key, Protocol::GeminiGenAi, Some(&id)).await {
+        Ok(models) if models.contains_key(&id) => {}
+        Ok(_) => return model_not_visible(&id, Protocol::GeminiGenAi),
+        Err(response) => return response,
+    }
     Json(json!({
         "name": format!("models/{id}"),
         "version": "001",
@@ -2660,14 +2529,11 @@ async fn handle_gemini_model_detail(
 async fn enqueue_async_image_task_inner(
     state: AppState,
     key_snap: refract_store::ApiKeySnapshot,
-    body: Bytes,
+    request: ImageRequest,
     kind: &str,
     client_ip: String,
 ) -> AsyncImageTaskRecord {
-    let model = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| "gpt-image-1".to_string());
+    let model = request.model.clone();
     let task_id = format!("imgtask_{}", Uuid::now_v7().simple());
     let rec = AsyncImageTaskRecord {
         id: task_id.clone(),
@@ -2697,11 +2563,11 @@ async fn enqueue_async_image_task_inner(
                 t.started_at = Some(Utc::now());
             }
         }
-        let outcome = execute_image_internal_with_ip(
+        let outcome = execute_prepared_image_with_ip(
             state_bg.clone(),
             key_snap,
             Protocol::OpenAiImage,
-            body,
+            request,
             Some(client_ip),
         )
         .await;
@@ -2729,9 +2595,10 @@ async fn enqueue_async_image_task_inner(
     rec
 }
 
-async fn handle_image_generation_async(
+async fn handle_image_async(
     State(state): State<AppState>,
     OptionalPeerIp(peer): OptionalPeerIp,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -2740,22 +2607,14 @@ async fn handle_image_generation_async(
         Err(resp) => return resp,
     };
     let client_ip = extract_client_ip(&headers, peer);
-    let rec = enqueue_async_image_task_inner(state, key_snap, body, "generation", client_ip).await;
-    (StatusCode::ACCEPTED, Json(rec)).into_response()
-}
-
-async fn handle_image_edit_async(
-    State(state): State<AppState>,
-    OptionalPeerIp(peer): OptionalPeerIp,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiImage).await {
-        Ok(k) => k,
-        Err(resp) => return resp,
+    let edit = uri.path().ends_with("/edits/async");
+    let kind = if edit { "edit" } else { "generation" };
+    let content_type = headers.get(CONTENT_TYPE).and_then(|header| header.to_str().ok());
+    let request = match ImageRequest::parse(body, content_type, edit).await {
+        Ok(request) => request,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiImage),
     };
-    let client_ip = extract_client_ip(&headers, peer);
-    let rec = enqueue_async_image_task_inner(state, key_snap, body, "edit", client_ip).await;
+    let rec = enqueue_async_image_task_inner(state, key_snap, request, kind, client_ip).await;
     (StatusCode::ACCEPTED, Json(rec)).into_response()
 }
 
@@ -3784,7 +3643,7 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 "delta_cny": nano_to_cny_string(e.delta_nano_cny),
                 "balance_after_nano_cny": e.balance_after_nano_cny,
                 "balance_after_cny": nano_to_cny_string(e.balance_after_nano_cny),
-                "kind": e.kind,
+                "kind": e.display_kind(),
                 "reason": e.reason,
                 "ref_id": e.ref_id,
                 "created_at": e.created_at,
@@ -3859,10 +3718,13 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
     };
     let guard = state.records.read().await;
     let tenant = guard.tenants.get(&snap.tenant_id);
-    let mut items: Vec<Value> = guard
+    let mut keys: Vec<_> = guard
         .api_keys
         .values()
         .filter(|k| k.tenant_id == snap.tenant_id && !k.deleted)
+        .collect();
+    keys.sort_by_key(|key| std::cmp::Reverse((key.creation_time(), key.id)));
+    let items: Vec<Value> = keys.into_iter()
         .map(|k| {
             json!({
                 "id": k.id,
@@ -3873,6 +3735,7 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
                 "group_slug": k.group_slug,
                 "routing_mode": k.routing_mode,
                 "allowed_models": k.allowed_models,
+                "created_at": k.creation_time(),
                 "expires_at": k.expires_at,
                 "quota_nano_cny": k.quota_nano_cny,
                 "spent_nano_cny": k.spent_nano_cny,
@@ -3883,14 +3746,12 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             })
         })
         .collect();
-    items.sort_by_key(|v| v["name"].as_str().unwrap_or_default().to_string());
 
-    // Compute 24h per-group cache hit rate and success rate for GroupPicker status badges.
+    // The availability badge uses recent requests. Cache rates use retained samples.
     #[derive(Default)]
     struct KeyGroupAgg {
         total: u64,
         success: u64,
-        hit_sum: f64,
     }
     let cutoff_24h = Utc::now() - chrono::Duration::hours(24);
     let mut grp_agg: HashMap<String, KeyGroupAgg> = HashMap::new();
@@ -3905,11 +3766,11 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             if ev.status_code < 400 && ev.error_kind.is_none() {
                 entry.success += 1;
             }
-            entry.hit_sum += ev.usage.cache_hit_rate();
         }
     }
 
     let catalog = state.cache.pricing_snapshot().await;
+    let cache_snapshots = state.group_picker_cache.read().await;
     let mut accessible_groups: Vec<&GroupConfig> = guard
         .groups
         .iter()
@@ -3925,9 +3786,9 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
                 .unwrap_or(g.rate_multiplier_bps);
             let agg = grp_agg.get(&g.id);
             let recent_requests = agg.map(|a| a.total).unwrap_or(0);
-            let cache_hit_rate = agg
-                .filter(|a| a.success > 0)
-                .map(|a| a.hit_sum / a.success as f64);
+            let cache_sample = Uuid::parse_str(&g.id)
+                .ok()
+                .and_then(|id| cache_snapshots.get(&id));
             let success_rate = agg
                 .filter(|a| a.total > 0)
                 .map(|a| (a.success as f64 / a.total as f64) * 100.0);
@@ -3970,7 +3831,7 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
                 "effective_multiplier_bps": eff_bps,
                 "sort_order": g.sort_order,
                 "recent_requests_24h": recent_requests,
-                "cache_hit_rate_24h": cache_hit_rate,
+                "cache_hit_rate_sample": cache_sample,
                 "success_rate_24h": success_rate,
                 "account_count": acc_total,
                 "healthy_account_count": acc_healthy,
@@ -4160,6 +4021,7 @@ async fn user_create_key(
         concurrency_limit: req.concurrency_limit,
         rpm_limit: req.rpm_limit,
         active: true,
+        created_at: Some(Utc::now()),
         routing_mode,
         allowed_models: req
             .allowed_models
@@ -4188,6 +4050,7 @@ async fn user_create_key(
             "group_slug": rec.group_slug,
             "routing_mode": rec.routing_mode,
             "allowed_models": rec.allowed_models,
+            "created_at": rec.creation_time(),
             "expires_at": rec.expires_at,
             "quota_nano_cny": rec.quota_nano_cny,
             "spent_nano_cny": rec.spent_nano_cny,
@@ -4778,7 +4641,7 @@ fn execution_path_slug(path: ExecutionPath) -> &'static str {
     }
 }
 
-fn event_timestamp(ev: &RequestChargeEvent) -> DateTime<Utc> {
+pub(crate) fn event_timestamp(ev: &RequestChargeEvent) -> DateTime<Utc> {
     ev.request_id
         .get_timestamp()
         .and_then(|ts| {
@@ -5403,6 +5266,32 @@ async fn user_usage(
         } else {
             (None, None)
         };
+        let cost = &ev.cost;
+        let token_and_image_cost = cost.input_nano_cny as f64
+            + cost.cache_read_nano_cny as f64
+            + cost.cache_write_nano_cny as f64
+            + cost.output_nano_cny as f64
+            + cost.image_nano_cny as f64;
+        let time_adjusted_search = (cost.web_search_nano_cny as f64
+            * f64::from(cost.time_multiplier_bps) / 10_000.0)
+            .round();
+        // Reconstruct the per-token rates from this request's recorded prices and charges.
+        // Allocate the token and image subtotal proportionally after tier and time adjustments.
+        let unit_price = |component: i64, tokens: u64| {
+            if is_err || ev.is_self_account || tokens == 0 {
+                return None;
+            }
+            if cost.total_nano_cny == 0 {
+                return Some(0.0);
+            }
+            if token_and_image_cost <= 0.0 || cost.base_nano_cny <= 0 {
+                return None;
+            }
+            let base = cost.base_nano_cny as f64;
+            let token_and_image_share = (base - time_adjusted_search).max(0.0) / base;
+            Some(cost.total_nano_cny as f64 * token_and_image_share
+                * (component as f64 / token_and_image_cost) * 1_000_000.0 / tokens as f64)
+        };
         let mut obj = json!({
             "id": ev.request_id,
             "created_at": event_timestamp(ev),
@@ -5439,6 +5328,8 @@ async fn user_usage(
             "cache_read_cost_nano_cny": ev.cost.cache_read_nano_cny,
             "cache_write_cost_nano_cny": ev.cost.cache_write_nano_cny,
             "output_cost_nano_cny": ev.cost.output_nano_cny,
+            "input_unit_price_per_m_nano_cny": unit_price(cost.input_nano_cny, ev.usage.uncached_input_tokens),
+            "output_unit_price_per_m_nano_cny": unit_price(cost.output_nano_cny, ev.usage.billable_output_tokens()),
             "image_cost_nano_cny": ev.cost.image_nano_cny,
             "group_multiplier_bps": ev.cost.group_multiplier_bps,
             "user_multiplier_bps": ev.cost.user_multiplier_bps,
@@ -5775,7 +5666,7 @@ async fn settle_payment_order_paid(
                 tenant_id,
                 delta_nano_cny: amount_nano,
                 balance_after_nano_cny: bal_after,
-                kind: "recharge".to_string(),
+                kind: "payment".to_string(),
                 reason: format!("在线充值 ({provider_name})"),
                 ref_id: format!("pay:{out_trade_no}"),
                 created_at: now,
@@ -7143,19 +7034,23 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
     let balance_win_map = compute_balance_window_stats(&state).await;
     let guard = state.records.read().await;
     let mut items: Vec<Value> = Vec::with_capacity(guard.accounts.len());
+    let now_utc = Utc::now();
+    let now = std::time::Instant::now();
     for acc in guard.accounts.values() {
         let health_label = if let Some(reason) = &acc.auth_error {
             json!({ "status": "auth_expired", "reason": reason })
         } else { match state.router.get_account(&acc.id).map(|s| s.health) {
             Some(AccountHealth::Healthy) => json!({ "status": "healthy" }),
-            Some(AccountHealth::Cooldown { failures, reason, .. }) => json!({
+            Some(AccountHealth::Cooldown { until, failures, reason }) if until > now
+                && !crate::pipeline::is_model_unsupported_error(0, &reason) => json!({
                 "status": "cooldown",
                 "failures": failures,
-                "reason": reason
+                "reason": reason,
+                "until": now_utc + (until - now),
             }),
             Some(AccountHealth::ProbingFailback {
                 attempt, reason, ..
-            }) => json!({
+            }) if !crate::pipeline::is_model_unsupported_error(0, &reason) => json!({
                 "status": "probing_failback",
                 "attempt": attempt,
                 "reason": reason
@@ -7168,7 +7063,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
                 "status": "disabled",
                 "reason": reason
             }),
-            None => json!({ "status": "healthy" }),
+            _ => json!({ "status": "healthy" }),
         }};
         let owner_username = acc
             .owner_tenant_id
@@ -7185,14 +7080,9 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
                 ),
                 _ => (None, None, None, None),
             };
-        let now_utc = Utc::now();
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
-        let effective_temp_unschedulable = acc
-            .temp_unschedulable_until
-            .is_some_and(|u| u > now_utc);
-        let effective_rate_limited = acc.rate_limit_reset_at.is_some_and(|u| u > now_utc);
-        let effective_overloaded = acc.overload_until.is_some_and(|u| u > now_utc);
         let mut acc_view = acc.clone();
+        clear_expired_account_blocks_for_view(&mut acc_view, now_utc);
         acc_view.balance_probe = acc.balance_probe_config();
         acc_view.oauth_quota = acc_view
             .oauth_quota
@@ -7202,13 +7092,13 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             "account": acc_view,
             "health": health_label,
             "active_concurrency": state.active_account_conc(&acc.id),
-            "effective_temp_unschedulable": effective_temp_unschedulable,
-            "effective_rate_limited": effective_rate_limited,
-            "effective_overloaded": effective_overloaded,
-            "temp_unschedulable_until": acc.temp_unschedulable_until,
-            "temp_unschedulable_reason": acc.temp_unschedulable_reason,
-            "rate_limit_reset_at": acc.rate_limit_reset_at,
-            "overload_until": acc.overload_until,
+            "effective_temp_unschedulable": acc_view.temp_unschedulable_until.is_some(),
+            "effective_rate_limited": acc_view.rate_limit_reset_at.is_some(),
+            "effective_overloaded": acc_view.overload_until.is_some(),
+            "temp_unschedulable_until": acc_view.temp_unschedulable_until,
+            "temp_unschedulable_reason": acc_view.temp_unschedulable_reason,
+            "rate_limit_reset_at": acc_view.rate_limit_reset_at,
+            "overload_until": acc_view.overload_until,
             "last_balance_checked_at": acc.last_balance_checked_at,
             "last_balance_error": acc.last_balance_error,
             "managed_command_code_balance": acc.manages_command_code_balance(),
@@ -7229,6 +7119,15 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             .then_with(|| a["account"]["id"].as_str().cmp(&b["account"]["id"].as_str()))
     });
     Json(json!({ "items": items })).into_response()
+}
+
+fn clear_expired_account_blocks_for_view(account: &mut AccountAdminRecord, now: DateTime<Utc>) {
+    account.temp_unschedulable_until = account.temp_unschedulable_until.filter(|until| *until > now);
+    account.rate_limit_reset_at = account.rate_limit_reset_at.filter(|until| *until > now);
+    account.overload_until = account.overload_until.filter(|until| *until > now);
+    if account.temp_unschedulable_until.is_none() {
+        account.temp_unschedulable_reason = None;
+    }
 }
 
 fn normalize_account_groups(group_id: Option<String>, group_ids: Vec<String>) -> (String, Vec<String>) {
@@ -8061,6 +7960,8 @@ async fn build_channel_monitor_items(
     drop(batches);
 
     let guard = state.records.read().await;
+    let now = std::time::Instant::now();
+    let now_utc = Utc::now();
     let mut items: Vec<_> = guard
         .accounts
         .values()
@@ -8087,16 +7988,27 @@ async fn build_channel_monitor_items(
             } else {
                 0.0
             };
+            let recovered_timed_pause = [acc.temp_unschedulable_until, acc.overload_until]
+                .into_iter().flatten().max().is_some_and(|until| until <= now_utc);
+            let last_error = stats.last_error.as_deref().filter(|message| {
+                !crate::pipeline::is_model_unsupported_error(0, message)
+                    && !(recovered_timed_pause && message.to_ascii_lowercase().contains("overloaded"))
+            });
             let health = match state.router.get_account(&acc.id).map(|s| s.health) {
                 Some(AccountHealth::Healthy) => "healthy",
-                Some(AccountHealth::Cooldown { .. }) => "cooldown",
-                Some(AccountHealth::ProbingFailback { .. }) => "probing_failback",
+                Some(AccountHealth::Cooldown { until, reason, .. }) => {
+                    if until <= now || crate::pipeline::is_model_unsupported_error(0, &reason) { "healthy" } else { "cooldown" }
+                }
+                Some(AccountHealth::ProbingFailback { reason, .. }) => {
+                    if crate::pipeline::is_model_unsupported_error(0, &reason) { "healthy" } else { "probing_failback" }
+                }
                 Some(AccountHealth::AuthExpired { .. }) => "auth_expired",
                 Some(AccountHealth::Disabled { .. }) => "disabled",
                 None if !acc.enabled => "disabled",
                 None => match stats.last_ok {
                     Some(true) => "healthy",
-                    Some(false) => "probe_failed",
+                    Some(false) if last_error.is_some() => "probe_failed",
+                    Some(false) => "untested",
                     None => "untested",
                 },
             };
@@ -8132,7 +8044,7 @@ async fn build_channel_monitor_items(
                 "fail_other": stats.fail_other,
                 "last_latency_ms": stats.last_latency_ms,
                 "last_checked_at": stats.last_checked_at,
-                "last_error": if include_sensitive { stats.last_error.clone() } else { None },
+                "last_error": if include_sensitive { last_error } else { None },
                 "last_ok": stats.last_ok,
                 "recent_requests": recent_requests,
                 "avg_cache_hit_rate": avg_cache_hit_rate,
@@ -11135,7 +11047,11 @@ async fn admin_tenant_detail(
         .balance_ledger
         .iter()
         .filter(|entry| entry.tenant_id == id)
-        .cloned()
+        .map(|entry| {
+            let mut view = entry.clone();
+            view.kind = entry.display_kind().to_owned();
+            view
+        })
         .collect();
     recharge_records.reverse();
     drop(guard);
@@ -11303,6 +11219,7 @@ async fn admin_create_api_key(
         concurrency_limit: req.concurrency_limit,
         rpm_limit: None,
         active: true,
+        created_at: Some(Utc::now()),
         routing_mode: "fixed_group".to_string(),
         allowed_models: Vec::new(),
         expires_at: None,
@@ -11546,6 +11463,42 @@ struct UpdateGeneralSettingsReq {
     upstream_rate_probe: Option<UpstreamRateProbeSettings>,
     openai_codex_client_version: Option<String>,
     openai_codex_version_auto_sync_enabled: Option<bool>,
+}
+
+async fn admin_delete_payment_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    {
+        let mut records = state.records.write().await;
+        let payment = &mut records.site_settings.payment;
+        let remove_legacy_copy = payment.providers.iter().any(|provider| {
+            provider.id == id && provider.provider_type == "alipay"
+                && provider.app_id == payment.alipay_app_id
+        });
+        payment.providers.retain(|provider| provider.id != id);
+        if remove_legacy_copy {
+            if let Some(next) = payment.providers.iter().find(|provider| provider.provider_type == "alipay") {
+                payment.alipay_app_id = next.app_id.clone();
+                payment.alipay_private_key = next.private_key.clone();
+                payment.alipay_public_key = next.public_key.clone();
+                payment.alipay_sandbox = next.sandbox;
+            } else {
+                payment.alipay_app_id.clear();
+                payment.alipay_private_key.clear();
+                payment.alipay_public_key.clear();
+            }
+        }
+        let active_alipay = payment.enabled_provider_types.iter().any(|provider| provider == "alipay")
+            && payment.providers.iter().any(|provider| provider.enabled && provider.provider_type == "alipay");
+        payment.alipay_enabled = payment.enabled && (active_alipay || !payment.alipay_app_id.is_empty());
+    }
+    state.persist_site_state().await;
+    Json(json!({ "ok": true })).into_response()
 }
 
 async fn admin_set_general_settings(
@@ -15399,6 +15352,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let now_utc = Utc::now();
         let mut acc_view = acc.clone();
+        clear_expired_account_blocks_for_view(&mut acc_view, now_utc);
         if acc_view.proxy_id.is_some() {
             acc_view.runtime.proxy = AccountProxyConfig::Direct;
         }
@@ -16021,6 +15975,13 @@ mod tests {
             Some("UpstreamUnavailable"),
             Some("upstream service unavailable")
         ));
+        for (status, message) in [
+            (403, "Forbidden by provider"),
+            (429, "Rate limit exceeded"),
+            (529, "Provider overloaded"),
+        ] {
+            assert!(!crate::pipeline::is_client_availability_ignored_error(status, None, Some(message)));
+        }
     }
 
     #[test]
@@ -16647,5 +16608,56 @@ mod tests {
         assert_eq!(redeem_resp.status(), axum::http::StatusCode::OK);
         let after_redeem = state.records.read().await.tenants.get(&tid).unwrap().balance_nano_cny;
         assert_eq!(after_redeem, initial_bal + delta + 5_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn historical_online_payment_is_labeled_separately_from_manual_credit() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let tenant_id = *state.records.read().await.tenants.keys().next().unwrap();
+        for (ref_id, reason) in [("admin:fixture", "管理员充值"), ("pay:fixture", "在线充值 (支付宝官方)")] {
+            state.records.write().await.balance_ledger.push(crate::state::BalanceLedgerEntry {
+                id: uuid::Uuid::now_v7(), tenant_id, delta_nano_cny: 1_000_000_000,
+                balance_after_nano_cny: 1_000_000_000, kind: "recharge".into(),
+                reason: reason.into(), ref_id: ref_id.into(), created_at: chrono::Utc::now(),
+            });
+        }
+        let user_auth = console_auth(&state).await;
+        let app = super::build_app(state);
+        for (path, authorization, field) in [
+            ("/api/user/profile".to_owned(), user_auth, "billing_records"),
+            (
+                format!("/admin/tenants/{tenant_id}/detail"),
+                "Bearer adm-secret".to_owned(),
+                "recharge_records",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("Authorization", authorization)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            assert!(
+                status.is_success(),
+                "{path} returned {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let ledger = record[field].as_array().unwrap();
+            for (ref_id, expected) in [("admin:fixture", "recharge"), ("pay:fixture", "payment")] {
+                let entry = ledger.iter().find(|item| item["ref_id"] == ref_id).unwrap();
+                assert_eq!(entry["kind"], expected);
+                assert_eq!(entry["delta_nano_cny"], 1_000_000_000);
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -36,6 +36,7 @@ import { CommandPalette, type CommandAction } from './components/ui/CommandPalet
 import { Dialog } from './components/ui/Dialog';
 import { LoadingSkeleton } from './components/ui/LoadingSkeleton';
 import { ToastViewport, type ToastItem } from './components/ui/Toast';
+import { UNDO_WINDOW_MS } from './lib/pendingDeletion';
 import { Tooltip } from './components/ui/Tooltip';
 import {
   ApiError,
@@ -75,26 +76,35 @@ import type {
   SiteSettings,
   TenantRecord,
 } from './lib/types';
-const AffiliatePage = lazy(() => import('./pages/AffiliatePage').then((module) => ({ default: module.AffiliatePage })));
-const AnnouncementsPage = lazy(() => import('./pages/AnnouncementsPage').then((module) => ({ default: module.AnnouncementsPage })));
-const ApiKeysPage = lazy(() => import('./pages/ApiKeysPage').then((module) => ({ default: module.ApiKeysPage })));
-const BalancePage = lazy(() => import('./pages/BalancePage').then((module) => ({ default: module.BalancePage })));
-const ChannelMonitorPage = lazy(() => import('./pages/ChannelMonitorPage').then((module) => ({ default: module.ChannelMonitorPage })));
-const ChannelsPage = lazy(() => import('./pages/ChannelsPage').then((module) => ({ default: module.ChannelsPage })));
-const GroupsPage = lazy(() => import('./pages/GroupsPage').then((module) => ({ default: module.GroupsPage })));
-const LandingPage = lazy(() => import('./pages/LandingPage').then((module) => ({ default: module.LandingPage })));
-const LoginPage = lazy(() => import('./pages/LoginPage').then((module) => ({ default: module.LoginPage })));
-const MyAccountsPage = lazy(() => import('./pages/MyAccountsPage').then((module) => ({ default: module.MyAccountsPage })));
-const OverviewPage = lazy(() => import('./pages/OverviewPage').then((module) => ({ default: module.OverviewPage })));
-const PricingPage = lazy(() => import('./pages/PricingPage').then((module) => ({ default: module.PricingPage })));
-const ProxiesPage = lazy(() => import('./pages/ProxiesPage').then((module) => ({ default: module.ProxiesPage })));
-const RedeemPage = lazy(() => import('./pages/RedeemPage').then((module) => ({ default: module.RedeemPage })));
-const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })));
-const StudioPage = lazy(() => import('./pages/StudioPage').then((module) => ({ default: module.StudioPage })));
-const UsageRecordsPage = lazy(() => import('./pages/UsageRecordsPage').then((module) => ({ default: module.UsageRecordsPage })));
-const UsersPage = lazy(() => import('./pages/UsersPage').then((module) => ({ default: module.UsersPage })));
+function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
+  let pending: ReturnType<typeof load> | undefined;
+  const preload = () => pending ??= load().catch((error) => {
+    pending = undefined;
+    throw error;
+  });
+  return Object.assign(lazy<T>(preload), { preload });
+}
 
-const ModelMarketplaceView = lazy(() => import('./components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
+const AffiliatePage = lazyPage(() => import('./pages/AffiliatePage').then((module) => ({ default: module.AffiliatePage })));
+const AnnouncementsPage = lazyPage(() => import('./pages/AnnouncementsPage').then((module) => ({ default: module.AnnouncementsPage })));
+const ApiKeysPage = lazyPage(() => import('./pages/ApiKeysPage').then((module) => ({ default: module.ApiKeysPage })));
+const BalancePage = lazyPage(() => import('./pages/BalancePage').then((module) => ({ default: module.BalancePage })));
+const ChannelMonitorPage = lazyPage(() => import('./pages/ChannelMonitorPage').then((module) => ({ default: module.ChannelMonitorPage })));
+const ChannelsPage = lazyPage(() => import('./pages/ChannelsPage').then((module) => ({ default: module.ChannelsPage })));
+const GroupsPage = lazyPage(() => import('./pages/GroupsPage').then((module) => ({ default: module.GroupsPage })));
+const LandingPage = lazyPage(() => import('./pages/LandingPage').then((module) => ({ default: module.LandingPage })));
+const LoginPage = lazyPage(() => import('./pages/LoginPage').then((module) => ({ default: module.LoginPage })));
+const MyAccountsPage = lazyPage(() => import('./pages/MyAccountsPage').then((module) => ({ default: module.MyAccountsPage })));
+const OverviewPage = lazyPage(() => import('./pages/OverviewPage').then((module) => ({ default: module.OverviewPage })));
+const PricingPage = lazyPage(() => import('./pages/PricingPage').then((module) => ({ default: module.PricingPage })));
+const ProxiesPage = lazyPage(() => import('./pages/ProxiesPage').then((module) => ({ default: module.ProxiesPage })));
+const RedeemPage = lazyPage(() => import('./pages/RedeemPage').then((module) => ({ default: module.RedeemPage })));
+const SettingsPage = lazyPage(() => import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })));
+const StudioPage = lazyPage(() => import('./pages/StudioPage').then((module) => ({ default: module.StudioPage })));
+const UsageRecordsPage = lazyPage(() => import('./pages/UsageRecordsPage').then((module) => ({ default: module.UsageRecordsPage })));
+const UsersPage = lazyPage(() => import('./pages/UsersPage').then((module) => ({ default: module.UsersPage })));
+
+const ModelMarketplaceView = lazyPage(() => import('./components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
 
 function PageLoading() {
   return <LoadingSkeleton label="正在加载页面" />;
@@ -150,6 +160,14 @@ type ViewKey =
   | 'announcements'
   | 'settings';
 
+const consolePageChunks = {
+  overview: OverviewPage, usage: UsageRecordsPage, keys: ApiKeysPage,
+  self_accounts: MyAccountsPage, models: ModelMarketplaceView, studio: StudioPage,
+  billing: BalancePage, aff: AffiliatePage, groups: GroupsPage, channels: ChannelsPage,
+  monitor: ChannelMonitorPage, pricing: PricingPage, proxies: ProxiesPage, users: UsersPage,
+  redeem: RedeemPage, announcements: AnnouncementsPage, settings: SettingsPage,
+} satisfies Record<ViewKey, { preload: () => Promise<unknown> }>;
+
 const ADMIN_VIEW_DATA = {
   overview: ['overview'],
   groups: ['groups', 'accounts', 'prices'],
@@ -162,31 +180,32 @@ const ADMIN_VIEW_DATA = {
   settings: ['settings'],
 } as const satisfies Partial<Record<ViewKey, readonly string[]>>;
 
-function pathToView(path: string, isAdmin: boolean): ViewKey {
-  if (
-    path.startsWith('/portal/usage') ||
-    path.startsWith('/console/logs') ||
-    path.startsWith('/portal/logs')
-  ) {
-    return 'usage';
-  }
-  if (path.startsWith('/portal/models') || path.startsWith('/console/models')) return 'models';
-  if (path.startsWith('/studio') || path.startsWith('/console/playground')) return 'studio';
-  if (path.startsWith('/portal/monitor') || path.startsWith('/console/monitor')) return 'monitor';
-  if (path.startsWith('/portal/aff')) return 'aff';
-  if (path.startsWith('/console/groups')) return 'groups';
-  if (path.startsWith('/console/channels')) return 'channels';
-  if (path.startsWith('/console/pricing')) return 'pricing';
-  if (path.startsWith('/console/proxies')) return 'proxies';
-  if (path.startsWith('/console/users')) return 'users';
-  if (path.startsWith('/console/redeem')) return 'redeem';
-  if (path.startsWith('/console/announcements')) return 'announcements';
-  if (path.startsWith('/console/settings') || path.startsWith('/console/affiliates') || path.startsWith('/console/orders')) return 'settings';
-  if (path.startsWith('/portal/billing')) return 'billing';
-  if (path.startsWith('/portal/accounts')) return 'self_accounts';
-  if (path.startsWith('/portal')) return 'keys';
-  return isAdmin ? 'overview' : 'keys';
-}
+const consoleViews: Partial<Record<string, ViewKey>> = {
+  '/portal': 'keys',
+  '/portal/keys': 'keys',
+  '/portal/accounts': 'self_accounts',
+  '/portal/models': 'models',
+  '/portal/usage': 'usage',
+  '/portal/logs': 'usage',
+  '/portal/monitor': 'monitor',
+  '/portal/billing': 'billing',
+  '/portal/aff': 'aff',
+  '/studio': 'studio',
+  '/console/logs': 'usage',
+  '/console/models': 'models',
+  '/console/playground': 'studio',
+  '/console/monitor': 'monitor',
+  '/console/groups': 'groups',
+  '/console/channels': 'channels',
+  '/console/pricing': 'pricing',
+  '/console/proxies': 'proxies',
+  '/console/users': 'users',
+  '/console/redeem': 'redeem',
+  '/console/announcements': 'announcements',
+  '/console/settings': 'settings',
+  '/console/affiliates': 'settings',
+  '/console/orders': 'settings',
+};
 
 const adminOperations = {
   affiliates: { label: '邀请返利', icon: Users, items: [
@@ -299,8 +318,23 @@ export function App() {
 
   const isAdmin = currentUser?.role === 'admin' || (!currentUser && hasTokenAccess);
   const canUseSelfAccounts = currentUser?.allow_self_accounts === true;
-  const viewKey = pathToView(path, isAdmin);
   const operationsPage = Object.values(adminOperations).flatMap((section) => [...section.items]).find((item) => item.path === path);
+  const consoleView = path === '/console'
+    ? (isAdmin ? 'overview' : 'keys')
+    : operationsPage ? 'settings' : consoleViews[path];
+  const isConsole = consoleView !== undefined;
+  const isPublic = ['/', '/models', '/docs', '/login', '/register'].includes(path);
+  const unknownPath = !isConsole && !isPublic;
+  const viewKey: ViewKey = consoleView ?? 'keys';
+  useEffect(() => {
+    if (!isConsole || !getSessionToken()) return;
+    // Start downloading the current screen while authentication and its data are loading.
+    const chunk = path === '/console' && !authChecked ? OverviewPage : consolePageChunks[viewKey];
+    void chunk.preload().catch(() => {});
+  }, [authChecked, isConsole, path, viewKey]);
+  useEffect(() => {
+    if (unknownPath) navigate('/', true);
+  }, [navigate, unknownPath]);
   const [openOperations, setOpenOperations] = useState<Partial<Record<keyof typeof adminOperations, boolean>>>({});
   function renderOperations(mobile = false) {
     if (!isAdmin) return null;
@@ -323,7 +357,6 @@ export function App() {
       </div>;
     });
   }
-  const isConsole = !['/', '/models', '/docs', '/login', '/register'].includes(path);
   const adminViewData = ADMIN_VIEW_DATA[viewKey as keyof typeof ADMIN_VIEW_DATA];
   const adminDataPending = isAdmin && adminViewData?.some((key) => {
     if (key === 'overview' && overview) return false;
@@ -369,14 +402,10 @@ export function App() {
   }, []);
 
   const loadPublicSiteAndAnnouncements = useCallback(async (refreshCatalog = true) => {
-    try {
-      const [cat, list] = await Promise.all([
-        getPublicCatalog(refreshCatalog).catch(() => null),
-        listPublicAnnouncements().catch(() => []),
-      ]);
-      if (cat?.site) {
-        setSiteSettings(cat.site);
-      }
+    const site = getPublicCatalog(refreshCatalog).then((catalog) => {
+      if (catalog.site) setSiteSettings(catalog.site);
+    }).catch(() => {});
+    const announcements = listPublicAnnouncements().then((list) => {
       setPublicAnnouncements(list);
       const seenPopups = readSeenPopupStamps();
       const firstPopup = list.find(
@@ -385,9 +414,8 @@ export function App() {
       if (firstPopup) {
         setPopupAnnouncement(firstPopup);
       }
-    } catch {
-      // ignore public metadata errors
-    }
+    }).catch(() => {});
+    await Promise.all([site, announcements]);
   }, []);
 
   useEffect(() => {
@@ -447,8 +475,11 @@ export function App() {
       action?: { label: string; onClick: () => void | Promise<void> },
     ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const durationMs = action ? 6500 : variant === 'error' ? 4200 : 3400;
-      setToasts((prev) => [...prev.slice(-3), { id, message, variant, durationMs, action }]);
+      const durationMs = action ? UNDO_WINDOW_MS : variant === 'error' ? 4200 : 3400;
+      setToasts((prev) => {
+        const overflow = prev.filter((toast) => !toast.action).slice(0, -3);
+        return [...prev.filter((toast) => !overflow.includes(toast)), { id, message, variant, durationMs, action }];
+      });
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, durationMs);
@@ -596,7 +627,7 @@ export function App() {
     return () => { active = false; };
   }, [isConsole]);
 
-  const refreshCurrentView = useCallback(() => { void loadAdminView(true); }, [loadAdminView]);
+  const refreshCurrentView = useCallback(() => loadAdminView(true), [loadAdminView]);
 
   async function handleLogout() {
     setAvatarOpen(false);
@@ -809,12 +840,12 @@ export function App() {
   }, [visibleNavGroups, navigate, dark, toggleTheme]);
 
   // Public Showcase & Docs Routes
-  if (path === '/' || path === '/models' || path === '/docs') {
+  if (unknownPath || path === '/' || path === '/models' || path === '/docs') {
     return (
       <>
         <Suspense fallback={<div className="mx-auto max-w-6xl p-5"><PageLoading /></div>}>
         <LandingPage
-          path={path}
+          path={unknownPath ? '/' : path}
           navigate={navigate}
           dark={dark}
           onToggleDark={toggleTheme}

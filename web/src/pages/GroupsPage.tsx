@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import {
   ArrowRight,
   Check,
@@ -52,6 +53,7 @@ interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
+
 interface MappingRow {
   from: string;
   to: string;
@@ -66,6 +68,7 @@ export function GroupsPage({
   onOpenGroupChannels,
   onNotify,
 }: Props) {
+  const pending = usePendingDeletions();
   const [modalOpen, setModalOpen] = useState(false);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [pendingDeleteGroupId, setPendingDeleteGroupId] = useState<string | null>(null);
@@ -107,10 +110,10 @@ export function GroupsPage({
 
   const sortedGroups = useMemo(
     () =>
-      [...groups].sort(
+      groups.filter((group) => !pending.has(`group:${group.id}`)).sort(
         (a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.name.localeCompare(b.name),
       ),
-    [groups],
+    [groups, pending],
   );
   const totalPages = Math.max(1, Math.ceil(sortedGroups.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -172,27 +175,41 @@ export function GroupsPage({
       for (const m of info.models) candidates.add(m);
       if (info.isWildcard) hasWildcard = true;
     }
-    for (const k of Object.keys(grp.model_mapping ?? {})) {
-      if (k.trim() && k.trim() !== '*') candidates.add(k.trim());
+    const mappings = Object.keys(grp.model_mapping ?? {});
+    for (const alias of mappings) {
+      if (alias.trim() && !alias.trim().endsWith('*')) candidates.add(alias.trim());
     }
     const whitelist = (grp.supported_models ?? []).map((s) => s.trim()).filter(Boolean);
     const allowAll = whitelist.length === 0 || whitelist.includes('*');
-    if (candidates.size === 0 && hasWildcard) {
+    if (hasWildcard) {
       for (const m of pricedAll) candidates.add(m);
     }
-    const list =
-      candidates.size === 0 && !allowAll
-        ? whitelist
-        : Array.from(candidates).filter((m) => allowAll || whitelist.includes(m));
-    return Array.from(new Set(list)).sort();
+    if (candidates.size === 0 && !allowAll) {
+      for (const model of whitelist) candidates.add(model);
+    }
+    const matches = (pattern: string, model: string) => pattern.endsWith('*')
+      ? model.startsWith(pattern.slice(0, -1))
+      : pattern === model;
+    return Array.from(candidates).filter((model) =>
+      !model.endsWith('*') && (allowAll || [...whitelist, ...mappings].some((pattern) => matches(pattern, model))),
+    ).sort();
   }
 
-  function findRuleForModel(modelId: string): ModelPriceRule | undefined {
-    return prices.find(
-      (r) =>
-        r.enabled &&
-        (r.model_id === modelId || (r.model_aliases ?? []).some((a) => a.trim() === modelId)),
-    );
+  function findRuleForModel(modelId: string, group: GroupConfig): ModelPriceRule | undefined {
+    const findPrice = (id: string) => {
+      const matches = prices.filter((rule) => rule.enabled && rule.usage_scope !== 'upstream'
+        && [rule.model_id, ...(rule.model_aliases ?? [])].some((pattern) =>
+          pattern.endsWith('*') ? id.startsWith(pattern.slice(0, -1)) : id === pattern,
+        ));
+      return matches.find((rule) => rule.group_ids?.includes(group.id))
+        ?? matches.find((rule) => !rule.group_ids?.length);
+    };
+    const mapping = group.model_mapping ?? {};
+    const target = mapping[modelId] ?? Object.keys(mapping)
+      .filter((pattern) => pattern.endsWith('*') && modelId.startsWith(pattern.slice(0, -1)))
+      .sort((a, b) => b.length - a.length)
+      .map((pattern) => mapping[pattern])[0];
+    return findPrice(modelId) ?? (target ? findPrice(target) : undefined);
   }
 
   const catalogModelIds = useMemo(() => {
@@ -208,9 +225,6 @@ export function GroupsPage({
         const info = collectAccountAvailableModels(acc);
         for (const m of info.models) set.add(m);
         if (info.isWildcard) hasWildcard = true;
-      }
-      for (const r of gMappingRows) {
-        if (r.from.trim() && r.from.trim() !== '*') set.add(r.from.trim());
       }
       if (set.size === 0 && (hasWildcard || boundAccs.length === 0)) {
         for (const m of upstreamModelPool) set.add(m);
@@ -465,14 +479,11 @@ export function GroupsPage({
     }
   }
 
-  async function performDeleteGroup(target: GroupConfig) {
-    try {
-      await deleteGroup(target.id);
-      onRefresh();
-      onNotify(`已删除分组「${target.name}」`, 'info');
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+  function performDeleteGroup(target: GroupConfig) {
+    scheduleDeletion({
+      keys: [`group:${target.id}`], label: `分组「${target.name}」`,
+      remove: () => deleteGroup(target.id), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   return (
@@ -530,10 +541,8 @@ export function GroupsPage({
                 const isEnabled = grp.enabled ?? true;
                 const isFree = grp.rate_multiplier_bps === 0;
                 const platKey = resolvePlatformKey(grp.category);
-                const whitelist = grp.supported_models ?? ['*'];
-                const isAllModels = whitelist.includes('*') || whitelist.length === 0;
                 const availModels = computeGroupAvailableModels(grp);
-                const pricedAvailCount = availModels.filter((m) => Boolean(findRuleForModel(m))).length;
+                const pricedAvailCount = availModels.filter((m) => Boolean(findRuleForModel(m, grp))).length;
                 const isDragging = dragGroupId === grp.id;
                 const isDropTarget = dragOverGroupId === grp.id && dragGroupId !== grp.id;
 
@@ -646,7 +655,7 @@ export function GroupsPage({
                     <td className="max-w-[240px] px-3 py-3 align-middle">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono-num rounded-md border border-neutral-200/80 px-2 py-0.5 text-[10px] text-neutral-600 dark:border-white/10 dark:text-neutral-300">
-                          {isAllModels ? `可用 ${availModels.length}` : `白名单 ${whitelist.length}`}
+                          {`可用 ${availModels.length}`}
                           {availModels.length > 0 ? ` · 已定价 ${pricedAvailCount}` : ''}
                         </span>
                         <button
@@ -1067,9 +1076,7 @@ export function GroupsPage({
               <div>
                 <div className="font-semibold text-neutral-800 dark:text-neutral-100">模型白名单</div>
                 <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  {editingGroupId
-                    ? '仅从该分组下渠道可用模型（按渠道白名单过滤后）中选择允许调用的模型'
-                    : '从渠道可用模型或定价目录中选择该分组允许调用的模型'}
+                  选择额外开放的模型。分组映射中的请求别名自动开放。
                 </div>
               </div>
               <SegmentedControl
@@ -1150,7 +1157,7 @@ export function GroupsPage({
                 className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-white"
               >
                 {showMapping ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                高级设置：分组级模型别名映射（请求模型 → 上游实际模型）
+                分组模型映射
               </button>
               {showMapping && (
                 <button
@@ -1167,7 +1174,7 @@ export function GroupsPage({
               <div className="space-y-2">
                 {gMappingRows.length === 0 ? (
                   <div className="text-[11px] text-neutral-400">
-                    暂无分组模型映射，点击右上角「添加映射」设置请求名到上游实际模型的转换。
+                    在这里设置渠道共用的模型别名。上游模型 ID 有差异时，可在对应渠道继续映射。
                   </div>
                 ) : (
                   gMappingRows.map((row, rIdx) => {
@@ -1307,7 +1314,7 @@ export function GroupsPage({
                     </thead>
                     <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
                       {filtered.map((m) => {
-                        const rule = findRuleForModel(m);
+                        const rule = findRuleForModel(m, priceModalGroup);
                         return (
                           <tr key={m} className="hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]">
                             <td className="px-3.5 py-2.5">

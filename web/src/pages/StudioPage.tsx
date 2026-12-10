@@ -415,16 +415,14 @@ export function StudioPage({ notify }: Props) {
         const keyToUse = (explicitKey ?? studioKey) || getUserApiKey();
         const sessionTok = getSessionToken();
         const [catalogRes, v1Res] = await Promise.allSettled([
-          getPublicCatalog(),
-          keyToUse ? listPlatformModels(keyToUse) : Promise.resolve([]),
+          getPublicCatalog(!silent),
+          keyToUse || sessionTok ? listPlatformModels(keyToUse || sessionTok) : Promise.resolve([]),
         ]);
 
+        if (v1Res.status === 'rejected') throw v1Res.reason;
         const catalogModels = catalogRes.status === 'fulfilled' ? catalogRes.value.models : [];
         const catalogGroups = catalogRes.status === 'fulfilled' ? catalogRes.value.groups : [];
-        let gatewayModels = v1Res.status === 'fulfilled' ? v1Res.value : [];
-        if (gatewayModels.length === 0 && sessionTok && sessionTok !== keyToUse) {
-          gatewayModels = await listPlatformModels(sessionTok).catch(() => []);
-        }
+        const gatewayModels = v1Res.value;
 
         const categoryMap = new Map<string, string>();
         for (const item of catalogModels) {
@@ -437,13 +435,14 @@ export function StudioPage({ notify }: Props) {
         const allIds: string[] = [];
         const seen = new Set<string>();
         for (const item of gatewayModels) {
+          if (item.category) categoryMap.set(item.id, item.category);
           if (item.id && !seen.has(item.id)) {
             seen.add(item.id);
             allIds.push(item.id);
           }
         }
         // Fallback: first collect group available_models, then catalog main model_id + aliases
-        if (allIds.length === 0) {
+        if (allIds.length === 0 && !keyToUse && !sessionTok) {
           for (const grp of catalogGroups) {
             for (const mId of grp.available_models ?? []) {
               if (mId && !seen.has(mId)) {
@@ -453,7 +452,7 @@ export function StudioPage({ notify }: Props) {
             }
           }
         }
-        if (allIds.length === 0) {
+        if (allIds.length === 0 && !keyToUse && !sessionTok) {
           for (const item of catalogModels) {
             if (item.model_id && !seen.has(item.model_id)) {
               seen.add(item.model_id);
@@ -2166,6 +2165,11 @@ export function StudioPage({ notify }: Props) {
                 </Tooltip>
                 <FormInput
                   value={agentInput}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  {...{ writingsuggestions: 'false' }}
                   onChange={(e) => setAgentInput(e.target.value)}
                   onPaste={(e) => {
                     const files = e.clipboardData?.files;
@@ -2178,7 +2182,7 @@ export function StudioPage({ notify }: Props) {
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                       e.preventDefault();
                       void handleAgentSend();
                     }

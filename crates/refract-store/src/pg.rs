@@ -61,6 +61,14 @@ pub struct GroupMonitorLog {
     pub ttft_ms: Option<i32>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+pub struct GroupCacheMinute {
+    pub group_id: Uuid,
+    pub minute: i64,
+    pub requests: i64,
+    pub hit_sum: f64,
+}
+
 #[derive(Default, FromRow)]
 pub struct OverviewTotals {
     pub bucket: Option<DateTime<Utc>>,
@@ -137,6 +145,28 @@ impl PgStore {
             visit(row);
         }
         Ok(())
+    }
+
+    pub async fn group_cache_samples(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<GroupCacheMinute>, CanonicalError> {
+        sqlx::query_as(
+            "SELECT group_id, floor(extract(epoch FROM created_at) / 60)::bigint AS minute,
+                    COUNT(*) AS requests, SUM(cache_hit_rate * 100) AS hit_sum
+             FROM request_logs
+             WHERE created_at >= $1 AND created_at < $2 AND NOT is_self_account
+               AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
+               AND (uncached_input_tokens > 0 OR cache_read_tokens > 0
+                    OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0)
+             GROUP BY group_id, minute",
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)
     }
 
     pub async fn connect(database_url: &str, max_connections: u32) -> Result<Self, CanonicalError> {
@@ -286,6 +316,7 @@ impl PgStore {
                 } else {
                     ExecutionPath::FastPath
                 };
+                let upstream_protocol = parse_proto(&r.upstream_protocol);
                 out.push(RequestChargeEvent {
                     request_id: r.id,
                     tenant_id: r.tenant_id,
@@ -295,7 +326,7 @@ impl PgStore {
                     account_id: r.account_id,
                     model: r.model,
                     ingress_protocol: parse_proto(&r.ingress_protocol),
-                    upstream_protocol: parse_proto(&r.upstream_protocol),
+                    upstream_protocol,
                     execution_path: exec,
                     status_code: r.status_code as u16,
                     usage: NormalizedUsage {
@@ -309,7 +340,10 @@ impl PgStore {
                         cache_write_1h_tokens: r.cache_write_1h_tokens.max(0) as u64,
                         output_tokens: r.output_tokens.max(0) as u64,
                         reasoning_tokens: r.reasoning_tokens.max(0) as u64,
-                        output_includes_reasoning: false,
+                        output_includes_reasoning: matches!(
+                            upstream_protocol,
+                            Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::AnthropicMessages
+                        ),
                         image_count: r.image_count.max(0) as u32,
                         image_billing: None,
                         web_search_calls: r.web_search_calls.max(0) as u32,

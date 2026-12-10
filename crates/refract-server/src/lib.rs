@@ -1,6 +1,8 @@
 pub mod background;
 mod clash;
 pub mod config;
+mod group_cache;
+mod image_form;
 pub mod payment;
 pub mod pipeline;
 pub mod routes;
@@ -8,7 +10,7 @@ pub mod smtp;
 pub mod state;
 mod subscription_cost;
 
-pub const APP_VERSION: &str = "0.1.2.23";
+pub const APP_VERSION: &str = "0.1.2.24";
 pub const REPO_URL: &str = "https://github.com/LectWolf/Refract";
 
 pub use config::ServerConfig;

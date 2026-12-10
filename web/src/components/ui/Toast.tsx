@@ -62,6 +62,8 @@ function parseToastContent(raw: string): { summary: string; detail: string | nul
 export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
   const [detailState, setDetailState] = useState<{ summary: string; detail: string } | null>(null);
   const [copiedDetail, setCopiedDetail] = useState(false);
+  const [runningAction, setRunningAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   if (typeof document === 'undefined') return null;
 
@@ -133,9 +135,18 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
                           {item.action && (
                             <button
                               type="button"
+                              disabled={runningAction === item.id}
                               onClick={async () => {
-                                await item.action?.onClick();
-                                onDismiss(item.id);
+                                setRunningAction(item.id);
+                                setActionError(null);
+                                try {
+                                  await item.action?.onClick();
+                                  onDismiss(item.id);
+                                } catch {
+                                  setActionError(item.id);
+                                } finally {
+                                  setRunningAction(null);
+                                }
                               }}
                               className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-left text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                             >
@@ -143,6 +154,7 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
                               <span className="min-w-0 wrap-anywhere">{item.action.label}</span>
                             </button>
                           )}
+                          {actionError === item.id && <span className="text-[11px] text-rose-600 dark:text-rose-400">撤回失败，请重试</span>}
                         </div>
                       )}
                     </div>

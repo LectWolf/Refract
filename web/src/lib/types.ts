@@ -291,6 +291,7 @@ export interface AccountHealth {
   failures?: number;
   attempt?: number;
   reason?: string;
+  until?: string;
 }
 
 export interface AccountQuotaWindowStats {
@@ -865,6 +866,7 @@ export interface PublicCatalog {
 
 export interface UserApiKeyItem {
   id: string;
+  created_at?: string | null;
   name: string;
   key_prefix: string;
   raw_key?: string | null;
@@ -1012,6 +1014,8 @@ export interface UsageRecordItem {
   cache_read_cost_nano_cny: number;
   cache_write_cost_nano_cny: number;
   output_cost_nano_cny: number;
+  input_unit_price_per_m_nano_cny?: number | null;
+  output_unit_price_per_m_nano_cny?: number | null;
   image_cost_nano_cny: number;
   web_search_calls?: number;
   web_search_cost_nano_cny?: number;
@@ -1106,7 +1110,7 @@ export interface UserGroupOption {
   effective_multiplier_bps?: number;
   sort_order?: number;
   recent_requests_24h?: number;
-  cache_hit_rate_24h?: number | null;
+  cache_hit_rate_sample?: { hit_rate: number; requests: number; sampled_at: string } | null;
   success_rate_24h?: number | null;
   account_count?: number;
   healthy_account_count?: number;

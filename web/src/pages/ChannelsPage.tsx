@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
+import { accountBlockTimes, useAccountStatusClock } from '../lib/accountStatus';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
@@ -334,6 +336,39 @@ function typeCardIcon(authMode: AccountTypeSpec['authMode']) {
   return <KeyRound className="h-4 w-4" />;
 }
 
+
+function channelStatus(row: AccountWithHealth, now: number): {
+  kind: AccountWithHealth['health']['status'];
+  label: string;
+  reason?: string | null;
+} {
+  const [temporary, rateLimit, overloaded, cooldown] = accountBlockTimes(row);
+  const active = (until: string | null | undefined, reported?: boolean) =>
+    until ? Date.parse(until) > now : reported === true;
+  if (row.account.enabled === false || row.health.status === 'disabled') {
+    return { kind: 'disabled', label: '已停用', reason: undefined };
+  }
+  if (row.health.status === 'auth_expired') {
+    return { kind: 'auth_expired', label: '凭据失效', reason: row.health.reason };
+  }
+  if (active(temporary, row.effective_temp_unschedulable)) {
+    return { kind: 'cooldown', label: '临时不可调度', reason: row.temp_unschedulable_reason ?? row.account.temp_unschedulable_reason };
+  }
+  if (active(overloaded, row.effective_overloaded)) {
+    return { kind: 'cooldown', label: '过载隔离', reason: undefined };
+  }
+  if (active(rateLimit, row.effective_rate_limited)) {
+    return { kind: 'cooldown', label: '限流冷却', reason: undefined };
+  }
+  if (row.health.status === 'cooldown' && active(cooldown, true)) {
+    return { kind: 'cooldown', label: '冷却中', reason: row.health.reason };
+  }
+  if (row.health.status === 'probing_failback') {
+    return { kind: 'probing_failback', label: '等待恢复', reason: row.health.reason };
+  }
+  return { kind: 'healthy', label: '在线' };
+}
+
 export function ChannelsPage({
   groups,
   accounts,
@@ -344,6 +379,8 @@ export function ChannelsPage({
   onRefresh,
   onNotify,
 }: Props) {
+  const pending = usePendingDeletions();
+  const statusNow = useAccountStatusClock(accounts);
   const [query, setQuery] = useState('');
   const [platformFilter, setPlatformFilter] = useState('all');
   const [groupFilter, setGroupFilter] = useState(initialGroupFilter || 'all');
@@ -681,7 +718,8 @@ export function ChannelsPage({
   const filteredAccounts = useMemo(() => {
     const q = query.trim().toLowerCase();
     return accounts.filter((row) => {
-      const { account: acc, health } = row;
+      const { account: acc } = row;
+      if (pending.has(`account:${acc.id}`)) return false;
       const isSelf = isUserOwnedChannel(row);
       if (ownerFilter === 'platform' && isSelf) return false;
       if (ownerFilter === 'self' && !isSelf) return false;
@@ -696,7 +734,7 @@ export function ChannelsPage({
       const isEnabled = acc.enabled ?? true;
       if (statusFilter === 'enabled' && !isEnabled) return false;
       if (statusFilter === 'disabled' && isEnabled) return false;
-      if (statusFilter === 'unhealthy' && health.status === 'healthy') return false;
+      if (statusFilter === 'unhealthy' && channelStatus(row, statusNow).kind === 'healthy') return false;
       if (!q) return true;
       return (
         acc.name.toLowerCase().includes(q) ||
@@ -706,7 +744,7 @@ export function ChannelsPage({
     }).sort((a, b) =>
       Number(isUserOwnedChannel(a)) - Number(isUserOwnedChannel(b)) || compareAccountNames(a.account, b.account),
     );
-  }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter]);
+  }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter, pending, statusNow]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -1439,18 +1477,15 @@ export function ChannelsPage({
     }
   }
 
-  async function handleConfirmBatchDelete() {
+  function handleConfirmBatchDelete() {
     const targets = [...selectedIds];
     setBatchDeletingOpen(false);
     if (targets.length === 0) return;
-    try {
-      await Promise.all(targets.map((id) => deleteAccount(id)));
-      setSelectedIds([]);
-      onNotify(`已批量删除 ${targets.length} 个渠道`, 'info');
-      onRefresh();
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+    setSelectedIds([]);
+    scheduleDeletion({
+      keys: targets.map((id) => `account:${id}`), label: ` ${targets.length} 个渠道`,
+      remove: () => deleteSelected(targets, deleteAccount), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   async function handleToggleEnabled(acc: AccountWithHealth['account']) {
@@ -1467,15 +1502,12 @@ export function ChannelsPage({
     }
   }
 
-  async function performDeleteChannel(acc: AccountWithHealth['account']) {
-    try {
-      await deleteAccount(acc.id);
-      if (detailAccId === acc.id) setDetailAccId(null);
-      onRefresh();
-      onNotify(`已删除渠道「${acc.name}」`, 'info');
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+  function performDeleteChannel(acc: AccountWithHealth['account']) {
+    if (detailAccId === acc.id) setDetailAccId(null);
+    scheduleDeletion({
+      keys: [`account:${acc.id}`], label: `渠道「${acc.name}」`,
+      remove: () => deleteAccount(acc.id), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   // Standalone Balance Protocol modal handlers
@@ -1967,7 +1999,6 @@ export function ChannelsPage({
                 {pagedAccounts.map((row) => {
                   const {
                     account: acc,
-                    health,
                     active_concurrency,
                     owner_username,
                   } = row;
@@ -1979,44 +2010,15 @@ export function ChannelsPage({
                   const isProbing = probingId === acc.id;
                   const checked = selectedIds.includes(acc.id);
                   const spec = getPlatformSpec(acc.platform || 'custom');
-                  const effTempUnsched = Boolean(row.effective_temp_unschedulable);
-                  const effRateLimited = Boolean(row.effective_rate_limited);
-                  const effOverloaded = Boolean(row.effective_overloaded);
-                  const hasRecoverableBlock =
-                    effTempUnsched ||
-                    effRateLimited ||
-                    effOverloaded ||
-                    health.status === 'cooldown' ||
-                    health.status === 'auth_expired';
-                  const blockReason =
-                    row.temp_unschedulable_reason ||
-                    acc.temp_unschedulable_reason ||
-                    (effOverloaded ? '529 过载保护中' : effRateLimited ? '429 速率限制中' : '');
-                  const statusInfo =
-                    !isEnabled || health.status === 'disabled'
-                      ? {
-                          cls: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
-                          text: '已停用',
-                        }
-                      : effTempUnsched || effRateLimited || effOverloaded
-                        ? {
-                            cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-                            text: effOverloaded ? '过载隔离' : effRateLimited ? '限流冷却' : '临时不可调度',
-                          }
-                        : health.status === 'healthy'
-                          ? {
-                              cls: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-                              text: '在线',
-                            }
-                          : health.status === 'cooldown'
-                            ? {
-                                cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-                                text: health.reason || '冷却中',
-                              }
-                            : {
-                                cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
-                                text: health.reason || health.status,
-                              };
+                  const status = channelStatus(row, statusNow);
+                  const hasRecoverableBlock = status.kind === 'cooldown' || status.kind === 'auth_expired';
+                  const statusClass = {
+                    healthy: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                    cooldown: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+                    auth_expired: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+                    probing_failback: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+                    disabled: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
+                  }[status.kind];
 
                   return (
                     <tr
@@ -2142,8 +2144,8 @@ export function ChannelsPage({
                             checked={isEnabled}
                             onChange={() => handleToggleEnabled(acc)}
                           />
-                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusInfo.cls}`}>
-                            {statusInfo.text}
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusClass}`}>
+                            {status.label}
                           </span>
                           {acc.pool_mode && (
                             <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
@@ -2162,9 +2164,9 @@ export function ChannelsPage({
                             </button>
                           )}
                         </div>
-                        {blockReason && (
+                        {status.reason && (
                           <div className="mt-1 max-w-[180px] truncate text-[10px] text-amber-600/90 dark:text-amber-400/80">
-                            {blockReason}
+                            {status.reason}
                           </div>
                         )}
                       </td>
@@ -2222,6 +2224,7 @@ export function ChannelsPage({
               const isProbing = probingId === acc.id;
               const checked = selectedIds.includes(acc.id);
               const spec = getPlatformSpec(acc.platform || 'custom');
+              const status = channelStatus(row, statusNow);
               return (
                 <div key={acc.id} className={`space-y-2.5 p-3.5 text-xs ${!isEnabled ? 'opacity-65' : ''}`}>
                   <div className="flex items-start justify-between gap-2">
@@ -2257,6 +2260,11 @@ export function ChannelsPage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {status.kind !== 'healthy' && status.kind !== 'disabled' && (
+                      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                        {status.label}
+                      </span>
+                    )}
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
                       并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
                     </span>
@@ -2268,6 +2276,7 @@ export function ChannelsPage({
                     ))}
                     <ChannelGroupOverflow groups={boundGroups} />
                   </div>
+                  {status.reason && <div className="break-words text-[10px] text-amber-700 dark:text-amber-300">{status.reason}</div>}
 
                   <ChannelBalance account={acc} />
                   {acc.balance_probe && acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} />}
@@ -3085,7 +3094,7 @@ export function ChannelsPage({
               ) : (
                 <div className="space-y-2 rounded-lg border border-dashed border-neutral-300/90 bg-white/50 p-3 dark:border-white/12 dark:bg-black/15">
                   <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                    当前允许全部模型参与路由；点击下方任意模型可立即切换为「仅允许白名单」并选中该模型：
+                    使用上游同步的模型，平台请求仍受分组模型范围限制。点击模型可为这个渠道单独设限。
                   </div>
                   <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
                     {selectableModels.map((m) => (
@@ -3114,10 +3123,10 @@ export function ChannelsPage({
             <div className="space-y-3 rounded-xl border border-neutral-200/80 bg-[#F8F9FA]/60 p-4 dark:border-white/10 dark:bg-white/[0.02]">
               <div>
                 <div className="font-semibold text-neutral-900 dark:text-neutral-50">
-                  模型映射（请求模型 → 上游实际模型）
+                  渠道模型映射
                 </div>
                 <div className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
-                  填写客户端请求的模型名并指定实际调用的上游模型；已映射的请求模型可直接路由转发，无需额外加入下方白名单。
+                  将请求模型名或分组映射的目标改为此渠道使用的上游模型 ID。
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1fr_auto] sm:items-center">
@@ -4080,7 +4089,7 @@ export function ChannelsPage({
         onClose={() => setBatchDeletingOpen(false)}
         onConfirm={handleConfirmBatchDelete}
         title={`确认批量删除选中的 ${selectedIds.length} 个渠道？`}
-        description="删除后这些上游渠道将立即停止接收路由调度。"
+        description="确认后可短时间撤回。删除完成后，这些渠道将停止接收请求。"
         confirmLabel="批量删除"
         danger
       />
@@ -4095,9 +4104,8 @@ export function ChannelsPage({
         {detailItem &&
           (() => {
             const acc = detailItem.account;
-            const health = detailItem.health;
+            const status = channelStatus(detailItem, statusNow);
             const conc = detailItem.active_concurrency ?? 0;
-            const isEnabled = acc.enabled ?? true;
             const spec = getPlatformSpec(acc.platform || 'openai');
             const typeSpec = spec.accountTypes.find((t) => t.id === acc.account_type);
             const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
@@ -4185,11 +4193,8 @@ export function ChannelsPage({
                   <div>
                     <div className="text-[10px] text-neutral-400">当前状态</div>
                     <div className="mt-0.5 font-semibold text-neutral-900 dark:text-neutral-100">
-                      {!isEnabled || health.status === 'disabled'
-                        ? '已停用'
-                        : health.status === 'healthy'
-                          ? '在线正常'
-                          : health.reason || health.status}
+                      {status.label}
+                      {status.reason && <div className="mt-0.5 break-words font-normal text-neutral-500 dark:text-neutral-400">{status.reason}</div>}
                     </div>
                   </div>
                   <div>

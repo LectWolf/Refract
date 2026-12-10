@@ -15,7 +15,7 @@ use crate::{
     group::GroupConfig,
     pool::{
         AccountHealth, AccountRole, AccountSchedulingConstraints, AccountSlot,
-        load_adjusted_weight, matches_model_pattern, resolve_wildcard_map, weighted_index,
+        load_adjusted_weight, resolve_wildcard_map, weighted_index,
     },
     sticky::{InMemoryStickyStore, StickyStore},
 };
@@ -284,12 +284,7 @@ impl RouterEngine {
             )
         })?;
 
-        if !group.supported_models.is_empty()
-            && !group
-                .supported_models
-                .iter()
-                .any(|m| matches_model_pattern(m, &req.requested_model))
-        {
+        if !group.supports_model(&req.requested_model) {
             return Err(CanonicalError::new(
                 ErrorKind::ModelNotFound,
                 404,

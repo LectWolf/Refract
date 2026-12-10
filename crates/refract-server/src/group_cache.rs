@@ -1,0 +1,201 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use refract_ir::CanonicalError;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+const SAMPLE_MINIMUM: u64 = 100;
+const WINDOW_MINUTES: i64 = 90;
+const STATE_KEY: &str = "group_picker_cache_v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CacheSnapshot {
+    pub hit_rate: f64,
+    pub requests: u64,
+    pub sampled_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct MinuteSample {
+    requests: u64,
+    hit_sum: f64,
+}
+
+fn latest_snapshot(
+    minutes: &BTreeMap<i64, MinuteSample>,
+    previous: Option<CacheSnapshot>,
+) -> Option<CacheSnapshot> {
+    let after = previous.map_or(i64::MIN, |sample| {
+        sample.sampled_at.timestamp().div_euclid(60)
+    });
+    let mut window = VecDeque::new();
+    let mut requests = 0;
+    let mut hit_sum = 0.0;
+    let mut latest = previous;
+
+    for (&minute, sample) in minutes.range(after..) {
+        window.push_back((minute, sample));
+        requests += sample.requests;
+        hit_sum += sample.hit_sum;
+        while let Some(&(start, sample)) = window.front() {
+            if minute - start < WINDOW_MINUTES {
+                break;
+            }
+            requests -= sample.requests;
+            hit_sum -= sample.hit_sum;
+            window.pop_front();
+        }
+        if requests >= SAMPLE_MINIMUM
+            && let Some(sampled_at) = DateTime::from_timestamp((minute + 1) * 60, 0)
+        {
+            latest = Some(CacheSnapshot {
+                hit_rate: (hit_sum / requests as f64).clamp(0.0, 100.0),
+                requests,
+                sampled_at,
+            });
+            window.clear();
+            requests = 0;
+            hit_sum = 0.0;
+        }
+    }
+    latest
+}
+
+async fn refresh(state: &AppState, history: TimeDelta) -> Result<(), CanonicalError> {
+    // Ignore the current partial minute so a sample cannot be counted twice.
+    let end = DateTime::from_timestamp(Utc::now().timestamp().div_euclid(60) * 60, 0).unwrap();
+    let start = end - history;
+    let mut by_group = HashMap::<Uuid, BTreeMap<i64, MinuteSample>>::new();
+    let mut add = |id: Uuid, timestamp: DateTime<Utc>, hit: f64| {
+        let entry = by_group
+            .entry(id)
+            .or_default()
+            .entry(timestamp.timestamp().div_euclid(60))
+            .or_default();
+        entry.requests += 1;
+        entry.hit_sum += hit;
+    };
+    if let Some(pg) = &state.pg {
+        for row in pg.group_cache_samples(start, end).await? {
+            by_group.entry(row.group_id).or_default().insert(
+                row.minute,
+                MinuteSample {
+                    requests: row.requests as u64,
+                    hit_sum: row.hit_sum,
+                },
+            );
+        }
+    } else {
+        let batches = state.mem_logs.batches.lock().await;
+        for event in batches.iter().flatten() {
+            let timestamp = crate::routes::event_timestamp(event);
+            if timestamp >= start
+                && timestamp < end
+                && !event.is_self_account
+                && (200..300).contains(&event.status_code)
+                && event.error_kind.is_none()
+                && event.usage.total_input_tokens() > 0
+            {
+                add(
+                    event.group_id,
+                    timestamp,
+                    event.usage.cache_hit_rate() * 100.0,
+                );
+            }
+        }
+    }
+
+    let stored = state.group_picker_cache.read().await;
+    let mut snapshots = stored.clone();
+    drop(stored);
+    let mut changed = false;
+    for (group_id, minutes) in by_group {
+        let previous = snapshots.get(&group_id).copied();
+        if let Some(snapshot) = latest_snapshot(&minutes, previous)
+            && Some(snapshot) != previous
+        {
+            snapshots.insert(group_id, snapshot);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(pg) = &state.pg {
+            let value = serde_json::to_value(&snapshots)
+                .map_err(|error| CanonicalError::codec(error.to_string()))?;
+            pg.save_runtime_state_json(STATE_KEY, &value).await?;
+        }
+        *state.group_picker_cache.write().await = snapshots;
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_refresh(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut initialized = false;
+        loop {
+            ticker.tick().await;
+            if !initialized && let Some(pg) = &state.pg {
+                match pg.load_runtime_state_json(STATE_KEY).await {
+                    Ok(Some(value)) => match serde_json::from_value(value) {
+                        Ok(snapshots) => *state.group_picker_cache.write().await = snapshots,
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid saved API key group cache samples")
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to load API key group cache samples");
+                        continue;
+                    }
+                }
+            }
+            let history = if initialized {
+                TimeDelta::minutes(WINDOW_MINUTES)
+            } else {
+                TimeDelta::hours(24)
+            };
+            match refresh(&state, history).await {
+                Ok(()) => initialized = true,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to update API key group cache samples")
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_traffic_keeps_last_reliable_snapshot_and_dense_traffic_replaces_it() {
+        let row = |requests, hit_sum| MinuteSample { requests, hit_sum };
+        let mut minutes = BTreeMap::from([(0, row(90, 8820.0)), (89, row(10, 980.0))]);
+        let first = latest_snapshot(&minutes, None).unwrap();
+        assert_eq!(first.requests, 100);
+        assert_eq!(first.hit_rate, 98.0);
+        assert_eq!(latest_snapshot(&BTreeMap::new(), Some(first)), Some(first));
+        minutes.insert(91, row(3, 0.0));
+        assert_eq!(latest_snapshot(&minutes, Some(first)), Some(first));
+        assert_eq!(latest_snapshot(&minutes, None), Some(first));
+        minutes.insert(180, row(97, 4850.0));
+        let second = latest_snapshot(&minutes, Some(first)).unwrap();
+        assert_eq!(second.requests, 100);
+        assert_eq!(second.hit_rate, 48.5);
+        assert!(second.sampled_at > first.sampled_at);
+        assert!(
+            latest_snapshot(
+                &BTreeMap::from([(0, row(90, 8820.0)), (90, row(10, 980.0))]),
+                None
+            )
+            .is_none()
+        );
+    }
+}

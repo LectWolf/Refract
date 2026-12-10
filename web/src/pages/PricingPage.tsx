@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import {
   Check,
   Clock,
@@ -67,7 +68,13 @@ function isImageModelName(name: string): boolean {
   return /gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(name);
 }
 
-export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onNotify }: Props) {
+
+export function PricingPage({ prices: allPrices, accounts = [], groups = [], onRefresh, onNotify }: Props) {
+  const pending = usePendingDeletions();
+  const prices = useMemo(
+    () => allPrices.filter((price) => !pending.has(`price:${price.id || price.model_id}`)),
+    [allPrices, pending],
+  );
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingPrimaryModelId, setEditingPrimaryModelId] = useState<string | null>(null);
@@ -505,14 +512,12 @@ export function PricingPage({ prices, accounts = [], groups = [], onRefresh, onN
     }
   }
 
-  async function performDeletePrice(id: string) {
-    try {
-      await deletePrice(id);
-      onRefresh();
-      onNotify(`已移除定价规则「${id}」`, 'info');
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+  function performDeletePrice(id: string) {
+    const label = prices.find((price) => (price.id || price.model_id) === id);
+    scheduleDeletion({
+      keys: [`price:${id}`], label: `定价规则「${label?.name || label?.model_id || id}」`,
+      remove: () => deletePrice(id), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   return (

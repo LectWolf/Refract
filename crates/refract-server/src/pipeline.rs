@@ -23,7 +23,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::state::AppState;
+use crate::{
+    image_form::ImageForm,
+    state::{AppState, account_supports_group_model, group_billing_model, resolve_group_channel_mapping},
+};
 
 fn response_affinity_key(key: &ApiKeySnapshot, id: &str) -> String {
     format!("response:{}:{}:{:x}", key.tenant_id, key.api_key_id, Sha256::digest(id.as_bytes()))
@@ -77,6 +80,17 @@ fn track_response_stream(
 fn tracks_response(ingress: Protocol, upstream: Protocol, body: &Bytes, suffix: Option<&str>) -> bool {
     ingress == Protocol::OpenAiResponses && upstream == ingress && suffix.is_none()
         && serde_json::from_slice::<Value>(body).is_ok_and(|value| value["store"] != false)
+}
+
+async fn billing_model_for_group(
+    state: &AppState,
+    catalog: &refract_store::PricingCatalog,
+    group_id: &str,
+    model: &str,
+) -> Result<String, CanonicalError> {
+    let records = state.records.read().await;
+    let group = records.groups.iter().find(|group| group.id == group_id);
+    group_billing_model(catalog, group, group_id, model).map(str::to_owned)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -944,7 +958,35 @@ fn apply_temporary_account_rule(
     true
 }
 
+async fn record_stream_account_outcome(
+    state: &AppState,
+    account_id: &str,
+    model: &str,
+    error: Option<&CanonicalError>,
+    duration_ms: u64,
+) {
+    if let Some(error) = error {
+        if upstream_model_unsupported(error) {
+            state.mark_model_unsupported(account_id, model);
+            return;
+        }
+        apply_stream_account_rule(state, account_id, error).await;
+    } else {
+        clear_account_transient_strikes(state, account_id).await;
+    }
+    state.record_channel_outcome(
+        account_id,
+        error.is_none(),
+        error.map_or(200, |error| error.http_status),
+        duration_ms,
+        error.map(|error| error.message.clone()),
+    ).await;
+}
+
 async fn apply_stream_account_rule(state: &AppState, account_id: &str, error: &CanonicalError) {
+    if upstream_model_unsupported(error) {
+        return;
+    }
     let message = error.message.to_ascii_lowercase();
     let updated = {
         let mut guard = state.records.write().await;
@@ -974,6 +1016,10 @@ async fn handle_upstream_account_failure(
         state.apply_rate_limit_snapshot(account_id, &rl).await;
     }
     let raw_body = state.driver.take_raw_error_body(account_id);
+    if upstream_model_unsupported(err) {
+        state.mark_model_unsupported(account_id, model);
+        return (false, raw_body);
+    }
     if state.mark_revoked_openai_oauth(account_id, err.http_status, raw_body.as_deref().unwrap_or(&err.message)).await {
         return (true, raw_body);
     }
@@ -1586,13 +1632,16 @@ pub fn classify_channel_error(
     {
         return "context_limit";
     }
-    if is_model_unsupported_error(status_code, &msg_l) {
+    if is_model_unsupported_error(status_code, &msg_l)
+        || matches!(kind_l.as_str(), "modelnotfound" | "model_not_found")
+    {
         return "model_unsupported";
     }
-    if status_code == 403
-        || kind_l.contains("forbidden")
-        || msg_l.contains("group access")
+    if msg_l.contains("group access")
+        || msg_l.contains("group not allowed")
+        || msg_l.contains("group_not_allowed")
         || msg_l.contains("未授权访问")
+        || msg_l.contains("未授权调用模型")
     {
         return "group_access";
     }
@@ -1635,6 +1684,9 @@ pub fn classify_channel_error(
     {
         return "timeout";
     }
+    if status_code == 403 || kind_l.contains("forbidden") {
+        return "upstream_forbidden";
+    }
     if status_code >= 500 || kind_l.contains("upstream") {
         return "upstream_5xx";
     }
@@ -1651,6 +1703,8 @@ pub fn is_model_unsupported_error(status_code: u16, msg: &str) -> bool {
         || m.contains("model not found")
         || m.contains("unsupported model")
         || m.contains("model is not supported")
+        || m.contains("requested model is unavailable")
+        || m.contains("select a supported model")
         || m.contains("unknown model")
         || m.contains("暂无支持模型")
     {
@@ -1659,6 +1713,14 @@ pub fn is_model_unsupported_error(status_code: u16, msg: &str) -> bool {
     (status_code == 400 || status_code == 404)
         && m.contains("model")
         && (m.contains("not available") || m.contains("does not exist") || m.contains("not supported"))
+}
+
+fn upstream_model_unsupported(error: &CanonicalError) -> bool {
+    error.kind == ErrorKind::ModelNotFound
+        || is_model_unsupported_error(error.http_status, &error.message)
+        || error.upstream_code.as_deref().is_some_and(|code| {
+            matches!(code.to_ascii_lowercase().as_str(), "model_not_found" | "model_unavailable" | "model_not_supported" | "unsupported_model")
+        })
 }
 
 /// Errors caused by caller input/policies (LinkSyncx defaults) do not degrade channel availability.
@@ -2063,7 +2125,6 @@ async fn try_self_accounts_chat(
                                     &mut report.usage,
                                     &req_img_meta_c,
                                 );
-                                let has_err = report.terminal_error.is_some();
                                 let err_ref = report.terminal_error.as_ref();
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
                                 let redacted_upstream_msg =
@@ -2081,20 +2142,9 @@ async fn try_self_accounts_chat(
                                 if let Some(ref rl) = report.rate_limits {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
-                                if let Some(error) = err_ref {
-                                    apply_stream_account_rule(&state_c, &acc_id_str, error).await;
-                                } else {
-                                    clear_account_transient_strikes(&state_c, &acc_id_str).await;
-                                }
-                                state_c
-                                    .record_channel_outcome(
-                                        &acc_id_str,
-                                        !has_err,
-                                        err_status,
-                                        report.metrics.total_duration_ms,
-                                        err_ref.map(|e| e.message.clone()),
-                                    )
-                                    .await;
+                                record_stream_account_outcome(
+                                    &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
+                                ).await;
                                 state_c
                                     .enqueue_charge(RequestChargeEvent {
                                         request_id,
@@ -2113,12 +2163,16 @@ async fn try_self_accounts_chat(
                                         cost: CostBreakdown::default(),
                                         upstream_cost_nano_cny: 0,
                                         profit_nano_cny: 0,
-                                        error_kind: report
-                                            .terminal_error
-                                            .map(|e| format!("{:?}", e.kind)),
+                                        error_kind: err_ref
+                                            .map(|error| {
+                                                let kind = if upstream_model_unsupported(error) {
+                                                    ErrorKind::ModelNotFound
+                                                } else { error.kind };
+                                                format!("{kind:?}")
+                                            }),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
-                                        upstream_status_code: has_err.then_some(err_status),
+                                        upstream_status_code: err_ref.map(|_| err_status),
                                         upstream_error_message: redacted_upstream_msg,
                                         upstream_error_detail: redacted_upstream_detail,
                                         is_self_account: true,
@@ -2302,7 +2356,7 @@ async fn try_self_accounts_chat(
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         continue;
                     }
-                    if is_model_unsupported_error(err.http_status, &err.message) {
+                    if upstream_model_unsupported(&err) {
                         state.mark_model_unsupported(&acc.id, model);
                     } else {
                         let err_kind_str = format!("{:?}", err.kind);
@@ -2645,10 +2699,62 @@ async fn execute_chat_request_inner(
         return error_to_http_response(&CanonicalError::bad_request("当前密钥无法续接原渠道"), ingress);
     }
 
-    // 2. Hard price gate: unconfigured models are strictly blocked (403 ModelPriceNotConfigured).
+    let (eff_group_id, eff_group_bps, eff_user_bps) = if let Some(group_id) = required_group {
+        let original = {
+            let guard = state.records.read().await;
+            let id = group_id.to_string();
+            guard.groups.iter().find(|g| g.id == id && g.enabled)
+                .zip(guard.tenants.get(&key_snap.tenant_id))
+                .filter(|(g, tenant)| crate::state::user_can_access_group(tenant, g))
+                .filter(|_| key_snap.routing_mode == "auto_best_value" || group_id == key_snap.group_id)
+                .map(|(g, tenant)| (group_id, g.rate_multiplier_bps, crate::state::resolve_user_group_multiplier_bps(tenant, g)))
+        };
+        let Some(original) = original else {
+            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            return error_to_http_response(&CanonicalError::bad_request("当前密钥无法访问原分组，请发送完整上下文开启新请求"), ingress);
+        };
+        original
+    } else if key_snap.routing_mode == "auto_best_value" {
+        match state
+            .select_best_value_group(key_snap.tenant_id, &model, ingress)
+            .await
+        {
+            Ok((gid, _slug, g_bps, u_bps)) => (gid, g_bps, u_bps),
+            Err(e) => {
+                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                enqueue_failed_charge_event(
+                    &state,
+                    request_id,
+                    &key_snap,
+                    key_snap.group_id,
+                    None,
+                    &model,
+                    ingress,
+                    ingress,
+                    ExecutionPath::FastPath,
+                    request_mode,
+                    reasoning_effort,
+                    &e,
+                    req_started.elapsed().as_millis() as u64,
+                    false,
+                    client_ip.as_deref(),
+                )
+                .await;
+                return error_to_http_response(&e, ingress);
+            }
+        }
+    } else {
+        (
+            key_snap.group_id,
+            key_snap.group_multiplier_bps,
+            key_snap.user_multiplier_bps,
+        )
+    };
+
     let catalog = state.cache.pricing_snapshot().await;
-    let price_rule = match catalog.require_rule(&model) {
-        Ok(r) => r.clone(),
+    let billing_group = eff_group_id.to_string();
+    let billing_model = match billing_model_for_group(&state, &catalog, &billing_group, &model).await {
+        Ok(model) => model,
         Err(e) => {
             release_redis_conc(&state, conc_acquired, &conc_scope).await;
             enqueue_failed_charge_event(
@@ -2673,10 +2779,9 @@ async fn execute_chat_request_inner(
         }
     };
 
-    // 3. Balance & key quota pre-check unless explicitly priced at 0 CNY or multiplier is 0.
-    let is_zero_price = is_explicit_zero_price(&price_rule.mode)
-        || (key_snap.routing_mode != "auto_best_value"
-            && (key_snap.group_multiplier_bps == 0 || key_snap.user_multiplier_bps == 0));
+    let is_zero_price = eff_group_bps == 0 || eff_user_bps == 0
+        || catalog.resolve_user_rule(&billing_model, Some(&billing_group))
+            .is_ok_and(|rule| is_explicit_zero_price(&rule.mode));
     if !is_zero_price {
         if key_snap.balance_nano_cny <= 0 {
             release_redis_conc(&state, conc_acquired, &conc_scope).await;
@@ -2735,58 +2840,6 @@ async fn execute_chat_request_inner(
             return error_to_http_response(&err, ingress);
         }
     }
-
-    let (eff_group_id, eff_group_bps, eff_user_bps) = if let Some(group_id) = required_group {
-        let original = {
-            let guard = state.records.read().await;
-            let id = group_id.to_string();
-            guard.groups.iter().find(|g| g.id == id && g.enabled)
-                .zip(guard.tenants.get(&key_snap.tenant_id))
-                .filter(|(g, tenant)| crate::state::user_can_access_group(tenant, g))
-                .filter(|_| key_snap.routing_mode == "auto_best_value" || group_id == key_snap.group_id)
-                .map(|(g, tenant)| (group_id, g.rate_multiplier_bps, crate::state::resolve_user_group_multiplier_bps(tenant, g)))
-        };
-        let Some(original) = original else {
-            release_redis_conc(&state, conc_acquired, &conc_scope).await;
-            return error_to_http_response(&CanonicalError::bad_request("当前密钥无法访问原分组，请发送完整上下文开启新请求"), ingress);
-        };
-        original
-    } else if key_snap.routing_mode == "auto_best_value" {
-        match state
-            .select_best_value_group(key_snap.tenant_id, &model, ingress)
-            .await
-        {
-            Ok((gid, _slug, g_bps, u_bps)) => (gid, g_bps, u_bps),
-            Err(e) => {
-                release_redis_conc(&state, conc_acquired, &conc_scope).await;
-                enqueue_failed_charge_event(
-                    &state,
-                    request_id,
-                    &key_snap,
-                    key_snap.group_id,
-                    None,
-                    &model,
-                    ingress,
-                    ingress,
-                    ExecutionPath::FastPath,
-                    request_mode,
-                    reasoning_effort,
-                    &e,
-                    req_started.elapsed().as_millis() as u64,
-                    false,
-                    client_ip.as_deref(),
-                )
-                .await;
-                return error_to_http_response(&e, ingress);
-            }
-        }
-    } else {
-        (
-            key_snap.group_id,
-            key_snap.group_multiplier_bps,
-            key_snap.user_multiplier_bps,
-        )
-    };
 
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
@@ -2898,12 +2951,16 @@ async fn execute_chat_request_inner(
             } else {
                 None
             };
-            let acc_mapped = acc_compact_mapped
-                .or_else(|| acc_rec.and_then(|a| crate::state::resolve_account_model_mapping(a, &model)));
+            let group_target = grp_rec.and_then(|group| group.mapped_model(&model));
+            let acc_mapped = acc_compact_mapped.or_else(|| {
+                acc_rec
+                    .and_then(|account| resolve_group_channel_mapping(account, &model, group_target))
+                    .map(str::to_owned)
+            });
             let acc_has_mapping = acc_mapped.is_some();
-            let acc_supports = acc_rec.is_none_or(|a| crate::state::account_supports_model(a, &model));
-            let mapped = acc_mapped.or_else(|| {
-                grp_rec.and_then(|g| refract_router::resolve_wildcard_map(&g.model_mapping, &model).cloned())
+            let mapped = acc_mapped.or_else(|| group_target.map(str::to_owned));
+            let acc_supports = acc_has_mapping || acc_rec.is_none_or(|account| {
+                account_supports_group_model(account, &model, group_target)
             });
             let effective_cost_bps = acc_rec
                 .and_then(|a| {
@@ -3107,6 +3164,7 @@ async fn execute_chat_request_inner(
                         let catalog_c = catalog.clone();
                         let key_snap_c = key_snap.clone();
                         let model_c = model.clone();
+                        let billing_model_c = billing_model.clone();
                         let conc_scope_c = conc_scope.clone();
                         let request_mode_c = request_mode.clone();
                         let reasoning_effort_c = reasoning_effort.clone();
@@ -3143,7 +3201,7 @@ async fn execute_chat_request_inner(
                                 } else {
                                     catalog_c
                                         .calculate_cost_for_group_with_search(
-                                            &model_c,
+                                            &billing_model_c,
                                             &usage_for_customer_billing(
                                                 &report.usage,
                                                 requested_fast,
@@ -3184,20 +3242,9 @@ async fn execute_chat_request_inner(
                                 if let Some(ref rl) = report.rate_limits {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
-                                if let Some(error) = err_ref {
-                                    apply_stream_account_rule(&state_c, &acc_id_str, error).await;
-                                } else {
-                                    clear_account_transient_strikes(&state_c, &acc_id_str).await;
-                                }
-                                state_c
-                                    .record_channel_outcome(
-                                        &acc_id_str,
-                                        !has_err,
-                                        err_status,
-                                        report.metrics.total_duration_ms,
-                                        err_ref.map(|e| e.message.clone()),
-                                    )
-                                    .await;
+                                record_stream_account_outcome(
+                                    &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
+                                ).await;
 
                                 state_c
                                     .enqueue_charge(RequestChargeEvent {
@@ -3217,9 +3264,13 @@ async fn execute_chat_request_inner(
                                         cost,
                                         upstream_cost_nano_cny: upstream_cost_nano,
                                         profit_nano_cny: profit_nano,
-                                        error_kind: report
-                                            .terminal_error
-                                            .map(|e| format!("{:?}", e.kind)),
+                                        error_kind: err_ref
+                                            .map(|error| {
+                                                let kind = if upstream_model_unsupported(error) {
+                                                    ErrorKind::ModelNotFound
+                                                } else { error.kind };
+                                                format!("{kind:?}")
+                                            }),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: has_err.then_some(err_status),
@@ -3275,7 +3326,7 @@ async fn execute_chat_request_inner(
                         let eff_group_str = eff_group_id.to_string();
                         let cost = catalog
                             .calculate_cost_for_group_with_search(
-                                &model,
+                                &billing_model,
                                 &usage_for_customer_billing(&outcome.usage, requested_fast),
                                 Some(&eff_group_str),
                                 grp_search_price_nano,
@@ -3456,7 +3507,7 @@ async fn execute_chat_request_inner(
                         continue;
                     }
 
-                    if is_model_unsupported_error(err.http_status, &err.message)
+                    if upstream_model_unsupported(&err)
                         || (path_suffix.as_deref() == Some("/compact")
                             && matches!(err.http_status, 404 | 405 | 501))
                     {
@@ -3615,7 +3666,17 @@ pub async fn execute_image_request_with_ip(
     raw_body: Bytes,
     client_ip: Option<String>,
 ) -> Response {
-    match execute_image_internal_with_ip(state, key_snap, ingress, raw_body, client_ip).await {
+    image_http_response(
+        execute_image_internal_with_ip(state, key_snap, ingress, raw_body, client_ip).await,
+        ingress,
+    )
+}
+
+pub(crate) fn image_http_response(
+    outcome: Result<(Bytes, &'static str), CanonicalError>,
+    ingress: Protocol,
+) -> Response {
+    match outcome {
         Ok((body, path_label)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
@@ -3635,15 +3696,91 @@ pub async fn execute_image_internal(
     execute_image_internal_with_ip(state, key_snap, ingress, raw_body, None).await
 }
 
+pub(crate) struct ImageRequest {
+    pub model: String,
+    raw_body: Bytes,
+    form: Option<ImageForm>,
+    edit: bool,
+    billing: ImageRequestBillingMeta,
+}
+
+impl ImageRequest {
+    pub async fn parse(
+        raw_body: Bytes,
+        content_type: Option<&str>,
+        edit: bool,
+    ) -> Result<Self, CanonicalError> {
+        if let Some(content_type) = content_type.filter(|value| ImageForm::is_multipart(value)) {
+            let form = ImageForm::parse(raw_body.clone(), content_type).await?;
+            let billing = ImageRequestBillingMeta {
+                reference_image_count: form.reference_count(),
+                size: form.text("size").map(str::to_owned),
+                quality: form.text("quality").map(str::to_owned),
+            };
+            return Ok(Self {
+                model: form.text("model").expect("validated model field").to_owned(),
+                raw_body,
+                form: Some(form),
+                edit: edit || billing.reference_image_count > 0,
+                billing,
+            });
+        }
+
+        let body: Value = serde_json::from_slice(&raw_body)
+            .map_err(|_| CanonicalError::bad_request("图像请求需要有效的 JSON 或 multipart/form-data"))?;
+        let obj = body.as_object().ok_or_else(|| CanonicalError::bad_request("图像请求需要 JSON 对象"))?;
+        let model = match obj.get("model") {
+            Some(Value::String(value)) if !value.trim().is_empty() => value.trim(),
+            None if !edit => "gpt-image-1",
+            _ => return Err(CanonicalError::bad_request("请指定图像模型 model")),
+        };
+        let billing = extract_image_request_meta(&raw_body, None);
+        Ok(Self { model: model.to_owned(), raw_body, form: None, edit, billing })
+    }
+
+    async fn upstream_call(
+        &self,
+        ingress: Protocol,
+        upstream: Protocol,
+        execution_path: ExecutionPath,
+        model: String,
+    ) -> Result<UpstreamCall, CanonicalError> {
+        let mut extra_headers = Vec::new();
+        let raw_body = match &self.form {
+            Some(form) if execution_path == ExecutionPath::IrPath => form.to_image_json(&model)?,
+            Some(form) => {
+                let (body, content_type) = if form.text("model") == Some(model.as_str()) {
+                    (self.raw_body.clone(), form.content_type.clone())
+                } else {
+                    form.encode_with_model(&model).await?
+                };
+                extra_headers.push(("Content-Type".to_owned(), content_type));
+                body
+            }
+            None if model != self.model => rewrite_body_model(&self.raw_body, &model),
+            None => self.raw_body.clone(),
+        };
+        Ok(UpstreamCall {
+            ingress,
+            upstream,
+            execution_path,
+            model,
+            raw_body,
+            extra_headers,
+            path_suffix: (self.edit && upstream == Protocol::OpenAiImage).then(|| "/edits".to_owned()),
+        })
+    }
+}
+
 async fn try_self_accounts_image(
     state: &AppState,
     key_snap: &ApiKeySnapshot,
     ingress: Protocol,
-    raw_body: &Bytes,
-    model: &str,
+    request: &ImageRequest,
     request_id: Uuid,
     client_ip: Option<&str>,
 ) -> Result<(Bytes, &'static str), Option<SelfAccountFailure>> {
+    let model = request.model.as_str();
     let fallback_protocols = [
         Protocol::OpenAiImage,
         Protocol::OpenAiChat,
@@ -3691,25 +3828,14 @@ async fn try_self_accounts_image(
         };
         let mapped = acc.model_mapping.get(model).cloned();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
-        let effective_body = if upstream_model != model {
-            rewrite_body_model(raw_body, &upstream_model)
-        } else {
-            raw_body.clone()
-        };
-        let call = UpstreamCall {
-            ingress,
-            upstream: upstream_protocol,
-            execution_path,
-            model: upstream_model,
-            raw_body: effective_body,
-            extra_headers: Vec::new(),
-            path_suffix: None,
-        };
         let call_started = Instant::now();
-        let req_img_meta = extract_image_request_meta(raw_body, None);
-        match state.driver.send_image(&runtime, call).await {
+        let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model).await {
+            Ok(call) => state.driver.send_image(&runtime, call).await,
+            Err(err) => Err(err),
+        };
+        match outcome {
             Ok(mut outcome) => {
-                attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
+                attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 let path_label = match outcome.execution_path {
                     ExecutionPath::FastPath => "fast_path",
                     ExecutionPath::IrPath => "ir_path",
@@ -3754,7 +3880,7 @@ async fn try_self_accounts_image(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
-                if is_model_unsupported_error(err.http_status, &err.message) {
+                if upstream_model_unsupported(&err) {
                     state.mark_model_unsupported(&acc.id, model);
                 } else {
                     let err_kind_str = format!("{:?}", err.kind);
@@ -3797,16 +3923,23 @@ pub async fn execute_image_internal_with_ip(
     raw_body: Bytes,
     client_ip: Option<String>,
 ) -> Result<(Bytes, &'static str), CanonicalError> {
+    let request = ImageRequest::parse(raw_body, None, false).await?;
+    execute_prepared_image_with_ip(state, key_snap, ingress, request, client_ip).await
+}
+
+pub(crate) async fn execute_prepared_image_with_ip(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    request: ImageRequest,
+    client_ip: Option<String>,
+) -> Result<(Bytes, &'static str), CanonicalError> {
     let _key_concurrency = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
-    let (model, _) = match extract_model_and_stream(&raw_body, None, Some(false)) {
-        Ok(pair) => pair,
-        Err(_) => ("gpt-image-1".to_string(), false),
-    };
+    let model = request.model.clone();
 
     check_key_policies(&key_snap, &model)?;
 
     let request_id = Uuid::now_v7();
-    let req_img_meta = extract_image_request_meta(&raw_body, None);
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     if is_self_routing {
@@ -3814,8 +3947,7 @@ pub async fn execute_image_internal_with_ip(
             &state,
             &key_snap,
             ingress,
-            &raw_body,
-            &model,
+            &request,
             request_id,
             client_ip.as_deref(),
         )
@@ -3857,20 +3989,6 @@ pub async fn execute_image_internal_with_ip(
         }
     }
 
-    let catalog = state.cache.pricing_snapshot().await;
-    let price_rule = catalog.require_rule(&model)?.clone();
-    if !is_explicit_zero_price(&price_rule.mode)
-        && key_snap.group_multiplier_bps != 0
-        && key_snap.user_multiplier_bps != 0
-        && key_snap.balance_nano_cny <= 0
-    {
-        return Err(CanonicalError::new(
-            ErrorKind::InsufficientBalance,
-            402,
-            "账户人民币余额不足，请先充值",
-        ));
-    }
-
     let (eff_group_id, eff_group_bps, eff_user_bps) = if key_snap.routing_mode == "auto_best_value" {
         let (gid, _slug, g_bps, u_bps) = state
             .select_best_value_group(key_snap.tenant_id, &model, ingress)
@@ -3883,6 +4001,22 @@ pub async fn execute_image_internal_with_ip(
             key_snap.user_multiplier_bps,
         )
     };
+
+    let catalog = state.cache.pricing_snapshot().await;
+    let billing_group = eff_group_id.to_string();
+    let billing_model = billing_model_for_group(&state, &catalog, &billing_group, &model).await?;
+    let price_rule = catalog.resolve_user_rule(&billing_model, Some(&billing_group))?;
+    if !is_explicit_zero_price(&price_rule.mode)
+        && eff_group_bps != 0
+        && eff_user_bps != 0
+        && key_snap.balance_nano_cny <= 0
+    {
+        return Err(CanonicalError::new(
+            ErrorKind::InsufficientBalance,
+            402,
+            "账户人民币余额不足，请先充值",
+        ));
+    }
 
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
@@ -3918,6 +4052,7 @@ pub async fn execute_image_internal_with_ip(
             cost_mult_bps,
             monthly_cost,
             mapped_model,
+            acc_has_explicit_mapping,
             acc_supports_model_flag,
             acc_allowed_models,
             acc_conc_limit,
@@ -3927,9 +4062,12 @@ pub async fn execute_image_internal_with_ip(
             let rt = guard.runtimes.get(&decision.account_id).cloned();
             let acc_rec = guard.accounts.get(&decision.account_id);
             let grp_rec = guard.groups.iter().find(|g| g.id == eff_group_id.to_string());
-            let mapped = acc_rec
-                .and_then(|a| a.model_mapping.get(&model).cloned())
-                .or_else(|| grp_rec.and_then(|g| g.model_mapping.get(&model).cloned()));
+            let group_target = grp_rec.and_then(|group| group.mapped_model(&model));
+            let channel_target = acc_rec
+                .and_then(|account| resolve_group_channel_mapping(account, &model, group_target));
+            let channel_mapped = channel_target.is_some();
+            let mapped = channel_target.or(group_target).map(str::to_owned);
+            let supports = acc_rec.is_none_or(|account| account_supports_group_model(account, &model, group_target));
             let effective_cost_bps = acc_rec
                 .and_then(|a| a.model_cost_multipliers_bps.get(&model).copied())
                 .unwrap_or_else(|| acc_rec.map(|a| a.cost_multiplier_bps).unwrap_or(10000));
@@ -3939,7 +4077,8 @@ pub async fn execute_image_internal_with_ip(
                 effective_cost_bps,
                 guard.subscription_cost_plans.contains_key(&decision.account_id),
                 mapped,
-                acc_rec.is_none_or(|a| crate::state::account_supports_model(a, &model)),
+                channel_mapped,
+                supports,
                 acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
                 acc_rec.and_then(|a| a.concurrency_limit),
                 grp_rec.and_then(|g| g.web_search_price_per_call_nano),
@@ -3960,8 +4099,11 @@ pub async fn execute_image_internal_with_ip(
             excluded.push(decision.account_id);
             continue;
         }
-        if !acc_allowed_models.is_empty()
-            && !acc_allowed_models.iter().any(|m| m == "*" || m == &model)
+        if !acc_has_explicit_mapping && !acc_allowed_models.is_empty()
+            && !acc_allowed_models.iter().any(|pattern| {
+                refract_router::matches_model_pattern(pattern, &model)
+                    || mapped_model.as_deref().is_some_and(|target| refract_router::matches_model_pattern(pattern, target))
+            })
         {
             saw_model_unsupported = true;
             excluded.push(decision.account_id);
@@ -3975,31 +4117,22 @@ pub async fn execute_image_internal_with_ip(
         };
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
-        let effective_body = if upstream_model != model {
-            rewrite_body_model(&raw_body, &upstream_model)
-        } else {
-            raw_body.clone()
-        };
-
-        let call = UpstreamCall {
+        let call = request.upstream_call(
             ingress,
-            upstream: decision.upstream_protocol,
-            execution_path: decision.execution_path,
-            model: upstream_model.clone(),
-            raw_body: effective_body,
-            extra_headers: Vec::new(),
-            path_suffix: None,
-        };
+            decision.upstream_protocol,
+            decision.execution_path,
+            upstream_model.clone(),
+        ).await?;
 
         let call_started = Instant::now();
         let upstream_model_c = upstream_model.clone();
         let eff_group_str = eff_group_id.to_string();
         match state.driver.send_image(&runtime, call).await {
             Ok(mut outcome) => {
-                attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
+                attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 let cost = catalog
                     .calculate_cost_for_group_with_search(
-                        &model,
+                        &billing_model,
                         &outcome.usage,
                         Some(&eff_group_str),
                         grp_search_price_nano,
@@ -4074,7 +4207,7 @@ pub async fn execute_image_internal_with_ip(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
-                if is_model_unsupported_error(err.http_status, &err.message) {
+                if upstream_model_unsupported(&err) {
                     state.mark_model_unsupported(&decision.account_id, &model);
                     saw_model_unsupported = true;
                     excluded.push(decision.account_id);
@@ -4581,6 +4714,20 @@ mod tests {
         let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "generic unavailable");
         apply_stream_account_rule(&state, "acc_pool", &unavailable).await;
         assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
+
+        let model_error = CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            503,
+            "The requested model is unavailable. Please select a supported model.",
+        );
+        record_stream_account_outcome(&state, "acc_pool", "unsupported-fixture", Some(&model_error), 12).await;
+        assert!(state.is_model_marked_unsupported("acc_pool", "unsupported-fixture"));
+        assert!(!state.is_model_marked_unsupported("acc_pool", "gpt-4o"));
+        {
+            let guard = state.records.read().await;
+            assert!(guard.accounts["acc_pool"].temp_unschedulable_until.is_none());
+            assert!(!guard.channel_stats.contains_key("acc_pool"));
+        }
 
         let message = "Our servers are currently overloaded. Please try again later.";
         let http = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);

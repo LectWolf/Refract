@@ -15,6 +15,10 @@ use tracing::{info, warn};
 
 use crate::state::{AppState, effective_codex_client_version, sync_runtime_codex_version};
 
+pub fn spawn_group_picker_cache_loop(state: AppState) {
+    crate::group_cache::spawn_refresh(state);
+}
+
 /// Periodically checks failed Primary accounts whose failback probe interval (5m -> 10m -> 10m) is due.
 pub fn spawn_failback_probe_loop(state: AppState) {
     tokio::spawn(async move {

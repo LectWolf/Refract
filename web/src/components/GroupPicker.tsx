@@ -284,9 +284,9 @@ export function GroupPicker({
                               />
                               {totalAcc > 0 ? (healthy > 0 ? '在线' : '离线') : '待接入'}
                             </span>
-                            {g.cache_hit_rate_24h !== null && g.cache_hit_rate_24h !== undefined && (
+                            {g.cache_hit_rate_sample && (
                               <span className="rounded-md bg-sky-500/10 px-1.5 py-0.5 font-mono text-sky-600 dark:text-sky-300">
-                                缓存 {g.cache_hit_rate_24h.toFixed(1)}%
+                                缓存 {g.cache_hit_rate_sample.hit_rate.toFixed(1)}%
                               </span>
                             )}
                             {g.success_rate_24h !== null && g.success_rate_24h !== undefined && (

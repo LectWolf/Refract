@@ -48,6 +48,21 @@ function VendorBadge({ vendor }: { vendor: string }) {
   );
 }
 
+function PriceComparison({ original, current, unit }: { original: number; current: number; unit?: string }) {
+  return (
+    <span className="font-mono-num flex flex-wrap items-baseline justify-end gap-x-2 text-right">
+      {original !== current && (
+        <s aria-label={`原价 ${formatCnyShort(original)}`} className="text-neutral-500 dark:text-neutral-400">
+          {formatCnyShort(original)}
+        </s>
+      )}
+      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+        {formatCnyShort(current)}{unit && <span className="ml-1 text-neutral-500 dark:text-neutral-400">{unit}</span>}
+      </span>
+    </span>
+  );
+}
+
 export function ModelPriceSummary({
   rule,
   multiplierRatio = 1,
@@ -56,6 +71,9 @@ export function ModelPriceSummary({
   multiplierRatio?: number;
 }) {
   const scale = (nano: number) => Math.round(nano * multiplierRatio);
+  const compare = (nano: number, unit?: string) => (
+    <PriceComparison original={nano} current={scale(nano)} unit={unit} />
+  );
   if (rule.mode.mode === 'per_token') {
     const t = rule.mode;
     return (
@@ -86,37 +104,25 @@ export function ModelPriceSummary({
         <div className="space-y-2">
           <div className="flex items-center justify-between border-b border-neutral-200/80 pb-1.5 dark:border-white/10">
             <span className="font-semibold text-neutral-900 dark:text-white">
-              5 维 Token 费率{multiplierRatio !== 1 ? ` (${Number(multiplierRatio.toFixed(2))}x 终价)` : ''}
+              Token 单价
             </span>
             <span className="text-[11px] text-neutral-400">每百万 Tokens</span>
           </div>
-          <div className="grid grid-cols-2 gap-y-1.5 text-[11px]">
+          <div className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1.5 text-[11px]">
             <span className="text-neutral-500 dark:text-neutral-400">标准输入</span>
-            <span className="font-mono-num text-right font-medium text-neutral-900 dark:text-neutral-100">
-              {formatCnyShort(scale(t.input_per_m_nano))}
-            </span>
+            {compare(t.input_per_m_nano)}
             <span className="text-neutral-500 dark:text-neutral-400">缓存命中读取</span>
-            <span className="font-mono-num text-right font-medium text-emerald-600 dark:text-emerald-400">
-              {formatCnyShort(scale(t.cache_read_per_m_nano))}
-            </span>
+            {compare(t.cache_read_per_m_nano)}
             <span className="text-neutral-500 dark:text-neutral-400">5 分钟缓存写入</span>
-            <span className="font-mono-num text-right font-medium text-neutral-900 dark:text-neutral-100">
-              {formatCnyShort(scale(t.cache_write_5m_per_m_nano))}
-            </span>
+            {compare(t.cache_write_5m_per_m_nano)}
             <span className="text-neutral-500 dark:text-neutral-400">1 小时缓存写入</span>
-            <span className="font-mono-num text-right font-medium text-neutral-900 dark:text-neutral-100">
-              {formatCnyShort(scale(t.cache_write_1h_per_m_nano))}
-            </span>
+            {compare(t.cache_write_1h_per_m_nano)}
             <span className="text-neutral-500 dark:text-neutral-400">输出生成</span>
-            <span className="font-mono-num text-right font-medium text-neutral-900 dark:text-neutral-100">
-              {formatCnyShort(scale(t.output_per_m_nano))}
-            </span>
+            {compare(t.output_per_m_nano)}
             {t.reasoning_per_m_nano != null && (
               <>
                 <span className="text-neutral-500 dark:text-neutral-400">思考链输出</span>
-                <span className="font-mono-num text-right font-medium text-indigo-600 dark:text-indigo-400">
-                  {formatCnyShort(scale(t.reasoning_per_m_nano))}
-                </span>
+                {compare(t.reasoning_per_m_nano)}
               </>
             )}
           </div>
@@ -124,12 +130,13 @@ export function ModelPriceSummary({
             <div className="space-y-1 border-t border-neutral-200/80 pt-1.5 text-[11px] dark:border-white/10">
               <div className="font-semibold text-indigo-600 dark:text-indigo-300">长上下文阶梯</div>
               {rule.context_tiers!.map((ct, idx) => (
-                <div key={idx} className="flex justify-between">
+                <div key={idx} className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5">
                   <span className="text-neutral-500">≥ {formatContextThreshold(ct.min_prompt_tokens)}</span>
-                  <span className="font-mono-num">
-                    {formatCnyShort(scale(ct.token_price.input_per_m_nano))} /{' '}
-                    {formatCnyShort(scale(ct.token_price.output_per_m_nano))}
-                  </span>
+                  <span />
+                  <span className="text-neutral-500">输入</span>
+                  {compare(ct.token_price.input_per_m_nano)}
+                  <span className="text-neutral-500">输出</span>
+                  {compare(ct.token_price.output_per_m_nano)}
                 </div>
               ))}
             </div>
@@ -221,21 +228,19 @@ export function ModelPriceSummary({
       >
         <div className="space-y-2">
           <div className="border-b border-neutral-200/80 pb-1.5 font-semibold text-neutral-900 dark:border-white/10 dark:text-white">
-            分辨率分档定价{multiplierRatio !== 1 ? ` (${Number(multiplierRatio.toFixed(2))}x 终价)` : ''}
+            生图单价
           </div>
           <div className="space-y-1 text-[11px]">
             <div className="flex justify-between">
               <span className="text-neutral-500 dark:text-neutral-400">保底默认单价</span>
-              <span className="font-mono-num font-medium">
-                {formatCnyShort(scale(img.default_per_image_nano))}
-              </span>
+              {compare(img.default_per_image_nano, '/ 张')}
             </div>
             {sortedTiers.map((tier) => (
               <div key={tier.key} className="flex justify-between">
                 <span className="font-mono-num text-neutral-500 dark:text-neutral-400">
                   {tier.label} {tier.rangeHint ? `(${tier.rangeHint})` : ''}
                 </span>
-                <span className="font-mono-num font-medium">{formatCnyShort(scale(tier.nano))}</span>
+                {compare(tier.nano, '/ 张')}
               </div>
             ))}
           </div>
@@ -245,15 +250,13 @@ export function ModelPriceSummary({
               {refEntries.map((r) => (
                 <div key={`tip-ref-${r.count}`} className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">传入 {r.count} 张参考图</span>
-                  <span className="font-mono-num font-medium">{formatCnyShort(scale(r.nano))} / 张</span>
+                  {compare(r.nano, '/ 张')}
                 </div>
               ))}
               {extraRefNano > 0 && (
                 <div className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">每张参考图加价</span>
-                  <span className="font-mono-num font-medium">
-                    +{formatCnyShort(scale(extraRefNano))} / 参考图
-                  </span>
+                  {compare(extraRefNano, '/ 张')}
                 </div>
               )}
             </div>
@@ -280,12 +283,21 @@ export function ModelPriceSummary({
 
   const hy = rule.mode;
   return (
-    <div className="flex w-full items-center justify-between rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 py-2 text-xs dark:border-white/8 dark:bg-[#16161A]">
-      <span className="font-mono-num">
-        {formatCnyShort(scale(hy.token.input_per_m_nano))}/M +{' '}
-        {formatCnyShort(scale(hy.image.default_per_image_nano))}/图
-      </span>
-    </div>
+    <HoverCard
+      className="w-full"
+      trigger={
+        <div className="font-mono-num w-full rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 py-2 text-xs dark:border-white/8 dark:bg-[#16161A]">
+          {formatCnyShort(scale(hy.token.input_per_m_nano))}/M +{' '}
+          {formatCnyShort(scale(hy.image.default_per_image_nano))}/图
+        </div>
+      }
+    >
+      <div className="space-y-1.5 text-[11px]">
+        <div className="flex justify-between gap-2"><span>标准输入</span>{compare(hy.token.input_per_m_nano, '/M')}</div>
+        <div className="flex justify-between gap-2"><span>输出生成</span>{compare(hy.token.output_per_m_nano, '/M')}</div>
+        <div className="flex justify-between gap-2"><span>默认生图</span>{compare(hy.image.default_per_image_nano, '/ 张')}</div>
+      </div>
+    </HoverCard>
   );
 }
 
@@ -355,10 +367,11 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   }, [catalog, search, categoryFilter, activeGroup]);
 
   const copyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    onNotify?.(`已复制模型 ID：${text}`, 'success');
-    window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopiedId(id);
+      onNotify?.(`已复制模型 ID：${text}`, 'success');
+      window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
+    }).catch(() => onNotify?.('复制失败，请重试', 'error'));
   };
 
   if (loadingCatalog) return <LoadingSkeleton layout="cards" label="正在加载模型广场" />;
@@ -489,12 +502,16 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                     </h3>
                     <div className="mt-1.5 flex flex-wrap gap-1">
                       {[item.model_id, ...(item.rule.model_aliases ?? [])].filter((id) => !activeGroup || activeGroup.available_models?.includes(id)).map((alias) => (
-                        <span
+                        <button
+                          type="button"
                           key={alias}
-                          className="font-mono-num min-w-0 max-w-full rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-[10px] wrap-anywhere text-neutral-500 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400"
+                          onClick={() => copyText(`alias-${item.model_id}-${alias}`, alias)}
+                          aria-label={`复制模型 ID ${alias}`}
+                          className="font-mono-num min-w-0 max-w-full rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-left text-[10px] wrap-anywhere text-neutral-500 transition hover:border-emerald-500/50 hover:text-emerald-700 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400 dark:hover:text-emerald-300"
                         >
                           {alias}
-                        </span>
+                          {copiedId === `alias-${item.model_id}-${alias}` && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
+                        </button>
                       ))}
                     </div>
                   </div>

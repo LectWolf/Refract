@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
+import { useAccountStatusClock } from '../lib/accountStatus';
+import type { ToastAction } from '../components/ui/Toast';
 import {
   Activity,
   Check,
@@ -44,7 +47,7 @@ import type { AccountWithHealth, Protocol } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface Props {
-  onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
+  onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
 const SELF_PLATFORMS: {
@@ -96,7 +99,13 @@ const SELF_PLATFORMS: {
 ];
 
 export function MyAccountsPage({ onNotify }: Props) {
-  const [items, setItems] = useState<AccountWithHealth[]>([]);
+  const [loadedItems, setItems] = useState<AccountWithHealth[]>([]);
+  const pending = usePendingDeletions();
+  const items = useMemo(
+    () => loadedItems.filter(({ account }) => !pending.has(`account:${account.id}`)),
+    [loadedItems, pending],
+  );
+  const statusNow = useAccountStatusClock(items);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const loadRun = useRef(0);
@@ -505,19 +514,19 @@ export function MyAccountsPage({ onNotify }: Props) {
     }
   }
 
-  async function handleDelete(entry: AccountWithHealth) {
+  function handleDelete(entry: AccountWithHealth) {
     if (pendingDeleteId !== entry.account.id) {
       setPendingDeleteId(entry.account.id);
       return;
     }
     setPendingDeleteId(null);
-    try {
-      await deleteUserSelfAccount(entry.account.id);
-      onNotify(`已删除自建账号「${entry.account.name}」`, 'info');
-      await load();
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+    scheduleDeletion({
+      keys: [`account:${entry.account.id}`],
+      label: `自建账号「${entry.account.name}」`,
+      remove: () => deleteUserSelfAccount(entry.account.id),
+      refresh: () => load(true),
+      notify: onNotify,
+    });
   }
 
   return (
@@ -569,7 +578,7 @@ export function MyAccountsPage({ onNotify }: Props) {
             const acc = entry.account;
             const enabledFlag = acc.enabled ?? true;
             const now = Date.now();
-            const activeUntil = (date?: string | null) => date != null && Date.parse(date) > now;
+            const activeUntil = (date?: string | null) => date != null && Date.parse(date) > Math.max(now, statusNow);
             const quotaReached = (used?: number | null, reset?: string | null, threshold = 100) =>
               threshold > 0 && used != null && used >= threshold && (!reset || activeUntil(reset));
             const quota = acc.oauth_quota;

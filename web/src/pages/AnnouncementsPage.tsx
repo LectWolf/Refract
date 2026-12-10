@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
+import type { ToastAction } from '../components/ui/Toast';
 import { BellRing, Calendar, Eye, Megaphone, Pencil, Plus, Trash2 } from 'lucide-react';
 import { MarkdownView } from '../components/MarkdownView';
 import { DatePicker } from '../components/ui/DatePicker';
@@ -17,7 +19,7 @@ import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface Props {
   onRefreshPublic?: () => void;
-  onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
+  onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
@@ -37,6 +39,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 
 export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
   const [items, setItems] = useState<AnnouncementRecord[]>([]);
+  const pending = usePendingDeletions();
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'draft' | 'archived'>('all');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
@@ -74,8 +77,8 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
   }, [pendingDeleteId]);
 
   const filtered = useMemo(
-    () => items.filter((a) => statusFilter === 'all' || a.status === statusFilter),
-    [items, statusFilter],
+    () => items.filter((a) => !pending.has(`announcement:${a.id}`) && (statusFilter === 'all' || a.status === statusFilter)),
+    [items, statusFilter, pending],
   );
 
   function openCreate() {
@@ -133,15 +136,17 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
     }
   }
 
-  async function performDelete(id: string) {
-    try {
-      await deleteAnnouncement(id);
-      onNotify('公告已删除', 'info');
-      await load();
-      onRefreshPublic?.();
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+  function performDelete(id: string) {
+    scheduleDeletion({
+      keys: [`announcement:${id}`],
+      label: '该公告',
+      remove: () => deleteAnnouncement(id),
+      refresh: async () => {
+        await load();
+        onRefreshPublic?.();
+      },
+      notify: onNotify,
+    });
   }
 
   return (

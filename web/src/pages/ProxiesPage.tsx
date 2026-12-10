@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
+import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
+import type { ToastAction } from '../components/ui/Toast';
 import {
   Activity,
   BarChart3,
@@ -128,7 +130,7 @@ interface Props {
   proxiesState: ProxyPoolState;
   accounts: AccountWithHealth[];
   onRefresh: () => void;
-  onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
+  onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
 const COUNTRY_OPTIONS = [
@@ -163,7 +165,9 @@ function splitKeywordsInput(raw: string): string[] {
     .filter(Boolean);
 }
 
+
 export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Props) {
+  const pending = usePendingDeletions();
   const [query, setQuery] = useState('');
   const [subFilter, setSubFilter] = useState('all');
   const [countryFilter, setCountryFilter] = useState('all');
@@ -213,8 +217,12 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
   const [fExcludeKw, setFExcludeKw] = useState('');
   const [savingFilters, setSavingFilters] = useState(false);
 
-  const poolItems: ManagedProxyRecord[] = proxiesState.pool_items ?? [];
-  const subscriptions: ClashSubscriptionRecord[] = proxiesState.clash_subscriptions ?? [];
+  const poolItems = useMemo(() => (proxiesState.pool_items ?? []).filter((item) =>
+    !pending.has(`proxy:${item.id}`) && !pending.has(`subscription:${item.source_subscription_id}`),
+  ), [proxiesState.pool_items, pending]);
+  const subscriptions = useMemo(() => (proxiesState.clash_subscriptions ?? []).filter(
+    (subscription) => !pending.has(`subscription:${subscription.id}`),
+  ), [proxiesState.clash_subscriptions, pending]);
   const boundCounts = proxiesState.bound_counts ?? {};
 
   const protocolOptions = useMemo(() => {
@@ -529,20 +537,17 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
     }
   }
 
-  async function handleDeleteNode(id: string) {
+  function handleDeleteNode(id: string) {
     if (confirmDeleteId !== id) {
       setConfirmDeleteId(id);
       setTimeout(() => setConfirmDeleteId((cur) => (cur === id ? null : cur)), 3000);
       return;
     }
     setConfirmDeleteId(null);
-    try {
-      await deleteProxyItem(id);
-      onNotify('已移除该代理节点', 'info');
-      onRefresh();
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+    scheduleDeletion({
+      keys: [`proxy:${id}`], label: '该代理节点',
+      remove: () => deleteProxyItem(id), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   async function handleBatchTest() {
@@ -581,18 +586,14 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
     }
   }
 
-  async function handleBatchDelete() {
+  function handleBatchDelete() {
     if (selectedIds.length === 0) return;
-    setBatchBusy(true);
-    try {
-      const targets = [...selectedIds];
-      await Promise.allSettled(targets.map((id) => deleteProxyItem(id)));
-      setSelectedIds([]);
-      onNotify(`已批量删除 ${targets.length} 个代理节点`, 'info');
-      onRefresh();
-    } finally {
-      setBatchBusy(false);
-    }
+    const targets = [...selectedIds];
+    setSelectedIds([]);
+    scheduleDeletion({
+      keys: targets.map((id) => `proxy:${id}`), label: ` ${targets.length} 个代理节点`,
+      remove: () => deleteSelected(targets, deleteProxyItem), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   async function handleRefreshSub(sub: ClashSubscriptionRecord) {
@@ -608,21 +609,18 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
     }
   }
 
-  async function handleDeleteSub(id: string) {
+  function handleDeleteSub(id: string) {
     if (confirmDeleteId !== id) {
       setConfirmDeleteId(id);
       setTimeout(() => setConfirmDeleteId((cur) => (cur === id ? null : cur)), 3000);
       return;
     }
     setConfirmDeleteId(null);
-    try {
-      await deleteClashSubscription(id);
-      if (subFilter === id) setSubFilter('all');
-      onNotify('已删除该订阅及其关联节点', 'info');
-      onRefresh();
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+    if (subFilter === id) setSubFilter('all');
+    scheduleDeletion({
+      keys: [`subscription:${id}`], label: '该订阅及其关联节点',
+      remove: () => deleteClashSubscription(id), refresh: onRefresh, notify: onNotify,
+    });
   }
 
   return (

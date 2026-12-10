@@ -21,6 +21,172 @@ async fn read_body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn multipart_image_edits_route_and_bill_the_requested_model() {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    use bytes::{Bytes, BytesMut};
+    use futures_util::StreamExt;
+    use reqwest::multipart::{Form, Part};
+
+    const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nfixture-bytes";
+    let mock = Router::new().route("/v1/images/edits", post(|headers: HeaderMap, body: Bytes| async move {
+        let types: Vec<_> = headers.get_all("content-type").iter().collect();
+        assert_eq!(types.len(), 1);
+        let boundary = multer::parse_boundary(types[0].to_str().unwrap()).unwrap();
+        let mut form = multer::Multipart::new(
+            futures_util::stream::once(async { Ok::<_, std::io::Error>(body) }),
+            boundary,
+        );
+        let mut images = 0;
+        let mut model = None;
+        while let Some(field) = form.next_field().await.unwrap() {
+            match field.name().unwrap() {
+                "image[]" => {
+                    assert_eq!(field.file_name(), Some("reference.png"));
+                    assert_eq!(field.content_type().unwrap().to_string(), "image/png");
+                    assert_eq!(field.bytes().await.unwrap().as_ref(), IMAGE);
+                    images += 1;
+                }
+                "model" => model = Some(field.text().await.unwrap()),
+                "prompt" => assert_eq!(field.text().await.unwrap(), "Edit the reference"),
+                "size" => assert_eq!(field.text().await.unwrap(), "1024x1024"),
+                _ => {}
+            }
+        }
+        assert_eq!(model.as_deref(), Some("provider/edit-fixture"));
+        assert_eq!(images, 2);
+        Json(json!({"data": [{"b64_json": "fixture-result"}]}))
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    for (path, payload) in [
+        ("/admin/groups", json!({
+            "id": "01930000-0000-7000-8000-000000000001",
+            "slug": "gpt", "name": "Image fixture group", "rate_multiplier_bps": 10_000,
+            "category": "open_ai", "supported_models": ["another-fixture"],
+            "fallback_protocols": ["open_ai_image"],
+            "model_mapping": {
+                "edit-fixture": "upstream-edit-model",
+                "missing-edit-alias": "missing-upstream-model"
+            }
+        })),
+        ("/admin/accounts", json!({
+            "id": "multipart-image-fixture",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Image fixture",
+            "role": "primary", "priority": 0,
+            "base_url": format!("http://{addr}"),
+            "enabled_protocols": ["open_ai_image"],
+            "upstream_models": ["provider/edit-fixture", "missing-edit-alias"],
+            "model_mapping": {"upstream-edit-model": "provider/edit-fixture"},
+            "credential": {"kind": "api_key", "key": "fixture"}
+        })),
+        ("/admin/prices", json!({
+            "model_id": "upstream-edit-model", "enabled": true,
+            "model_aliases": ["missing-upstream-model"],
+            "mode": {
+                "mode": "per_image", "default_per_image_nano": 1_000_000,
+                "extra_per_ref_image_nano": 500_000
+            }
+        })),
+    ] {
+        let response = app.clone().oneshot(
+            Request::post(path).header("Authorization", "Bearer admin-secret")
+                .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
+    }
+
+    // The Studio uses an auto-routing key.
+    for key in state.records.write().await.api_keys.values_mut() {
+        key.routing_mode = "auto_best_value".to_owned();
+    }
+    let models = app.clone().oneshot(
+        Request::get("/v1/models").header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let models: Value = serde_json::from_str(&read_body_string(models).await).unwrap();
+    assert_eq!(models["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models["data"][0]["id"], "edit-fixture");
+    assert_eq!(models["data"][0]["category"], "image");
+    let catalog = app.clone().oneshot(
+        Request::get("/api/public/catalog").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let catalog: Value = serde_json::from_str(&read_body_string(catalog).await).unwrap();
+    let fixture_group = catalog["groups"].as_array().unwrap()
+        .iter().find(|group| group["slug"] == "gpt").unwrap();
+    assert_eq!(fixture_group["available_models"], json!(["edit-fixture"]));
+
+    for path in ["/v1/images/edits", "/v1/images/edits/async"] {
+        let image = || Part::bytes(IMAGE).file_name("reference.png").mime_str("image/png").unwrap();
+        let form = Form::new()
+            .text("prompt", "Edit the reference")
+            .part("image[]", image())
+            .text("model", "edit-fixture")
+            .part("image[]", image())
+            .text("size", "1024x1024");
+        let content_type = format!("multipart/form-data; boundary=\"{}\"", form.boundary());
+        let mut stream = Box::pin(form.into_stream());
+        let mut body = BytesMut::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        let response = app.clone().oneshot(
+            Request::post(path).header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                .header("Content-Type", content_type).body(Body::from(body.freeze())).unwrap(),
+        ).await.unwrap();
+        let status = response.status();
+        let result: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+        if path.ends_with("/async") {
+            assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+            assert_eq!(result["model"], "edit-fixture");
+            let task = result["id"].as_str().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let response = app.clone().oneshot(
+                        Request::get(format!("/v1/images/tasks/{task}"))
+                            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                            .body(Body::empty()).unwrap(),
+                    ).await.unwrap();
+                    let result: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+                    if result["status"] == "completed" {
+                        assert_eq!(result["result"]["data"][0]["b64_json"], "fixture-result");
+                        break;
+                    }
+                    assert_ne!(result["status"], "failed", "{result}");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+        } else {
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["data"][0]["b64_json"], "fixture-result");
+        }
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let response = app.clone().oneshot(
+                Request::get("/admin/logs").header("Authorization", "Bearer admin-secret")
+                    .body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            let result: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+            let items = result["items"].as_array().unwrap();
+            if items.len() == 2 {
+                for item in items {
+                    assert_eq!(item["model"], "edit-fixture");
+                    assert_eq!(item["cost_nano_cny"], 2_000_000);
+                }
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn responses_continuation_stays_with_the_original_account() {
     use axum::{Json, Router, extract::Path, http::HeaderMap, response::IntoResponse, routing::post};
     use bytes::Bytes;
@@ -612,6 +778,12 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
     assert_eq!(models_json["object"], "list");
     assert_eq!(models_json["data"][0]["id"], "gpt-6-luna");
 
+    let browser_models = app.clone().oneshot(
+        Request::get("/models").header("Accept", "text/html").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(browser_models.status(), StatusCode::OK);
+    assert!(read_body_string(browser_models).await.contains("REFRACT_SPA_SHELL"));
+
     // 5. Unknown `/v1/*` path returns JSON 404, NOT HTML.
     let unknown_v1 = app
         .clone()
@@ -626,6 +798,20 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
     assert_eq!(unknown_v1.status(), StatusCode::NOT_FOUND);
     let err_body = read_body_string(unknown_v1).await;
     assert!(!err_body.contains("REFRACT_SPA_SHELL"));
+
+    for (accept, expected) in [
+        ("text/html,application/xhtml+xml", StatusCode::SEE_OTHER),
+        ("application/json", StatusCode::NOT_FOUND),
+    ] {
+        let response = app.clone().oneshot(
+            Request::builder().uri("/admin/dashboard").header("Accept", accept)
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()["location"], "/");
+        }
+    }
 
     // 6. Root `/` and soft-routed `/console/groups` serve SPA HTML, while `/assets/app.js` serves JS.
     let root_resp = app
@@ -731,6 +917,7 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
         .body(Body::from(
             json!({
                 "model_id": "alias-gpt",
+                "model_aliases": ["upstream-mapped-model"],
                 "enabled": true,
                 "mode": {
                     "mode": "per_token",
@@ -760,7 +947,7 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
                 "name": "VIP 专属池",
                 "category": "open_ai",
                 "rate_multiplier_bps": 5000,
-                "supported_models": ["*"],
+                "supported_models": ["unrelated-*"],
                 "fallback_protocols": ["open_ai_chat"],
                 "visibility": "exclusive",
                 "model_mapping": { "alias-gpt": "upstream-mapped-model" }
@@ -785,7 +972,7 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
                 "priority": 0,
                 "base_url": format!("http://{addr}"),
                 "enabled_protocols": ["open_ai_chat"],
-                "upstream_models": ["alias-gpt", "upstream-mapped-model"],
+                "upstream_models": ["upstream-mapped-model"],
                 "cost_multiplier_bps": 2500,
                 "credential": { "kind": "api_key", "key": "sk-vip" }
             })
@@ -868,6 +1055,36 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
     let key_id = ck_json["record"]["id"].as_str().unwrap().to_string();
     let raw_key = ck_json["raw_key"].as_str().unwrap().to_string();
 
+    let keys = app.clone().oneshot(
+        Request::get("/api/user/keys").header("Authorization", format!("Bearer {sess_token}"))
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let keys: Value = serde_json::from_str(&read_body_string(keys).await).unwrap();
+    assert_eq!(keys["items"][0]["id"], key_id);
+    let created = |index: usize| chrono::DateTime::parse_from_rfc3339(keys["items"][index]["created_at"].as_str().unwrap()).unwrap();
+    assert!(created(0) >= created(1));
+
+    for (uri, expected, field, model) in [
+        ("/v1/models".into(), StatusCode::OK, "data", json!([{"id": "alias-gpt"}])),
+        (format!("/v1beta/models?key={raw_key}"), StatusCode::OK, "models", json!([{"name": "models/alias-gpt"}])),
+        ("/v1/models/upstream-mapped-model".into(), StatusCode::NOT_FOUND, "", Value::Null),
+        (format!("/v1beta/models/upstream-mapped-model?key={raw_key}"), StatusCode::NOT_FOUND, "", Value::Null),
+    ] {
+        let mut request = Request::builder().uri(&uri);
+        if uri.starts_with("/v1/") {
+            request = request.header("Authorization", format!("Bearer {raw_key}"));
+        }
+        let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if !field.is_empty() {
+            let body: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+            let id_field = if field == "data" { "id" } else { "name" };
+            let entries: Vec<_> = body[field].as_array().unwrap().iter()
+                .map(|entry| json!({ (id_field): entry[id_field] })).collect();
+            assert_eq!(json!(entries), model);
+        }
+    }
+
     // Call /v1/chat/completions with `alias-gpt` -> picks `vip-pool` (lowest rate) and rewrites model.
     let chat_resp = app
         .clone()
@@ -902,6 +1119,18 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
 
     // Wait for ledger flush and confirm logs still preserve `api_key_name` and profit metrics.
     tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+    let usage_response = app.clone().oneshot(
+        Request::get("/api/user/usage")
+            .header("Authorization", format!("Bearer {sess_token}"))
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(usage_response.status(), StatusCode::OK);
+    let usage: Value = serde_json::from_str(&read_body_string(usage_response).await).unwrap();
+    let charge = &usage["items"][0];
+    assert_eq!(charge["model"], "alias-gpt");
+    assert_eq!(charge["input_unit_price_per_m_nano_cny"].as_f64(), Some(8_000_000_000.0));
+    assert_eq!(charge["output_unit_price_per_m_nano_cny"].as_f64(), Some(16_000_000_000.0));
+
     let ov_resp = app
         .clone()
         .oneshot(

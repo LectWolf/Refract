@@ -1104,6 +1104,10 @@ export async function listAdminLogs(limit = 100): Promise<ChargeLogItem[]> {
   return res.items;
 }
 
+export async function deletePaymentProvider(id: string): Promise<void> {
+  await apiFetch(`/admin/settings/payment-providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 export async function getSettings(): Promise<SettingsData> {
   return apiFetch('/admin/settings');
 }
@@ -1406,6 +1410,7 @@ export interface GatewayModelItem {
   object?: string;
   created?: number;
   owned_by?: string;
+  category?: string;
 }
 
 export async function listPlatformModels(apiKey: string): Promise<GatewayModelItem[]> {

@@ -35,6 +35,7 @@ import {
   checkAdminVersion,
   createErrorPassthroughRule,
   deleteErrorPassthroughRule,
+  deletePaymentProvider,
   getAdminAffOverview,
   listAdminPaymentOrders,
   listErrorPassthroughRules,
@@ -64,6 +65,8 @@ import type {
 } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
+import type { ToastAction } from '../components/ui/Toast';
+import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 
 type EmailTemplateKey = 'register_verify' | 'password_reset' | 'recharge_success' | 'login_alert';
 
@@ -145,7 +148,7 @@ interface Props {
   operationsView?: AffAuditTab | "payment_overview" | "payment_orders";
   onRefresh: () => void;
   onSiteSettingsChanged?: () => void;
-  onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
+  onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
 type SettingsSection =
@@ -341,6 +344,8 @@ export function SettingsPage({
 
   // 5b. Error Passthrough Rules
   const [passthroughRules, setPassthroughRules] = useState<ErrorPassthroughRule[]>([]);
+  const pendingDeletions = usePendingDeletions();
+  const visibleRules = passthroughRules.filter((rule) => !pendingDeletions.has(`error-rule:${rule.id}`));
   const [passthroughLoading, setPassthroughLoading] = useState(false);
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -1909,6 +1914,7 @@ export function SettingsPage({
               ) : (
                 <div className="space-y-2.5">
                   {paymentProviders.map((prov, idx) => {
+                    if (pendingDeletions.has(`payment-provider:${prov.id}`)) return null;
                     const typeMeta = PAYMENT_PROVIDER_TYPES.find(
                       (p) => p.value === prov.provider_type,
                     );
@@ -2007,12 +2013,13 @@ export function SettingsPage({
                             <button
                               type="button"
                               onClick={() => {
-                                const next = paymentProviders.filter((_, i) => i !== idx);
-                                setPaymentProviders(next);
-                                void savePartialSettings(
-                                  { payment: buildPaymentPayload(next) },
-                                  '支付服务商实例已删除',
-                                );
+                                scheduleDeletion({
+                                  keys: [`payment-provider:${prov.id}`],
+                                  label: `支付服务商「${prov.name}」`,
+                                  remove: () => deletePaymentProvider(prov.id),
+                                  refresh: onRefresh,
+                                  notify: onNotify,
+                                });
                               }}
                               aria-label="删除服务商"
                               className="rounded-lg p-1.5 text-neutral-400 transition hover:bg-rose-500/10 hover:text-rose-500"
@@ -2521,13 +2528,13 @@ export function SettingsPage({
                 </div>
               </div>
 
-              {passthroughRules.length === 0 ? (
+              {visibleRules.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-neutral-200 py-10 text-center text-xs text-neutral-400 dark:border-white/10">
                   暂无错误透传规则，点击右上角「新增规则」添加。
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {passthroughRules.map((rule) => (
+                  {visibleRules.map((rule) => (
                     <div
                       key={rule.id}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200/80 px-4 py-3 text-xs dark:border-white/10"
@@ -2581,9 +2588,10 @@ export function SettingsPage({
                         <button
                           type="button"
                           onClick={() => {
-                            void deleteErrorPassthroughRule(rule.id).then(() => {
-                              onNotify('已删除错误透传规则', 'info');
-                              void loadPassthroughRules();
+                            scheduleDeletion({
+                              keys: [`error-rule:${rule.id}`], label: `错误透传规则「${rule.name}」`,
+                              remove: () => deleteErrorPassthroughRule(rule.id),
+                              refresh: loadPassthroughRules, notify: onNotify,
                             });
                           }}
                           className="btn-secondary h-8 px-2.5 text-[11px] text-rose-500"
