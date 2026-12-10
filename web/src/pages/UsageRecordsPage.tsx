@@ -2224,6 +2224,11 @@ function UserLeaderboardCard({
   activeUserQuery: string;
   onFilterUser: (username: string) => void;
 }) {
+  const [page, setPage] = useState(1);
+  const pageSize = 8;
+  const totalPages = Math.max(1, Math.ceil(users.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * pageSize;
   const maxVal = users.reduce((mx, u) => {
     const v =
       metric === 'tokens'
@@ -2236,7 +2241,7 @@ function UserLeaderboardCard({
 
   return (
     <div className={embedded ? '' : 'surface-card rounded-2xl p-5'}>
-      <div className="mb-4 flex items-center justify-between gap-2">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Crown className="h-4 w-4 text-amber-500" />
           <div>
@@ -2252,7 +2257,10 @@ function UserLeaderboardCard({
           layoutId="usage-user-rank-metric"
           size="sm"
           value={metric}
-          onChange={(v) => onMetricChange(v as typeof metric)}
+          onChange={(v) => {
+            setPage(1);
+            onMetricChange(v as typeof metric);
+          }}
           options={[
             { value: 'cost', label: '消费' },
             { value: 'tokens', label: 'Token' },
@@ -2267,7 +2275,8 @@ function UserLeaderboardCard({
         </div>
       ) : (
         <div className="space-y-2.5">
-          {users.slice(0, 8).map((u, idx) => {
+          {users.slice(offset, offset + pageSize).map((u, index) => {
+            const idx = offset + index;
             const val =
               metric === 'tokens'
                 ? u.tokens
@@ -2327,6 +2336,14 @@ function UserLeaderboardCard({
           })}
         </div>
       )}
+      <Pagination
+        className="mt-4 rounded-xl"
+        page={safePage}
+        totalPages={totalPages}
+        totalItems={users.length}
+        unitLabel="位用户"
+        onPageChange={setPage}
+      />
     </div>
   );
 }

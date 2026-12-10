@@ -4545,7 +4545,7 @@ fn aggregate_events(events: &[&RequestChargeEvent]) -> (Value, Vec<Value>, Vec<V
         })
         .collect();
     model_rows.sort_by_key(|b| std::cmp::Reverse(b.0));
-    let model_list: Vec<Value> = model_rows.into_iter().take(8).map(|(_, v)| v).collect();
+    let model_list: Vec<Value> = model_rows.into_iter().map(|(_, v)| v).collect();
 
     let protocol_list: Vec<Value> = by_protocol
         .into_iter()
@@ -5458,7 +5458,7 @@ async fn user_analytics(State(state): State<AppState>, headers: HeaderMap) -> Re
     Json(json!({
         "summary": summary,
         "series": series,
-        "by_model": by_model,
+        "by_model": by_model.into_iter().take(8).collect::<Vec<_>>(),
         "by_protocol": by_protocol,
     }))
     .into_response()
@@ -6615,7 +6615,7 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap, Query
             "fast_path_count": total.fast_paths,
             "ir_path_count": total.ir_paths,
             "error_count": total.errors,
-        }), models.into_iter().take(8).map(|(_, row)| row).collect(), protocols)
+        }), models.into_iter().map(|(_, row)| row).collect(), protocols)
     } else {
         let batches = state.mem_logs.batches.lock().await;
         let events: Vec<_> = batches.iter().flatten().filter(|event| {

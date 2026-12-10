@@ -145,6 +145,30 @@ function sizeToRatio(size: string): string {
 }
 
 const STUDIO_AGENT_STORAGE_KEY = 'refract_studio_agent_state_v1';
+const STUDIO_MODELS_STORAGE_KEY = 'refract_studio_models_v1';
+
+type StudioModelChoices = {
+  gallery?: string;
+  agentImage?: string;
+  agentChat?: string;
+};
+
+function readStudioModelChoices(): StudioModelChoices {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(STUDIO_MODELS_STORAGE_KEY) ?? '{}');
+    return {
+      gallery: typeof saved?.gallery === 'string' ? saved.gallery : undefined,
+      agentImage: typeof saved?.agentImage === 'string' ? saved.agentImage : undefined,
+      agentChat: typeof saved?.agentChat === 'string' ? saved.agentChat : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function availableStudioModel(options: SelectOption[], preferred?: string) {
+  return options.find((option) => option.value === preferred)?.value ?? options[0]?.value ?? '';
+}
 
 const DEFAULT_AGENT_WELCOME: AgentMessage = {
   id: 'welcome',
@@ -201,6 +225,23 @@ export function StudioPage({ notify }: Props) {
   const [imagePolicies, setImagePolicies] = useState<Record<string, { tiers?: SizeTier[]; operation?: 'generate' | 'edit' }>>({});
   const [agentModelOptions, setAgentModelOptions] = useState<SelectOption[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const modelRequestRef = useRef(0);
+  const [modelChoices, setModelChoices] = useState(readStudioModelChoices);
+  const model = availableStudioModel(imageModelOptions, modelChoices.gallery);
+  const agentImageModel = availableStudioModel(imageModelOptions, modelChoices.agentImage);
+  const agentModel = availableStudioModel(agentModelOptions, modelChoices.agentChat);
+
+  function selectModel(choice: keyof StudioModelChoices, value: string) {
+    setModelChoices((previous) => ({ ...previous, [choice]: value }));
+  }
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STUDIO_MODELS_STORAGE_KEY, JSON.stringify(modelChoices));
+    } catch {
+      // The current choice is still available when browser storage is disabled.
+    }
+  }, [modelChoices]);
 
   // Filters
   const [onlyFav, setOnlyFav] = useState(false);
@@ -208,7 +249,6 @@ export function StudioPage({ notify }: Props) {
   const [searchQuery, setSearchQuery] = useState('');
 
   // Composer state (aligned with CookSleep/gpt_image_playground)
-  const [model, setModel] = useState('');
   const [sizeMode, setSizeMode] = useState<'auto' | 'tier_ratio' | 'custom'>('tier_ratio');
   const [sizeTier, setSizeTier] = useState<SizeTier>('1K');
   const [sizeRatio, setSizeRatio] = useState<SizeRatio>('1:1');
@@ -258,7 +298,6 @@ export function StudioPage({ notify }: Props) {
   const suppressCardClickRef = useRef(false);
 
   // Agent state (persisted across page refresh)
-  const [agentModel, setAgentModel] = useState('');
   const [agentInput, setAgentInput] = useState(persistedInit.agentInput);
   const [agentSending, setAgentSending] = useState(false);
   const [agentDragActive, setAgentDragActive] = useState(false);
@@ -288,8 +327,9 @@ export function StudioPage({ notify }: Props) {
     }
   }, [tab, agentInput, agentMessages]);
 
-  const caps = useMemo(() => resolveImageCapabilities(model), [model]);
-  const imagePolicy = imagePolicies[model];
+  const activeImageModel = tab === 'agent' ? agentImageModel : model;
+  const caps = useMemo(() => resolveImageCapabilities(activeImageModel), [activeImageModel]);
+  const imagePolicy = imagePolicies[activeImageModel];
   const availableSizeTiers = imagePolicy?.tiers ?? SIZE_TIERS;
 
   useEffect(() => {
@@ -423,6 +463,7 @@ export function StudioPage({ notify }: Props) {
 
   const refreshPlatformModels = useCallback(
     async (explicitKey?: string, silent = true) => {
+      const request = ++modelRequestRef.current;
       setLoadingModels(true);
       try {
         const keyToUse = (explicitKey ?? studioKey) || getUserApiKey();
@@ -431,6 +472,7 @@ export function StudioPage({ notify }: Props) {
           getPublicCatalog(!silent),
           keyToUse || sessionTok ? listPlatformModels(keyToUse || sessionTok) : Promise.resolve([]),
         ]);
+        if (request !== modelRequestRef.current) return;
 
         if (v1Res.status === 'rejected') throw v1Res.reason;
         const catalogModels = catalogRes.status === 'fulfilled' ? catalogRes.value.models : [];
@@ -507,24 +549,15 @@ export function StudioPage({ notify }: Props) {
         setImageModelOptions(imgList);
         setAgentModelOptions(chatList);
 
-        setModel((prev) => {
-          if (prev && imgList.some((x) => x.value === prev)) return prev;
-          return imgList[0]?.value ?? '';
-        });
-        setAgentModel((prev) => {
-          if (prev && chatList.some((x) => x.value === prev)) return prev;
-          return chatList[0]?.value ?? '';
-        });
-
         if (!silent) {
           notify(`已同步平台模型：图像 ${imgList.length} 个，对话 ${chatList.length} 个`, 'success');
         }
       } catch (e) {
-        if (!silent) {
+        if (!silent && request === modelRequestRef.current) {
           notify(normalizeErrorMessage((e as Error).message), 'error');
         }
       } finally {
-        setLoadingModels(false);
+        if (request === modelRequestRef.current) setLoadingModels(false);
       }
     },
     [notify, studioKey],
@@ -776,7 +809,7 @@ export function StudioPage({ notify }: Props) {
       const availableImgIds = imageModelOptions.map((o) => o.value);
       const chatRes = await callStudioAgentChat(studioKey, historyForApi, agentModel, {
         availableImageModels: availableImgIds,
-        defaultImageModel: model,
+        defaultImageModel: agentImageModel,
         refImageCount: refImages.length,
       });
 
@@ -784,14 +817,14 @@ export function StudioPage({ notify }: Props) {
       let extraReply = '';
 
       if (chatRes.tasks && chatRes.tasks.length > 0) {
-        if (!model && availableImgIds.length === 0) {
+        if (!agentImageModel) {
           throw new Error('暂无可用图像模型，请先刷新或启用图像模型后再出图');
         }
         for (const taskSpec of chatRes.tasks) {
           const chosenModel =
             taskSpec.model && availableImgIds.includes(taskSpec.model)
               ? taskSpec.model
-              : model || availableImgIds[0];
+              : agentImageModel;
           const taskCaps = resolveImageCapabilities(chosenModel);
           const chosenSize = taskSpec.size || effectiveSize || '1024x1024';
           const chosenQuality =
@@ -1340,7 +1373,7 @@ export function StudioPage({ notify }: Props) {
   };
 
   const handleReuseParams = (item: StudioWorkItem) => {
-    setModel(item.model);
+    selectModel('gallery', item.model);
     if (item.size === 'auto') {
       setSizeMode('auto');
       setSize('auto');
@@ -1915,7 +1948,7 @@ export function StudioPage({ notify }: Props) {
                     searchable
                     menuMinWidth={280}
                     value={agentModel}
-                    onChange={setAgentModel}
+                    onChange={(value) => selectModel('agentChat', value)}
                     placeholder="暂无对话模型"
                     options={agentModelOptions}
                   />
@@ -1926,8 +1959,8 @@ export function StudioPage({ notify }: Props) {
                     size="sm"
                     searchable
                     menuMinWidth={280}
-                    value={model}
-                    onChange={setModel}
+                    value={agentImageModel}
+                    onChange={(value) => selectModel('agentImage', value)}
                     placeholder="暂无图像模型"
                     options={imageModelOptions}
                   />
@@ -2084,7 +2117,7 @@ export function StudioPage({ notify }: Props) {
                                 </span>
                                 <span className="font-mono-num text-[10px] text-neutral-400">
                                   {[
-                                    t.model || model,
+                                    t.model || agentImageModel,
                                     t.size || '1024x1024',
                                     t.quality || 'high',
                                     t.complexity && t.complexity !== 'auto'
@@ -2621,7 +2654,7 @@ export function StudioPage({ notify }: Props) {
                   menuMinWidth={300}
                   className="max-w-full shrink-0 sm:max-w-[215px]"
                   value={model}
-                  onChange={setModel}
+                  onChange={(value) => selectModel('gallery', value)}
                   placeholder={loadingModels ? '加载模型中...' : '暂无可用图像模型'}
                   options={imageModelOptions}
                 />

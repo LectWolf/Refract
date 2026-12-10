@@ -253,7 +253,7 @@ export function OverviewPage({ overview: initialOverview, onNavigate, onOpenMode
         </div>
 
         {/* Right: Per-Model Profit Breakdown */}
-        <div className="surface-card flex flex-col justify-between rounded-2xl p-6 lg:col-span-4">
+        <div className="surface-card flex min-w-0 flex-col justify-between rounded-2xl p-6 lg:col-span-4">
           <div>
             <div className="flex items-center justify-between">
               <div>
@@ -279,8 +279,14 @@ export function OverviewPage({ overview: initialOverview, onNavigate, onOpenMode
                 </div>
               </div>
             ) : (
-              <div className="mt-4 space-y-2.5">
-                {topModels.slice(0, 6).map((m) => {
+              <div
+                key={range}
+                role="region"
+                aria-label="模型请求营收排行"
+                tabIndex={0}
+                className="mt-4 max-h-96 space-y-2.5 overflow-y-auto overscroll-y-contain pr-1"
+              >
+                {topModels.map((m) => {
                   const rev = m.revenue_cny ?? m.cost_cny ?? 0;
                   const cost = m.upstream_cost_cny ?? 0;
                   const profit = m.profit_cny ?? rev - cost;
@@ -307,7 +313,7 @@ export function OverviewPage({ overview: initialOverview, onNavigate, onOpenMode
                           {margin.toFixed(1)}%
                         </span>
                       </div>
-                      <div className="font-mono-num mt-1.5 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
+                      <div className="font-mono-num mt-1.5 flex flex-wrap items-center justify-between gap-x-2 text-[11px] text-neutral-500 dark:text-neutral-400">
                         <span>{m.requests} 次</span>
                         <span>
                           收 ¥{rev.toFixed(4)} · 本 ¥{cost.toFixed(4)} · 利{' '}

@@ -1017,27 +1017,30 @@ export function App() {
         {/* Sidebar (pinned to viewport; independent internal scroll on short heights) */}
         <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col justify-between overflow-hidden border-r border-neutral-200/80 bg-[#F7F8F9] px-3.5 py-5 md:flex dark:border-white/8 dark:bg-[#0A0A0C]">
           <div className="flex min-h-0 flex-1 flex-col">
-            <button
-              type="button"
-              onClick={() => navigate('/')}
-              className="flex w-full shrink-0 items-center gap-2.5 px-2 text-left"
-            >
-              {siteSettings?.site_logo_data_url ? (
-                <img
-                  src={siteSettings.site_logo_data_url}
-                  alt={siteBrandName}
-                  className="h-6.5 w-6.5 shrink-0 rounded-lg object-cover"
-                />
-              ) : (
-                <PrismLogo size={26} />
-              )}
-              <div className="min-w-0">
-                <div className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
-                  {siteBrandName}
+            <div className="flex shrink-0 items-start gap-2 px-2">
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="flex min-w-0 items-center gap-2.5 text-left"
+              >
+                {siteSettings?.site_logo_data_url ? (
+                  <img
+                    src={siteSettings.site_logo_data_url}
+                    alt={siteBrandName}
+                    className="h-6.5 w-6.5 shrink-0 rounded-lg object-cover"
+                  />
+                ) : (
+                  <PrismLogo size={26} className="shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
+                    {siteBrandName}
+                  </div>
+                  <div className="truncate text-[11px] text-neutral-400">{siteBrandSubtitle}</div>
                 </div>
-                <div className="truncate text-[11px] text-neutral-400">{siteBrandSubtitle}</div>
-              </div>
-            </button>
+              </button>
+              {versionBadge}
+            </div>
 
             <button
               type="button"
@@ -1120,7 +1123,6 @@ export function App() {
               </button>
               <h1 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-neutral-900 sm:text-base dark:text-white">
                 <span className="truncate">{activeTitle}</span>
-                {versionBadge}
               </h1>
             </div>
 
