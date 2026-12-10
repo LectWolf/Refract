@@ -3,7 +3,6 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import { createPortal } from 'react-dom';
 import {
   Activity,
-  ArrowUpCircle,
   Bell,
   ChevronDown,
   Coins,
@@ -981,9 +980,9 @@ export function App() {
           }}
         >
           v{version.version}
-          {versionCheck?.has_update && <ArrowUpCircle className="h-3 w-3" />}
+          {versionCheck?.has_update && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-blue-500" />}
         </button>
-      ) : <span>v{version.version}</span>}
+      ) : <span className="inline-flex rounded-md border border-neutral-300/80 px-1.5 py-0.5 dark:border-white/15">v{version.version}</span>}
     </span>
   );
 

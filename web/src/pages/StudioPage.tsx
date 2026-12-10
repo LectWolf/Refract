@@ -238,6 +238,7 @@ export function StudioPage({ notify }: Props) {
   } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [generating, setGenerating] = useState(false);
+  const retryingWorks = useRef(new Set<string>());
 
   // Batch selection (long-press + marquee drag-box) + detail modal states
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
@@ -695,6 +696,8 @@ export function StudioPage({ notify }: Props) {
       notify('请先授权创作工作台专用 Key', 'error');
       return;
     }
+    if (retryingWorks.current.has(item.id)) return;
+    retryingWorks.current.add(item.id);
     try {
       const job = await createStudioJob({
         api_key: studioKey,
@@ -713,12 +716,21 @@ export function StudioPage({ notify }: Props) {
         source: item.source === 'agent' ? 'agent' : 'studio',
         reference_images: item.referenceImages ?? [],
       });
+      setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      if (item.source === 'agent') {
+        setAgentMessages((previous) => previous.map((message) => {
+          const jobIds = message.jobIds?.map((id) => item.id === `${id}-failed` ? job.id : id);
+          return jobIds?.includes(job.id) ? { ...message, jobIds } : message;
+        }));
+      }
+      setLightboxWork((work) => work?.id === item.id ? null : work);
       await deleteStudioWork(item.id);
       setWorks((prev) => prev.filter((w) => w.id !== item.id));
-      setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
       notify('已保留原提示词与参考图重新加入生成队列', 'info');
     } catch (e) {
       notify(normalizeErrorMessage((e as Error).message), 'error');
+    } finally {
+      retryingWorks.current.delete(item.id);
     }
   };
 
@@ -1644,7 +1656,7 @@ export function StudioPage({ notify }: Props) {
                         setLightboxWork(item);
                       }}
                       className={`surface-card group relative flex h-28 overflow-hidden rounded-2xl transition ${
-                        batchMode || !isFailed ? 'cursor-pointer' : ''
+                        'cursor-pointer'
                       } ${
                         isSelected
                           ? 'border-blue-500 ring-2 ring-blue-500/35'
@@ -2116,7 +2128,21 @@ export function StudioPage({ notify }: Props) {
                                 key={img.id}
                                 className="rounded-xl border border-rose-500/30 bg-rose-500/8 p-2.5 text-[11px] text-rose-600 dark:text-rose-300"
                               >
-                                生成失败：{img.errorMessage || '请重试'}
+                                <button
+                                  type="button"
+                                  className="block w-full truncate text-left hover:underline"
+                                  onClick={() => setLightboxWork(img)}
+                                >
+                                  生成失败 · 查看详情
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-secondary mt-2 px-2 py-1 text-[11px]"
+                                  onClick={() => void handleRetryWork(img)}
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  重新生成
+                                </button>
                               </div>
                             ) : (
                               <div
@@ -2813,13 +2839,18 @@ export function StudioPage({ notify }: Props) {
           <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.95fr)]">
             {/* Left Stage: Image + Overlay Ratio/Size & Quick Download */}
             <div className="relative flex min-h-[280px] items-center justify-center bg-neutral-100 p-4 sm:min-h-[460px] dark:bg-[#0D0E12]">
-              <SafeImage
+              {lightboxWork.status === 'failed' ? (
+                <div className="flex flex-col items-center gap-2 text-rose-600 dark:text-rose-300">
+                  <AlertCircle className="h-8 w-8" />
+                  <span className="text-sm font-semibold">生成失败</span>
+                </div>
+              ) : <SafeImage
                 src={lightboxWork.imageDataUrl}
                 alt={lightboxWork.prompt}
                 fallbackSize="md"
                 className="max-h-[72vh] w-full rounded-xl object-contain"
                 fallbackClassName="flex h-64 w-full flex-col items-center justify-center"
-              />
+              />}
               <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
                 <span className="font-mono-num rounded-md bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
                   {lightboxWork.aspectRatio || sizeToRatio(lightboxWork.size)}
@@ -2828,7 +2859,7 @@ export function StudioPage({ notify }: Props) {
                   {lightboxWork.size}
                 </span>
               </div>
-              <Tooltip content="下载原图">
+              {lightboxWork.imageDataUrl && <Tooltip content="下载原图">
                 <button
                   type="button"
                   onClick={() => handleDownload(lightboxWork)}
@@ -2836,7 +2867,7 @@ export function StudioPage({ notify }: Props) {
                 >
                   <Download className="h-4 w-4" />
                 </button>
-              </Tooltip>
+              </Tooltip>}
             </div>
 
             {/* Right Panel: Input Content, Parameters Grid, Actions */}
@@ -2946,10 +2977,7 @@ export function StudioPage({ notify }: Props) {
                   {lightboxWork.status === 'failed' && (
                     <button
                       type="button"
-                      onClick={() => {
-                        void handleRetryWork(lightboxWork);
-                        setLightboxWork(null);
-                      }}
+                      onClick={() => void handleRetryWork(lightboxWork)}
                       className="btn-primary h-9 flex-1 gap-1.5 px-3 text-xs"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
@@ -2964,14 +2992,14 @@ export function StudioPage({ notify }: Props) {
                     <RotateCcw className="h-3.5 w-3.5" />
                     复用配置
                   </button>
-                  <button
+                  {lightboxWork.imageDataUrl && <button
                     type="button"
                     onClick={() => handleUseAsReference(lightboxWork)}
                     className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[10px] border border-emerald-500/35 bg-emerald-500/12 px-3 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                   >
                     <Pencil className="h-3.5 w-3.5" />
                     编辑输出
-                  </button>
+                  </button>}
                   <button
                     type="button"
                     onClick={() => void handleSingleDeleteClick(lightboxWork)}

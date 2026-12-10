@@ -3448,10 +3448,11 @@ async fn studio_create_job(
     if let Some(m) = req.moderation.as_deref().filter(|s| *s != "auto") {
         payload_map.insert("moderation".into(), json!(m));
     }
-    if let Some(ar) = req.aspect_ratio.as_deref().filter(|s| *s != "auto") {
+    let seedream = matches!(model.as_str(), "seedream-5.5-text" | "seedream-5.5-edit");
+    if !seedream && let Some(ar) = req.aspect_ratio.as_deref().filter(|s| *s != "auto") {
         payload_map.insert("aspect_ratio".into(), json!(ar));
     }
-    if let Some(res) = req.resolution.as_deref().filter(|s| !s.is_empty()) {
+    if !seedream && let Some(res) = req.resolution.as_deref().filter(|s| !s.is_empty()) {
         payload_map.insert("resolution".into(), json!(res));
     }
     if let Some(tl) = req.thinking_level.as_deref().filter(|s| *s != "auto") {

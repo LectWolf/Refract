@@ -165,7 +165,7 @@ export function resolveImageCapabilities(modelId: string): ImageModelCapabilitie
     outputFormats: gpt26Plus ? ['png', 'jpeg', 'webp', 'svg', 'gif'] : ['png', 'jpeg', 'webp'],
     supportsBackground: true,
     backgrounds: ['auto', 'transparent', 'opaque'],
-    supportsModeration: true,
+    supportsModeration: !/^seedream-5\.5-(?:text|edit)$/.test(modelId),
     moderations: ['auto', 'low'],
     supportsThinkingLevel: false,
     thinkingLevels: [],
