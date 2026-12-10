@@ -42,6 +42,22 @@ async fn remember_response(state: &AppState, key: &ApiKeySnapshot, group: Uuid, 
     }
 }
 
+async fn remember_platform_session(
+    state: &AppState,
+    key: Option<&str>,
+    redis_key: Option<&str>,
+    expected: Option<&str>,
+    account: &str,
+) {
+    if let Some(key) = key
+        && state.router.remember_routed_session(key, expected, account)
+        && let (Some(redis), Some(redis_key)) = (&state.redis, redis_key)
+    {
+        let _ = redis.set_ephemeral(redis_key, account,
+            refract_router::scheduler::ACCOUNT_STICKY_TTL.as_secs()).await;
+    }
+}
+
 fn stored_response_id(value: &Value) -> Option<&str> {
     if value["status"] != "completed" || value["store"] == false {
         return None;
@@ -978,12 +994,13 @@ fn apply_overload_cooldown(
     now: DateTime<Utc>,
 ) -> bool {
     if error.http_status < 500
-        || ![error.message.as_str(), raw].iter().any(|message| {
+        || !(error.upstream_code.as_deref() == Some("server_is_overloaded")
+            || [error.message.as_str(), raw].iter().any(|message| {
             let message = message.to_ascii_lowercase();
             message.contains("currently overloaded")
                 || message.contains("servers are overloaded")
                 || message.contains("server is overloaded")
-        })
+        }))
     {
         return false;
     }
@@ -2053,8 +2070,8 @@ fn sort_self_accounts(
         let account = &candidate.0;
         let weight = refract_router::load_adjusted_weight(account.weight,
             state.active_account_conc(&account.id), account.concurrency_limit.unwrap_or(0));
-        let tier = (account.role != refract_router::AccountRole::Primary, account.priority,
-            sticky != Some(account.id.as_str()));
+        let tier = (account.role != refract_router::AccountRole::Primary,
+            sticky != Some(account.id.as_str()), account.priority);
         if weight == 0 && sticky != Some(account.id.as_str()) {
             return None;
         }
@@ -2134,6 +2151,7 @@ async fn try_self_accounts_chat(
             })
             .collect()
     };
+    let sticky_key = sticky_key.filter(|_| required_account_id.is_none());
     let sticky = sticky_key.as_deref().and_then(|key| state.router.session_account(key, Instant::now()));
     let bound_account = required_account_id.or(sticky.as_deref());
     let candidates = sort_self_accounts(state, candidates, bound_account);
@@ -2159,12 +2177,6 @@ async fn try_self_accounts_chat(
             }) || state.is_model_marked_unsupported(&acc.id, model) {
                 continue;
             }
-        }
-        if required_account_id.is_none() && sticky.is_none()
-            && let Some(key) = sticky_key.as_ref()
-            && state.router.session_account(key, Instant::now()).is_none()
-        {
-            state.router.remember_session(key.clone(), acc.id.clone(), Instant::now());
         }
         let mut acc_conc_guard = Some(conc_guard);
 
@@ -2238,6 +2250,8 @@ async fn try_self_accounts_chat(
                         let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
+                        let sticky_key_c = sticky_key.clone();
+                        let previous_binding = sticky.clone();
 
                         tokio::spawn(async move {
                             let _keep_acc_conc = taken_conc_guard;
@@ -2247,6 +2261,11 @@ async fn try_self_accounts_chat(
                                     &req_img_meta_c,
                                 );
                                 let err_ref = report.terminal_error.as_ref();
+                                if err_ref.is_none() && report.barrier == FirstByteBarrier::Committed
+                                    && let Some(key) = sticky_key_c.as_deref()
+                                {
+                                    state_c.router.remember_routed_session(key, previous_binding.as_deref(), &acc_id_str);
+                                }
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
                                 let redacted_upstream_msg =
                                     err_ref.map(|e| redact_sensitive_text(&e.message));
@@ -2402,9 +2421,8 @@ async fn try_self_accounts_chat(
 
             match call_res {
                 Ok(resp) => {
-                    if required_account_id.is_none() && let Some(key) = sticky_key
-                    {
-                        state.router.remember_session(key, acc.id.clone(), Instant::now());
+                    if !stream && let Some(key) = sticky_key.as_deref() {
+                        state.router.remember_routed_session(key, sticky.as_deref(), &acc.id);
                     }
                     return Ok(resp);
                 }
@@ -3003,9 +3021,11 @@ async fn execute_chat_request_inner(
         require_vision: false,
         require_image: false,
     };
+    let session_key = sticky_key.as_deref().filter(|_| required_account.is_none());
 
     for attempt in 0..8 {
         let now = Instant::now();
+        let previous_binding = session_key.and_then(|key| state.router.session_account(key, now));
         let mut decision = match state.router.select_account_with_sticky(&route_req, &failover.excluded, now, redis_sticky_account.as_deref()) {
             Ok(d) => d,
             Err(e) => {
@@ -3242,14 +3262,6 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "续接参数无法发送到原渠道");
             continue;
         }
-        if required_account.is_none()
-            && redis_sticky_account.is_none()
-            && let Some(key) = &sticky_key
-            && state.router.session_account(key, Instant::now()).is_none()
-        {
-            state.router.remember_session(key.clone(), decision.account_id.clone(), Instant::now());
-        }
-
         if decision.role == AccountRole::Backup && required_account.is_none() && !failover.recorded {
             let blockers = state.router.primary_blockers(
                 &route_req, &failover.primary_failures, &decision.account_id, now,
@@ -3329,6 +3341,9 @@ async fn execute_chat_request_inner(
                         let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
+                        let session_key_c = session_key.map(str::to_owned);
+                        let redis_sticky_key_c = redis_sticky_key.clone();
+                        let previous_binding_c = previous_binding.clone();
 
                         tokio::spawn(async move {
                             let _keep_acc_conc = taken_conc_guard;
@@ -3339,6 +3354,10 @@ async fn execute_chat_request_inner(
                                 );
                                 let has_err = report.terminal_error.is_some();
                                 let err_ref = report.terminal_error.as_ref();
+                                if !has_err && report.barrier == FirstByteBarrier::Committed {
+                                    remember_platform_session(&state_c, session_key_c.as_deref(),
+                                        redis_sticky_key_c.as_deref(), previous_binding_c.as_deref(), &acc_id_str).await;
+                                }
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
                                 let redacted_upstream_msg =
                                     err_ref.map(|e| redact_sensitive_text(&e.message));
@@ -3591,16 +3610,9 @@ async fn execute_chat_request_inner(
 
             match call_res {
                 Ok(resp) => {
-                    if required_account.is_none()
-                        && let Some(key) = &sticky_key
-                        && (!decision.sticky_hit || state.router.session_account(key, Instant::now())
-                            .is_none_or(|bound| bound == decision.account_id))
-                    {
-                        state.router.remember_session(key.clone(), decision.account_id.clone(), Instant::now());
-                        if let (Some(redis), Some(redis_key)) = (&state.redis, &redis_sticky_key) {
-                            let _ = redis.set_ephemeral(redis_key, &decision.account_id,
-                                refract_router::scheduler::ACCOUNT_STICKY_TTL.as_secs()).await;
-                        }
+                    if !stream || is_compact_stream_bridge {
+                        remember_platform_session(&state, session_key, redis_sticky_key.as_deref(),
+                            previous_binding.as_deref(), &decision.account_id).await;
                     }
                     return resp;
                 }
@@ -4979,7 +4991,9 @@ mod tests {
         let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
         record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&context_error), 12).await;
         assert!(state.records.read().await.accounts["oauth_stream"].overload_until.is_none());
-        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&sse), 12).await;
+        let coded_overload = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "Please retry.")
+            .with_upstream_meta(Some("server_is_overloaded".into()), None, None);
+        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&coded_overload), 12).await;
         record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", None, 12).await;
         let guard = state.records.read().await;
         let oauth = &guard.accounts["oauth_stream"];

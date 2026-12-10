@@ -145,6 +145,10 @@ impl RouterEngine {
         self.sticky.set(key, id, ACCOUNT_STICKY_TTL, now);
     }
 
+    pub fn remember_routed_session(&self, key: &str, expected: Option<&str>, id: &str) -> bool {
+        self.sticky.set_if_current(key, expected, id, ACCOUNT_STICKY_TTL, Instant::now())
+    }
+
     pub fn set_temp_unschedulable(
         &self,
         account_id: &str,
@@ -408,23 +412,17 @@ impl RouterEngine {
             .and_then(|key| self.sticky.get(key, now).or_else(|| persisted_sticky.map(str::to_owned)))
             .and_then(|id| guard.accounts.get(&id))
             .filter(|slot| is_slot_ready(slot, true));
-        let prefer_sticky = |slot: &AccountSlot, higher_available: bool| {
+        let sticky_decision = |slot: &AccountSlot| {
             let (upstream_protocol, execution_path, _) = candidate(slot)?;
-            if higher_available {
-                return None;
-            }
             Some(RouteDecision {
                 account_id: slot.id.clone(), group_id: req.group_id.clone(),
                 role: slot.role, upstream_protocol, execution_path, sticky_hit: true,
             })
         };
 
-        // Prefer the bound account within the same pool and priority.
+        // Keep established sessions within their eligible pool across numeric priority changes.
         if let Some(slot) = sticky_slot.filter(|slot| pinned.is_some_and(|ids| ids.contains(&slot.id)))
-            && let Some(decision) = prefer_sticky(slot, pinned_slots().any(|peer| {
-                peer.priority < slot.priority
-                    && is_slot_ready(peer, false) && candidate(peer).is_some()
-            }))
+            && let Some(decision) = sticky_decision(slot)
         {
             return Ok(decision);
         }
@@ -436,11 +434,11 @@ impl RouterEngine {
             return Ok(decision);
         }
         if let Some(slot) = sticky_slot
-            && let Some(decision) = prefer_sticky(slot, guard.accounts.values().any(|peer| {
-                (peer.role == AccountRole::Backup, peer.priority)
-                    < (slot.role == AccountRole::Backup, slot.priority)
+            && (slot.role == AccountRole::Primary || !guard.accounts.values().any(|peer| {
+                peer.role == AccountRole::Primary
                     && is_slot_ready(peer, false) && candidate(peer).is_some()
             }))
+            && let Some(decision) = sticky_decision(slot)
         {
             return Ok(decision);
         }

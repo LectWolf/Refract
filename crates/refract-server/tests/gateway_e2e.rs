@@ -217,6 +217,13 @@ async fn responses_continuation_stays_with_the_original_account() {
     | {
         let calls = upstream_calls.clone();
         async move {
+            if request["input"] == "overloaded fixture" {
+                return ([("content-type", "text/event-stream")], concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                    "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+                    "\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded.\"}}}\n\n",
+                )).into_response();
+            }
             if let Some(id) = request["previous_response_id"].as_str() {
                 calls.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(account, "original");
@@ -239,7 +246,8 @@ async fn responses_continuation_stays_with_the_original_account() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    let app = build_app(AppState::new_local("admin-secret"));
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
     let post = |path: &str, key: &str, payload: Value| {
         Request::post(path).header("Authorization", format!("Bearer {key}"))
             .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap()
@@ -257,6 +265,13 @@ async fn responses_continuation_stays_with_the_original_account() {
         }
         post("/v1/responses", DEFAULT_LOCAL_DEV_KEY, payload)
     };
+    let session_request = |session: &str, input: &str, stream: bool| {
+        let mut request = post("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
+            "model":"affinity-fixture", "input":input, "stream":stream, "store":false,
+        }));
+        request.headers_mut().insert("x-refract-session", session.parse().unwrap());
+        request
+    };
 
     let price = post("/admin/prices", "admin-secret", json!({
         "model_id": "affinity-fixture", "enabled": true,
@@ -264,13 +279,33 @@ async fn responses_continuation_stays_with_the_original_account() {
                  "cache_read_per_m_nano": 0, "cache_write_5m_per_m_nano": 0, "cache_write_1h_per_m_nano": 0},
     }));
     assert_eq!(app.clone().oneshot(price).await.unwrap().status(), StatusCode::OK);
-    assert_eq!(app.clone().oneshot(account("original", 0, true)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(account("original", 100, true)).await.unwrap().status(), StatusCode::OK);
     let response = app.clone().oneshot(request(None, true)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(read_body_string(response).await.contains("resp_original"));
 
-    assert_eq!(app.clone().oneshot(account("original", 5, true)).await.unwrap().status(), StatusCode::OK);
-    assert_eq!(app.clone().oneshot(account("replacement", 0, true)).await.unwrap().status(), StatusCode::OK);
+    let response = app.clone().oneshot(session_request("established", "hello", true)).await.unwrap();
+    assert!(read_body_string(response).await.contains("resp_original"));
+    let response = app.clone().oneshot(session_request("failed", "overloaded fixture", true)).await.unwrap();
+    let body = read_body_string(response).await;
+    assert!(body.contains("partial") && body.contains("server_is_overloaded"));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while state.active_account_conc("original") != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+
+    assert_eq!(app.clone().oneshot(account("replacement", 10, true)).await.unwrap().status(), StatusCode::OK);
+    let response = app.clone().oneshot(session_request("established", "hello", false)).await.unwrap();
+    assert!(read_body_string(response).await.contains("resp_original"));
+    let response = app.clone().oneshot(session_request("failed", "hello", false)).await.unwrap();
+    assert!(read_body_string(response).await.contains("resp_replacement"));
+    state.router.set_overload_until("replacement", Some(chrono::Utc::now().timestamp() + 300));
+    let response = app.clone().oneshot(session_request("during-cooldown", "hello", false)).await.unwrap();
+    assert!(read_body_string(response).await.contains("resp_original"));
+    state.router.set_overload_until("replacement", None);
+    let response = app.clone().oneshot(session_request("during-cooldown", "hello", false)).await.unwrap();
+    assert!(read_body_string(response).await.contains("resp_original"));
     let response = app.clone().oneshot(request(None, false)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(read_body_string(response).await.contains("resp_replacement"));
@@ -278,7 +313,7 @@ async fn responses_continuation_stays_with_the_original_account() {
     let response = app.clone().oneshot(request(Some("resp_original"), false)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(read_body_string(response).await.contains("resp_original"));
-    assert_eq!(app.clone().oneshot(account("original", 5, false)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(account("original", 100, false)).await.unwrap().status(), StatusCode::OK);
     assert_eq!(app.clone().oneshot(request(Some("resp_original"), false)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(app.clone().oneshot(request(Some("resp_unknown"), false)).await.unwrap().status(), StatusCode::BAD_REQUEST);
     assert_eq!(continuations.load(Ordering::Relaxed), 1);
