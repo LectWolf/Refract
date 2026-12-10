@@ -9214,7 +9214,7 @@ async fn test_account_connection_inner(
 
     if req.model_sample && req.stream_sample {
         let (_, builder) = account_test_request(
-            &client, &runtime, &auth_headers, proto, &effective_model, prompt_text, true, true,
+            &client, &runtime, &auth_headers, proto, &effective_model, prompt_text, AccountTestKind::StreamingSample,
         );
         return stream_account_model_sample(state, id, builder, proto, mode, effective_model, started).await;
     }
@@ -9449,6 +9449,13 @@ fn completed_responses_test_text(event: &Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountTestKind {
+    Connection,
+    ModelSample,
+    StreamingSample,
+}
+
 fn account_test_request(
     client: &reqwest::Client,
     runtime: &UpstreamAccountRuntime,
@@ -9456,13 +9463,13 @@ fn account_test_request(
     proto: Protocol,
     effective_model: &str,
     prompt_text: &str,
-    model_sample: bool,
-    stream_sample: bool,
+    kind: AccountTestKind,
 ) -> (String, reqwest::RequestBuilder) {
     use refract_upstream::probe::CONNECTION_TEST_OUTPUT_TOKENS;
 
     let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
-    let is_stream = stream_sample || proto == Protocol::OpenAiResponses;
+    let model_sample = kind != AccountTestKind::Connection;
+    let is_stream = kind == AccountTestKind::StreamingSample || proto == Protocol::OpenAiResponses;
     let output_tokens = if model_sample { 4096 } else { CONNECTION_TEST_OUTPUT_TOKENS };
     let url = runtime
         .endpoint
@@ -9565,6 +9572,7 @@ async fn run_single_account_test(
     prompt_text: &str,
     model_sample: bool,
 ) -> SingleAccountTestOutcome {
+    let kind = if model_sample { AccountTestKind::ModelSample } else { AccountTestKind::Connection };
     let (url, builder) = account_test_request(
         client,
         runtime,
@@ -9572,8 +9580,7 @@ async fn run_single_account_test(
         proto,
         effective_model,
         prompt_text,
-        model_sample,
-        false,
+        kind,
     );
     let resp = match builder.send().await {
         Ok(r) => r,
@@ -16333,8 +16340,7 @@ mod tests {
                 proto,
                 "gpt-4o",
                 prompt,
-                true,
-                true,
+                super::AccountTestKind::StreamingSample,
             );
             let response = super::stream_account_model_sample(
                 crate::state::AppState::new_local("test-admin"),
@@ -16377,8 +16383,7 @@ mod tests {
             proto,
             "gpt-4o",
             "fixture",
-            true,
-            true,
+            super::AccountTestKind::StreamingSample,
         );
         let response = super::stream_account_model_sample(
             crate::state::AppState::new_local("test-admin"),

@@ -1079,10 +1079,9 @@ async fn handle_upstream_account_failure(
         let mut refresh_oauth = false;
         let mut handled_by_constraint = false;
 
-        if apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, acc.pool_mode) {
-            persist = true;
-            handled_by_constraint = true;
-        } else if apply_overload_cooldown(acc, err, &body_lower, now) {
+        if apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, acc.pool_mode)
+            || apply_overload_cooldown(acc, err, &body_lower, now)
+        {
             persist = true;
             handled_by_constraint = true;
         } else if acc.pool_mode {

@@ -577,29 +577,28 @@ impl RouterEngine {
             .map(|g| g.failback_policy.clone())
             .unwrap_or_default();
 
-        if let Some(slot) = guard.accounts.get_mut(account_id) {
-            if let AccountHealth::ProbingFailback {
+        if let Some(slot) = guard.accounts.get_mut(account_id)
+            && let AccountHealth::ProbingFailback {
                 since,
                 attempt,
                 reason: prev_reason,
                 probe_error,
                 ..
             } = &slot.health
-            {
-                if healthy {
-                    slot.health = AccountHealth::Healthy;
-                    return;
-                }
-                let next_attempt = attempt.saturating_add(1);
-                let next_probe_at = now + policy.interval_for_attempt(next_attempt);
-                slot.health = AccountHealth::ProbingFailback {
-                    since: *since,
-                    attempt: next_attempt,
-                    next_probe_at,
-                    reason: prev_reason.clone(),
-                    probe_error: reason.or_else(|| probe_error.clone()),
-                };
+        {
+            if healthy {
+                slot.health = AccountHealth::Healthy;
+                return;
             }
+            let next_attempt = attempt.saturating_add(1);
+            let next_probe_at = now + policy.interval_for_attempt(next_attempt);
+            slot.health = AccountHealth::ProbingFailback {
+                since: *since,
+                attempt: next_attempt,
+                next_probe_at,
+                reason: prev_reason.clone(),
+                probe_error: reason.or_else(|| probe_error.clone()),
+            };
         }
     }
 }
