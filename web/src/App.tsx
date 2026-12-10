@@ -967,7 +967,7 @@ export function App() {
     : '';
   const hasUnreadAnnouncement = Boolean(latestAnnStamp && latestAnnStamp !== bellSeenStamp);
   const versionBadge = version && (
-    <span className="font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
+    <span className="hidden shrink-0 font-mono-num text-[11px] text-neutral-500 md:inline-flex dark:text-neutral-400">
       {isAdmin ? (
         <button
           type="button"
