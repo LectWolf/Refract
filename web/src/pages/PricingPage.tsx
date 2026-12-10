@@ -50,6 +50,7 @@ interface Props {
 }
 
 interface EditableTimeWindow {
+  weekdaysOnly?: boolean;
   label: string;
   startHour: string;
   endHour: string;
@@ -246,6 +247,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         startHour: String(w.start_hour),
         endHour: String(w.end_hour),
         multiplier: String(Number((w.multiplier_bps / 10000).toFixed(4))),
+        weekdaysOnly: w.weekdays_only,
       })),
     );
     setContextTiers(
@@ -398,6 +400,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         start_hour: s,
         end_hour: e,
         multiplier_bps: Math.round(mul * 10000),
+          weekdays_only: w.weekdaysOnly,
       });
     }
 
@@ -748,7 +751,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                                     {windows.map((w, idx) => (
                                       <div key={idx} className="flex justify-between">
                                         <span className="text-neutral-500">
-                                          {w.label || '时段'} ({formatHourWindow(w.start_hour, w.end_hour)})
+                                          {w.label || '时段'} ({w.weekdays_only ? '周一至周五 ' : ''}{formatHourWindow(w.start_hour, w.end_hour)})
                                         </span>
                                         <span className="font-mono-num font-semibold">
                                           {formatMultiplierBadge(w.multiplier_bps)}
@@ -871,7 +874,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                                         {windows.map((w, idx) => (
                                           <div key={idx} className="flex justify-between">
                                             <span className="text-neutral-500">
-                                              {w.label || '时段'} ({formatHourWindow(w.start_hour, w.end_hour)})
+                                              {w.label || '时段'} ({w.weekdays_only ? '周一至周五 ' : ''}{formatHourWindow(w.start_hour, w.end_hour)})
                                             </span>
                                             <span className="font-mono-num font-semibold">
                                               {formatMultiplierBadge(w.multiplier_bps)}
@@ -1646,6 +1649,15 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+                    <div className="col-span-full">
+                      <Checkbox
+                        checked={w.weekdaysOnly ?? false}
+                        onChange={(weekdaysOnly) => setTimeWindows((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, weekdaysOnly } : row)),
+                        )}
+                        label="仅周一至周五"
+                      />
                     </div>
                   </div>
                 ))}

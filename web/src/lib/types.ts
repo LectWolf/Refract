@@ -408,6 +408,7 @@ export type PricingMode =
   | { mode: 'hybrid'; token: TokenPriceCny; image: ImagePriceCny };
 
 export interface TimeWindowMultiplier {
+  weekdays_only?: boolean;
   label: string;
   start_hour: number;
   end_hour: number;

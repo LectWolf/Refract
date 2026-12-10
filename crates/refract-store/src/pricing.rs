@@ -215,6 +215,7 @@ pub struct TimeWindowMultiplier {
     pub start_hour: u8,
     pub end_hour: u8,
     pub multiplier_bps: u32,
+    pub weekdays_only: bool,
 }
 
 impl Default for TimeWindowMultiplier {
@@ -224,6 +225,7 @@ impl Default for TimeWindowMultiplier {
             start_hour: 0,
             end_hour: 24,
             multiplier_bps: 10_000,
+            weekdays_only: false,
         }
     }
 }
@@ -699,11 +701,14 @@ impl PricingCatalog {
         };
 
         let raw_base = tier_adjusted + web_search_nano;
-        let bj_hour = ((utc_timestamp_secs + 8 * 3600).rem_euclid(86_400) / 3600) as u8;
+        let bj_timestamp = utc_timestamp_secs.saturating_add(8 * 3600);
+        let bj_hour = (bj_timestamp.rem_euclid(86_400) / 3600) as u8;
+        // January 1, 1970 was Thursday, the fourth day of the ISO week.
+        let bj_weekday = (bj_timestamp.div_euclid(86_400) + 3).rem_euclid(7) < 5;
         let time_multiplier_bps = rule
             .time_windows
             .iter()
-            .find(|w| w.matches_bj_hour(bj_hour))
+            .find(|w| (!w.weekdays_only || bj_weekday) && w.matches_bj_hour(bj_hour))
             .map(|w| w.multiplier_bps)
             .unwrap_or(10_000);
 
@@ -1010,12 +1015,14 @@ mod tests {
                     start_hour: 22,
                     end_hour: 6, // overnight 22:00..06:00 UTC+8
                     multiplier_bps: 5_000,
+                    weekdays_only: false,
                 },
                 TimeWindowMultiplier {
                     label: "白天高峰".into(),
                     start_hour: 9,
                     end_hour: 12,
                     multiplier_bps: 15_000,
+                    weekdays_only: true,
                 },
             ],
             context_tiers: vec![
@@ -1067,6 +1074,11 @@ mod tests {
             .unwrap();
         assert_eq!(peak_cost.time_multiplier_bps, 15_000);
         assert_eq!(peak_cost.total_nano_cny, cny_to_nano(1.05));
+        let saturday_cost = catalog
+            .calculate_cost_at("deepseek-flash", &long_128k, 10_000, 10_000, 2 * 86_400 + 2 * 3600)
+            .unwrap();
+        assert_eq!(saturday_cost.time_multiplier_bps, 10_000);
+        assert_eq!(saturday_cost.total_nano_cny, cny_to_nano(0.70));
 
         // 4. Context >= 200K during overnight off-peak UTC+8 01:00 (17:00 UTC -> 61200s) -> 0.5x off-peak
         let long_200k = NormalizedUsage::from_openai(250_000, 50_000, 100_000, 0);

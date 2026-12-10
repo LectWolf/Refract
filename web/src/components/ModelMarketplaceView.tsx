@@ -147,7 +147,7 @@ export function ModelPriceSummary({
               {rule.time_windows!.map((w, idx) => (
                 <div key={idx} className="flex justify-between">
                   <span className="text-neutral-500">
-                    {w.label} ({formatHourWindow(w.start_hour, w.end_hour)})
+                    {w.label} ({w.weekdays_only ? '周一至周五 ' : ''}{formatHourWindow(w.start_hour, w.end_hour)})
                   </span>
                   <span className="font-mono-num font-semibold">
                     {formatMultiplierBadge(w.multiplier_bps)}
@@ -267,7 +267,7 @@ export function ModelPriceSummary({
               {rule.time_windows!.map((w, idx) => (
                 <div key={idx} className="flex justify-between">
                   <span className="text-neutral-500">
-                    {w.label} ({formatHourWindow(w.start_hour, w.end_hour)})
+                    {w.label} ({w.weekdays_only ? '周一至周五 ' : ''}{formatHourWindow(w.start_hour, w.end_hour)})
                   </span>
                   <span className="font-mono-num font-semibold">
                     {formatMultiplierBadge(w.multiplier_bps)}
