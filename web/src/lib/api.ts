@@ -668,13 +668,16 @@ export async function getGroupStatusMonitor(
   return apiFetch(`/api/monitor/groups?range=${encodeURIComponent(range)}`, { signal }, 'user');
 }
 
+interface AccountTestRequest {
+  mode: 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini' | 'image' | 'protocol';
+  model?: string;
+  prompt?: string;
+  model_sample?: boolean;
+}
+
 export async function testAccountConnection(
   id: string,
-  payload: {
-    mode: 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini' | 'image' | 'protocol';
-    model?: string;
-    prompt?: string;
-  },
+  payload: AccountTestRequest,
 ): Promise<AccountTestResult> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/test`, {
     method: 'POST',
@@ -1949,11 +1952,7 @@ export async function deleteUserSelfAccount(id: string): Promise<void> {
 
 export async function testUserSelfAccountConnection(
   id: string,
-  payload: {
-    mode: 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini' | 'image' | 'protocol';
-    model?: string;
-    prompt?: string;
-  },
+  payload: AccountTestRequest,
 ): Promise<AccountTestResult> {
   return apiFetch(
     `/api/user/accounts/${encodeURIComponent(id)}/test`,

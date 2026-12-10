@@ -1,5 +1,5 @@
-import { CheckCircle2, Info, Loader2, Play, RefreshCw, XCircle } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Copy, Info, Loader2, Play, RefreshCw, XCircle } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ModelIcon } from './ModelIcon';
 import { PlatformIcon } from './PlatformIcon';
 import { Dialog } from './ui/Dialog';
@@ -24,8 +24,10 @@ interface ChannelTestModalProps {
   accountLabel?: string;
 }
 
-type TestTab = 'chat' | 'image' | 'protocol';
+type TestTab = 'chat' | 'model' | 'image' | 'protocol';
 type ChatMode = 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini';
+const SAMPLE_SLOTS = [0, 1, 2] as const;
+type SampleResult = AccountTestResult | 'running' | undefined;
 
 function defaultChatMode(account: NonNullable<ChannelTestModalProps['account']>): ChatMode {
   if (account.runtime.endpoint.base_url.toLowerCase().includes('/backend-api/codex')) return 'responses';
@@ -60,6 +62,9 @@ export function ChannelTestModal({
   const [prompt, setPrompt] = useState('');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountTestResult | null>(null);
+  const [samplePrompts, setSamplePrompts] = useState(['', '', '']);
+  const [sampleResults, setSampleResults] = useState<SampleResult[]>([]);
+  const runVersion = useRef(0);
 
   const modelChoices = useMemo(() => {
     if (!account) return [];
@@ -81,30 +86,74 @@ export function ChannelTestModal({
     if (!open || !account) return;
     setResult(null);
     setPrompt('');
+    setSamplePrompts(['', '', '']);
+    setSampleResults([]);
+    setRunning(false);
     setCustomModel('');
     setSyncedModels(null);
     setChatProto(defaultChatMode(account));
     setTab(account.platform === 'image' ? 'image' : 'chat');
     setSelectedModel('');
+    return () => { runVersion.current += 1; };
   }, [open, account]);
 
   const preferredModel = tab === 'protocol' ? '' : modelChoices.find((model) => isImageModelId(model) === (tab === 'image')) ?? '';
   const effectiveModel = modelChoices.includes(selectedModel) ? selectedModel : preferredModel;
 
   const effectiveMode: ChatMode | 'image' | 'protocol' =
-    tab === 'chat' ? chatProto : tab;
+    tab === 'model' && chatProto === 'responses_ws'
+      ? 'responses'
+      : tab === 'chat' || tab === 'model' ? chatProto : tab;
+
+  const handleCopyOutput = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify?.('已复制回复', 'success');
+    } catch {
+      onNotify?.('复制失败，请选中文本后手动复制', 'error');
+    }
+  };
 
   const handleRunTest = async () => {
-    if (!account) return;
+    if (!account || running) return;
+    const version = ++runVersion.current;
+    const model = customModel.trim() || effectiveModel || undefined;
     setRunning(true);
     setResult(null);
     try {
-      const modelToSend = customModel.trim() || effectiveModel || undefined;
+      if (tab === 'model') {
+        const prompts = samplePrompts.map((text) => text.trim());
+        setSampleResults(prompts.map((text) => text ? 'running' : undefined));
+        await Promise.all(prompts.map(async (text, index) => {
+          if (!text) return;
+          let sample: AccountTestResult;
+          try {
+            sample = await testConnection(account.id, {
+              mode: effectiveMode,
+              model,
+              prompt: text,
+              model_sample: true,
+            });
+          } catch (error) {
+            sample = {
+              ok: false,
+              mode: effectiveMode,
+              latency_ms: 0,
+              error: normalizeErrorMessage((error as Error).message),
+            };
+          }
+          if (version === runVersion.current) {
+            setSampleResults((current) => current.map((item, slot) => slot === index ? sample : item));
+          }
+        }));
+        return;
+      }
       const res = await testConnection(account.id, {
         mode: effectiveMode,
-        model: modelToSend,
+        model,
         prompt: prompt.trim() || undefined,
       });
+      if (version !== runVersion.current) return;
       setResult(res);
       if (effectiveMode === 'protocol') {
         onProbed?.();
@@ -118,6 +167,7 @@ export function ChannelTestModal({
         );
       }
     } catch (e) {
+      if (version !== runVersion.current) return;
       const msg = normalizeErrorMessage((e as Error).message);
       setResult({
         ok: false,
@@ -126,7 +176,7 @@ export function ChannelTestModal({
         error: msg,
       });
     } finally {
-      setRunning(false);
+      if (version === runVersion.current) setRunning(false);
     }
   };
 
@@ -149,8 +199,8 @@ export function ChannelTestModal({
       open={open}
       onClose={onClose}
       title={account ? `测试连接 · ${account.name}` : '测试连接'}
-      description={`直接向该${accountLabel}发起对话、生图或协议测试，测试请求免平台扣费。`}
-      maxWidthClass="max-w-2xl"
+      description={`测试请求直接发往该${accountLabel}，上游可能计费。`}
+      maxWidthClass={tab === 'model' ? 'max-w-6xl' : 'max-w-2xl'}
     >
       {account && (
         <div className="space-y-4 text-xs">
@@ -179,21 +229,24 @@ export function ChannelTestModal({
               layoutId="channel-test-mode"
               size="sm"
               fullWidth
+              className="flex-wrap [&>button]:basis-[40%] sm:[&>button]:basis-0"
               value={tab}
               onChange={(v) => {
+                if (running) return;
                 setTab(v as TestTab);
                 setSelectedModel('');
                 setResult(null);
               }}
               options={[
-                { value: 'chat', label: '测试对话模型' },
-                { value: 'image', label: '测试生图接口' },
-                { value: 'protocol', label: '测试多协议接口' },
+                { value: 'chat', label: '对话测试' },
+                { value: 'model', label: '模型测试' },
+                { value: 'image', label: '生图测试' },
+                { value: 'protocol', label: '协议检测' },
               ]}
             />
           </div>
 
-          {tab === 'chat' && (
+          {(tab === 'chat' || tab === 'model') && (
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] text-neutral-500">请求格式：</span>
               {(
@@ -204,13 +257,14 @@ export function ChannelTestModal({
                   { id: 'anthropic', label: 'Claude Messages' },
                   { id: 'gemini', label: 'Gemini' },
                 ] as const
-              ).map((item) => (
+              ).filter((item) => tab !== 'model' || item.id !== 'responses_ws').map((item) => (
                 <button
                   key={item.id}
                   type="button"
+                  disabled={running}
                   onClick={() => setChatProto(item.id)}
                   className={`h-7 rounded-lg border px-2.5 text-[11px] font-medium transition ${
-                    chatProto === item.id
+                    effectiveMode === item.id
                       ? 'border-emerald-500/60 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                       : 'border-neutral-200/80 text-neutral-600 hover:border-neutral-300 dark:border-white/10 dark:text-neutral-300'
                   }`}
@@ -263,6 +317,7 @@ export function ChannelTestModal({
                 </span>
                 <FormInput
                   value={customModel}
+                  disabled={running}
                   onChange={(e) => setCustomModel(e.target.value)}
                   placeholder={
                     tab === 'image'
@@ -275,7 +330,7 @@ export function ChannelTestModal({
             </div>
           </div>
 
-          {tab !== 'protocol' && (
+          {(tab === 'chat' || tab === 'image') && (
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 测试提示词（可选，留空使用轻量默认探针）
@@ -293,6 +348,54 @@ export function ChannelTestModal({
             </div>
           )}
 
+          {tab === 'model' && (
+            <div className="grid gap-3 md:grid-cols-3">
+              {SAMPLE_SLOTS.map((index) => {
+                const sample = sampleResults[index];
+                const outcome = sample === 'running' ? undefined : sample;
+                const output = outcome?.output_text;
+                return (
+                  <section key={index} className="min-w-0 space-y-3 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="font-semibold text-neutral-900 dark:text-neutral-100">样本 {index + 1}</h3>
+                      <span className={outcome && !outcome.ok ? 'text-rose-600 dark:text-rose-400' : 'text-neutral-500 dark:text-neutral-400'}>
+                        {sample === 'running' ? '生成中…' : outcome ? (outcome.ok ? `${outcome.latency_ms} ms` : '失败') : '待测'}
+                      </span>
+                    </div>
+                    <textarea
+                      aria-label={`样本 ${index + 1} 提示词`}
+                      placeholder="粘贴样本提示词"
+                      value={samplePrompts[index]}
+                      disabled={running}
+                      onChange={(event) => {
+                        const text = event.target.value;
+                        setSamplePrompts((current) => current.map((value, slot) => slot === index ? text : value));
+                        setSampleResults((current) => current.map((value, slot) => slot === index ? undefined : value));
+                      }}
+                      className="input-field min-h-32 w-full resize-y p-2.5 text-xs"
+                    />
+                    <div className="space-y-2 border-t border-neutral-200 pt-3 dark:border-white/10" aria-live="polite">
+                      <div className="flex items-center justify-between gap-2 text-neutral-500 dark:text-neutral-400">
+                        <span>回复</span>
+                        {output && (
+                          <button type="button" onClick={() => void handleCopyOutput(output)} className="inline-flex items-center gap-1 text-emerald-700 hover:underline dark:text-emerald-300">
+                            <Copy className="h-3.5 w-3.5" />复制
+                          </button>
+                        )}
+                      </div>
+                      {outcome?.error && <p className="break-words text-rose-600 dark:text-rose-400">{outcome.error}</p>}
+                      {output && (
+                        <div className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-neutral-100 p-2.5 text-neutral-800 dark:bg-white/5 dark:text-neutral-100">
+                          {output}
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+
           {/* Run Action */}
           <div className="flex items-center justify-end gap-2">
             <button type="button" onClick={onClose} className="btn-secondary h-9 px-4 text-xs">
@@ -300,7 +403,7 @@ export function ChannelTestModal({
             </button>
             <button
               type="button"
-              disabled={running}
+              disabled={running || (tab === 'model' && !samplePrompts.some((text) => text.trim()))}
               onClick={handleRunTest}
               className="btn-primary h-9 px-4 text-xs"
             >
@@ -312,7 +415,7 @@ export function ChannelTestModal({
               ) : (
                 <>
                   <Play className="h-3.5 w-3.5" />
-                  <span>立即发送测试</span>
+                  <span>{tab === 'model' ? '并发测试' : '立即发送测试'}</span>
                 </>
               )}
             </button>
@@ -369,7 +472,12 @@ export function ChannelTestModal({
 
               {result.output_text && (
                 <div className="rounded-lg border border-neutral-200/80 bg-white/80 p-3 dark:border-white/10 dark:bg-[#0D0E13]">
-                  <div className="mb-1 text-[10px] font-medium text-neutral-400">上游返回内容</div>
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[10px] font-medium text-neutral-400">
+                    <span>上游返回内容</span>
+                    <button type="button" onClick={() => void handleCopyOutput(result.output_text!)} className="inline-flex items-center gap-1 text-emerald-700 hover:underline dark:text-emerald-300">
+                      <Copy className="h-3.5 w-3.5" />复制
+                    </button>
+                  </div>
                   <div className="whitespace-pre-wrap break-words text-xs text-neutral-800 dark:text-neutral-100">
                     {result.output_text}
                   </div>

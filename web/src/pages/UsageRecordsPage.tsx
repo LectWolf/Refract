@@ -917,7 +917,11 @@ export function UsageRecordsPage({
           <div className="flex items-center gap-6">
             <button
               type="button"
-              onClick={() => setActiveTab('details')}
+              onClick={() => {
+                setActiveTab('details');
+                setPage(1);
+                if (statusFilter === 'err') setStatusFilter('all');
+              }}
               className={`relative flex items-center gap-2 py-3.5 text-xs font-semibold transition ${
                 activeTab === 'details'
                   ? 'text-teal-600 dark:text-teal-400'
@@ -932,7 +936,11 @@ export function UsageRecordsPage({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('errors')}
+              onClick={() => {
+                setActiveTab('errors');
+                setPage(1);
+                if (statusFilter === 'ok') setStatusFilter('all');
+              }}
               className={`relative flex items-center gap-2 py-3.5 text-xs font-semibold transition ${
                 activeTab === 'errors'
                   ? 'text-rose-600 dark:text-rose-400'
@@ -1660,20 +1668,39 @@ export function UsageRecordsPage({
                     key={item.id}
                     type="button"
                     onClick={() => setSelectedError(item)}
-                    className="block w-full space-y-1.5 p-3.5 text-left text-xs transition hover:bg-rose-500/[0.04]"
+                    className="block w-full min-w-0 space-y-2 p-3.5 text-left text-xs transition hover:bg-rose-500/[0.04]"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 font-mono-num font-semibold text-neutral-900 dark:text-neutral-50">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="inline-flex min-w-0 items-start gap-1.5 font-mono-num font-semibold text-neutral-900 dark:text-neutral-50">
                         <ModelIcon model={item.model} size={13} />
-                        {item.model}
+                        <span className="[overflow-wrap:anywhere]">{item.model}</span>
                       </span>
-                      <span className="font-mono-num rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
+                      <span className="font-mono-num shrink-0 rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
                         HTTP {item.status_code} · 不计费
                       </span>
                     </div>
-                    <div className="truncate text-[11px] text-neutral-600 dark:text-neutral-300">
+                    <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      <span>{ERROR_CATEGORY_LABELS[item.error_category || 'other'] || '请求异常'}</span>
+                      {item.group_name && <span className="[overflow-wrap:anywhere]">{item.group_name}</span>}
+                      <span>{formatRequestModeLabel(item)}</span>
+                      <span>{formatLatencyFigure(item.total_duration_ms)}</span>
+                    </div>
+                    <div className="leading-relaxed text-neutral-700 [overflow-wrap:anywhere] dark:text-neutral-200">
                       {item.user_error_message || '请求未成功，点击查看详情'}
                     </div>
+                    <div className="flex flex-wrap justify-between gap-x-2 gap-y-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      <time dateTime={item.created_at} className="font-mono-num">
+                        {new Date(item.created_at).toLocaleString('zh-CN', { hour12: false })}
+                      </time>
+                      <span className="font-medium text-teal-600 dark:text-teal-400">详情</span>
+                    </div>
+                    {(item.api_key_name || (showAdminScopeCols && (item.username || item.email || item.account_name))) && (
+                      <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px] text-neutral-500 [overflow-wrap:anywhere] dark:text-neutral-400">
+                        {item.api_key_name && <span>密钥 {item.api_key_name}</span>}
+                        {showAdminScopeCols && (item.email || item.username) && <span>{item.email || item.username}</span>}
+                        {showAdminScopeCols && item.account_name && <span>{item.account_name}</span>}
+                      </div>
+                    )}
                   </button>
                 ))
               )}
@@ -2393,14 +2420,14 @@ function DimensionCard({
           暂无统计样本
         </div>
       ) : (
-        <div className="space-y-3">
-          <div className="grid grid-cols-12 text-[10px] font-medium text-neutral-400">
+        <div role="region" aria-label={title} tabIndex={0} className="max-h-80 space-y-3 overflow-y-auto overscroll-y-contain pr-1">
+          <div className="sticky top-0 z-10 grid grid-cols-12 bg-white py-1 text-[10px] font-medium text-neutral-500 dark:bg-[#141417] dark:text-neutral-400">
             <span className="col-span-5">名称</span>
             <span className="col-span-2 text-right">请求</span>
             <span className="col-span-2 text-right">Token</span>
             <span className="col-span-3 text-right">实际 / 标准</span>
           </div>
-          {items.slice(0, 6).map((item, idx) => {
+          {items.map((item, idx) => {
             const name = item[labelKey] || '-';
             const val = metric === 'tokens' ? item.tokens : item.actual_cost_nano_cny;
             const pct = totalMetric > 0 ? (val / totalMetric) * 100 : 0;
@@ -2416,7 +2443,7 @@ function DimensionCard({
                   <span className="font-mono-num col-span-2 text-right text-neutral-700 dark:text-neutral-200">
                     {formatCompactTokens(item.tokens)}
                   </span>
-                  <span className="font-mono-num col-span-3 text-right">
+                  <span className="font-mono-num col-span-3 text-right [overflow-wrap:anywhere]">
                     <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                       {formatCnyShort(item.actual_cost_nano_cny)}
                     </span>

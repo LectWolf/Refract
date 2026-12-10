@@ -1372,6 +1372,39 @@ export function StudioPage({ notify }: Props) {
     a.click();
   };
 
+  const handleCopyImage = async (item: StudioWorkItem) => {
+    try {
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+        notify('当前浏览器无法复制图片，可以下载原图', 'error');
+        return;
+      }
+      const png = (async () => {
+        const response = await fetch(item.imageDataUrl);
+        if (!response.ok) throw new Error('读取图片失败');
+        const blob = await response.blob();
+        if (blob.type === 'image/png') return blob;
+        const image = await createImageBitmap(blob);
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext('2d');
+          if (!context) throw new Error('读取图片失败');
+          context.drawImage(image, 0, 0);
+          return await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob((value) => value ? resolve(value) : reject(new Error('转换图片失败')), 'image/png');
+          });
+        } finally {
+          image.close();
+        }
+      })();
+      await Promise.all([png, navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])]);
+      notify('已复制图片', 'success');
+    } catch {
+      notify('复制图片失败，可以下载原图', 'error');
+    }
+  };
+
   const handleReuseParams = (item: StudioWorkItem) => {
     selectModel('gallery', item.model);
     if (item.size === 'auto') {
@@ -2892,15 +2925,30 @@ export function StudioPage({ notify }: Props) {
                   {lightboxWork.size}
                 </span>
               </div>
-              {lightboxWork.imageDataUrl && <Tooltip content="下载原图">
-                <button
-                  type="button"
-                  onClick={() => handleDownload(lightboxWork)}
-                  className="absolute top-3 right-3 flex h-8 w-8 items-center justify-center rounded-lg bg-black/60 text-white backdrop-blur-xs transition hover:bg-black/80"
-                >
-                  <Download className="h-4 w-4" />
-                </button>
-              </Tooltip>}
+              {lightboxWork.imageDataUrl && (
+                <div className="absolute top-3 right-3 flex items-center gap-1.5">
+                  <Tooltip content="复制图片">
+                    <button
+                      type="button"
+                      aria-label="复制图片"
+                      onClick={() => void handleCopyImage(lightboxWork)}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg bg-black/60 text-white backdrop-blur-xs transition hover:bg-black/80"
+                    >
+                      <Copy className="h-4 w-4" />
+                    </button>
+                  </Tooltip>
+                  <Tooltip content="下载原图">
+                    <button
+                      type="button"
+                      aria-label="下载原图"
+                      onClick={() => handleDownload(lightboxWork)}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg bg-black/60 text-white backdrop-blur-xs transition hover:bg-black/80"
+                    >
+                      <Download className="h-4 w-4" />
+                    </button>
+                  </Tooltip>
+                </div>
+              )}
             </div>
 
             {/* Right Panel: Input Content, Parameters Grid, Actions */}

@@ -4458,23 +4458,25 @@ fn aggregate_events(events: &[&RequestChargeEvent]) -> (Value, Vec<Value>, Vec<V
         }
         b.hit_sum += hit;
 
-        let m = by_model.entry(ev.model.clone()).or_insert(ModelAgg {
-            requests: 0,
-            revenue_nano: 0,
-            upstream_cost_nano: 0,
-            profit_nano: 0,
-            tokens: 0,
-            ttft_sum: 0,
-            ttft_cnt: 0,
-        });
-        m.requests += 1;
-        m.revenue_nano += rev;
-        m.upstream_cost_nano += up_cost;
-        m.profit_nano += prof;
-        m.tokens += ev_tokens;
-        if let Some(t) = ev.metrics.ttft_ms {
-            m.ttft_sum += t;
-            m.ttft_cnt += 1;
+        if ev.error_kind.is_none() && ev.status_code < 400 {
+            let m = by_model.entry(ev.model.clone()).or_insert(ModelAgg {
+                requests: 0,
+                revenue_nano: 0,
+                upstream_cost_nano: 0,
+                profit_nano: 0,
+                tokens: 0,
+                ttft_sum: 0,
+                ttft_cnt: 0,
+            });
+            m.requests += 1;
+            m.revenue_nano += rev;
+            m.upstream_cost_nano += up_cost;
+            m.profit_nano += prof;
+            m.tokens += ev_tokens;
+            if let Some(t) = ev.metrics.ttft_ms {
+                m.ttft_sum += t;
+                m.ttft_cnt += 1;
+            }
         }
 
         let p_key = serde_json::to_value(ev.ingress_protocol)
@@ -9081,6 +9083,8 @@ struct TestAccountConnectionReq {
     mode: Option<String>,
     model: Option<String>,
     prompt: Option<String>,
+    #[serde(default)]
+    model_sample: bool,
 }
 
 async fn test_account_connection_inner(
@@ -9105,6 +9109,16 @@ async fn test_account_connection_inner(
 
     let mode = req.mode.as_deref().unwrap_or("chat").trim().to_ascii_lowercase();
     let started = std::time::Instant::now();
+
+    if req.model_sample
+        && (!matches!(mode.as_str(), "chat" | "responses" | "anthropic" | "gemini")
+            || req.prompt.as_deref().is_none_or(|prompt| prompt.trim().is_empty()))
+    {
+        return error_to_http_response(
+            &CanonicalError::bad_request("模型测试需要填写样本提示词并选择文本协议"),
+            Protocol::OpenAiChat,
+        );
+    }
 
     if mode == "protocol" {
         match probe_account_protocols_internal(&state, &id, req.model.as_deref(), None, true).await
@@ -9185,6 +9199,7 @@ async fn test_account_connection_inner(
         proto,
         &effective_model,
         prompt_text,
+        req.model_sample,
     )
     .await;
 
@@ -9199,6 +9214,7 @@ async fn test_account_connection_inner(
         fallback_note,
     ) = if !primary_attempt.ok
         && mode == "chat"
+        && !req.model_sample
         && !is_codex
         && matches!(primary_attempt.status_code, Some(400 | 404 | 405))
         && runtime
@@ -9218,6 +9234,7 @@ async fn test_account_connection_inner(
             Protocol::OpenAiResponses,
             &effective_model,
             prompt_text,
+            false,
         )
         .await;
         if fallback_attempt.ok {
@@ -9399,9 +9416,13 @@ async fn run_single_account_test(
     proto: Protocol,
     effective_model: &str,
     prompt_text: &str,
+    model_sample: bool,
 ) -> SingleAccountTestOutcome {
+    use refract_upstream::probe::CONNECTION_TEST_OUTPUT_TOKENS;
+
     let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
     let is_stream = proto == Protocol::OpenAiResponses;
+    let output_tokens = if model_sample { 4096 } else { CONNECTION_TEST_OUTPUT_TOKENS };
     let url = runtime
         .endpoint
         .resolve_url(proto, Some(effective_model), is_stream);
@@ -9419,27 +9440,39 @@ async fn run_single_account_test(
             "size": "1024x1024",
             "response_format": "b64_json",
         }),
-        Protocol::OpenAiResponses => json!({
-            "model": effective_model,
-            "instructions": "You are a helpful coding assistant.",
-            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": prompt_text }] }],
-            "stream": true,
-            "store": false,
-        }),
+        Protocol::OpenAiResponses => {
+            let mut payload = json!({
+                "model": effective_model,
+                "input": [{ "role": "user", "content": [{ "type": "input_text", "text": prompt_text }] }],
+                "stream": true,
+                "store": false,
+            });
+            if !model_sample || is_codex {
+                payload["instructions"] = json!(if model_sample {
+                    "Follow the user's instructions."
+                } else {
+                    "You are a helpful coding assistant."
+                });
+            }
+            if model_sample && !is_codex {
+                payload["max_output_tokens"] = json!(output_tokens);
+            }
+            payload
+        }
         Protocol::AnthropicMessages => json!({
             "model": effective_model,
-            "max_tokens": 32,
+            "max_tokens": output_tokens,
             "messages": [{ "role": "user", "content": prompt_text }],
             "stream": false,
         }),
         Protocol::GeminiGenAi | Protocol::GeminiImage => json!({
             "contents": [{ "role": "user", "parts": [{ "text": prompt_text }] }],
-            "generationConfig": { "maxOutputTokens": 32 },
+            "generationConfig": { "maxOutputTokens": output_tokens },
         }),
         Protocol::OpenAiChat => json!({
             "model": effective_model,
             "messages": [{ "role": "user", "content": prompt_text }],
-            "max_tokens": 32,
+            "max_tokens": output_tokens,
             "stream": false,
         }),
     };
@@ -9451,7 +9484,13 @@ async fn run_single_account_test(
     };
     let mut builder = client
         .post(&url)
-        .timeout(std::time::Duration::from_secs(if proto == Protocol::OpenAiImage { 60 } else { 25 }))
+        .timeout(std::time::Duration::from_secs(if model_sample {
+            120
+        } else if proto == Protocol::OpenAiImage {
+            60
+        } else {
+            25
+        }))
         .header("User-Agent", &ua)
         .json(&payload);
     if is_codex || proto == Protocol::OpenAiResponses {
@@ -9488,7 +9527,17 @@ async fn run_single_account_test(
 
     let status_code = resp.status().as_u16();
     let ok = resp.status().is_success();
-    let text = resp.text().await.unwrap_or_default();
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(error) => return SingleAccountTestOutcome {
+            ok: false,
+            status_code: Some(status_code),
+            url,
+            output_text: None,
+            image_data_url: None,
+            error: Some(format!("读取上游响应失败：{error}")),
+        },
+    };
     let parsed: Option<Value> = serde_json::from_str(&text).ok();
 
     let output_text = parsed
@@ -9555,7 +9604,11 @@ async fn run_single_account_test(
     });
 
     let error = if ok {
-        None
+        if model_sample && output_text.as_deref().is_none_or(|text| text.trim().is_empty()) {
+            Some("上游未返回可复制的文本".to_string())
+        } else {
+            None
+        }
     } else {
         Some(
             parsed
@@ -9569,7 +9622,7 @@ async fn run_single_account_test(
     };
 
     SingleAccountTestOutcome {
-        ok,
+        ok: error.is_none(),
         status_code: Some(status_code),
         url,
         output_text,
@@ -9942,7 +9995,8 @@ async fn account_stats_response(
     let mut w_7d = WinAgg::default();
     let mut w_all = WinAgg::default();
     let mut models: HashMap<String, ModelAgg> = HashMap::new();
-    let mut recent_errors: Vec<Value> = Vec::new();
+    let mut recent_errors = Vec::new();
+    let recent_error_limit = 5;
 
     let batches = state.mem_logs.batches.lock().await;
     for ev in batches.iter().flatten().rev() {
@@ -9978,7 +10032,14 @@ async fn account_stats_response(
                 + ev.usage.cache_write_1h_tokens
                 + ev.usage.output_tokens;
             entry.cost_nano += ev.cost.total_nano_cny;
-        } else if recent_errors.len() < 8 {
+        } else if (recent_errors.len() < recent_error_limit
+            || recent_errors.last().is_some_and(|(last, _)| ts > *last))
+            && !crate::pipeline::is_client_availability_ignored_error(
+                ev.status_code,
+                ev.error_kind.as_deref(),
+                ev.upstream_error_message.as_deref().or(ev.upstream_error_detail.as_deref()),
+            )
+        {
             let message = if owner_id.is_some() {
                 crate::pipeline::sanitize_user_error(
                     ev.status_code,
@@ -9989,13 +10050,15 @@ async fn account_stats_response(
                 ev.upstream_error_message.clone().or_else(|| ev.error_kind.clone())
                     .unwrap_or_else(|| format!("HTTP {}", ev.status_code))
             };
-            recent_errors.push(json!({
+            recent_errors.push((ts, json!({
                 "id": ev.request_id,
                 "created_at": ts,
                 "model": ev.model,
                 "status_code": ev.upstream_status_code.unwrap_or(ev.status_code),
                 "message": message,
-            }));
+            })));
+            recent_errors.sort_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
+            recent_errors.truncate(recent_error_limit);
         }
     }
     drop(batches);
@@ -10038,7 +10101,7 @@ async fn account_stats_response(
             "all": w_all.to_json(),
         },
         "top_models": top_models,
-        "recent_errors": recent_errors,
+        "recent_errors": recent_errors.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
         "buckets": buckets,
     }))
     .into_response()
@@ -15973,6 +16036,46 @@ mod tests {
         let base = format!("http://{address}/v1/responses");
         assert!(super::probe_responses_websocket(&client, &base, &[], "supported", "test").await.is_ok());
         assert!(super::probe_responses_websocket(&client, &base, &[], "unsupported", "test").await.is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn model_sample_keeps_its_prompt_and_uses_a_larger_output_budget() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock_upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"][0]["content"].as_str().unwrap();
+                let budget = body["max_tokens"].as_u64().unwrap();
+                Json(json!({"choices": [{"message": {"content": format!("{prompt} / {budget}")}}]}))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, mock_upstream).await.unwrap(); });
+        let runtime = refract_upstream::UpstreamAccountRuntime {
+            account_id: "model-sample-fixture".to_string(),
+            public_only: false,
+            endpoint: refract_ir::ProtocolEndpointConfig::new(format!("http://{address}")),
+            capabilities: refract_ir::CapabilityFlags::default(),
+            proxy: refract_upstream::AccountProxyConfig::default(),
+            profile: refract_upstream::ProfileKind::default(),
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (model_sample, expected) in [(false, "fixture / 32"), (true, "fixture / 4096")] {
+            let outcome = super::run_single_account_test(
+                &client,
+                &runtime,
+                &[],
+                refract_ir::Protocol::OpenAiChat,
+                "gpt-4o",
+                "fixture",
+                model_sample,
+            ).await;
+            assert!(outcome.ok, "{:?}", outcome.error);
+            assert_eq!(outcome.output_text.as_deref(), Some(expected));
+        }
         task.abort();
     }
 

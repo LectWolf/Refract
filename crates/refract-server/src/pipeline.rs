@@ -959,6 +959,29 @@ fn apply_temporary_account_rule(
     true
 }
 
+fn apply_overload_cooldown(
+    account: &mut crate::state::AccountAdminRecord,
+    error: &CanonicalError,
+    raw: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    if error.http_status < 500
+        || ![error.message.as_str(), raw].iter().any(|message| {
+            let message = message.to_ascii_lowercase();
+            message.contains("currently overloaded")
+                || message.contains("servers are overloaded")
+                || message.contains("server is overloaded")
+        })
+    {
+        return false;
+    }
+    let until = now + chrono::Duration::minutes(5);
+    if account.overload_until.is_none_or(|current| until > current) {
+        account.overload_until = Some(until);
+    }
+    true
+}
+
 async fn record_stream_account_outcome(
     state: &AppState,
     account_id: &str,
@@ -992,7 +1015,11 @@ async fn apply_stream_account_rule(state: &AppState, account_id: &str, error: &C
     let updated = {
         let mut guard = state.records.write().await;
         let Some(account) = guard.accounts.get_mut(account_id) else { return; };
-        if !apply_temporary_account_rule(account, error, &message, "", Utc::now(), true) {
+        let now = Utc::now();
+        if !apply_temporary_account_rule(account, error, &message, "", now, true)
+            && !(account.credential_kind == "oauth:ChatGptCodex"
+                && apply_overload_cooldown(account, error, "", now))
+        {
             return;
         }
         account.clone()
@@ -1043,18 +1070,8 @@ async fn handle_upstream_account_failure(
         if apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, acc.pool_mode) {
             persist = true;
             handled_by_constraint = true;
-        } else if body_lower.contains("currently overloaded")
-            || body_lower.contains("servers are overloaded")
-            || body_lower.contains("server is overloaded")
-            || msg_lower.contains("currently overloaded")
-        {
-            let until = now + chrono::Duration::minutes(5);
-            if acc.overload_until.is_none_or(|current| until > current) {
-                acc.overload_until = Some(until);
-                acc.temp_unschedulable_reason =
-                    Some("上游服务过载 · 暂停 5 分钟".to_string());
-                persist = true;
-            }
+        } else if apply_overload_cooldown(acc, err, &body_lower, now) {
+            persist = true;
             handled_by_constraint = true;
         } else if acc.pool_mode {
             acc.pool_failure_timestamps
@@ -1647,7 +1664,8 @@ pub fn classify_channel_error(
         return "context_limit";
     }
     if is_model_unsupported_error(status_code, &msg_l)
-        || matches!(kind_l.as_str(), "modelnotfound" | "model_not_found")
+        || matches!(kind_l.as_str(), "modelnotfound" | "model_not_found"
+            | "modelpricenotconfigured" | "model_price_not_configured")
     {
         return "model_unsupported";
     }
@@ -1672,6 +1690,7 @@ pub fn classify_channel_error(
         || status_code == 422
         || kind_l.contains("badrequest")
         || kind_l.contains("invalidrequest")
+        || (status_code < 500 && msg_l.trim() == "the provider rejected this request.")
         || msg_l.contains("invalid request")
         || msg_l.contains("missing required")
     {
@@ -4796,7 +4815,27 @@ mod tests {
         assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &http).await.0);
         assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
         apply_stream_account_rule(&state, "acc_pool", &sse).await;
+        {
+            let mut guard = state.records.write().await;
+            let mut oauth = mk_acc("oauth_stream", false);
+            oauth.owner_tenant_id = Some(Uuid::now_v7());
+            oauth.credential_kind = "oauth:ChatGptCodex".into();
+            oauth.temp_unschedulable_enabled = false;
+            oauth.temp_unschedulable_rules.clear();
+            guard.accounts.insert(oauth.id.clone(), oauth);
+        }
+        let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
+        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&context_error), 12).await;
+        assert!(state.records.read().await.accounts["oauth_stream"].overload_until.is_none());
+        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&sse), 12).await;
+        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", None, 12).await;
         let guard = state.records.read().await;
+        let oauth = &guard.accounts["oauth_stream"];
+        let until = oauth.overload_until.unwrap();
+        assert!(until >= start + chrono::Duration::minutes(5));
+        assert!(until <= Utc::now() + chrono::Duration::minutes(5));
+        assert!(!self_account_available(oauth, "gpt-4o", start));
+        assert!(self_account_available(oauth, "gpt-4o", until));
         for id in ["acc_std", "acc_pool"] {
             let account = &guard.accounts[id];
             let until = account.temp_unschedulable_until.unwrap();

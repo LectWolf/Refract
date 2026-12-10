@@ -336,7 +336,9 @@ pub async fn execute_balance_probe(
     })
 }
 
-/// Sends a minimal probe to verify whether an upstream account supports `protocol`.
+pub const CONNECTION_TEST_OUTPUT_TOKENS: u32 = 32;
+
+/// Sends a short probe to verify whether an upstream account supports `protocol`.
 ///
 /// Text protocols try streaming first because some relays require it, then retry rejected
 /// request formats with a non-streaming request.
@@ -389,7 +391,7 @@ pub async fn probe_single_protocol(
             let plain_body = json!({
                 "model": model,
                 "stream": false,
-                "max_output_tokens": 1,
+                "max_output_tokens": CONNECTION_TEST_OUTPUT_TOKENS,
                 "input": "ping"
             });
             if let ProbeAttempt::Supported = send_protocol_probe_request(
@@ -418,19 +420,19 @@ pub async fn probe_single_protocol(
         Protocol::OpenAiChat => json!({
             "model": model,
             "stream": stream,
-            "max_tokens": 1,
+            "max_tokens": CONNECTION_TEST_OUTPUT_TOKENS,
             "messages": [{ "role": "user", "content": "ping" }]
         }),
         Protocol::OpenAiResponses => unreachable!("handled above"),
         Protocol::AnthropicMessages => json!({
             "model": model,
             "stream": stream,
-            "max_tokens": 1,
+            "max_tokens": CONNECTION_TEST_OUTPUT_TOKENS,
             "messages": [{ "role": "user", "content": "ping" }]
         }),
         Protocol::GeminiGenAi | Protocol::GeminiImage => json!({
             "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
-            "generationConfig": { "maxOutputTokens": 1 }
+            "generationConfig": { "maxOutputTokens": CONNECTION_TEST_OUTPUT_TOKENS }
         }),
         Protocol::OpenAiImage => json!({
             "model": model,
@@ -712,6 +714,7 @@ mod tests {
                 let accept = if streaming { "text/event-stream" } else { "application/json" };
                 assert!(request.starts_with(&format!("post {path} http/1.1\r\n")));
                 assert!(request.contains(&format!("accept: {accept}\r\n")));
+                assert!(request.contains("\"max_tokens\":32"));
                 let response = format!("HTTP/1.1 {response}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
                 sock.write_all(response.as_bytes()).await.unwrap();
             }

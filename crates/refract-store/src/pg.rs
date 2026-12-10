@@ -95,19 +95,29 @@ impl PgStore {
         sqlx::query_as::<_, OverviewTotals>(
             "SELECT date_bin(CASE WHEN $3 THEN interval '1 day' ELSE interval '1 hour' END,
                         created_at, TIMESTAMPTZ '1970-01-01 00:00:00+08') AS bucket,
-                    model, ingress_protocol AS protocol, count(*) AS requests,
-                    coalesce(sum(cost_nano_cny), 0)::bigint AS revenue,
-                    coalesce(sum(upstream_cost_nano_cny), 0)::bigint AS upstream_cost,
-                    coalesce(sum(uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
-                        + cache_write_1h_tokens + output_tokens), 0)::bigint AS tokens,
-                    floor(avg(ttft_ms))::bigint AS avg_ttft_ms,
+                    model, ingress_protocol AS protocol,
+                    CASE WHEN GROUPING(model) = 0 THEN count(*) FILTER (WHERE ok) ELSE count(*) END AS requests,
+                    coalesce(CASE WHEN GROUPING(model) = 0 THEN sum(cost_nano_cny) FILTER (WHERE ok)
+                        ELSE sum(cost_nano_cny) END, 0)::bigint AS revenue,
+                    coalesce(CASE WHEN GROUPING(model) = 0 THEN sum(upstream_cost_nano_cny) FILTER (WHERE ok)
+                        ELSE sum(upstream_cost_nano_cny) END, 0)::bigint AS upstream_cost,
+                    coalesce(CASE WHEN GROUPING(model) = 0 THEN sum(used_tokens) FILTER (WHERE ok)
+                        ELSE sum(used_tokens) END, 0)::bigint AS tokens,
+                    floor(CASE WHEN GROUPING(model) = 0 THEN avg(ttft_ms) FILTER (WHERE ok)
+                        ELSE avg(ttft_ms) END)::bigint AS avg_ttft_ms,
                     coalesce(avg(coalesce(cache_read_tokens::float8 / nullif(uncached_input_tokens
                         + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0)), 0) AS cache_hit_rate,
                     count(*) FILTER (WHERE execution_path = 'FastPath') AS fast_paths,
                     count(*) FILTER (WHERE execution_path = 'IrPath') AS ir_paths,
                     count(*) FILTER (WHERE status_code >= 400 OR error_kind IS NOT NULL) AS errors
-             FROM request_logs WHERE created_at >= $1 AND created_at < $2
-             GROUP BY GROUPING SETS ((bucket), (model), (ingress_protocol), ())",
+             FROM (
+                 SELECT *, status_code < 400 AND error_kind IS NULL AS ok,
+                     uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
+                         + cache_write_1h_tokens + output_tokens AS used_tokens
+                 FROM request_logs WHERE created_at >= $1 AND created_at < $2
+             ) AS sample
+             GROUP BY GROUPING SETS ((bucket), (model), (ingress_protocol), ())
+             HAVING GROUPING(model) = 1 OR count(*) FILTER (WHERE ok) > 0",
         )
         .bind(start)
         .bind(end)
