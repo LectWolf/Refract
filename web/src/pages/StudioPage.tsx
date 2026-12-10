@@ -222,7 +222,7 @@ export function StudioPage({ notify }: Props) {
   const [count, setCount] = useState('1');
   const [outputFormat, setOutputFormat] = useState('png');
   const [bgMode, setBgMode] = useState('auto');
-  const [moderation, setModeration] = useState('auto');
+  const [moderation, setModeration] = useState('low');
   const [thinkingLevel, setThinkingLevel] = useState('auto');
   const [showMoreOpts, setShowMoreOpts] = useState(false);
   const [prompt, setPrompt] = useState('');
@@ -1640,10 +1640,8 @@ export function StudioPage({ notify }: Props) {
                           toggleWorkSelection(item.id);
                           return;
                         }
-                        if (!isFailed) {
-                          setCopiedPrompt(false);
-                          setLightboxWork(item);
-                        }
+                        setCopiedPrompt(false);
+                        setLightboxWork(item);
                       }}
                       className={`surface-card group relative flex h-28 overflow-hidden rounded-2xl transition ${
                         batchMode || !isFailed ? 'cursor-pointer' : ''
@@ -1659,7 +1657,7 @@ export function StudioPage({ notify }: Props) {
                       {isFailed ? (
                         <div className="relative flex h-28 w-28 shrink-0 flex-col items-center justify-center gap-1 overflow-hidden bg-rose-500/[0.08] p-2 text-center">
                           <AlertCircle className="h-5 w-5 text-rose-500" />
-                          <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-300">
+                            <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-300">
                             生成失败
                           </span>
                           {(item.referenceImages?.length ?? 0) > 0 && (
@@ -2875,6 +2873,11 @@ export function StudioPage({ notify }: Props) {
                   </button>
                 </div>
 
+                {lightboxWork.status === 'failed' && (
+                  <div className="rounded-xl border border-rose-500/25 bg-rose-500/8 p-3 text-xs leading-relaxed text-rose-700 dark:text-rose-300">
+                    {lightboxWork.errorMessage || '图像生成失败，请重试'}
+                  </div>
+                )}
                 <p className="max-h-28 overflow-y-auto text-sm leading-relaxed font-semibold text-neutral-900 dark:text-neutral-50">
                   {lightboxWork.prompt}
                 </p>
@@ -2940,6 +2943,19 @@ export function StudioPage({ notify }: Props) {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {lightboxWork.status === 'failed' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleRetryWork(lightboxWork);
+                        setLightboxWork(null);
+                      }}
+                      className="btn-primary h-9 flex-1 gap-1.5 px-3 text-xs"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      重新生成
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleReuseParams(lightboxWork)}

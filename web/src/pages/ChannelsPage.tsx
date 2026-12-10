@@ -85,7 +85,7 @@ import {
   updateAccountProxy,
   upsertAccount,
 } from '../lib/api';
-import { compareAccountNames, formatCnyShort, formatCompactTokens, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { formatCnyShort, formatCompactTokens, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import { SubscriptionCosts } from '../components/SubscriptionCosts';
 import type {
   AccountAdminRecord,
@@ -121,6 +121,8 @@ interface Props {
 
 type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'command_code' | 'open_design' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
+
+const channelNameOrder = new Intl.Collator('en-US');
 
 function isUserOwnedChannel({ account, owner_tenant_id }: AccountWithHealth) {
   return Boolean(owner_tenant_id ?? account.owner_tenant_id);
@@ -742,7 +744,9 @@ export function ChannelsPage({
         acc.runtime.endpoint.base_url.toLowerCase().includes(q)
       );
     }).sort((a, b) =>
-      Number(isUserOwnedChannel(a)) - Number(isUserOwnedChannel(b)) || compareAccountNames(a.account, b.account),
+      Number(isUserOwnedChannel(a)) - Number(isUserOwnedChannel(b))
+      || channelNameOrder.compare(a.account.name, b.account.name)
+      || a.account.id.localeCompare(b.account.id),
     );
   }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter, pending, statusNow]);
 

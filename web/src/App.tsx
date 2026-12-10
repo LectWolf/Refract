@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import { createPortal } from 'react-dom';
 import {
   Activity,
+  ArrowUpCircle,
   Bell,
   ChevronDown,
   Coins,
@@ -31,6 +32,7 @@ import {
 import { MarkdownView } from './components/MarkdownView';
 import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
 import { PrismLogo } from './components/PrismLogo';
+import { VersionDialog } from './components/VersionDialog';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
 import { Dialog } from './components/ui/Dialog';
 import { LoadingSkeleton } from './components/ui/LoadingSkeleton';
@@ -39,6 +41,7 @@ import { UNDO_WINDOW_MS } from './lib/pendingDeletion';
 import { Tooltip } from './components/ui/Tooltip';
 import {
   ApiError,
+  checkAdminVersion,
   getAdminToken,
   getAuthMe,
   getOverview,
@@ -74,6 +77,7 @@ import type {
   SettingsData,
   SiteSettings,
   TenantRecord,
+  VersionCheckResult,
 } from './lib/types';
 function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
   let pending: ReturnType<typeof load> | undefined;
@@ -299,6 +303,10 @@ export function App() {
 
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [version, setVersion] = useState<{ version: string; repo_url: string } | null>(null);
+  const [versionOpen, setVersionOpen] = useState(false);
+  const [versionCheck, setVersionCheck] = useState<VersionCheckResult | null>(null);
+  const [checkingVersion, setCheckingVersion] = useState(false);
+  const [versionError, setVersionError] = useState<string | null>(null);
   const adminRequests = useRef(new Map<string, { session: string; pending?: Promise<void>; fetchedAt?: number; settled?: boolean }>());
   const adminRefreshRun = useRef(0);
   const [groups, setGroups] = useState<GroupConfig[]>([]);
@@ -626,6 +634,35 @@ export function App() {
     return () => { active = false; };
   }, [isConsole]);
 
+  useEffect(() => {
+    if (!isConsole || !isAdmin || !authChecked) {
+      setVersionCheck(null);
+      return;
+    }
+    let active = true;
+    const refresh = () => {
+      if (document.visibilityState === 'hidden') return;
+      void checkAdminVersion().then((value) => {
+        if (active) setVersionCheck(value);
+      }).catch(() => null);
+    };
+    refresh();
+    const interval = window.setInterval(refresh, 10 * 60 * 1000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [isConsole, isAdmin, authChecked]);
+
+  async function refreshVersionCheck(force = false) {
+    setCheckingVersion(true);
+    setVersionError(null);
+    try {
+      setVersionCheck(await checkAdminVersion(force));
+    } catch (error) {
+      setVersionError(error instanceof Error ? error.message : '暂时无法检查更新');
+    } finally {
+      setCheckingVersion(false);
+    }
+  }
+
   const refreshCurrentView = useCallback(() => loadAdminView(true), [loadAdminView]);
 
   async function handleLogout() {
@@ -930,6 +967,25 @@ export function App() {
     ? `${publicAnnouncements[0].id}:${publicAnnouncements[0].updated_at}`
     : '';
   const hasUnreadAnnouncement = Boolean(latestAnnStamp && latestAnnStamp !== bellSeenStamp);
+  const versionBadge = version && (
+    <span className="font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
+      {isAdmin ? (
+        <button
+          type="button"
+          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 ${versionCheck?.has_update ? 'border-blue-400/60 bg-blue-500/10 text-blue-700 hover:bg-blue-500/20 dark:border-blue-400/50 dark:text-blue-300' : 'border-neutral-300/80 hover:bg-neutral-200/60 dark:border-white/15 dark:hover:bg-white/8'}`}
+          aria-label={versionCheck?.has_update ? `版本 v${version.version}，有可用更新` : `版本 v${version.version}`}
+          onClick={() => {
+            setMobileNavOpen(false);
+            setVersionOpen(true);
+            if (!versionCheck) void refreshVersionCheck();
+          }}
+        >
+          v{version.version}
+          {versionCheck?.has_update && <ArrowUpCircle className="h-3 w-3" />}
+        </button>
+      ) : <span>v{version.version}</span>}
+    </span>
+  );
 
   const openAnnouncementsDialog = () => {
     setAnnouncementsOpen(true);
@@ -984,11 +1040,6 @@ export function App() {
               </div>
             </button>
 
-            {version && (
-              <p className="mt-2 px-2 font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
-                v{version.version}
-              </p>
-            )}
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
@@ -1068,8 +1119,9 @@ export function App() {
               >
                 <Menu className="h-4 w-4" />
               </button>
-              <h1 className="truncate text-sm font-semibold text-neutral-900 sm:text-base dark:text-white">
-                {activeTitle}
+              <h1 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-neutral-900 sm:text-base dark:text-white">
+                <span className="truncate">{activeTitle}</span>
+                {versionBadge}
               </h1>
             </div>
 
@@ -1334,11 +1386,6 @@ export function App() {
                       </button>
                     </div>
 
-                    {version && (
-                      <p className="mt-2 px-2 font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400">
-                        v{version.version}
-                      </p>
-                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -1599,6 +1646,17 @@ export function App() {
         )}
       </Dialog>
 
+      {isAdmin && version && (
+        <VersionDialog
+          open={versionOpen}
+          onClose={() => setVersionOpen(false)}
+          currentVersion={version.version}
+          result={versionCheck}
+          checking={checkingVersion}
+          error={versionError}
+          onCheck={() => void refreshVersionCheck(true)}
+        />
+      )}
       <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} actions={commandActions} />
       <ToastViewport items={toasts} onDismiss={dismissToast} />
     </div>
