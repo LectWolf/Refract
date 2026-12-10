@@ -1,4 +1,4 @@
-use std::{borrow::Cow, time::Instant};
+use std::{borrow::Cow, collections::HashMap, time::Instant};
 
 use axum::{
     Json,
@@ -14,7 +14,7 @@ use refract_ir::{
     CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, ImageBillingDetail, ImageOperation, NormalizedUsage,
     Protocol, RequestMetrics, RetryDisposition,
 };
-use refract_router::RouteRequest;
+use refract_router::{AccountRole, RouteDecision, RouteRequest};
 use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
     pricing::classify_image_resolution_tier,
@@ -1624,11 +1624,16 @@ pub fn redact_sensitive_text(input: &str) -> String {
 }
 
 /// LinkSyncx-aligned channel error taxonomy for availability filtering & diagnostics.
+pub const ROUTE_FAILOVER_KIND: &str = "RouteFailover";
+
 pub fn classify_channel_error(
     status_code: u16,
     error_kind: Option<&str>,
     msg: Option<&str>,
 ) -> &'static str {
+    if error_kind == Some(ROUTE_FAILOVER_KIND) {
+        return "route_failover";
+    }
     let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
     let msg_l = msg.unwrap_or("").to_ascii_lowercase();
 
@@ -1773,6 +1778,7 @@ pub fn is_client_availability_ignored_error(
             | "not_found"
             | "quota_or_balance"
             | "invalid_request"
+            | "route_failover"
     )
 }
 
@@ -1783,6 +1789,9 @@ pub fn sanitize_user_error(
     error_kind: Option<&str>,
     upstream_msg: Option<&str>,
 ) -> (&'static str, String) {
+    if error_kind == Some(ROUTE_FAILOVER_KIND) {
+        return ("route_failover", "主用渠道不可用，已尝试备用渠道".to_string());
+    }
     let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
     let msg_l = upstream_msg.unwrap_or("").to_ascii_lowercase();
 
@@ -1859,6 +1868,29 @@ async fn enqueue_failed_charge_event(
     is_self_account: bool,
     client_ip: Option<&str>,
 ) {
+    state.enqueue_charge(failed_charge_event(
+        request_id, key_snap, group_id, account_id, model, ingress, upstream_protocol,
+        execution_path, request_mode, reasoning_effort, err, duration_ms, is_self_account, client_ip,
+    )).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failed_charge_event(
+    request_id: Uuid,
+    key_snap: &ApiKeySnapshot,
+    group_id: Uuid,
+    account_id: Option<Uuid>,
+    model: &str,
+    ingress: Protocol,
+    upstream_protocol: Protocol,
+    execution_path: ExecutionPath,
+    request_mode: String,
+    reasoning_effort: Option<String>,
+    err: &CanonicalError,
+    duration_ms: u64,
+    is_self_account: bool,
+    client_ip: Option<&str>,
+) -> RequestChargeEvent {
     let redacted_msg = redact_sensitive_text(&err.message);
     let detail_val = json!({
         "http_status": err.http_status,
@@ -1867,8 +1899,7 @@ async fn enqueue_failed_charge_event(
         "upstream_code": err.upstream_code,
         "message": redacted_msg,
     });
-    state
-        .enqueue_charge(RequestChargeEvent {
+    RequestChargeEvent {
             request_id,
             tenant_id: key_snap.tenant_id,
             api_key_id: key_snap.api_key_id,
@@ -1896,8 +1927,23 @@ async fn enqueue_failed_charge_event(
             upstream_error_detail: Some(detail_val.to_string()),
             is_self_account,
             client_ip: client_ip.map(str::to_string),
-        })
-        .await;
+    }
+}
+
+#[derive(Default)]
+struct PlatformFailover {
+    excluded: Vec<String>,
+    primary_failures: HashMap<String, String>,
+    recorded: bool,
+}
+
+impl PlatformFailover {
+    fn skip(&mut self, decision: &RouteDecision, reason: impl Into<String>) {
+        if decision.role == AccountRole::Primary {
+            self.primary_failures.insert(decision.account_id.clone(), reason.into());
+        }
+        self.excluded.push(decision.account_id.clone());
+    }
 }
 
 struct RequestFields {
@@ -2886,7 +2932,7 @@ async fn execute_chat_request_inner(
         }
     }
 
-    let mut excluded = Vec::new();
+    let mut failover = PlatformFailover::default();
     let mut saw_model_unsupported = false;
     let content_type_hdr = client_headers
         .and_then(|h| h.get(header::CONTENT_TYPE))
@@ -2922,7 +2968,7 @@ async fn execute_chat_request_inner(
 
     for attempt in 0..8 {
         let now = Instant::now();
-        let mut decision = match state.router.select_account_with_sticky(&route_req, &excluded, now, redis_sticky_account.as_deref()) {
+        let mut decision = match state.router.select_account_with_sticky(&route_req, &failover.excluded, now, redis_sticky_account.as_deref()) {
             Ok(d) => {
                 if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref())
                     && redis_sticky_account.as_deref() != Some(d.account_id.as_str())
@@ -3050,18 +3096,18 @@ async fn execute_chat_request_inner(
             )
         };
         let Some(runtime) = runtime else {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道连接配置不可用");
             continue;
         };
         if !acc_enabled {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道已禁用");
             continue;
         }
         if !acc_supports_model_flag
             || state.is_model_marked_unsupported(&decision.account_id, &model)
         {
             saw_model_unsupported = true;
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道不支持请求模型");
             continue;
         }
         if !acc_has_explicit_mapping
@@ -3074,7 +3120,7 @@ async fn execute_chat_request_inner(
             })
         {
             saw_model_unsupported = true;
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "模型不在渠道允许范围内");
             continue;
         }
         if min_margin_bps > 0 {
@@ -3085,7 +3131,7 @@ async fn execute_chat_request_inner(
                 -10_000
             };
             if margin_bps < i64::from(min_margin_bps) {
-                excluded.push(decision.account_id);
+                failover.skip(&decision, "未达到分组最低毛利要求");
                 continue;
             }
         }
@@ -3102,7 +3148,7 @@ async fn execute_chat_request_inner(
             }
         }
         let Some(conc_guard) = conc_guard_opt else {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道并发已满");
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
@@ -3122,7 +3168,7 @@ async fn execute_chat_request_inner(
                 model_protocols.iter().copied().find(|protocol| enabled.contains(protocol))
             })
             else {
-                excluded.push(decision.account_id);
+                failover.skip(&decision, "没有兼容请求模型的协议");
                 continue;
             };
             decision.upstream_protocol = protocol;
@@ -3164,8 +3210,38 @@ async fn execute_chat_request_inner(
         if required_account.is_some() && !serde_json::from_slice::<Value>(&effective_body)
             .is_ok_and(|value| value["previous_response_id"].is_string())
         {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "续接参数无法发送到原渠道");
             continue;
+        }
+
+        if decision.role == AccountRole::Backup && required_account.is_none() && !failover.recorded {
+            let blockers = state.router.primary_blockers(
+                &route_req, &failover.primary_failures, &decision.account_id, now,
+            );
+            if let Some((primary_id, primary_name, reason)) = blockers.first() {
+                let backup = state.router.get_account(&decision.account_id)
+                    .map(|slot| slot.name).unwrap_or_else(|| decision.account_id.clone());
+                let message = format!("主用「{primary_name}」跳过，改用备用「{backup}」：{reason}");
+                let err = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
+                let mut event = failed_charge_event(
+                    Uuid::now_v7(), &key_snap, eff_group_id, Uuid::parse_str(primary_id).ok(),
+                    &model, ingress, decision.upstream_protocol, decision.execution_path,
+                    request_mode.clone(), reasoning_effort.clone(), &err,
+                    req_started.elapsed().as_millis() as u64, false, client_ip.as_deref(),
+                );
+                event.error_kind = Some(ROUTE_FAILOVER_KIND.to_string());
+                event.upstream_status_code = None;
+                event.upstream_error_detail = Some(json!({
+                    "request_id": request_id,
+                    "backup": backup,
+                    "primary_channels": blockers.iter().map(|(_, channel, cause)| json!({
+                        "channel": channel,
+                        "reason": redact_sensitive_text(cause),
+                    })).collect::<Vec<_>>(),
+                }).to_string());
+                state.enqueue_charge(event).await;
+                failover.recorded = true;
+            }
         }
 
         let call_started = Instant::now();
@@ -3566,7 +3642,7 @@ async fn execute_chat_request_inner(
                             state.mark_model_unsupported(&decision.account_id, &model);
                             saw_model_unsupported = true;
                         }
-                        excluded.push(decision.account_id.clone());
+                        failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                         break;
                     }
                     let passthrough_rules = {
@@ -3607,7 +3683,7 @@ async fn execute_chat_request_inner(
                                 .await;
                         }
                         if isolated {
-                            excluded.push(decision.account_id.clone());
+                            failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                             break;
                         }
                         let disp = state.router.report_failure(
@@ -3617,7 +3693,7 @@ async fn execute_chat_request_inner(
                             Instant::now(),
                         );
                         if disp == RetryDisposition::FailoverNextAccount {
-                            excluded.push(decision.account_id.clone());
+                            failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                             break;
                         }
                     } else {

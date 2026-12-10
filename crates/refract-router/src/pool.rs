@@ -138,29 +138,37 @@ impl Default for AccountSchedulingConstraints {
 
 impl AccountSchedulingConstraints {
     pub fn is_available_for(&self, model: &str, now_epoch: i64) -> bool {
-        if self.auth_error || self.provider_quota.is_exhausted(now_epoch)
-            || (self.concurrency_limit > 0 && self.active_inflight >= self.concurrency_limit)
-        {
-            return false;
+        self.unavailable_reason(model, now_epoch).is_none()
+    }
+
+    pub(crate) fn unavailable_reason(&self, model: &str, now_epoch: i64) -> Option<&str> {
+        if self.auth_error {
+            return Some("账号认证异常");
+        }
+        if self.provider_quota.is_exhausted(now_epoch) {
+            return Some("上游额度已用尽");
+        }
+        if self.concurrency_limit > 0 && self.active_inflight >= self.concurrency_limit {
+            return Some("渠道并发已满");
         }
         if self
             .temp_unschedulable_until_epoch
             .is_some_and(|u| u > now_epoch)
         {
-            return false;
+            return Some(self.temp_unschedulable_reason.as_deref().unwrap_or("渠道临时暂停"));
         }
         if self.rate_limit_reset_at_epoch.is_some_and(|u| u > now_epoch) {
-            return false;
+            return Some("渠道限流中");
         }
         if self.overload_until_epoch.is_some_and(|u| u > now_epoch) {
-            return false;
+            return Some("上游过载冷却中");
         }
         if self
             .model_rate_limits_epoch
             .get(model)
             .is_some_and(|&u| u > now_epoch)
         {
-            return false;
+            return Some("模型限流中");
         }
         if self.pause_5h_threshold > 0.0
             && self
@@ -168,7 +176,7 @@ impl AccountSchedulingConstraints {
                 .is_some_and(|p| p >= self.pause_5h_threshold)
             && self.quota_5h_reset_at_epoch.is_none_or(|r| r > now_epoch)
         {
-            return false;
+            return Some("5 小时用量达到暂停阈值");
         }
         if self.pause_7d_threshold > 0.0
             && self
@@ -176,9 +184,9 @@ impl AccountSchedulingConstraints {
                 .is_some_and(|p| p >= self.pause_7d_threshold)
             && self.quota_7d_reset_at_epoch.is_none_or(|r| r > now_epoch)
         {
-            return false;
+            return Some("7 天用量达到暂停阈值");
         }
-        true
+        None
     }
 
 }

@@ -4401,6 +4401,9 @@ fn aggregate_events(events: &[&RequestChargeEvent]) -> (Value, Vec<Value>, Vec<V
     let mut by_protocol: BTreeMap<String, u64> = BTreeMap::new();
 
     for &ev in events {
+        if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
+            continue;
+        }
         total_requests += 1;
         let rev = ev.cost.total_nano_cny;
         let up_cost = ev.upstream_cost_nano_cny;
@@ -4859,6 +4862,9 @@ async fn user_usage(
     let filtered: Vec<&RequestChargeEvent> = range_scoped
         .into_iter()
         .filter(|ev| {
+            if !include_all && ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
+                return false;
+            }
             if include_all && let Some(ref uq) = user_q {
                 let tid = ev.tenant_id.to_string();
                 let (uname, email) = tenant_meta
@@ -5018,6 +5024,9 @@ async fn user_usage(
     let mut heatmap_buckets = vec![SeriesAgg::default(); heatmap_range.count];
 
     for &ev in &filtered {
+        if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
+            continue;
+        }
         let in_t = ev.usage.uncached_input_tokens;
         let cr_t = ev.usage.cache_read_tokens;
         let cw_t = ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens;
@@ -5369,7 +5378,11 @@ async fn user_usage(
             if is_err {
                 map.insert(
                     "upstream_status_code".to_string(),
-                    json!(ev.upstream_status_code.unwrap_or(ev.status_code)),
+                    if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
+                        Value::Null
+                    } else {
+                        json!(ev.upstream_status_code.unwrap_or(ev.status_code))
+                    },
                 );
                 map.insert(
                     "upstream_error_message".to_string(),

@@ -590,6 +590,7 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     assert_eq!(anth_resp.status(), StatusCode::OK);
     assert_eq!(anth_resp.headers().get("x-accel-buffering").unwrap(), "no");
     assert_eq!(anth_resp.headers().get("x-refract-path").unwrap(), "ir_path");
+    let failed_over_request_id = anth_resp.headers()["x-refract-request-id"].to_str().unwrap().to_owned();
     let sse_text = read_body_string(anth_resp).await;
     assert!(sse_text.contains("event: message_start"));
     assert!(sse_text.contains("event: message_stop"));
@@ -640,12 +641,33 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
         .collect();
     let failed_items: Vec<&Value> = items
         .iter()
-        .filter(|it| it["status_code"].as_u64().unwrap_or(200) >= 400)
+        .filter(|it| it["status_code"].as_u64().unwrap_or(200) >= 400 && it["error_kind"] != "RouteFailover")
         .collect();
     assert_eq!(billed_items.len(), 2);
     assert_eq!(failed_items.len(), 1);
     assert_eq!(failed_items[0]["status_code"].as_u64(), Some(403));
     assert_eq!(failed_items[0]["cost_nano_cny"].as_i64(), Some(0));
+    let (session, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
+    let report_request = |scope| Request::builder()
+        .uri(format!("/api/user/usage?scope={scope}"))
+        .header("Authorization", format!("Bearer {session}"))
+        .body(Body::empty()).unwrap();
+    let report = app.clone().oneshot(report_request("all")).await.unwrap();
+    let report: Value = serde_json::from_str(&read_body_string(report).await).unwrap();
+    let switches: Vec<_> = report["error_items"].as_array().unwrap().iter()
+        .filter(|it| it["error_kind"] == "RouteFailover").collect();
+    assert_eq!(switches.len(), 2);
+    let switch = switches.iter().find(|item| {
+        item["upstream_error_detail"].as_str().is_some_and(|detail| detail.contains(&failed_over_request_id))
+    }).unwrap();
+    assert_eq!(switch["cost_nano_cny"].as_i64(), Some(0));
+    let detail: Value = serde_json::from_str(switch["upstream_error_detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["backup"], "Backup Chat");
+    assert_eq!(detail["primary_channels"][0]["channel"], "Primary Anthropic");
+    assert!(detail["primary_channels"][0]["reason"].as_str().unwrap().contains("HTTP 503"));
+    let personal = app.clone().oneshot(report_request("self")).await.unwrap();
+    let personal: Value = serde_json::from_str(&read_body_string(personal).await).unwrap();
+    assert!(personal["error_items"].as_array().unwrap().iter().all(|event| event["error_kind"] != "RouteFailover"));
     assert!(billed_items[0]["cost_nano_cny"].as_i64().unwrap() > 0);
     assert!((billed_items[0]["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 
@@ -667,7 +689,6 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     let gen_resp = app.clone().oneshot(gen_req).await.unwrap();
     let gen_json: Value = serde_json::from_str(&read_body_string(gen_resp).await).unwrap();
     let code = gen_json["codes"][0]["code"].as_str().unwrap().to_string();
-    let (session, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
 
     let redeem_1 = Request::builder()
         .method("POST")

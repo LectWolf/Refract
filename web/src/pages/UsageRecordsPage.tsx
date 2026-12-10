@@ -166,6 +166,7 @@ const ERROR_CATEGORY_LABELS: Record<string, string> = {
   service_unavailable: '服务繁忙',
   upstream: '上游异常',
   internal: '内部错误',
+  route_failover: '主备切换',
   other: '请求异常',
 };
 
@@ -1610,7 +1611,7 @@ export function UsageRecordsPage({
                           </td>
                           <td className="whitespace-nowrap px-2 py-2.5">
                             <span className="font-mono-num inline-flex items-center gap-1 rounded-md bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
-                              {item.status_code}
+                              {item.error_category === 'route_failover' ? '主备切换' : item.status_code}
                             </span>
                           </td>
                           <td className="max-w-[180px] px-2 py-2.5">
@@ -1676,7 +1677,7 @@ export function UsageRecordsPage({
                         <span className="[overflow-wrap:anywhere]">{item.model}</span>
                       </span>
                       <span className="font-mono-num shrink-0 rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
-                        HTTP {item.status_code} · 不计费
+                        {item.error_category === 'route_failover' ? '主备切换' : `HTTP ${item.status_code} · 不计费`}
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px] text-neutral-500 dark:text-neutral-400">
@@ -1743,22 +1744,26 @@ export function UsageRecordsPage({
         open={Boolean(selectedError)}
         onClose={() => setSelectedError(null)}
         title={
-          selectedError
+          selectedError?.error_category === 'route_failover'
+            ? '主备切换详情'
+            : selectedError
             ? `错误请求详情 · HTTP ${selectedError.status_code}`
             : '错误请求详情'
         }
-        description={selectedError ? `${selectedError.model} · 本次失败请求未产生计费扣款` : undefined}
+        description={selectedError?.error_category === 'route_failover'
+          ? `${selectedError.model} · 切换记录不单独计费`
+          : selectedError ? `${selectedError.model} · 本次失败请求未产生计费扣款` : undefined}
         maxWidthClass="max-w-2xl"
       >
         {selectedError && (
           <div className="space-y-4 text-xs">
             <div className="grid gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
-              <div>
+              {selectedError.error_category !== 'route_failover' && <div>
                 <div className="text-[10px] text-neutral-400">返回状态码</div>
                 <div className="font-mono-num mt-0.5 font-semibold text-rose-600 dark:text-rose-400">
                   HTTP {selectedError.status_code}
                 </div>
-              </div>
+              </div>}
               <div>
                 <div className="text-[10px] text-neutral-400">异常归类</div>
                 <div className="mt-0.5 font-medium text-neutral-800 dark:text-neutral-200">
@@ -1804,15 +1809,15 @@ export function UsageRecordsPage({
               <div className="space-y-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-amber-700 dark:text-amber-300">
-                    管理员上游诊断信息（已过滤密钥与敏感链接）
+                    {selectedError.error_category === 'route_failover' ? '选路原因' : '管理员上游诊断信息'}
                   </span>
                   <div className="font-mono-num flex items-center gap-2 text-[11px] text-neutral-500">
                     {selectedError.account_name && (
                       <span>渠道：{selectedError.account_name}</span>
                     )}
-                    <span>
+                    {selectedError.error_category !== 'route_failover' && <span>
                       上游状态：HTTP {selectedError.upstream_status_code ?? selectedError.status_code}
-                    </span>
+                    </span>}
                   </div>
                 </div>
                 {selectedError.upstream_error_message && (

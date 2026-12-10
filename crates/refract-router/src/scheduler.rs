@@ -252,6 +252,44 @@ impl RouterEngine {
         })
     }
 
+    /// Explains a backup selection without mutating routing, affinity or health.
+    pub fn primary_blockers(
+        &self,
+        req: &RouteRequest,
+        excluded: &HashMap<String, String>,
+        backup_id: &str,
+        now: Instant,
+    ) -> Vec<(String, String, String)> {
+        let Ok(guard) = self.state.read() else { return Vec::new(); };
+        let Some(group) = guard.groups.get(&req.group_id) else { return Vec::new(); };
+        let pinned_backup = resolve_wildcard_map(&group.model_routing, &req.requested_model)
+            .is_some_and(|ids| ids.iter().any(|id| id == backup_id));
+        let mut primary: Vec<_> = guard.accounts.values()
+            .filter(|slot| slot.role == AccountRole::Primary && slot.belongs_to_group(&req.group_id))
+            .collect();
+        primary.sort_unstable_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let now_epoch = current_epoch_secs();
+        primary.into_iter().map(|slot| {
+            let reason = excluded.get(&slot.id).map(String::as_str)
+                .or_else(|| match &slot.health {
+                    AccountHealth::Cooldown { until, reason, .. } if *until > now => Some(reason.as_str()),
+                    AccountHealth::ProbingFailback { reason, .. } => Some(reason.as_str()),
+                    AccountHealth::AuthExpired { reason, .. } => Some(reason.as_str()),
+                    AccountHealth::Disabled { reason } => Some(reason.as_str()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    guard.constraints.get(&slot.id)
+                        .and_then(|c| c.unavailable_reason(&req.requested_model, now_epoch))
+                })
+                .or_else(|| (!matches_capabilities(slot, req)).then_some("渠道不满足请求所需能力"))
+                .or_else(|| slot.endpoint.select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
+                    .is_none().then_some("没有可用协议"))
+                .unwrap_or(if pinned_backup { "模型路由指定备用渠道" } else { "未捕获选路时的具体原因" });
+            (slot.id.clone(), slot.name.clone(), reason.to_string())
+        }).collect()
+    }
+
     /// Selects a healthy account using model pinning, role, priority, session affinity,
     /// and load-adjusted weights, subject to quota and availability limits.
     pub fn select_account(

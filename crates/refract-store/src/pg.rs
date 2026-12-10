@@ -115,6 +115,7 @@ impl PgStore {
                      uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
                          + cache_write_1h_tokens + output_tokens AS used_tokens
                  FROM request_logs WHERE created_at >= $1 AND created_at < $2
+                    AND error_kind IS DISTINCT FROM 'RouteFailover'
              ) AS sample
              GROUP BY GROUPING SETS ((bucket), (model), (ingress_protocol), ())
              HAVING GROUPING(model) = 1 OR count(*) FILTER (WHERE ok) > 0",
@@ -134,7 +135,8 @@ impl PgStore {
             "SELECT api_key_id, COUNT(*) FILTER (WHERE created_at >= $3), COUNT(*),
                 COALESCE(SUM(cost_nano_cny) FILTER (WHERE created_at >= $3),0)::bigint,
                 COALESCE(SUM(cost_nano_cny),0)::bigint
-             FROM request_logs WHERE tenant_id=$1 AND created_at >= $2 GROUP BY api_key_id",
+             FROM request_logs WHERE tenant_id=$1 AND created_at >= $2
+                AND error_kind IS DISTINCT FROM 'RouteFailover' GROUP BY api_key_id",
         ).bind(tenant).bind(from).bind(today).fetch_all(&self.pool).await
     }
 
@@ -299,7 +301,7 @@ impl PgStore {
                     upstream_error_message, upstream_error_detail, web_search_calls, cost_breakdown, \
                     web_search_nano_cny, service_tier, is_self_account, client_ip \
              FROM request_logs \
-             WHERE ($1::uuid IS NULL OR tenant_id = $1) \
+             WHERE ($1::uuid IS NULL OR (tenant_id = $1 AND error_kind IS DISTINCT FROM 'RouteFailover')) \
                AND ($2::timestamptz IS NULL OR created_at >= $2) \
                AND ($3::timestamptz IS NULL OR created_at <= $3) \
              ORDER BY created_at DESC, id DESC \
@@ -723,7 +725,7 @@ impl PgStore {
                     output_tokens, reasoning_tokens, image_count, cache_hit_rate, ttft_ms, total_duration_ms, \
                     tps, error_kind, created_at \
              FROM request_logs \
-             WHERE tenant_id = $1 \
+             WHERE tenant_id = $1 AND error_kind IS DISTINCT FROM 'RouteFailover' \
              ORDER BY created_at DESC \
              LIMIT $2 OFFSET $3",
         )
