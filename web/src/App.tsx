@@ -733,7 +733,7 @@ export function App() {
             icon: <ImageIcon className="h-4 w-4" />,
           },
           {
-            path: '/portal/usage',
+            path: isAdmin ? '/console/logs' : '/portal/usage',
             key: 'usage',
             label: '使用记录',
             icon: <FileText className="h-4 w-4" />,
@@ -820,7 +820,7 @@ export function App() {
         ],
       },
     ],
-    [canUseSelfAccounts],
+    [canUseSelfAccounts, isAdmin],
   );
 
   const visibleNavGroups = useMemo(
@@ -1478,8 +1478,8 @@ export function App() {
                 )}
                 {viewKey === 'usage' && (
                   <UsageRecordsPage
-                    key={path.startsWith('/portal') ? 'portal-usage' : 'console-usage'}
-                    isAdmin={isAdmin && !path.startsWith('/portal')}
+                    key={isAdmin ? 'admin-usage' : 'personal-usage'}
+                    isAdmin={isAdmin}
                     initialUserQuery={usageInitialUser}
                     onConsumeInitialUserQuery={() => setUsageInitialUser(undefined)}
                     initialModelFilter={usageInitialModel}
@@ -1548,7 +1548,7 @@ export function App() {
                     onRefresh={refreshCurrentView}
                     onViewUsage={(q) => {
                       setUsageInitialUser(q);
-                      navigate('/portal/usage');
+                      navigate('/console/logs');
                     }}
                     onNotify={notify}
                   />
