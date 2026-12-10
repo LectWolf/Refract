@@ -451,6 +451,7 @@ export function UsageRecordsPage({
   };
 
   const summary = report?.summary;
+  const showAdminScopeCols = isAdmin && scope === 'all';
   const items = useMemo(() => {
     const successful = (report?.items ?? []).filter((item) => item.status_code < 400 && !item.error_kind);
     return [...new Map(successful.map((item) => [item.id, item])).values()];
@@ -458,10 +459,12 @@ export function UsageRecordsPage({
   const errorItems = useMemo(() => {
     const successfulIds = new Set(items.map((item) => item.id));
     const errors = (report?.error_items ?? []).filter(
-      (item) => (item.status_code >= 400 || item.error_kind) && !successfulIds.has(item.id),
+      (item) => (showAdminScopeCols || (item.error_kind !== 'RouteFailover' && item.error_category !== 'route_failover'))
+        && (item.status_code >= 400 || item.error_kind)
+        && !successfulIds.has(item.id),
     );
     return [...new Map(errors.map((item) => [item.id, item])).values()];
-  }, [report, items]);
+  }, [report, items, showAdminScopeCols]);
   const activeRecords = activeTab === 'details' ? items : errorItems;
   const totalPages = Math.max(1, Math.ceil(activeRecords.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -503,8 +506,6 @@ export function UsageRecordsPage({
     });
     return rows;
   }, [report?.by_user, userRankMetric]);
-
-  const showAdminScopeCols = isAdmin && scope === 'all';
 
   useEffect(() => {
     if (!showAdminScopeCols && activeTab === 'ranking') {
@@ -1741,7 +1742,7 @@ export function UsageRecordsPage({
 
       {/* Error Request Detail Dialog (LinkSyncx-style sanitized user view + admin upstream diagnostics) */}
       <Dialog
-        open={Boolean(selectedError)}
+        open={Boolean(selectedError && errorItems.some((item) => item.id === selectedError.id))}
         onClose={() => setSelectedError(null)}
         title={
           selectedError?.error_category === 'route_failover'

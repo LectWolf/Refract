@@ -1478,7 +1478,8 @@ export function App() {
                 )}
                 {viewKey === 'usage' && (
                   <UsageRecordsPage
-                    isAdmin={isAdmin}
+                    key={path.startsWith('/portal') ? 'portal-usage' : 'console-usage'}
+                    isAdmin={isAdmin && !path.startsWith('/portal')}
                     initialUserQuery={usageInitialUser}
                     onConsumeInitialUserQuery={() => setUsageInitialUser(undefined)}
                     initialModelFilter={usageInitialModel}

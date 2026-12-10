@@ -293,6 +293,7 @@ export interface AccountHealth {
   failures?: number;
   attempt?: number;
   reason?: string;
+  probe_error?: string | null;
   until?: string;
 }
 

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, time::Instant};
+use std::{borrow::Cow, collections::HashMap, time::{Duration, Instant}};
 
 use axum::{
     Json,
@@ -760,6 +760,18 @@ impl AccountConcGuard {
         } else {
             None
         }
+    }
+
+    async fn acquire_sticky(state: &AppState, account_id: &str, limit: Option<u32>) -> Option<Self> {
+        if let Some(guard) = Self::acquire(state, account_id, limit) {
+            return Some(guard);
+        }
+        const STICKY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+        state.wait_for_account_conc(account_id, limit, STICKY_WAIT_TIMEOUT).await.then(|| Self {
+            state: state.clone(),
+            account_id: account_id.to_owned(),
+            active: true,
+        })
     }
 }
 
@@ -2044,18 +2056,29 @@ fn sort_self_accounts(
             state.active_account_conc(&account.id), account.concurrency_limit.unwrap_or(0));
         let tier = (account.role != refract_router::AccountRole::Primary, account.priority,
             sticky != Some(account.id.as_str()));
-        (weight > 0).then_some((tier, weight, candidate))
+        if weight == 0 && sticky != Some(account.id.as_str()) {
+            return None;
+        }
+        let last_used = state.router.account_last_used(&account.id);
+        Some((tier, weight, last_used, candidate))
     }).collect();
-    ranked.sort_unstable_by(|(a, weight_a, (account_a, _, _)), (b, weight_b, (account_b, _, _))| {
+    ranked.sort_unstable_by(|(a, weight_a, _, (account_a, _, _)), (b, weight_b, _, (account_b, _, _))| {
         a.cmp(b).then_with(|| weight_b.cmp(weight_a)).then_with(|| account_a.id.cmp(&account_b.id))
     });
     let sequence = state.router.next_routing_sequence();
     for tier in ranked.chunk_by_mut(|a, b| a.0 == b.0) {
         if let Some(index) = refract_router::weighted_index(tier.iter().map(|entry| entry.1), sequence) {
-            tier.swap(0, index);
+            let weight = tier[index].1;
+            let mut chosen = index;
+            for (peer, entry) in tier.iter().enumerate() {
+                if entry.1 == weight && entry.2 < tier[chosen].2 {
+                    chosen = peer;
+                }
+            }
+            tier.swap(0, chosen);
         }
     }
-    ranked.into_iter().map(|(_, _, candidate)| candidate).collect()
+    ranked.into_iter().map(|(_, _, _, candidate)| candidate).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2072,8 +2095,7 @@ async fn try_self_accounts_chat(
     risk_cfg: &crate::state::RiskControlSettings,
     rectifier_cfg: &crate::state::RectifierSettings,
     cyber_keys: &[String],
-    conc_acquired: bool,
-    conc_scope: &str,
+    redis_concurrency: &mut Option<RedisConcurrencyGuard>,
     client_ip: Option<&str>,
     extra_headers: &[(String, String)],
     path_suffix: Option<&str>,
@@ -2114,16 +2136,37 @@ async fn try_self_accounts_chat(
             .collect()
     };
     let sticky = sticky_key.as_deref().and_then(|key| state.router.session_account(key, Instant::now()));
-    let candidates = sort_self_accounts(state, candidates, sticky.as_deref());
+    let bound_account = required_account_id.or(sticky.as_deref());
+    let candidates = sort_self_accounts(state, candidates, bound_account);
 
     let mut last_err = None;
     for (acc, upstream_protocol, execution_path) in candidates {
         let mapped = acc.model_mapping.get(model).cloned();
-        let Some(conc_guard) =
+        let sticky_hit = bound_account == Some(acc.id.as_str());
+        let conc_guard = if sticky_hit {
+            AccountConcGuard::acquire_sticky(state, &acc.id, acc.concurrency_limit).await
+        } else {
             AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
+        };
+        let Some(conc_guard) = conc_guard
         else {
             continue;
         };
+        if sticky_hit {
+            let guard = state.records.read().await;
+            if !guard.accounts.get(&acc.id).is_some_and(|account| {
+                account.enabled && account.owner_tenant_id == Some(key_snap.tenant_id)
+                    && self_account_available(account, model, Utc::now())
+            }) || state.is_model_marked_unsupported(&acc.id, model) {
+                continue;
+            }
+        }
+        if required_account_id.is_none() && sticky.is_none()
+            && let Some(key) = sticky_key.as_ref()
+            && state.router.session_account(key, Instant::now()).is_none()
+        {
+            state.router.remember_session(key.clone(), acc.id.clone(), Instant::now());
+        }
         let mut acc_conc_guard = Some(conc_guard);
 
         let runtime = UpstreamAccountRuntime {
@@ -2189,7 +2232,7 @@ async fn try_self_accounts_chat(
                         let state_c = state.clone();
                         let key_snap_c = key_snap.clone();
                         let model_c = model.to_string();
-                        let conc_scope_c = conc_scope.to_string();
+                        let mut stream_concurrency = redis_concurrency.take();
                         let request_mode_c = request_mode.to_string();
                         let reasoning_effort_c = reasoning_effort.map(str::to_string);
                         let client_ip_c = client_ip.map(str::to_string);
@@ -2259,7 +2302,7 @@ async fn try_self_accounts_chat(
                                     })
                                     .await;
                             }
-                            release_redis_conc(&state_c, conc_acquired, &conc_scope_c).await;
+                            RedisConcurrencyGuard::release(&mut stream_concurrency).await;
                         });
 
                         let err_stream_model = model.to_string();
@@ -2343,7 +2386,7 @@ async fn try_self_accounts_chat(
                             })
                             .await;
                         drop(acc_conc_guard.take());
-                        release_redis_conc(state, conc_acquired, conc_scope).await;
+                        RedisConcurrencyGuard::release(redis_concurrency).await;
 
                         Ok(Response::builder()
                             .status(StatusCode::OK)
@@ -2360,8 +2403,7 @@ async fn try_self_accounts_chat(
 
             match call_res {
                 Ok(resp) => {
-                    if let Some(key) = sticky_key
-                        && sticky.as_deref() != Some(acc.id.as_str())
+                    if required_account_id.is_none() && let Some(key) = sticky_key
                     {
                         state.router.remember_session(key, acc.id.clone(), Instant::now());
                     }
@@ -2386,7 +2428,7 @@ async fn try_self_accounts_chat(
                                 )
                                 .await;
                         }
-                        release_redis_conc(state, conc_acquired, conc_scope).await;
+                        RedisConcurrencyGuard::release(redis_concurrency).await;
                         enqueue_failed_charge_event(
                             state,
                             request_id,
@@ -2645,10 +2687,12 @@ async fn execute_chat_request_inner(
 
     // 1. Optional Redis concurrency gate.
     let conc_scope = format!("key:{}", key_snap.api_key_id);
-    let mut conc_acquired = false;
+    let mut redis_concurrency = None;
     if let (Some(redis), Some(limit)) = (&state.redis, key_snap.concurrency_limit) {
         match redis.acquire_concurrency(&conc_scope, limit, 120).await {
-            Ok(true) => conc_acquired = true,
+            Ok(true) => redis_concurrency = Some(RedisConcurrencyGuard {
+                redis: redis.clone(), scope: conc_scope,
+            }),
             Ok(false) => {
                 let err = CanonicalError::new(
                     ErrorKind::RateLimited,
@@ -2694,7 +2738,7 @@ async fn execute_chat_request_inner(
         }) {
             Some((group, account)) => (Some(group), Some(account)),
             None => {
-                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 return error_to_http_response(&CanonicalError::bad_request(
                     "无法找到 previous_response_id 的原渠道，请发送完整上下文开启新请求",
                 ), ingress);
@@ -2725,8 +2769,7 @@ async fn execute_chat_request_inner(
             &risk_cfg,
             &rectifier_cfg,
             &cyber_keys,
-            conc_acquired,
-            &conc_scope,
+            &mut redis_concurrency,
             client_ip.as_deref(),
             &forwarded_headers,
             path_suffix.as_deref(),
@@ -2737,7 +2780,7 @@ async fn execute_chat_request_inner(
         {
             Ok(resp) => return resp,
             Err(maybe_err) if key_snap.routing_mode == "self_only" || required_is_self => {
-                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
@@ -2774,7 +2817,7 @@ async fn execute_chat_request_inner(
         }
     }
     if required_account.is_some() && (required_is_self || key_snap.routing_mode == "self_only") {
-        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
         return error_to_http_response(&CanonicalError::bad_request("当前密钥无法续接原渠道"), ingress);
     }
 
@@ -2789,7 +2832,7 @@ async fn execute_chat_request_inner(
                 .map(|(g, tenant)| (group_id, g.rate_multiplier_bps, crate::state::resolve_user_group_multiplier_bps(tenant, g)))
         };
         let Some(original) = original else {
-            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             return error_to_http_response(&CanonicalError::bad_request("当前密钥无法访问原分组，请发送完整上下文开启新请求"), ingress);
         };
         original
@@ -2800,7 +2843,7 @@ async fn execute_chat_request_inner(
         {
             Ok((gid, _slug, g_bps, u_bps)) => (gid, g_bps, u_bps),
             Err(e) => {
-                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 enqueue_failed_charge_event(
                     &state,
                     request_id,
@@ -2835,7 +2878,7 @@ async fn execute_chat_request_inner(
     let billing_model = match billing_model_for_group(&state, &catalog, &billing_group, &model).await {
         Ok(model) => model,
         Err(e) => {
-            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             enqueue_failed_charge_event(
                 &state,
                 request_id,
@@ -2863,7 +2906,7 @@ async fn execute_chat_request_inner(
         .and_then(|rule| rule.mode.image_price())
         .is_some_and(|price| price.image_operation.is_some() || price.strict_resolution)
     {
-        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
         return error_to_http_response(
             &CanonicalError::bad_request("此图像模型请使用 /v1/images/generations 或 /v1/images/edits"),
             ingress,
@@ -2875,7 +2918,7 @@ async fn execute_chat_request_inner(
             .is_ok_and(|rule| is_explicit_zero_price(&rule.mode));
     if !is_zero_price {
         if key_snap.balance_nano_cny <= 0 {
-            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             let err = CanonicalError::new(
                 ErrorKind::InsufficientBalance,
                 402,
@@ -2904,7 +2947,7 @@ async fn execute_chat_request_inner(
         if let Some(quota) = key_snap.quota_nano_cny
             && key_snap.spent_nano_cny >= quota
         {
-            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             let err = CanonicalError::new(
                 ErrorKind::InsufficientBalance,
                 402,
@@ -2946,14 +2989,10 @@ async fn execute_chat_request_inner(
         &model,
         sticky_key.as_deref(),
     );
-    let redis_sticky_account = if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref()) {
-        redis
-            .get_ephemeral(&format!("sticky:{eff_group_id}:{sk}"))
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
+    let redis_sticky_key = sticky_key.as_ref().map(|key| format!("sticky:{eff_group_id}:{key}"));
+    let redis_sticky_account = match (&state.redis, &redis_sticky_key) {
+        (Some(redis), Some(key)) => redis.get_ephemeral(key).await.ok().flatten(),
+        _ => None,
     };
     let route_req = RouteRequest {
         group_id: eff_group_id.to_string(),
@@ -2969,16 +3008,7 @@ async fn execute_chat_request_inner(
     for attempt in 0..8 {
         let now = Instant::now();
         let mut decision = match state.router.select_account_with_sticky(&route_req, &failover.excluded, now, redis_sticky_account.as_deref()) {
-            Ok(d) => {
-                if let (Some(redis), Some(sk)) = (&state.redis, sticky_key.as_deref())
-                    && redis_sticky_account.as_deref() != Some(d.account_id.as_str())
-                {
-                    let _ = redis
-                        .set_ephemeral(&format!("sticky:{eff_group_id}:{sk}"), &d.account_id, 3600)
-                        .await;
-                }
-                d
-            }
+            Ok(d) => d,
             Err(e) => {
                 let final_err = if saw_model_unsupported {
                     CanonicalError::bad_request(format!(
@@ -2987,7 +3017,7 @@ async fn execute_chat_request_inner(
                 } else {
                     e
                 };
-                release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 enqueue_failed_charge_event(
                     &state,
                     request_id,
@@ -3135,27 +3165,27 @@ async fn execute_chat_request_inner(
                 continue;
             }
         }
-        let mut conc_guard_opt =
-            AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit);
-        if conc_guard_opt.is_none() && decision.sticky_hit {
-            for _ in 0..3 {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                conc_guard_opt =
-                    AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit);
-                if conc_guard_opt.is_some() {
-                    break;
-                }
-            }
-        }
+        let conc_guard_opt = if decision.sticky_hit {
+            AccountConcGuard::acquire_sticky(&state, &decision.account_id, acc_conc_limit).await
+        } else {
+            AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
+        };
         let Some(conc_guard) = conc_guard_opt else {
-            failover.skip(&decision, "渠道并发已满");
+            failover.excluded.push(decision.account_id.clone());
+            continue;
+        };
+        if decision.sticky_hit
+            && (!state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())
+                || state.is_model_marked_unsupported(&decision.account_id, &model))
+        {
+            failover.excluded.push(decision.account_id.clone());
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
 
         if required_account.is_none() && acc_intercept_warmup && is_warmup_request(&raw_body) {
             drop(acc_conc_guard.take());
-            release_redis_conc(&state, conc_acquired, &conc_scope).await;
+            RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             return synthetic_warmup_response(ingress, &model, stream, request_id);
         }
 
@@ -3212,6 +3242,13 @@ async fn execute_chat_request_inner(
         {
             failover.skip(&decision, "续接参数无法发送到原渠道");
             continue;
+        }
+        if required_account.is_none()
+            && redis_sticky_account.is_none()
+            && let Some(key) = &sticky_key
+            && state.router.session_account(key, Instant::now()).is_none()
+        {
+            state.router.remember_session(key.clone(), decision.account_id.clone(), Instant::now());
         }
 
         if decision.role == AccountRole::Backup && required_account.is_none() && !failover.recorded {
@@ -3286,7 +3323,7 @@ async fn execute_chat_request_inner(
                         let key_snap_c = key_snap.clone();
                         let model_c = model.clone();
                         let billing_model_c = billing_model.clone();
-                        let conc_scope_c = conc_scope.clone();
+                        let mut stream_concurrency = redis_concurrency.take();
                         let request_mode_c = request_mode.clone();
                         let reasoning_effort_c = reasoning_effort.clone();
                         let client_ip_c = client_ip.clone();
@@ -3402,7 +3439,7 @@ async fn execute_chat_request_inner(
                                     })
                                     .await;
                             }
-                            release_redis_conc(&state_c, conc_acquired, &conc_scope_c).await;
+                            RedisConcurrencyGuard::release(&mut stream_concurrency).await;
                         });
 
                         let err_stream_model = model.clone();
@@ -3525,7 +3562,7 @@ async fn execute_chat_request_inner(
                             })
                             .await;
                         drop(acc_conc_guard.take());
-                        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
 
                         if is_compact_stream_bridge {
                             let sse_bytes =
@@ -3554,7 +3591,20 @@ async fn execute_chat_request_inner(
             };
 
             match call_res {
-                Ok(resp) => return resp,
+                Ok(resp) => {
+                    if required_account.is_none()
+                        && let Some(key) = &sticky_key
+                        && (!decision.sticky_hit || state.router.session_account(key, Instant::now())
+                            .is_none_or(|bound| bound == decision.account_id))
+                    {
+                        state.router.remember_session(key.clone(), decision.account_id.clone(), Instant::now());
+                        if let (Some(redis), Some(redis_key)) = (&state.redis, &redis_sticky_key) {
+                            let _ = redis.set_ephemeral(redis_key, &decision.account_id,
+                                refract_router::scheduler::ACCOUNT_STICKY_TTL.as_secs()).await;
+                        }
+                    }
+                    return resp;
+                }
                 Err(err) => {
                     // Cyber policy session quarantine (no failover, no channel penalty, zero cost).
                     if risk_cfg.enabled
@@ -3575,7 +3625,7 @@ async fn execute_chat_request_inner(
                                 )
                                 .await;
                         }
-                        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                         enqueue_failed_charge_event(
                             &state,
                             request_id,
@@ -3704,7 +3754,7 @@ async fn execute_chat_request_inner(
                         }
                         raw_err_body = state.driver.take_raw_error_body(&decision.account_id);
                     }
-                    release_redis_conc(&state, conc_acquired, &conc_scope).await;
+                    RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                     enqueue_failed_charge_event(
                         &state,
                         request_id,
@@ -3738,7 +3788,7 @@ async fn execute_chat_request_inner(
         }
     }
 
-    release_redis_conc(&state, conc_acquired, &conc_scope).await;
+    RedisConcurrencyGuard::release(&mut redis_concurrency).await;
     let exhausted = if saw_model_unsupported {
         CanonicalError::bad_request(format!(
             "当前分组暂无支持模型 \"{model}\" 的可用渠道，请切换支持该模型的分组或密钥"
@@ -4455,9 +4505,36 @@ pub(crate) async fn execute_prepared_image_with_ip(
     Err(exhausted)
 }
 
-async fn release_redis_conc(state: &AppState, acquired: bool, scope: &str) {
-    if acquired && let Some(redis) = &state.redis {
-        let _ = redis.release_concurrency(scope).await;
+struct RedisConcurrencyGuard {
+    redis: refract_store::RedisCoordinator,
+    scope: String,
+}
+
+impl RedisConcurrencyGuard {
+    async fn release(guard: &mut Option<Self>) {
+        if let Some(mut guard) = guard.take()
+            && let Some(task) = guard.start_release()
+        {
+            // Give the release its own task so cancellation during the Redis call is safe.
+            let _ = task.await;
+        }
+    }
+
+    fn start_release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if self.scope.is_empty() {
+            return None;
+        }
+        let redis = self.redis.clone();
+        let scope = std::mem::take(&mut self.scope);
+        Some(tokio::spawn(async move {
+            let _ = redis.release_concurrency(&scope).await;
+        }))
+    }
+}
+
+impl Drop for RedisConcurrencyGuard {
+    fn drop(&mut self) {
+        let _ = self.start_release();
     }
 }
 

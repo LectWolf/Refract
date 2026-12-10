@@ -5,9 +5,10 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use refract_ir::{CanonicalError, ErrorKind, Protocol};
+use refract_ir::{CanonicalError, ErrorKind, Protocol, ProtocolProbeStatus};
 use refract_upstream::{
-    compare_codex_versions, execute_health_probe, normalize_codex_client_version,
+    compare_codex_versions, execute_health_probe, is_codex_backend_url, normalize_codex_client_version,
+    probe_single_protocol,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -29,49 +30,46 @@ pub fn spawn_failback_probe_loop(state: AppState) {
             let now = Instant::now();
             let due_ids = state.router.due_failback_probes(now);
             for acc_id in due_ids {
-                let runtime = {
+                let (runtime, account) = {
                     let guard = state.records.read().await;
-                    guard.runtimes.get(&acc_id).cloned()
+                    (guard.runtimes.get(&acc_id).cloned(), guard.accounts.get(&acc_id).cloned())
                 };
-                let Some(rt) = runtime else {
+                let (Some(rt), Some(account)) = (runtime, account) else {
                     continue;
                 };
-                let Ok(client) = rt.client(&state.clients).await else {
+                if !account.enabled {
                     continue;
-                };
-                let probe_proto = rt
-                    .endpoint
-                    .enabled_protocols
-                    .iter()
-                    .copied()
-                    .next()
-                    .unwrap_or(Protocol::OpenAiChat);
-                let base = rt.endpoint.base_url.trim_end_matches('/');
-                let probe_url = format!("{base}/v1/models");
-                let auth_headers = state
-                    .creds
-                    .resolve_auth_headers(&acc_id, probe_proto, false)
-                    .await
-                    .unwrap_or_default();
-
-                let healthy = execute_health_probe(
-                    &client,
-                    &probe_url,
-                    &auth_headers,
-                    Duration::from_secs(10),
-                )
-                .await;
-                if healthy {
+                }
+                let failure = async {
+                    let client = rt.client(&state.clients).await.map_err(|error| error.message)?;
+                    let is_codex = is_codex_backend_url(&rt.endpoint.base_url);
+                    let probe_proto = if is_codex {
+                        Protocol::OpenAiResponses
+                    } else {
+                        rt.endpoint.enabled_protocols.first().copied().unwrap_or(Protocol::OpenAiChat)
+                    };
+                    let auth_headers = state.creds.resolve_auth_headers(&acc_id, probe_proto, false)
+                        .await.map_err(|error| error.message)?;
+                    if !is_codex {
+                        let base = rt.endpoint.base_url.trim_end_matches('/');
+                        let url = format!("{}/v1/models", base.trim_end_matches("/v1"));
+                        return execute_health_probe(&client, &url, &auth_headers, Duration::from_secs(10))
+                            .await.then_some(()).ok_or_else(|| "模型列表探测失败".to_string());
+                    }
+                    let model = crate::routes::pick_probe_model_for_account(&account, probe_proto, None, None);
+                    let model = account.model_mapping.get(&model).unwrap_or(&model);
+                    match probe_single_protocol(&client, &rt.endpoint, probe_proto, model, &auth_headers).await {
+                        ProtocolProbeStatus::Supported => Ok(()),
+                        ProtocolProbeStatus::Unsupported { reason } => Err(reason),
+                        ProtocolProbeStatus::Untested => Err("未完成探测".to_string()),
+                    }
+                }.await.err().map(|reason| crate::pipeline::redact_sensitive_text(&reason));
+                if let Some(reason) = failure {
+                    warn!(account_id = %acc_id, %reason, "Primary account failback probe still failing");
+                    state.router.record_probe_result(&acc_id, false, Some(reason), Instant::now());
+                } else {
                     info!(account_id = %acc_id, "Primary account recovered, auto-failing back");
                     state.router.record_probe_result(&acc_id, true, None, Instant::now());
-                } else {
-                    warn!(account_id = %acc_id, "Primary account failback probe still failing");
-                    state.router.record_probe_result(
-                        &acc_id,
-                        false,
-                        Some("failback probe failed".to_string()),
-                        Instant::now(),
-                    );
                 }
             }
         }

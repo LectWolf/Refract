@@ -4772,7 +4772,11 @@ async fn user_usage(
         Box::new(batches.iter().flatten())
     };
     let range_scoped: Vec<&RequestChargeEvent> = events
-        .filter(|ev| include_all || ev.tenant_id == snap.tenant_id)
+        .filter(|ev| {
+            include_all
+                || (ev.tenant_id == snap.tenant_id
+                    && ev.error_kind.as_deref() != Some(crate::pipeline::ROUTE_FAILOVER_KIND))
+        })
         .filter(|ev| {
             let ts = event_timestamp(ev);
             if let Some(s) = start_dt
@@ -4862,9 +4866,6 @@ async fn user_usage(
     let filtered: Vec<&RequestChargeEvent> = range_scoped
         .into_iter()
         .filter(|ev| {
-            if !include_all && ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
-                return false;
-            }
             if include_all && let Some(ref uq) = user_q {
                 let tid = ev.tenant_id.to_string();
                 let (uname, email) = tenant_meta
@@ -6686,12 +6687,14 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap, Query
                 Some(AccountHealth::ProbingFailback {
                     attempt,
                     reason,
+                    probe_error,
                     ..
                 }) => probing_failback.push(json!({
                     "id": acc.id,
                     "name": acc.name,
                     "attempt": attempt,
                     "reason": reason,
+                    "probe_error": probe_error,
                 })),
                 Some(AccountHealth::Healthy) | None => healthy_primary += 1,
                 _ => {}
@@ -7078,11 +7081,12 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
                 "until": now_utc + (until - now),
             }),
             Some(AccountHealth::ProbingFailback {
-                attempt, reason, ..
+                attempt, reason, probe_error, ..
             }) if !crate::pipeline::is_model_unsupported_error(0, &reason) => json!({
                 "status": "probing_failback",
                 "attempt": attempt,
-                "reason": reason
+                "reason": reason,
+                "probe_error": probe_error
             }),
             Some(AccountHealth::AuthExpired { reason, .. }) => json!({
                 "status": "auth_expired",
@@ -8562,7 +8566,7 @@ fn account_has_chat_models(acc: &AccountAdminRecord) -> bool {
         .any(|m| !m.is_empty() && m != "*" && !is_likely_image_only_model(m))
 }
 
-fn pick_probe_model_for_account(
+pub(crate) fn pick_probe_model_for_account(
     acc: &AccountAdminRecord,
     proto: Protocol,
     override_model: Option<&str>,
@@ -9098,6 +9102,8 @@ struct TestAccountConnectionReq {
     prompt: Option<String>,
     #[serde(default)]
     model_sample: bool,
+    #[serde(default)]
+    stream_sample: bool,
 }
 
 async fn test_account_connection_inner(
@@ -9194,15 +9200,23 @@ async fn test_account_connection_inner(
         let url = runtime.endpoint.resolve_url(Protocol::OpenAiResponses, Some(&effective_model), true);
         let result = tokio::time::timeout(std::time::Duration::from_secs(25),
             probe_responses_websocket(&client, &url, &auth_headers, &effective_model, prompt_text)).await;
-        let error = match result {
-            Ok(result) => result.err(),
-            Err(_) => Some("WebSocket 测试超时".to_string()),
+        let (output, error) = match result {
+            Ok(Ok(output)) => (output, None),
+            Ok(Err(error)) => (None, Some(error)),
+            Err(_) => (None, Some("WebSocket 测试超时".to_string())),
         };
         return Json(json!({
             "ok": error.is_none(), "mode": mode, "used_protocol": "open_ai_responses",
             "model": effective_model, "latency_ms": started.elapsed().as_millis() as u64,
-            "output_text": error.is_none().then_some("握手成功，已收到 response.completed"), "error": error,
+            "output_text": output, "error": error,
         })).into_response();
+    }
+
+    if req.model_sample && req.stream_sample {
+        let (_, builder) = account_test_request(
+            &client, &runtime, &auth_headers, proto, &effective_model, prompt_text, true, true,
+        );
+        return stream_account_model_sample(state, id, builder, proto, mode, effective_model, started).await;
     }
 
     let primary_attempt = run_single_account_test(
@@ -9321,7 +9335,7 @@ async fn probe_responses_websocket(
     auth_headers: &[(String, String)],
     model: &str,
     prompt: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, handshake::{client::generate_key, derive_accept_key}, protocol::{Role, WebSocketConfig}}};
 
     let key = generate_key();
@@ -9354,13 +9368,23 @@ async fn probe_responses_websocket(
         "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
     });
     socket.send(Message::Text(body.to_string().into())).await.map_err(|_| "WebSocket 请求发送失败".to_string())?;
+    let mut output = String::new();
     while let Some(frame) = socket.next().await {
         let frame = frame.map_err(|_| "WebSocket 在请求完成前断开".to_string())?;
         match frame {
             Message::Text(text) => {
                 let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
                 match event.get("type").and_then(Value::as_str) {
-                    Some("response.completed") => return Ok(()),
+                    Some("response.output_text.delta") => {
+                        if let Some(delta) = event["delta"].as_str() { output.push_str(delta); }
+                    }
+                    Some("response.completed") => {
+                        return Ok(if output.is_empty() {
+                            extract_responses_sse_text(&format!("data: {event}"))
+                        } else {
+                            Some(output)
+                        });
+                    }
                     Some("error" | "response.failed" | "response.incomplete") => {
                         let message = event.pointer("/error/message").or_else(|| event.pointer("/response/error/message"))
                             .and_then(Value::as_str).unwrap_or("上游未完成 WebSocket 请求");
@@ -9397,22 +9421,8 @@ fn extract_responses_sse_text(raw: &str) -> Option<String> {
             && let Some(d) = v.get("delta").and_then(Value::as_str)
         {
             delta_buf.push_str(d);
-        } else if ev_type == "response.completed"
-            && let Some(txt) = v
-                .get("response")
-                .and_then(|r| r.get("output"))
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find_map(|item| {
-                        item.get("content")
-                            .and_then(Value::as_array)
-                            .and_then(|c| {
-                                c.iter().find_map(|part| part.get("text").and_then(Value::as_str))
-                            })
-                    })
-                })
-        {
-            completed_text = Some(txt.to_string());
+        } else if let Some(text) = completed_responses_test_text(&v) {
+            completed_text = Some(text);
         }
     }
     if !delta_buf.is_empty() {
@@ -9422,7 +9432,24 @@ fn extract_responses_sse_text(raw: &str) -> Option<String> {
     }
 }
 
-async fn run_single_account_test(
+fn completed_responses_test_text(event: &Value) -> Option<String> {
+    if event.get("type")?.as_str()? != "response.completed" {
+        return None;
+    }
+    let mut text = String::new();
+    for item in event.get("response")?.get("output")?.as_array()? {
+        if let Some(parts) = item.get("content").and_then(Value::as_array) {
+            for part in parts {
+                if let Some(value) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(value);
+                }
+            }
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn account_test_request(
     client: &reqwest::Client,
     runtime: &UpstreamAccountRuntime,
     auth_headers: &[(String, String)],
@@ -9430,11 +9457,12 @@ async fn run_single_account_test(
     effective_model: &str,
     prompt_text: &str,
     model_sample: bool,
-) -> SingleAccountTestOutcome {
+    stream_sample: bool,
+) -> (String, reqwest::RequestBuilder) {
     use refract_upstream::probe::CONNECTION_TEST_OUTPUT_TOKENS;
 
     let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
-    let is_stream = proto == Protocol::OpenAiResponses;
+    let is_stream = stream_sample || proto == Protocol::OpenAiResponses;
     let output_tokens = if model_sample { 4096 } else { CONNECTION_TEST_OUTPUT_TOKENS };
     let url = runtime
         .endpoint
@@ -9476,7 +9504,7 @@ async fn run_single_account_test(
             "model": effective_model,
             "max_tokens": output_tokens,
             "messages": [{ "role": "user", "content": prompt_text }],
-            "stream": false,
+            "stream": is_stream,
         }),
         Protocol::GeminiGenAi | Protocol::GeminiImage => json!({
             "contents": [{ "role": "user", "parts": [{ "text": prompt_text }] }],
@@ -9486,7 +9514,7 @@ async fn run_single_account_test(
             "model": effective_model,
             "messages": [{ "role": "user", "content": prompt_text }],
             "max_tokens": output_tokens,
-            "stream": false,
+            "stream": is_stream,
         }),
     };
 
@@ -9506,13 +9534,15 @@ async fn run_single_account_test(
         }))
         .header("User-Agent", &ua)
         .json(&payload);
+    if is_stream {
+        builder = builder.header("Accept", "text/event-stream");
+    }
     if is_codex || proto == Protocol::OpenAiResponses {
         builder = builder
             .header("Originator", CODEX_ORIGINATOR)
             .header("Version", current_codex_client_version());
         if proto == Protocol::OpenAiResponses {
             builder = builder
-                .header("Accept", "text/event-stream")
                 .header("OpenAI-Beta", "responses=experimental")
                 .header("X-Codex-Window-ID", Uuid::now_v7().to_string());
         }
@@ -9523,7 +9553,28 @@ async fn run_single_account_test(
     for (k, v) in auth_headers {
         builder = builder.header(k, v);
     }
+    (url, builder)
+}
 
+async fn run_single_account_test(
+    client: &reqwest::Client,
+    runtime: &UpstreamAccountRuntime,
+    auth_headers: &[(String, String)],
+    proto: Protocol,
+    effective_model: &str,
+    prompt_text: &str,
+    model_sample: bool,
+) -> SingleAccountTestOutcome {
+    let (url, builder) = account_test_request(
+        client,
+        runtime,
+        auth_headers,
+        proto,
+        effective_model,
+        prompt_text,
+        model_sample,
+        false,
+    );
     let resp = match builder.send().await {
         Ok(r) => r,
         Err(e) => {
@@ -9542,57 +9593,63 @@ async fn run_single_account_test(
     let ok = resp.status().is_success();
     let text = match resp.text().await {
         Ok(text) => text,
-        Err(error) => return SingleAccountTestOutcome {
-            ok: false,
-            status_code: Some(status_code),
-            url,
-            output_text: None,
-            image_data_url: None,
-            error: Some(format!("读取上游响应失败：{error}")),
-        },
+        Err(error) => {
+            return SingleAccountTestOutcome {
+                ok: false,
+                status_code: Some(status_code),
+                url,
+                output_text: None,
+                image_data_url: None,
+                error: Some(format!("读取上游响应失败：{error}")),
+            };
+        }
     };
     let parsed: Option<Value> = serde_json::from_str(&text).ok();
 
-    let output_text = parsed
-        .as_ref()
-        .and_then(|v| {
-            v.get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    v.get("output_text")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .or_else(|| {
-                    v.get("output")
-                        .and_then(|o| o.get(0))
-                        .and_then(|o| o.get("content"))
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .or_else(|| {
-                    v.get("content")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .or_else(|| {
-                    v.get("candidates")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("content"))
-                        .and_then(|c| c.get("parts"))
-                        .and_then(|p| p.get(0))
-                        .and_then(|p| p.get("text"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
+    let output_text = refract_codec::registry::outbound_codec(proto)
+        .ok()
+        .and_then(|codec| codec.decode_response(text.as_bytes()).ok())
+        .and_then(account_test_reply_text)
+        .or_else(|| {
+            parsed.as_ref().and_then(|v| {
+                v.get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        v.get("output_text")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        v.get("output")
+                            .and_then(|o| o.get(0))
+                            .and_then(|o| o.get("content"))
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        v.get("content")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        v.get("candidates")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("content"))
+                            .and_then(|c| c.get("parts"))
+                            .and_then(|p| p.get(0))
+                            .and_then(|p| p.get("text"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            })
         })
         .or_else(|| {
             if ok && proto == Protocol::OpenAiResponses {
@@ -9617,7 +9674,11 @@ async fn run_single_account_test(
     });
 
     let error = if ok {
-        if model_sample && output_text.as_deref().is_none_or(|text| text.trim().is_empty()) {
+        if model_sample
+            && output_text
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
+        {
             Some("上游未返回可复制的文本".to_string())
         } else {
             None
@@ -9642,6 +9703,126 @@ async fn run_single_account_test(
         image_data_url,
         error,
     }
+}
+
+fn account_test_reply_text(reply: refract_ir::CanonicalResponse) -> Option<String> {
+    let mut output = String::new();
+    for part in reply.parts {
+        if let refract_ir::ContentPart::Text { text, .. } = part {
+            output.push_str(&text);
+        }
+    }
+    (!output.trim().is_empty()).then_some(output)
+}
+
+async fn stream_account_model_sample(
+    state: AppState,
+    account_id: String,
+    builder: reqwest::RequestBuilder,
+    proto: Protocol,
+    mode: String,
+    model: String,
+    started: std::time::Instant,
+) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use refract_codec::sse::{SseEvent, SseParser};
+    use refract_ir::IrStreamEvent;
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut status = None;
+        let mut has_text = false;
+        let send = |event: &'static str, value: Value| {
+            sender.send(Event::default().event(event).data(value.to_string()))
+        };
+        let result: Result<(), String> = tokio::select! {
+            _ = sender.closed() => return,
+            result = async {
+                let mut response = builder.send().await.map_err(|_| "连接上游失败".to_string())?;
+                status = Some(response.status().as_u16());
+                if !response.status().is_success() {
+                    let code = response.status().as_u16();
+                    let body = response.text().await.unwrap_or_default();
+                    let error = refract_upstream::map_http_error(code, &body, None);
+                    state.mark_revoked_openai_oauth(&account_id, code, &error.message).await;
+                    return Err(format!("HTTP {code}：{}", crate::pipeline::redact_sensitive_text(&error.message)));
+                }
+                let codec = refract_codec::registry::outbound_codec(proto).map_err(|error| error.message)?;
+                let mut decoder = codec.new_stream_decoder();
+                let is_json = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("application/json"));
+                if is_json {
+                    let raw = response.bytes().await.map_err(|_| "读取上游响应失败".to_string())?;
+                    let reply = codec.decode_response(&raw).map_err(|error| error.message)?;
+                    if let Some(text) = account_test_reply_text(reply) {
+                        has_text = true;
+                        send("delta", json!({"text": text})).await.map_err(|_| String::new())?;
+                    }
+                    return Ok(());
+                }
+                let mut stopped = false;
+                let mut responses_fallback = (proto == Protocol::OpenAiResponses).then(SseParser::new);
+                while !stopped {
+                    let chunk = response.chunk().await.map_err(|_| "读取上游响应失败".to_string())?;
+                    let events = match &chunk {
+                        Some(bytes) => decoder.feed(bytes),
+                        None => decoder.finish(),
+                    }.map_err(|error| error.message)?;
+                    for event in events {
+                        match event {
+                            IrStreamEvent::TextDelta { delta, .. } => {
+                                has_text |= !delta.trim().is_empty();
+                                send("delta", json!({"text": delta})).await.map_err(|_| String::new())?;
+                            }
+                            IrStreamEvent::Error(error) => return Err(error.message),
+                            IrStreamEvent::MessageStop { .. } => stopped = true,
+                            _ => {}
+                        }
+                    }
+                    if has_text {
+                        responses_fallback = None;
+                    }
+                    if let Some(parser) = &mut responses_fallback {
+                        let frames = match &chunk {
+                            Some(bytes) => parser.feed(bytes),
+                            None => parser.finish(),
+                        };
+                        for event in frames {
+                            let SseEvent::Frame(frame) = event else { continue };
+                            if let Ok(event) = serde_json::from_str(&frame.data)
+                                && let Some(text) = completed_responses_test_text(&event)
+                            {
+                                has_text = true;
+                                send("delta", json!({"text": text})).await.map_err(|_| String::new())?;
+                                break;
+                            }
+                        }
+                    }
+                    if chunk.is_none() { break; }
+                }
+                Ok(())
+            } => result,
+        };
+        let error = result
+            .err()
+            .map(|msg| crate::pipeline::redact_sensitive_text(&msg))
+            .or_else(|| (!has_text).then(|| "上游未返回可复制的文本".to_string()));
+        let _ = send("result", json!({
+            "ok": error.is_none(), "mode": mode, "model": model, "used_protocol": protocol_slug(proto),
+            "status_code": status, "latency_ms": started.elapsed().as_millis() as u64, "error": error,
+        })).await;
+    });
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver
+            .recv()
+            .await
+            .map(|event| (Ok::<_, std::convert::Infallible>(event), receiver))
+    });
+    (
+        [("x-accel-buffering", "no")],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    )
+        .into_response()
 }
 
 fn apply_probe_template_vars(
@@ -16040,33 +16221,86 @@ mod tests {
                 let Some(Ok(Message::Text(text))) = socket.recv().await else { return; };
                 let body: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(body["type"], "response.create");
-                let event = if body["model"] == "supported" { "response.completed" } else { "response.failed" };
+                let event = if body["model"] == "supported" {
+                    socket.send(Message::Text(
+                        serde_json::json!({"type": "response.output_text.delta", "delta": "实际回复"}).to_string().into(),
+                    )).await.unwrap();
+                    "response.completed"
+                } else {
+                    "response.failed"
+                };
                 socket.send(Message::Text(serde_json::json!({"type": event}).to_string().into())).await.unwrap();
             })
         }));
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
         let client = reqwest::Client::new();
         let base = format!("http://{address}/v1/responses");
-        assert!(super::probe_responses_websocket(&client, &base, &[], "supported", "test").await.is_ok());
+        let reply = super::probe_responses_websocket(&client, &base, &[], "supported", "test").await.unwrap();
+        assert_eq!(reply.as_deref(), Some("实际回复"));
         assert!(super::probe_responses_websocket(&client, &base, &[], "unsupported", "test").await.is_err());
         task.abort();
     }
 
     #[tokio::test]
     async fn model_sample_keeps_its_prompt_and_uses_a_larger_output_budget() {
-        use axum::{Json, Router, routing::post};
+        use axum::{
+            Json, Router,
+            body::{Body, to_bytes},
+            response::IntoResponse,
+            routing::post,
+        };
+        use futures_util::StreamExt;
         use serde_json::{Value, json};
+        use std::sync::Arc;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let mock_upstream = Router::new().route(
+        let complete = Arc::new(tokio::sync::Notify::new());
+        let upstream_complete = complete.clone();
+        let mock_upstream = Router::new()
+        .route(
             "/v1/chat/completions",
-            post(|Json(body): Json<Value>| async move {
-                let prompt = body["messages"][0]["content"].as_str().unwrap();
-                let budget = body["max_tokens"].as_u64().unwrap();
-                Json(json!({"choices": [{"message": {"content": format!("{prompt} / {budget}")}}]}))
+            post(move |Json(body): Json<Value>| {
+                let upstream_complete = upstream_complete.clone();
+                async move {
+                    let prompt = body["messages"][0]["content"].as_str().unwrap();
+                    let budget = body["max_tokens"].as_u64().unwrap();
+                    if body["stream"] == true {
+                        assert_eq!(budget, 4096);
+                        let stream = futures_util::stream::once(async {
+                            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(
+                                b"data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"live reply\"}}]}\n\n",
+                            ))
+                        }).chain(futures_util::stream::once(async move {
+                            upstream_complete.notified().await;
+                            Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
+                        }));
+                        let body = if prompt == "empty" {
+                            Body::from("data: [DONE]\n\n")
+                        } else {
+                            Body::from_stream(stream)
+                        };
+                        return ([("Content-Type", "text/event-stream")], body).into_response();
+                    }
+                    Json(json!({"choices": [{"message": {"content": format!("{prompt} / {budget}")}}]})).into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(|| async {
+                (
+                    [("Content-Type", "text/event-stream")],
+                    concat!(
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture\"}}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+                        "{\"content\":[{\"type\":\"output_text\",\"text\":\"complete reply\"}]}]}}\n\n",
+                    ),
+                )
             }),
         );
-        let task = tokio::spawn(async move { axum::serve(listener, mock_upstream).await.unwrap(); });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock_upstream).await.unwrap();
+        });
         let runtime = refract_upstream::UpstreamAccountRuntime {
             account_id: "model-sample-fixture".to_string(),
             public_only: false,
@@ -16085,10 +16319,80 @@ mod tests {
                 "gpt-4o",
                 "fixture",
                 model_sample,
-            ).await;
+            )
+            .await;
             assert!(outcome.ok, "{:?}", outcome.error);
             assert_eq!(outcome.output_text.as_deref(), Some(expected));
         }
+        for prompt in ["fixture", "empty"] {
+            let proto = refract_ir::Protocol::OpenAiChat;
+            let (_, builder) = super::account_test_request(
+                &client,
+                &runtime,
+                &[],
+                proto,
+                "gpt-4o",
+                prompt,
+                true,
+                true,
+            );
+            let response = super::stream_account_model_sample(
+                crate::state::AppState::new_local("test-admin"),
+                runtime.account_id.clone(),
+                builder,
+                proto,
+                "chat".into(),
+                "gpt-4o".into(),
+                std::time::Instant::now(),
+            )
+            .await;
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            if prompt == "empty" {
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                let text = std::str::from_utf8(&body).unwrap();
+                assert!(text.contains("\"ok\":false") && text.contains("上游未返回可复制的文本"));
+            } else {
+                let mut stream = response.into_body().into_data_stream();
+                let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let text = std::str::from_utf8(&chunk).unwrap();
+                assert!(text.contains("event: delta") && text.contains("live reply"));
+                complete.notify_one();
+                let rest: Vec<_> = stream.collect().await;
+                assert!(rest.iter().any(|chunk| {
+                    std::str::from_utf8(chunk.as_ref().unwrap())
+                        .unwrap()
+                        .contains("\"ok\":true")
+                }));
+            }
+        }
+        let proto = refract_ir::Protocol::OpenAiResponses;
+        let (_, builder) = super::account_test_request(
+            &client,
+            &runtime,
+            &[],
+            proto,
+            "gpt-4o",
+            "fixture",
+            true,
+            true,
+        );
+        let response = super::stream_account_model_sample(
+            crate::state::AppState::new_local("test-admin"),
+            runtime.account_id.clone(),
+            builder,
+            proto,
+            "responses".into(),
+            "gpt-4o".into(),
+            std::time::Instant::now(),
+        )
+        .await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("complete reply") && text.contains("\"ok\":true"));
         task.abort();
     }
 

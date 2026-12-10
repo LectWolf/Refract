@@ -27,7 +27,7 @@ interface ChannelTestModalProps {
 type TestTab = 'chat' | 'model' | 'image' | 'protocol';
 type ChatMode = 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini';
 const SAMPLE_SLOTS = [0, 1, 2] as const;
-type SampleResult = AccountTestResult | 'running' | undefined;
+type SampleResult = AccountTestResult | { pending: true; output_text?: string } | undefined;
 
 function defaultChatMode(account: NonNullable<ChannelTestModalProps['account']>): ChatMode {
   if (account.runtime.endpoint.base_url.toLowerCase().includes('/backend-api/codex')) return 'responses';
@@ -65,6 +65,7 @@ export function ChannelTestModal({
   const [samplePrompts, setSamplePrompts] = useState(['', '', '']);
   const [sampleResults, setSampleResults] = useState<SampleResult[]>([]);
   const runVersion = useRef(0);
+  const sampleAbort = useRef<AbortController | null>(null);
 
   const modelChoices = useMemo(() => {
     if (!account) return [];
@@ -94,7 +95,10 @@ export function ChannelTestModal({
     setChatProto(defaultChatMode(account));
     setTab(account.platform === 'image' ? 'image' : 'chat');
     setSelectedModel('');
-    return () => { runVersion.current += 1; };
+    return () => {
+      runVersion.current += 1;
+      sampleAbort.current?.abort();
+    };
   }, [open, account]);
 
   const preferredModel = tab === 'protocol' ? '' : modelChoices.find((model) => isImageModelId(model) === (tab === 'image')) ?? '';
@@ -114,7 +118,7 @@ export function ChannelTestModal({
     }
   };
 
-  const handleRunTest = async () => {
+  const handleRunTest = async (retrySlot?: number) => {
     if (!account || running) return;
     const version = ++runVersion.current;
     const model = customModel.trim() || effectiveModel || undefined;
@@ -123,16 +127,33 @@ export function ChannelTestModal({
     try {
       if (tab === 'model') {
         const prompts = samplePrompts.map((text) => text.trim());
-        setSampleResults(prompts.map((text) => text ? 'running' : undefined));
+        const controller = new AbortController();
+        sampleAbort.current = controller;
+        const pending: SampleResult = { pending: true };
+        setSampleResults((previous) => prompts.map((text, index) =>
+          retrySlot !== undefined && retrySlot !== index ? previous[index] : text ? pending : undefined,
+        ));
         await Promise.all(prompts.map(async (text, index) => {
-          if (!text) return;
+          if (!text || (retrySlot !== undefined && retrySlot !== index)) return;
           let sample: AccountTestResult;
+          let output = '';
+          const update = (next: SampleResult) => {
+            if (version === runVersion.current) {
+              setSampleResults((current) => current.map((item, slot) => slot === index ? next : item));
+            }
+          };
           try {
             sample = await testConnection(account.id, {
               mode: effectiveMode,
               model,
               prompt: text,
               model_sample: true,
+            }, {
+              signal: controller.signal,
+              onDelta: (delta) => {
+                output += delta;
+                update({ pending: true, output_text: output });
+              },
             });
           } catch (error) {
             sample = {
@@ -140,12 +161,12 @@ export function ChannelTestModal({
               mode: effectiveMode,
               latency_ms: 0,
               error: normalizeErrorMessage((error as Error).message),
+              output_text: output || undefined,
             };
           }
-          if (version === runVersion.current) {
-            setSampleResults((current) => current.map((item, slot) => slot === index ? sample : item));
-          }
+          update(sample);
         }));
+        if (sampleAbort.current === controller) sampleAbort.current = null;
         return;
       }
       const res = await testConnection(account.id, {
@@ -211,9 +232,6 @@ export function ChannelTestModal({
               <div className="min-w-0">
                 <div className="truncate font-semibold text-neutral-900 dark:text-neutral-100">
                   {account.name}
-                </div>
-                <div className="truncate font-mono text-[11px] text-neutral-500">
-                  {account.runtime.endpoint.base_url}
                 </div>
               </div>
             </div>
@@ -352,14 +370,15 @@ export function ChannelTestModal({
             <div className="grid gap-3 md:grid-cols-3">
               {SAMPLE_SLOTS.map((index) => {
                 const sample = sampleResults[index];
-                const outcome = sample === 'running' ? undefined : sample;
-                const output = outcome?.output_text;
+                const pending = sample && 'pending' in sample;
+                const outcome = sample && 'ok' in sample ? sample : undefined;
+                const output = sample?.output_text;
                 return (
                   <section key={index} className="min-w-0 space-y-3 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="font-semibold text-neutral-900 dark:text-neutral-100">样本 {index + 1}</h3>
                       <span className={outcome && !outcome.ok ? 'text-rose-600 dark:text-rose-400' : 'text-neutral-500 dark:text-neutral-400'}>
-                        {sample === 'running' ? '生成中…' : outcome ? (outcome.ok ? `${outcome.latency_ms} ms` : '失败') : '待测'}
+                        {pending ? '生成中…' : outcome ? (outcome.ok ? `${outcome.latency_ms} ms` : '失败') : '待测'}
                       </span>
                     </div>
                     <textarea
@@ -374,7 +393,7 @@ export function ChannelTestModal({
                       }}
                       className="input-field min-h-32 w-full resize-y p-2.5 text-xs"
                     />
-                    <div className="space-y-2 border-t border-neutral-200 pt-3 dark:border-white/10" aria-live="polite">
+                    <div className="space-y-2 border-t border-neutral-200 pt-3 dark:border-white/10">
                       <div className="flex items-center justify-between gap-2 text-neutral-500 dark:text-neutral-400">
                         <span>回复</span>
                         {output && (
@@ -384,6 +403,11 @@ export function ChannelTestModal({
                         )}
                       </div>
                       {outcome?.error && <p className="break-words text-rose-600 dark:text-rose-400">{outcome.error}</p>}
+                      {outcome && !outcome.ok && (
+                        <button type="button" disabled={running} onClick={() => void handleRunTest(index)} className="btn-secondary h-7 px-2 text-xs">
+                          <RefreshCw className="h-3 w-3" />重试此样本
+                        </button>
+                      )}
                       {output && (
                         <div className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-neutral-100 p-2.5 text-neutral-800 dark:bg-white/5 dark:text-neutral-100">
                           {output}
@@ -404,7 +428,7 @@ export function ChannelTestModal({
             <button
               type="button"
               disabled={running || (tab === 'model' && !samplePrompts.some((text) => text.trim()))}
-              onClick={handleRunTest}
+              onClick={() => void handleRunTest()}
               className="btn-primary h-9 px-4 text-xs"
             >
               {running ? (
@@ -451,12 +475,6 @@ export function ChannelTestModal({
                 </div>
               </div>
 
-              {result.endpoint && (
-                <div className="break-all font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
-                  端点：{result.endpoint}
-                </div>
-              )}
-
               {result.fallback_note && (
                 <div className="flex items-start gap-2 rounded-lg border border-sky-500/30 bg-sky-500/8 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300">
                   <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -473,7 +491,7 @@ export function ChannelTestModal({
               {result.output_text && (
                 <div className="rounded-lg border border-neutral-200/80 bg-white/80 p-3 dark:border-white/10 dark:bg-[#0D0E13]">
                   <div className="mb-1 flex items-center justify-between gap-2 text-[10px] font-medium text-neutral-400">
-                    <span>上游返回内容</span>
+                    <span>回复</span>
                     <button type="button" onClick={() => void handleCopyOutput(result.output_text!)} className="inline-flex items-center gap-1 text-emerald-700 hover:underline dark:text-emerald-300">
                       <Copy className="h-3.5 w-3.5" />复制
                     </button>

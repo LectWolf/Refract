@@ -667,7 +667,9 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     assert!(detail["primary_channels"][0]["reason"].as_str().unwrap().contains("HTTP 503"));
     let personal = app.clone().oneshot(report_request("self")).await.unwrap();
     let personal: Value = serde_json::from_str(&read_body_string(personal).await).unwrap();
-    assert!(personal["error_items"].as_array().unwrap().iter().all(|event| event["error_kind"] != "RouteFailover"));
+    let personal_errors = personal["error_items"].as_array().unwrap();
+    assert!(personal_errors.iter().all(|event| event["error_kind"] != "RouteFailover"));
+    assert!(personal_errors.iter().any(|event| event["status_code"] == 403));
     assert!(billed_items[0]["cost_nano_cny"].as_i64().unwrap() > 0);
     assert!((billed_items[0]["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 

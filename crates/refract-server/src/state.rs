@@ -28,6 +28,34 @@ use uuid::Uuid;
 
 use crate::config::ServerConfig;
 
+#[derive(Default)]
+struct AccountConcurrency {
+    active: u32,
+    waiters: VecDeque<Arc<tokio::sync::Notify>>,
+}
+
+impl AccountConcurrency {
+    fn has_capacity(&self, limit: Option<u32>) -> bool {
+        limit.is_none_or(|limit| limit == 0 || self.active < limit)
+    }
+}
+
+struct AccountWaiter<'a> {
+    state: &'a AppState,
+    account_id: &'a str,
+    ready: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for AccountWaiter<'_> {
+    fn drop(&mut self) {
+        let mut accounts = self.state.account_inflight.lock().expect("account_inflight lock");
+        if let Some(account) = accounts.get_mut(self.account_id) {
+            account.waiters.retain(|waiter| !Arc::ptr_eq(waiter, &self.ready));
+            self.state.update_account_admission(&mut accounts, self.account_id);
+        }
+    }
+}
+
 pub const DEFAULT_LOCAL_DEV_KEY: &str = "sk-refract-local-dev";
 
 fn default_bps() -> u32 {
@@ -1587,7 +1615,7 @@ pub struct AppState {
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
     site_persist_lock: Arc<Mutex<()>>,
-    pub account_inflight: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    account_inflight: Arc<std::sync::Mutex<HashMap<String, AccountConcurrency>>>,
     pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
     pub(crate) open_design_sessions: Arc<std::sync::Mutex<HashMap<String, OpenDesignDeviceSession>>>,
@@ -2066,28 +2094,67 @@ impl AppState {
 
     pub fn try_acquire_account_conc(&self, account_id: &str, limit: Option<u32>) -> bool {
         let mut map = self.account_inflight.lock().expect("account_inflight lock");
-        let cur = map.get(account_id).copied().unwrap_or(0);
-        if let Some(max_conc) = limit
-            && max_conc > 0
-            && cur >= max_conc
-        {
+        let account = map.entry(account_id.to_owned()).or_default();
+        if !account.waiters.is_empty() || !account.has_capacity(limit) {
             return false;
         }
-        map.insert(account_id.to_string(), cur + 1);
-        self.router.update_account_inflight(account_id, cur + 1);
+        account.active += 1;
+        self.router.update_account_load(account_id, account.active, false);
         true
+    }
+
+    pub(crate) async fn wait_for_account_conc(
+        &self,
+        account_id: &str,
+        limit: Option<u32>,
+        timeout: Duration,
+    ) -> bool {
+        const MAX_STICKY_WAITERS: usize = 3;
+        let ready = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut map = self.account_inflight.lock().expect("account_inflight lock");
+            let account = map.entry(account_id.to_owned()).or_default();
+            if account.waiters.len() >= MAX_STICKY_WAITERS {
+                return false;
+            }
+            account.waiters.push_back(ready.clone());
+            self.router.update_account_load(account_id, account.active, true);
+        }
+        let waiter = AccountWaiter { state: self, account_id, ready };
+        tokio::time::timeout(timeout, async {
+            loop {
+                {
+                    let mut map = self.account_inflight.lock().expect("account_inflight lock");
+                    let account = map.get_mut(account_id).expect("queued account admission");
+                    if account.waiters.front().is_some_and(|front| Arc::ptr_eq(front, &waiter.ready))
+                        && account.has_capacity(limit)
+                    {
+                        account.waiters.pop_front();
+                        account.active += 1;
+                        self.update_account_admission(&mut map, account_id);
+                        return;
+                    }
+                }
+                waiter.ready.notified().await;
+            }
+        }).await.is_ok()
+    }
+
+    fn update_account_admission(&self, accounts: &mut HashMap<String, AccountConcurrency>, id: &str) {
+        let account = &accounts[id];
+        self.router.update_account_load(id, account.active, !account.waiters.is_empty());
+        if let Some(next) = account.waiters.front() {
+            next.notify_one();
+        } else if account.active == 0 {
+            accounts.remove(id);
+        }
     }
 
     pub fn release_account_conc(&self, account_id: &str) {
         let mut map = self.account_inflight.lock().expect("account_inflight lock");
-        if let Some(cur) = map.get_mut(account_id) {
-            let remaining = cur.saturating_sub(1);
-            if remaining == 0 {
-                map.remove(account_id);
-            } else {
-                *cur = remaining;
-            }
-            self.router.update_account_inflight(account_id, remaining);
+        if let Some(account) = map.get_mut(account_id) {
+            account.active = account.active.saturating_sub(1);
+            self.update_account_admission(&mut map, account_id);
         }
     }
 
@@ -2096,8 +2163,7 @@ impl AppState {
             .lock()
             .expect("account_inflight lock")
             .get(account_id)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |account| account.active)
     }
 
     pub async fn authenticate_api_key(
@@ -3459,6 +3525,34 @@ fn verify_signed_session_token(admin_token: &str, token: &str) -> Option<SignedS
 mod tests {
     use super::*;
     use crate::config::ServerConfig;
+
+    #[tokio::test]
+    async fn account_admission_gives_the_next_slot_to_waiting_sessions() {
+        let state = AppState::new_local("test-admin");
+        let (id, limit, timeout) = ("shared-account", Some(1), Duration::from_secs(1));
+        assert!(state.try_acquire_account_conc(id, limit));
+
+        let mut first = Box::pin(state.wait_for_account_conc(id, limit, timeout));
+        let mut second = Box::pin(state.wait_for_account_conc(id, limit, timeout));
+        let mut cancelled = Box::pin(state.wait_for_account_conc(id, limit, timeout));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(!state.wait_for_account_conc(id, limit, timeout).await);
+        drop(cancelled);
+        assert!(!state.wait_for_account_conc(id, limit, Duration::ZERO).await);
+
+        state.release_account_conc(id);
+        assert_eq!(state.active_account_conc(id), 0);
+        assert!(!state.try_acquire_account_conc(id, limit));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(first.await);
+        assert_eq!(state.active_account_conc(id), 1);
+        state.release_account_conc(id);
+        assert!(second.await);
+        state.release_account_conc(id);
+        assert!(state.try_acquire_account_conc(id, limit));
+    }
 
     #[tokio::test]
     async fn signed_session_survives_memory_reset_and_respects_logout() {

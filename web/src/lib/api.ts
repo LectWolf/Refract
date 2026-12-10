@@ -222,6 +222,7 @@ async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
   authMode: 'admin' | 'user' | 'none' = 'admin',
+  readSuccess?: (response: Response) => Promise<T>,
 ): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
@@ -241,6 +242,7 @@ async function apiFetch<T>(
   } catch (e) {
     throw new ApiError(normalizeErrorMessage(e instanceof Error ? e.message : String(e)), 0);
   }
+  if (res.ok && readSuccess) return readSuccess(res);
   const text = await res.text();
   let json: Record<string, unknown> | null = null;
   if (text) {
@@ -675,14 +677,65 @@ interface AccountTestRequest {
   model_sample?: boolean;
 }
 
+interface AccountTestStreamOptions {
+  onDelta: (text: string) => void;
+  signal: AbortSignal;
+}
+
+function sendAccountTest(
+  path: string,
+  payload: AccountTestRequest,
+  auth: 'admin' | 'user',
+  stream?: AccountTestStreamOptions,
+): Promise<AccountTestResult> {
+  return apiFetch(path, {
+    method: 'POST',
+    body: JSON.stringify(stream ? { ...payload, stream_sample: true } : payload),
+    signal: stream?.signal,
+  }, auth, stream && (async (response) => {
+    // Older servers return the complete result as JSON.
+    if (!response.headers.get('Content-Type')?.includes('text/event-stream')) {
+      return response.json() as Promise<AccountTestResult>;
+    }
+    if (!response.body) throw new Error('未收到模型测试响应');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let output = '';
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          const lines = frame.split(/\r?\n/);
+          const type = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+          const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
+          if (!data) continue;
+          if (type === 'delta') {
+            const event = JSON.parse(data) as { text: string };
+            output += event.text;
+            stream.onDelta(event.text);
+          } else if (type === 'result') {
+            return { ...JSON.parse(data) as AccountTestResult, output_text: output || undefined };
+          }
+        }
+        if (done) throw new Error('模型测试在完成前断开');
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+  }));
+}
+
 export async function testAccountConnection(
   id: string,
   payload: AccountTestRequest,
+  stream?: AccountTestStreamOptions,
 ): Promise<AccountTestResult> {
-  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/test`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return sendAccountTest(`/admin/accounts/${encodeURIComponent(id)}/test`, payload, 'admin', stream);
 }
 
 export async function getAccountStats(id: string): Promise<AccountUsageStats> {
@@ -1953,12 +2006,9 @@ export async function deleteUserSelfAccount(id: string): Promise<void> {
 export async function testUserSelfAccountConnection(
   id: string,
   payload: AccountTestRequest,
+  stream?: AccountTestStreamOptions,
 ): Promise<AccountTestResult> {
-  return apiFetch(
-    `/api/user/accounts/${encodeURIComponent(id)}/test`,
-    { method: 'POST', body: JSON.stringify(payload) },
-    'user',
-  );
+  return sendAccountTest(`/api/user/accounts/${encodeURIComponent(id)}/test`, payload, 'user', stream);
 }
 
 export async function fetchUserAccountModels(payload: {

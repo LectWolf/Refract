@@ -366,7 +366,9 @@ function channelStatus(row: AccountWithHealth, now: number): {
     return { kind: 'cooldown', label: '冷却中', reason: row.health.reason };
   }
   if (row.health.status === 'probing_failback') {
-    return { kind: 'probing_failback', label: '等待恢复', reason: row.health.reason };
+    const probe = row.health.probe_error;
+    const reason = [row.health.reason, probe ? `恢复探测：${probe}` : undefined].filter(Boolean).join(' · ');
+    return { kind: 'probing_failback', label: '等待恢复', reason };
   }
   return { kind: 'healthy', label: '在线' };
 }

@@ -48,6 +48,8 @@ pub struct AccountSchedulingConstraints {
     pub pause_5h_threshold: f64,
     pub pause_7d_threshold: f64,
     pub active_inflight: u32,
+    pub(crate) sticky_waiting: bool,
+    pub(crate) last_used: Option<Instant>,
     pub concurrency_limit: u32,
     pub provider_quota: AccountProviderQuota,
 }
@@ -130,6 +132,8 @@ impl Default for AccountSchedulingConstraints {
             pause_5h_threshold: 100.0,
             pause_7d_threshold: 100.0,
             active_inflight: 0,
+            sticky_waiting: false,
+            last_used: None,
             concurrency_limit: 0,
             provider_quota: AccountProviderQuota::default(),
         }
@@ -142,13 +146,20 @@ impl AccountSchedulingConstraints {
     }
 
     pub(crate) fn unavailable_reason(&self, model: &str, now_epoch: i64) -> Option<&str> {
+        self.scheduling_block(model, now_epoch, false)
+    }
+
+    pub(crate) fn scheduling_block(&self, model: &str, now_epoch: i64, allow_wait: bool) -> Option<&str> {
         if self.auth_error {
             return Some("账号认证异常");
         }
         if self.provider_quota.is_exhausted(now_epoch) {
             return Some("上游额度已用尽");
         }
-        if self.concurrency_limit > 0 && self.active_inflight >= self.concurrency_limit {
+        if !allow_wait
+            && (self.sticky_waiting
+                || (self.concurrency_limit > 0 && self.active_inflight >= self.concurrency_limit))
+        {
             return Some("渠道并发已满");
         }
         if self
@@ -215,6 +226,7 @@ pub enum AccountHealth {
         attempt: u32,
         next_probe_at: Instant,
         reason: String,
+        probe_error: Option<String>,
     },
     AuthExpired {
         since: Instant,
