@@ -7,19 +7,30 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-# Stage 2: Build Rust Gateway Binary
-FROM rust:1-bookworm AS rust-builder
+# Stage 2: Cache compiled Rust dependencies independently of source changes.
+FROM rust:1-bookworm AS rust-base
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --version 0.1.78 --locked
+
+FROM rust-base AS rust-planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+COPY tests/ ./tests/
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM rust-base AS rust-builder
+COPY --from=rust-planner /app/recipe.json ./
+RUN cargo chef cook --release --locked -p refract-server --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY migrations/ ./migrations/
 COPY tests/ ./tests/
-RUN cargo build --release -p refract-server
+RUN cargo build --release --locked -p refract-server
 
 # Stage 3: Minimal Runtime Image
 FROM debian:bookworm-slim AS runtime
