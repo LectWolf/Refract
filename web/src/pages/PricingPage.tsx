@@ -16,6 +16,7 @@ import {
 import { HoverCard } from '../components/HoverCard';
 import { ModelIcon } from '../components/ModelIcon';
 import { Dialog } from '../components/ui/Dialog';
+import { Checkbox } from '../components/ui/Checkbox';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { deletePrice, normalizeErrorMessage, upsertPrice } from '../lib/api';
@@ -102,7 +103,10 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
   const [tier1k, setTier1k] = useState('0.25');
   const [tier15k, setTier15k] = useState('0.42');
   const [tier2k, setTier2k] = useState('0.68');
+  const [tier3k, setTier3k] = useState('');
   const [tier4k, setTier4k] = useState('1.20');
+  const [imageOperation, setImageOperation] = useState<'both' | 'generate' | 'edit'>('both');
+  const [strictResolution, setStrictResolution] = useState(false);
   const [extraTiers, setExtraTiers] = useState<Record<string, number>>({});
   const [extraPerRefCny, setExtraPerRefCny] = useState('');
   const [refTiers, setRefTiers] = useState<Array<{ count: string; priceCny: string }>>([]);
@@ -207,7 +211,10 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
     setTier1k('0.25');
     setTier15k('0.42');
     setTier2k('0.68');
+    setTier3k('');
     setTier4k('1.20');
+    setImageOperation('both');
+    setStrictResolution(false);
     setExtraTiers({});
     setExtraPerRefCny('');
     setRefTiers([]);
@@ -278,11 +285,14 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
       setTier1k(pickTier('1k'));
       setTier15k(pickTier('1.5k'));
       setTier2k(pickTier('2k'));
+      setTier3k(pickTier('3k'));
       setTier4k(pickTier('4k'));
+      setImageOperation(rule.mode.image_operation ?? 'both');
+      setStrictResolution(rule.mode.strict_resolution ?? false);
       const keptExtra: Record<string, number> = {};
       for (const [k, v] of Object.entries(ov)) {
         const low = k.toLowerCase();
-        if (!['1k', '1.5k', '2k', '4k'].includes(low)) {
+        if (!['1k', '1.5k', '2k', '3k', '4k'].includes(low)) {
           keptExtra[k] = v;
         }
       }
@@ -465,7 +475,12 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
       assignTier('1k', tier1k);
       assignTier('1.5k', tier15k);
       assignTier('2k', tier2k);
+      assignTier('3k', tier3k);
       assignTier('4k', tier4k);
+      if (strictResolution && !['1k', '1.5k', '2k', '3k', '4k'].some((tier) => tier in overrides)) {
+        onNotify('请至少为一个支持的分辨率设置价格', 'error');
+        return;
+      }
       const refOverrides: Record<string, number> = {};
       for (const rt of refTiers) {
         const cnt = Math.floor(Number(rt.count));
@@ -498,6 +513,8 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
           tier_overrides: overrides,
           ref_image_overrides: refOverrides,
           extra_per_ref_image_nano: extraPerRefNano,
+          image_operation: imageOperation === 'both' ? undefined : imageOperation,
+          strict_resolution: strictResolution,
         },
       };
     }
@@ -1398,17 +1415,30 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
             </div>
           ) : (
             <div className="space-y-3">
-              <PriceInput label="默认单张保底价 (元/张)" value={defaultImgCny} onChange={setDefaultImgCny} />
+              <div className="flex flex-wrap items-center gap-3">
+                <SegmentedControl
+                  value={imageOperation}
+                  onChange={(value) => setImageOperation(value as typeof imageOperation)}
+                  options={[
+                    { value: 'both', label: '文生图和图生图' },
+                    { value: 'generate', label: '仅文生图' },
+                    { value: 'edit', label: '仅图生图' },
+                  ]}
+                />
+                <Checkbox checked={strictResolution} onChange={setStrictResolution} label="仅允许已定价的分辨率" />
+              </div>
+              {!strictResolution && <PriceInput label="默认单张保底价 (元/张)" value={defaultImgCny} onChange={setDefaultImgCny} />}
               <div>
                 <div className="mb-2 text-xs font-medium text-neutral-500">
                   分辨率分档计费 (元/张)
                 </div>
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
                   {[
                     { key: '1K', sub: '≤1200px', val: tier1k, set: setTier1k, ph: '0.25' },
                     { key: '1.5K', sub: '≤1792px', val: tier15k, set: setTier15k, ph: '0.42' },
                     { key: '2K', sub: '≤2560px', val: tier2k, set: setTier2k, ph: '0.68' },
-                    { key: '4K', sub: '>2560px', val: tier4k, set: setTier4k, ph: '1.20' },
+                    { key: '3K', sub: '≤3072px', val: tier3k, set: setTier3k, ph: '1.00' },
+                    { key: '4K', sub: tier3k.trim() ? '>3072px' : '>2560px', val: tier4k, set: setTier4k, ph: '1.20' },
                   ].map((item) => (
                     <div
                       key={item.key}

@@ -24,8 +24,13 @@ pub enum GroupVisibility {
 }
 
 impl GroupConfig {
+    pub fn allows_all_models(&self) -> bool {
+        (!self.restrict_models && self.supported_models.is_empty())
+            || self.supported_models.iter().any(|model| model.trim() == "*")
+    }
+
     pub fn supports_model(&self, model: &str) -> bool {
-        self.supported_models.is_empty()
+        self.allows_all_models()
             || self.supported_models.iter().any(|pattern| crate::pool::matches_model_pattern(pattern, model))
             || self.mapped_model(model).is_some()
     }
@@ -76,6 +81,8 @@ pub struct GroupConfig {
     /// Rate multiplier in basis points (10000 = 1.000x, 0 = free).
     pub rate_multiplier_bps: u32,
     pub supported_models: Vec<String>,
+    #[serde(default)]
+    pub restrict_models: bool,
     pub fallback_protocols: Vec<Protocol>,
     #[serde(default)]
     pub failback_policy: FailbackPolicy,

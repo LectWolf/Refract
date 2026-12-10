@@ -11,12 +11,13 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use refract_codec::DecodeContext;
 use refract_ir::{
-    CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, ImageBillingDetail, NormalizedUsage,
+    CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, ImageBillingDetail, ImageOperation, NormalizedUsage,
     Protocol, RequestMetrics, RetryDisposition,
 };
 use refract_router::RouteRequest;
 use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
+    pricing::classify_image_resolution_tier,
 };
 use refract_upstream::{UpstreamAccountRuntime, UpstreamCall, command_code_model_protocols};
 use serde_json::{Value, json};
@@ -2779,6 +2780,18 @@ async fn execute_chat_request_inner(
         }
     };
 
+    if catalog.resolve_user_rule(&billing_model, Some(&billing_group))
+        .ok()
+        .and_then(|rule| rule.mode.image_price())
+        .is_some_and(|price| price.image_operation.is_some() || price.strict_resolution)
+    {
+        release_redis_conc(&state, conc_acquired, &conc_scope).await;
+        return error_to_http_response(
+            &CanonicalError::bad_request("此图像模型请使用 /v1/images/generations 或 /v1/images/edits"),
+            ingress,
+        );
+    }
+
     let is_zero_price = eff_group_bps == 0 || eff_user_bps == 0
         || catalog.resolve_user_rule(&billing_model, Some(&billing_group))
             .is_ok_and(|rule| is_explicit_zero_price(&rule.mode));
@@ -3738,12 +3751,38 @@ impl ImageRequest {
         Ok(Self { model: model.to_owned(), raw_body, form: None, edit, billing })
     }
 
+    fn validate_pricing(&self, mode: &PricingMode) -> Result<Option<&'static str>, CanonicalError> {
+        let Some(price) = mode.image_price() else { return Ok(None); };
+        match price.image_operation {
+            Some(ImageOperation::Generate) if self.edit || self.billing.reference_image_count > 0 => {
+                return Err(CanonicalError::bad_request("此模型仅支持文生图，请移除参考图并调用 /v1/images/generations"));
+            }
+            Some(ImageOperation::Edit) if self.billing.reference_image_count == 0 => {
+                return Err(CanonicalError::bad_request("此模型仅支持图生图，请上传参考图并调用 /v1/images/edits"));
+            }
+            _ => {}
+        }
+        if !price.strict_resolution {
+            return Ok(None);
+        }
+        self.billing.size.as_deref().and_then(classify_image_resolution_tier)
+            .filter(|tier| price.resolution_price(tier).is_some())
+            .map(Some)
+            .ok_or_else(|| CanonicalError::bad_request(format!(
+                "请指定此模型支持的 size（{}）",
+                ["1k", "1.5k", "2k", "3k", "4k"].into_iter()
+                    .filter(|tier| price.resolution_price(tier).is_some())
+                    .map(str::to_uppercase).collect::<Vec<_>>().join("、")
+            )))
+    }
+
     async fn upstream_call(
         &self,
         ingress: Protocol,
         upstream: Protocol,
         execution_path: ExecutionPath,
         model: String,
+        force_edit: bool,
     ) -> Result<UpstreamCall, CanonicalError> {
         let mut extra_headers = Vec::new();
         let raw_body = match &self.form {
@@ -3767,7 +3806,8 @@ impl ImageRequest {
             model,
             raw_body,
             extra_headers,
-            path_suffix: (self.edit && upstream == Protocol::OpenAiImage).then(|| "/edits".to_owned()),
+            path_suffix: ((self.edit || force_edit) && upstream == Protocol::OpenAiImage)
+                .then(|| "/edits".to_owned()),
         })
     }
 }
@@ -3829,7 +3869,7 @@ async fn try_self_accounts_image(
         let mapped = acc.model_mapping.get(model).cloned();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
         let call_started = Instant::now();
-        let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model).await {
+        let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model, false).await {
             Ok(call) => state.driver.send_image(&runtime, call).await,
             Err(err) => Err(err),
         };
@@ -4006,6 +4046,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
     let billing_group = eff_group_id.to_string();
     let billing_model = billing_model_for_group(&state, &catalog, &billing_group, &model).await?;
     let price_rule = catalog.resolve_user_rule(&billing_model, Some(&billing_group))?;
+    let resolution_tier = request.validate_pricing(&price_rule.mode)?;
+    let edit_only = price_rule.mode.image_price()
+        .is_some_and(|price| price.image_operation == Some(ImageOperation::Edit));
     if !is_explicit_zero_price(&price_rule.mode)
         && eff_group_bps != 0
         && eff_user_bps != 0
@@ -4122,6 +4165,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
             decision.upstream_protocol,
             decision.execution_path,
             upstream_model.clone(),
+            edit_only,
         ).await?;
 
         let call_started = Instant::now();
@@ -4130,6 +4174,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
         match state.driver.send_image(&runtime, call).await {
             Ok(mut outcome) => {
                 attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
+                if let (Some(tier), Some(detail)) = (resolution_tier, &mut outcome.usage.image_billing) {
+                    detail.size = Some(tier.to_owned());
+                }
                 let cost = catalog
                     .calculate_cost_for_group_with_search(
                         &billing_model,

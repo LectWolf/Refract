@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use refract_ir::{CanonicalError, NormalizedUsage};
+use refract_ir::{CanonicalError, ImageOperation, NormalizedUsage};
 use serde::{Deserialize, Serialize};
 
 /// 1 CNY = 1,000,000,000 nano-CNY for exact integer billing without floating-point drift.
@@ -66,10 +66,14 @@ pub struct ImagePriceCny {
     /// Extra surcharge per reference image (nano-CNY per reference image per output image).
     #[serde(default)]
     pub extra_per_ref_image_nano: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_operation: Option<ImageOperation>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_resolution: bool,
 }
 
 /// Classify an image size or tier hint (e.g. `"1024x1024"`, `"1536x1024"`, `"2K"`)
-/// into standardized resolution billing tiers: `"1k"`, `"1.5k"`, `"2k"`, or `"4k"`.
+/// into standardized resolution billing tiers.
 pub fn classify_image_resolution_tier(size: &str) -> Option<&'static str> {
     let s = size.trim().to_ascii_lowercase();
     if s.is_empty() || s == "auto" {
@@ -79,6 +83,7 @@ pub fn classify_image_resolution_tier(size: &str) -> Option<&'static str> {
         "1k" => return Some("1k"),
         "1.5k" => return Some("1.5k"),
         "2k" => return Some("2k"),
+        "3k" => return Some("3k"),
         "4k" => return Some("4k"),
         _ => {}
     }
@@ -94,6 +99,8 @@ pub fn classify_image_resolution_tier(size: &str) -> Option<&'static str> {
             "1.5k"
         } else if max_dim <= 2560 {
             "2k"
+        } else if max_dim <= 3072 {
+            "3k"
         } else {
             "4k"
         });
@@ -105,9 +112,7 @@ impl ImagePriceCny {
     pub fn from_cny(default_cny: f64) -> Self {
         Self {
             default_per_image_nano: cny_to_nano(default_cny),
-            tier_overrides: BTreeMap::new(),
-            ref_image_overrides: BTreeMap::new(),
-            extra_per_ref_image_nano: 0,
+            ..Self::default()
         }
     }
 
@@ -141,14 +146,12 @@ impl ImagePriceCny {
         }
         if let Some(s) = size
             && let Some(tier) = classify_image_resolution_tier(s)
+            && let Some(p) = self.resolution_price(tier).or_else(|| {
+                // Existing rules priced 2561–3072 px images at the 4K tier.
+                (tier == "3k" && !self.strict_resolution).then(|| self.resolution_price("4k")).flatten()
+            })
         {
-            if let Some(&p) = self.tier_overrides.get(tier) {
-                return p;
-            }
-            let upper = tier.to_ascii_uppercase();
-            if let Some(&p) = self.tier_overrides.get(&upper) {
-                return p;
-            }
+            return p;
         }
         if let Some(q) = quality
             && let Some(&p) = self.tier_overrides.get(q)
@@ -156,6 +159,10 @@ impl ImagePriceCny {
             return p;
         }
         self.default_per_image_nano
+    }
+
+    pub fn resolution_price(&self, tier: &str) -> Option<i64> {
+        self.tier_overrides.get(tier).or_else(|| self.tier_overrides.get(&tier.to_ascii_uppercase())).copied()
     }
 
     pub fn price_per_image_nano_with_refs(
@@ -190,6 +197,15 @@ pub enum PricingMode {
         token: TokenPriceCny,
         image: ImagePriceCny,
     },
+}
+
+impl PricingMode {
+    pub fn image_price(&self) -> Option<&ImagePriceCny> {
+        match self {
+            Self::PerImage(image) | Self::Hybrid { image, .. } => Some(image),
+            Self::PerToken(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

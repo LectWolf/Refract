@@ -43,6 +43,7 @@ export interface FailbackPolicy {
 export type GroupVisibility = 'public' | 'exclusive';
 
 export interface GroupConfig {
+  restrict_models?: boolean;
   id: string;
   slug: string;
   name: string;
@@ -393,6 +394,8 @@ export interface TokenPriceCny {
 }
 
 export interface ImagePriceCny {
+  image_operation?: 'generate' | 'edit';
+  strict_resolution?: boolean;
   default_per_image_nano: number;
   tier_overrides: Record<string, number>;
   ref_image_overrides?: Record<string, number>;
@@ -1016,6 +1019,8 @@ export interface UsageRecordItem {
   output_cost_nano_cny: number;
   input_unit_price_per_m_nano_cny?: number | null;
   output_unit_price_per_m_nano_cny?: number | null;
+  input_original_unit_price_per_m_nano_cny?: number | null;
+  output_original_unit_price_per_m_nano_cny?: number | null;
   image_cost_nano_cny: number;
   web_search_calls?: number;
   web_search_cost_nano_cny?: number;

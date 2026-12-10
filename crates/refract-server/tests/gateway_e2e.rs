@@ -65,7 +65,7 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
         ("/admin/groups", json!({
             "id": "01930000-0000-7000-8000-000000000001",
             "slug": "gpt", "name": "Image fixture group", "rate_multiplier_bps": 10_000,
-            "category": "open_ai", "supported_models": ["another-fixture"],
+            "category": "open_ai", "supported_models": [], "restrict_models": true,
             "fallback_protocols": ["open_ai_image"],
             "model_mapping": {
                 "edit-fixture": "upstream-edit-model",
@@ -87,8 +87,10 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
             "model_id": "upstream-edit-model", "enabled": true,
             "model_aliases": ["missing-upstream-model"],
             "mode": {
-                "mode": "per_image", "default_per_image_nano": 1_000_000,
-                "extra_per_ref_image_nano": 500_000
+                "mode": "per_image", "default_per_image_nano": 250_000,
+                "tier_overrides": {"1k": 1_000_000, "3k": 4_000_000},
+                "extra_per_ref_image_nano": 500_000,
+                "image_operation": "edit", "strict_resolution": true
             }
         })),
     ] {
@@ -118,6 +120,22 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
     let fixture_group = catalog["groups"].as_array().unwrap()
         .iter().find(|group| group["slug"] == "gpt").unwrap();
     assert_eq!(fixture_group["available_models"], json!(["edit-fixture"]));
+    for (path, size, with_reference, expected) in [
+        ("/v1/images/generations", "1K", false, "仅支持图生图"),
+        ("/v1/images/edits", "4K", true, "支持的 size"),
+        ("/v1/images/edits", "3840x2160", true, "支持的 size"),
+    ] {
+        let mut body = json!({"model":"edit-fixture", "prompt":"Edit the reference", "size":size});
+        if with_reference {
+            body["image"] = json!("data:image/png;base64,fixture");
+        }
+        let response = app.clone().oneshot(
+            Request::post(path).header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                .header("Content-Type", "application/json").body(Body::from(body.to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(read_body_string(response).await.contains(expected));
+    }
 
     for path in ["/v1/images/edits", "/v1/images/edits/async"] {
         let image = || Part::bytes(IMAGE).file_name("reference.png").mime_str("image/png").unwrap();

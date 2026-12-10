@@ -594,6 +594,7 @@ mod tests {
             category: GroupCategory::OpenAi,
             rate_multiplier_bps: 10000,
             supported_models: vec!["gpt-6-luna".into()],
+            restrict_models: false,
             fallback_protocols: vec![Protocol::OpenAiChat, Protocol::OpenAiResponses],
             failback_policy: FailbackPolicy::default(), // 5m -> 10m -> 10m
             visibility: GroupVisibility::Public,

@@ -2,14 +2,15 @@ const TIER_ORDER: Record<string, number> = {
   '1k': 1,
   '1.5k': 2,
   '2k': 3,
-  '4k': 4,
+  '3k': 4,
+  '4k': 5,
 };
 
 const TIER_RANGE_DESC: Record<string, string> = {
   '1k': '≤1200px',
   '1.5k': '≤1792px',
   '2k': '≤2560px',
-  '4k': '>2560px',
+  '3k': '≤3072px',
 };
 
 export interface SortedResolutionTier {
@@ -28,7 +29,7 @@ export function sortResolutionTiers(overrides?: Record<string, number>): SortedR
         key,
         lower,
         label: lower.endsWith('k') ? key.toUpperCase() : key,
-        rangeHint: TIER_RANGE_DESC[lower] ?? null,
+        rangeHint: lower === '4k' ? (overrides['3k'] != null || overrides['3K'] != null ? '>3072px' : '>2560px') : TIER_RANGE_DESC[lower] ?? null,
         nano,
       };
     })

@@ -846,7 +846,7 @@ fn compute_group_available_models(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let grp_all = grp_whitelist.is_empty() || grp_whitelist.contains(&"*");
+    let grp_all = grp.allows_all_models();
 
     if has_wildcard_acc {
         for m in &priced_all {
@@ -5292,6 +5292,10 @@ async fn user_usage(
             Some(cost.total_nano_cny as f64 * token_and_image_share
                 * (component as f64 / token_and_image_cost) * 1_000_000.0 / tokens as f64)
         };
+        let original_unit_price = |component: i64, tokens: u64| {
+            (!is_err && !ev.is_self_account && tokens > 0)
+                .then(|| component as f64 * 1_000_000.0 / tokens as f64)
+        };
         let mut obj = json!({
             "id": ev.request_id,
             "created_at": event_timestamp(ev),
@@ -5334,6 +5338,10 @@ async fn user_usage(
             "group_multiplier_bps": ev.cost.group_multiplier_bps,
             "user_multiplier_bps": ev.cost.user_multiplier_bps,
         });
+        obj["input_original_unit_price_per_m_nano_cny"] =
+            json!(original_unit_price(cost.input_nano_cny, ev.usage.uncached_input_tokens));
+        obj["output_original_unit_price_per_m_nano_cny"] =
+            json!(original_unit_price(cost.output_nano_cny, ev.usage.billable_output_tokens()));
         if include_all && let Some(map) = obj.as_object_mut() {
             let tid = ev.tenant_id.to_string();
             let (uname, email) = tenant_meta
@@ -6728,6 +6736,8 @@ struct UpsertGroupReq {
     category: GroupCategory,
     rate_multiplier_bps: u32,
     supported_models: Vec<String>,
+    #[serde(default)]
+    restrict_models: Option<bool>,
     fallback_protocols: Vec<Protocol>,
     failback_intervals_secs: Option<Vec<u64>>,
     #[serde(default)]
@@ -6775,13 +6785,16 @@ async fn admin_upsert_group(
         }
     });
     let grp = GroupConfig {
-        id,
+        id: id.clone(),
         slug: req.slug,
         name: req.name,
         description: req.description,
         category: req.category,
         rate_multiplier_bps: req.rate_multiplier_bps,
         supported_models: req.supported_models,
+        restrict_models: req.restrict_models.unwrap_or_else(|| {
+            guard.groups.iter().find(|group| group.id == id).is_some_and(|group| group.restrict_models)
+        }),
         fallback_protocols: req.fallback_protocols,
         failback_policy: FailbackPolicy {
             intervals_secs: req.failback_intervals_secs.unwrap_or_else(|| vec![300, 600]),

@@ -17,7 +17,7 @@ export interface ImageModelCapabilities {
   supportsCustomSize: boolean;
 }
 
-export const SIZE_TIERS = ['1K', '2K', '4K'] as const;
+export const SIZE_TIERS = ['1K', '1.5K', '2K', '3K', '4K'] as const;
 export type SizeTier = (typeof SIZE_TIERS)[number];
 
 export const SIZE_RATIOS = [
@@ -50,7 +50,9 @@ export const COMMON_SIZE_PRESETS: Array<{
 
 const TIER_BASE_PX: Record<SizeTier, number> = {
   '1K': 1024,
+  '1.5K': 1536,
   '2K': 2048,
+  '3K': 3072,
   '4K': 3840,
 };
 
@@ -253,6 +255,11 @@ export function calculateImageSize(tier: SizeTier, ratio: SizeRatio): {
     w = (base * rw) / rh;
   }
 
+  if (tier === '3K') {
+    const width = roundTo16(w);
+    const height = roundTo16(h);
+    return { width, height, size: `${width}x${height}` };
+  }
   const norm = normalizeImageSize(w, h);
   return { width: norm.width, height: norm.height, size: norm.size };
 }

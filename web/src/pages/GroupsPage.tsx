@@ -180,7 +180,7 @@ export function GroupsPage({
       if (alias.trim() && !alias.trim().endsWith('*')) candidates.add(alias.trim());
     }
     const whitelist = (grp.supported_models ?? []).map((s) => s.trim()).filter(Boolean);
-    const allowAll = whitelist.length === 0 || whitelist.includes('*');
+    const allowAll = (!grp.restrict_models && whitelist.length === 0) || whitelist.includes('*');
     if (hasWildcard) {
       for (const m of pricedAll) candidates.add(m);
     }
@@ -306,7 +306,7 @@ export function GroupsPage({
     setGSysPromptEnabled(grp.system_prompt_enabled ?? false);
     setGSysPrompt(grp.system_prompt ?? '');
     const mods = grp.supported_models || ['*'];
-    const isWildcard = mods.length === 0 || mods.includes('*');
+    const isWildcard = (!grp.restrict_models && mods.length === 0) || mods.includes('*');
     setGAllModels(isWildcard);
     setGSelectedModels(isWildcard ? [] : mods);
     setModelSearch('');
@@ -385,17 +385,17 @@ export function GroupsPage({
     };
     const category = toGroupCategory(gCat);
 
-    const supportedModels = gAllModels
-      ? ['*']
-      : gSelectedModels.length > 0
-        ? gSelectedModels
-        : ['*'];
+    const supportedModels = gAllModels ? ['*'] : gSelectedModels;
 
     const modelMapping: Record<string, string> = {};
     for (const row of gMappingRows) {
       const from = row.from.trim();
       const to = row.to.trim();
       if (from && to) modelMapping[from] = to;
+    }
+    if (!gAllModels && supportedModels.length === 0 && Object.keys(modelMapping).length === 0) {
+      onNotify('请选择白名单模型，或至少添加一条分组模型映射', 'error');
+      return;
     }
 
     try {
@@ -407,6 +407,7 @@ export function GroupsPage({
         category,
         rate_multiplier_bps: Math.round(mulNum * 10000),
         supported_models: supportedModels,
+        restrict_models: !gAllModels,
         fallback_protocols: [
           'open_ai_chat',
           'open_ai_responses',

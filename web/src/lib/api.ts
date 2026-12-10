@@ -573,6 +573,7 @@ export async function upsertGroup(payload: {
   category: GroupConfig['category'];
   rate_multiplier_bps: number;
   supported_models: string[];
+  restrict_models?: boolean;
   fallback_protocols: Protocol[];
   failback_intervals_secs?: number[];
   visibility?: 'public' | 'exclusive';

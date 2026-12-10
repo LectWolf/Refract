@@ -1261,22 +1261,20 @@ export function UsageRecordsPage({
                                 </div>
                                 {!item.is_self_account && item.billing_type !== 'image' && (
                                   <div className="space-y-1 rounded-lg bg-neutral-100 px-2.5 py-1.5 dark:bg-white/5">
-                                    <div className="flex justify-between gap-3">
-                                      <span>输入单价</span>
-                                      <span className="font-mono-num font-semibold">
-                                        {item.input_unit_price_per_m_nano_cny == null
-                                          ? '—'
-                                          : `${formatCnyShort(item.input_unit_price_per_m_nano_cny)} /M`}
-                                      </span>
-                                    </div>
-                                    <div className="flex justify-between gap-3">
-                                      <span>输出单价</span>
-                                      <span className="font-mono-num font-semibold">
-                                        {item.output_unit_price_per_m_nano_cny == null
-                                          ? '—'
-                                          : `${formatCnyShort(item.output_unit_price_per_m_nano_cny)} /M`}
-                                      </span>
-                                    </div>
+                                    {[
+                                      { label: '输入单价', original: item.input_original_unit_price_per_m_nano_cny, actual: item.input_unit_price_per_m_nano_cny },
+                                      { label: '输出单价', original: item.output_original_unit_price_per_m_nano_cny, actual: item.output_unit_price_per_m_nano_cny },
+                                    ].map(({ label, original, actual }) => (
+                                      <div key={label} className="flex justify-between gap-3">
+                                        <span className="shrink-0">{label}</span>
+                                        <span className="flex flex-wrap justify-end gap-x-2 font-mono-num">
+                                          {original != null && actual != null && formatCnyShort(original) !== formatCnyShort(actual) && (
+                                            <s className="text-neutral-500 dark:text-neutral-400">{formatCnyShort(original)} /M</s>
+                                          )}
+                                          <span className="font-semibold">{actual == null ? '—' : `${formatCnyShort(actual)} /M`}</span>
+                                        </span>
+                                      </div>
+                                    ))}
                                   </div>
                                 )}
                                 <div className="flex justify-between">

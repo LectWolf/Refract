@@ -198,6 +198,7 @@ export function StudioPage({ notify }: Props) {
   const ackingJobIdsRef = useRef<Set<string>>(new Set());
 
   const [imageModelOptions, setImageModelOptions] = useState<SelectOption[]>([]);
+  const [imagePolicies, setImagePolicies] = useState<Record<string, { tiers?: SizeTier[]; operation?: 'generate' | 'edit' }>>({});
   const [agentModelOptions, setAgentModelOptions] = useState<SelectOption[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
 
@@ -287,6 +288,17 @@ export function StudioPage({ notify }: Props) {
   }, [tab, agentInput, agentMessages]);
 
   const caps = useMemo(() => resolveImageCapabilities(model), [model]);
+  const imagePolicy = imagePolicies[model];
+  const availableSizeTiers = imagePolicy?.tiers ?? SIZE_TIERS;
+
+  useEffect(() => {
+    if (availableSizeTiers.includes(sizeTier) && !(imagePolicy?.tiers && sizeMode === 'auto')) return;
+    const nextTier = availableSizeTiers[0];
+    if (!nextTier) return;
+    setSizeMode('tier_ratio');
+    setSizeTier(nextTier);
+    setSize(calculateImageSize(nextTier, sizeRatio).size);
+  }, [availableSizeTiers, imagePolicy, sizeMode, sizeRatio, sizeTier]);
 
   const effectiveSize = sizeMode === 'auto' ? 'auto' : size;
   const effectiveAspectRatio = useMemo(() => {
@@ -425,12 +437,24 @@ export function StudioPage({ notify }: Props) {
         const gatewayModels = v1Res.value;
 
         const categoryMap = new Map<string, string>();
+        const policies: typeof imagePolicies = {};
         for (const item of catalogModels) {
           categoryMap.set(item.model_id, item.category);
+          const mode = item.rule.mode;
+          const image = mode.mode === 'per_image' ? mode : mode.mode === 'hybrid' ? mode.image : undefined;
+          if (image && (image.strict_resolution || image.image_operation)) {
+            const tiers = image.strict_resolution
+              ? SIZE_TIERS.filter((tier) => image.tier_overrides?.[tier.toLowerCase()] != null || image.tier_overrides?.[tier] != null)
+              : undefined;
+            for (const id of [item.model_id, ...(item.rule.model_aliases ?? [])]) {
+              policies[id] = { tiers, operation: image.image_operation };
+            }
+          }
           for (const alias of item.rule?.model_aliases ?? []) {
             if (alias) categoryMap.set(alias, item.category);
           }
         }
+        if (catalogRes.status === 'fulfilled') setImagePolicies(policies);
 
         const allIds: string[] = [];
         const seen = new Set<string>();
@@ -627,6 +651,14 @@ export function StudioPage({ notify }: Props) {
     }
     if (!prompt.trim()) {
       notify('请输入画面描述提示词', 'error');
+      return;
+    }
+    if (imagePolicy?.operation === 'generate' && refImages.length > 0) {
+      notify('当前模型仅支持文生图，请移除参考图', 'error');
+      return;
+    }
+    if (imagePolicy?.operation === 'edit' && refImages.length === 0) {
+      notify('当前模型仅支持图生图，请添加参考图', 'error');
       return;
     }
     setGenerating(true);
@@ -2961,7 +2993,7 @@ export function StudioPage({ notify }: Props) {
         open={sizeModalOpen}
         onClose={() => setSizeModalOpen(false)}
         title="尺寸与分辨率设置"
-        description="支持自动模式、1K/2K/4K 档位比例网格以及 16 倍数自定义分辨率"
+        description={imagePolicy?.tiers ? `当前模型支持 ${availableSizeTiers.join('、')}` : '可按比例和档位选择尺寸，也可自定义分辨率'}
         maxWidthClass="max-w-lg"
       >
         <div className="space-y-4">
@@ -2983,7 +3015,7 @@ export function StudioPage({ notify }: Props) {
               }
             }}
             options={[
-              { value: 'auto', label: '自动 (auto)' },
+              ...(!imagePolicy?.tiers ? [{ value: 'auto', label: '自动 (auto)' }] : []),
               { value: 'tier_ratio', label: '比例与档位' },
               { value: 'custom', label: '自定义分辨率' },
             ]}
@@ -3010,7 +3042,7 @@ export function StudioPage({ notify }: Props) {
                     const calc = calculateImageSize(nextTier, sizeRatio);
                     setSize(calc.size);
                   }}
-                  options={SIZE_TIERS.map((t) => ({ value: t, label: t }))}
+                  options={availableSizeTiers.map((t) => ({ value: t, label: t }))}
                 />
               </div>
 
