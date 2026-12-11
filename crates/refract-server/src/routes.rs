@@ -7395,6 +7395,20 @@ async fn verify_group_model_upstream(
             .filter(|values| !values.is_empty()).map(|_| ()).ok_or_else(invalid_response);
     };
 
+    if runtime.profile == ProfileKind::Generic
+        && matches!(protocol, Protocol::OpenAiChat | Protocol::AnthropicMessages)
+        && matches!(state.creds.get(&route.account.id).await, Some(AccountCredential::ApiKey { .. }))
+    {
+        let client = runtime.client(&state.clients).await?;
+        let headers = state.creds.resolve_auth_headers(&route.account.id, protocol, false).await?;
+        return match probe_single_protocol(&client, &runtime.endpoint, protocol, model, &headers).await {
+            ProtocolProbeStatus::Supported => Ok(()),
+            ProtocolProbeStatus::Unsupported { reason } =>
+                Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, reason)),
+            ProtocolProbeStatus::Untested => Err(invalid_response()),
+        };
+    }
+
     let mut call = refract_upstream::UpstreamCall {
         ingress: protocol, upstream: protocol, execution_path: ExecutionPath::FastPath,
         model: model.to_owned(), raw_body: Bytes::new(), extra_headers: Vec::new(), path_suffix: None,

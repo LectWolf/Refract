@@ -16,12 +16,13 @@ import {
   formatMultiplierBadge,
   sortResolutionTiers,
 } from '../lib/pricing';
-import type { ModelPriceRule, PublicCatalog } from '../lib/types';
+import type { ModelPriceRule, ModelProtocolSupport, PublicCatalog } from '../lib/types';
 import { HoverCard } from './HoverCard';
 import { ModelIcon } from './ModelIcon';
 import { ModelProtocolBadges } from './ModelProtocolBadges';
 import { Tooltip } from './ui/Tooltip';
 import { PlatformIcon } from './PlatformIcon';
+import { Dialog } from './ui/Dialog';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { LoadingSkeleton } from './ui/LoadingSkeleton';
 import { FormInput } from './ui/FormField';
@@ -330,6 +331,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   }, []);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [protocolDetails, setProtocolDetails] = useState<{ id: string; protocols: ModelProtocolSupport[] } | null>(null);
 
   const activeGroup = useMemo(
     () => (catalog?.groups ?? []).find((g) => g.slug === selectedGroupSlug) ?? null,
@@ -499,22 +501,32 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                   {item.entries.map(({ id, protocols }) => {
                     const copyId = `${item.rule?.id ?? item.model_id}-${id}`;
                     return (
-                      <Tooltip
-                        key={id}
-                        className="max-w-full"
-                        disabled={protocols.length === 0}
-                        content={<ModelProtocolBadges items={protocols} />}
-                      >
+                      <div key={id} className="inline-flex max-w-full items-stretch overflow-hidden rounded-md border border-neutral-200/80 bg-neutral-50 dark:border-white/10 dark:bg-white/5">
+                        <Tooltip
+                          className="min-w-0"
+                          disabled={protocols.length === 0}
+                          content={<ModelProtocolBadges items={protocols} />}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => copyText(copyId, id)}
+                            aria-label={`复制模型 ID ${id}`}
+                            className="font-mono-num min-w-0 px-1.5 py-1 text-left text-[10px] wrap-anywhere text-neutral-500 transition hover:text-emerald-700 dark:text-neutral-400 dark:hover:text-emerald-300"
+                          >
+                            {id}
+                            {copiedId === copyId && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
+                          </button>
+                        </Tooltip>
                         <button
                           type="button"
-                          onClick={() => copyText(copyId, id)}
-                          aria-label={`复制模型 ID ${id}`}
-                          className="font-mono-num max-w-full rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-left text-[10px] wrap-anywhere text-neutral-500 transition hover:border-emerald-500/50 hover:text-emerald-700 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400 dark:hover:text-emerald-300"
+                          aria-label={`查看 ${id} 支持的协议`}
+                          aria-haspopup="dialog"
+                          onClick={() => setProtocolDetails({ id, protocols })}
+                          className="shrink-0 border-l border-neutral-200/80 px-2 py-1 text-[11px] text-emerald-700 transition hover:bg-emerald-500/10 dark:border-white/10 dark:text-emerald-300"
                         >
-                          {id}
-                          {copiedId === copyId && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
+                          协议
                         </button>
-                      </Tooltip>
+                      </div>
                     );
                   })}
                 </div>
@@ -528,6 +540,17 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
           ))}
         </div>
       )}
+      <Dialog
+        open={protocolDetails !== null}
+        onClose={() => setProtocolDetails(null)}
+        title="支持的协议"
+        description={protocolDetails?.id}
+        maxWidthClass="max-w-sm"
+      >
+        {protocolDetails && (protocolDetails.protocols.length > 0
+          ? <ModelProtocolBadges items={protocolDetails.protocols} showVerification />
+          : <p className="text-xs text-neutral-500 dark:text-neutral-400">此分组暂无该模型的协议数据。</p>)}
+      </Dialog>
     </div>
   );
 }

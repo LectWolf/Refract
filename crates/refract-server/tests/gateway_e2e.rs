@@ -1668,11 +1668,13 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
 
 #[tokio::test]
 async fn group_model_verification_respects_whitelist_and_deduplicates_converted_protocols() {
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, response::IntoResponse, routing::post};
     use std::sync::{Arc, Mutex};
 
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = seen.clone();
+    let chat_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let chat_captured = chat_seen.clone();
     let mock = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
         let captured = captured.clone();
         async move {
@@ -1683,6 +1685,17 @@ async fn group_model_verification_respects_whitelist_and_deduplicates_converted_
                 "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}]
             }});
             ([("Content-Type", "text/event-stream")], format!("event: response.completed\ndata: {output}\n\n"))
+        }
+    })).route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let chat_captured = chat_captured.clone();
+        async move {
+            if body["stream"] != true {
+                return (StatusCode::BAD_REQUEST, "streaming is required").into_response();
+            }
+            chat_captured.lock().unwrap().push(body["model"].as_str().unwrap().to_owned());
+            ([("Content-Type", "text/event-stream")],
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n")
+                .into_response()
         }
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1707,7 +1720,7 @@ async fn group_model_verification_respects_whitelist_and_deduplicates_converted_
         ("/admin/accounts", json!({
             "id": "verification-fixture", "group_id": group_id, "name": "Verification relay",
             "role": "primary", "priority": 0, "base_url": format!("http://{addr}"),
-            "enabled_protocols": ["open_ai_responses"], "allowed_models": ["*"],
+            "enabled_protocols": ["open_ai_chat", "open_ai_responses"], "allowed_models": ["*"],
             "upstream_models": ["mapped-model", "another-model", "channel-only"],
             "credential": {"kind": "api_key", "key": "fixture-key"}
         })),
@@ -1727,7 +1740,10 @@ async fn group_model_verification_respects_whitelist_and_deduplicates_converted_
         let checks = body["checks"].as_array().unwrap();
         assert_eq!(checks.len(), 4);
         assert!(checks.iter().all(|check| check["protocol"]["probe"] == "supported"));
+        let chat = checks.iter().find(|check| check["protocol"]["protocol"] == "open_ai_chat").unwrap();
+        assert_eq!(chat["protocol"]["converted"], false);
     }
+    assert_eq!(*chat_seen.lock().unwrap(), ["mapped-model", "another-model"]);
     assert_eq!(*seen.lock().unwrap(), ["mapped-model", "another-model"]);
 
     let response = app.clone().oneshot(Request::get(&endpoint).header("Authorization", "Bearer admin-secret")
