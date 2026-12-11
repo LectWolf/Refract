@@ -1115,7 +1115,9 @@ fn model_protocol_routes<'a>(
             {
                 return None;
             }
-            let (mut upstream, _) = endpoint.select_upstream_protocol(ingress, &group.fallback_protocols)?;
+            let (mut upstream, _) = endpoint.select_model_upstream_protocol(
+                ingress, &group.fallback_protocols, upstream_model,
+            )?;
             if account.platform == "command_code" {
                 let protocols = command_code_model_protocols(upstream_model);
                 upstream = std::iter::once(ingress).chain(protocols.iter().copied())

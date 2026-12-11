@@ -90,8 +90,25 @@ impl ProtocolEndpointConfig {
         fallback_order
             .iter()
             .copied()
-            .find(|p| self.enabled_protocols.contains(p))
+            .find(|p| p.is_image() == ingress.is_image() && self.enabled_protocols.contains(p))
             .map(|upstream| (upstream, ExecutionPath::IrPath))
+    }
+
+    pub fn select_model_upstream_protocol(
+        &self,
+        ingress: Protocol,
+        fallback_order: &[Protocol],
+        model: &str,
+    ) -> Option<(Protocol, ExecutionPath)> {
+        if ingress == Protocol::OpenAiImage
+            && model.starts_with("gemini-")
+            && model.contains("-image")
+            && fallback_order.contains(&Protocol::GeminiImage)
+            && self.enabled_protocols.contains(&Protocol::GeminiImage)
+        {
+            return Some((Protocol::GeminiImage, ExecutionPath::IrPath));
+        }
+        self.select_upstream_protocol(ingress, fallback_order)
     }
 }
 
@@ -174,6 +191,28 @@ mod tests {
                 &[Protocol::OpenAiChat, Protocol::AnthropicMessages],
             ),
             Some((Protocol::OpenAiChat, ExecutionPath::IrPath))
+        );
+    }
+
+    #[test]
+    fn selects_the_correct_image_route_on_mixed_channels() {
+        let cfg = ProtocolEndpointConfig::new("https://api.example.com")
+            .with_enabled_protocol(Protocol::OpenAiImage)
+            .with_enabled_protocol(Protocol::GeminiImage);
+        let fallback = [Protocol::GeminiImage];
+        assert_eq!(
+            cfg.select_model_upstream_protocol(
+                Protocol::OpenAiImage, &fallback, "gemini-3.1-flash-image-ssvip",
+            ),
+            Some((Protocol::GeminiImage, ExecutionPath::IrPath))
+        );
+        assert_eq!(
+            cfg.select_model_upstream_protocol(Protocol::OpenAiImage, &fallback, "gpt-image-2"),
+            Some((Protocol::OpenAiImage, ExecutionPath::FastPath))
+        );
+        assert_eq!(
+            cfg.select_model_upstream_protocol(Protocol::OpenAiChat, &fallback, "gpt-5.5"),
+            None
         );
     }
 }

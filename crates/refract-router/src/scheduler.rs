@@ -300,7 +300,10 @@ impl RouterEngine {
                         .and_then(|c| c.unavailable_reason(&req.requested_model, now_epoch))
                 })
                 .or_else(|| (!matches_capabilities(slot, req)).then_some("渠道不满足请求所需能力"))
-                .or_else(|| slot.endpoint.select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)
+                .or_else(|| slot.endpoint.select_model_upstream_protocol(
+                    req.ingress_protocol, &group.fallback_protocols,
+                    group.mapped_model(&req.requested_model).unwrap_or(&req.requested_model),
+                )
                     .is_none().then_some("没有可用协议"))
                 .unwrap_or(if pinned_backup { "模型路由指定备用渠道" } else { "未捕获选路时的具体原因" });
             (slot.id.clone(), slot.name.clone(), reason.to_string())
@@ -374,7 +377,10 @@ impl RouterEngine {
         let sequence = self.next_routing_sequence();
         let candidate = |slot: &AccountSlot| {
             let (protocol, path) = slot.endpoint
-                .select_upstream_protocol(req.ingress_protocol, &group.fallback_protocols)?;
+                .select_model_upstream_protocol(
+                    req.ingress_protocol, &group.fallback_protocols,
+                    group.mapped_model(&req.requested_model).unwrap_or(&req.requested_model),
+                )?;
             let (inflight, limit) = guard.constraints.get(&slot.id)
                 .map_or((0, 0), |c| (c.active_inflight, c.concurrency_limit));
             let weight = load_adjusted_weight(slot.weight, inflight, limit);
@@ -487,8 +493,9 @@ impl RouterEngine {
                 group.supports_model(&req.requested_model)
                     && guard.accounts.get(account_id).is_some_and(|slot| {
                         slot_is_ready(&guard, slot, req, now, current_epoch_secs(), true)
-                            && slot.endpoint.select_upstream_protocol(
+                            && slot.endpoint.select_model_upstream_protocol(
                                 req.ingress_protocol, &group.fallback_protocols,
+                                group.mapped_model(&req.requested_model).unwrap_or(&req.requested_model),
                             ).is_some_and(|(_, path)| {
                                 req.required_account_id.is_none() || path == ExecutionPath::FastPath
                             })

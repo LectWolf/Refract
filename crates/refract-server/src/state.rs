@@ -2943,7 +2943,10 @@ impl AppState {
                 if acc
                     .runtime
                     .endpoint
-                    .select_upstream_protocol(ingress, &g.fallback_protocols)
+                    .select_model_upstream_protocol(
+                        ingress, &g.fallback_protocols,
+                        resolve_group_channel_mapping(acc, model, mapped_model).unwrap_or(model),
+                    )
                     .is_some()
                 {
                     has_proto_healthy = true;
