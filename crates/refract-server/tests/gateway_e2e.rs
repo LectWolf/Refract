@@ -28,9 +28,16 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
     use reqwest::multipart::{Form, Part};
 
     const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nfixture-bytes";
+    const STUDIO_REFERENCES: [&str; 2] = ["data:image/png;base64,YQ==", "data:image/png;base64,Yg=="];
     let mock = Router::new().route("/v1/images/edits", post(|headers: HeaderMap, body: Bytes| async move {
         let types: Vec<_> = headers.get_all("content-type").iter().collect();
         assert_eq!(types.len(), 1);
+        if types[0] == "application/json" {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["model"], "provider/edit-fixture");
+            assert_eq!(request["image"], json!(STUDIO_REFERENCES));
+            return Json(json!({"data": [{"b64_json": "studio-edit-result"}]}));
+        }
         let boundary = multer::parse_boundary(types[0].to_str().unwrap()).unwrap();
         let mut form = multer::Multipart::new(
             futures_util::stream::once(async { Ok::<_, std::io::Error>(body) }),
@@ -198,6 +205,41 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
                 }
                 break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+
+    let response = app.clone().oneshot(
+        Request::post("/api/studio/jobs")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "source": "agent",
+                "model": "edit-fixture",
+                "prompt": "Edit both reference images",
+                "size": "1024x1024",
+                "reference_images": [
+                    {"name": "first.png", "src": STUDIO_REFERENCES[0]},
+                    {"name": "second.png", "src": STUDIO_REFERENCES[1]},
+                ],
+            }).to_string())).unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", read_body_string(response).await);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let response = app.clone().oneshot(
+                Request::get("/api/studio/jobs")
+                    .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                    .body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            let result: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+            let job = &result["items"][0];
+            if job["status"] == "completed" {
+                assert_eq!(job["images"][0], "data:image/png;base64,studio-edit-result");
+                assert_eq!(job["reference_images"][1]["src"], STUDIO_REFERENCES[1]);
+                break;
+            }
+            assert_ne!(job["status"], "failed", "{job}");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }).await.unwrap();

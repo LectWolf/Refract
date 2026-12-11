@@ -1601,7 +1601,6 @@ export interface StudioAgentTaskSpec {
   n?: number;
   output_format?: string;
   background?: string;
-  use_reference_images?: boolean;
 }
 
 export interface StudioAgentChatResult {
@@ -1630,28 +1629,34 @@ function extractChatTextContent(val: unknown): string {
 
 export async function callStudioAgentChat(
   apiKey: string,
-  messages: { role: 'user' | 'assistant'; content: string }[],
+  messages: {
+    role: 'user' | 'assistant';
+    content: string;
+    referenceImages?: StudioJobRefImage[];
+  }[],
   textModel = 'gpt-4o-mini',
   context?: {
     availableImageModels?: string[];
     defaultImageModel?: string;
-    refImageCount?: number;
   },
 ): Promise<StudioAgentChatResult> {
   const imageModelsList = context?.availableImageModels?.filter(Boolean) ?? [];
-  const defaultImg = context?.defaultImageModel || imageModelsList[0] || 'gpt-image-2.6-sunburst';
-  const refCount = context?.refImageCount ?? 0;
+  const defaultImg = context?.defaultImageModel || imageModelsList[0];
+  const refCount = messages.at(-1)?.referenceImages?.length ?? 0;
 
   const systemPrompt = [
     '你是 Refract 生图工作台的对话生图助手，支持多轮深度对话、结构化向用户提问，以及自主决策生图参数。',
     '请遵循以下工作准则：',
     '1. 如果用户的画面需求比较宽泛（例如「画一只猫」「设计一个Logo」「做张海报」），不要急于盲目出图，而是优先调用 `ask_user_questions` 工具向用户提出 2~4 个高质量选择题（支持 single 单选、multiple 多选、allow_custom 自定义补充），涵盖风格、构图/场景、色调/氛围、比例等维度。',
     '2. 默认情况下，每次生图仅生成 1 张图片（调用 `generate_images` 时 `tasks` 长度设为 1 且 `n = 1`）；仅在用户明确要求「多张」「多风格对比」或指定数量时，才设置多个 `tasks` 或 `n > 1`。',
-    `3. 图像模型请从以下可用模型中选择（默认 ${defaultImg}）：${imageModelsList.join(', ') || defaultImg}。`,
+    defaultImg
+      ? `3. 图像模型请从以下可用模型中选择（默认 ${defaultImg}）：${imageModelsList.join(', ') || defaultImg}。`
+      : '3. 当前没有适合本轮的生图模型，请说明情况并继续协助构思。',
     '4. 请根据画面题材自主决策合理参数：size（如 1024x1024 / 1536x1024 / 1024x1536 / 2048x2048 / 2560x1440）、quality（low / medium / high / xhigh / max）、complexity（auto / low / medium / high）、output_format（png / jpeg / webp）、background（auto / transparent / opaque）。',
+    '5. 生图提示词用英文，面向用户的说明用简明中文。',
     refCount > 0
-      ? `5. 当前工作台已挂载 ${refCount} 张用户参考图；若用户希望参考/重绘这些底图，请在 generate_images 任务中设 use_reference_images=true 并在英文 prompt 中清晰说明参考关系。`
-      : '5. 所有发往图像模型的 `prompt` 必须为地道详细的英文生图提示词；给用户展示的文字说明保持简明自然的中文。',
+      ? `6. 本轮消息中附有 ${refCount} 张原图，按图1、图2等编号。检查图像内容；用户要求编辑或依图生成时，调用 generate_images，并在提示词中说明要保留和修改的内容。后台会使用本轮全部参考图生成。用户仅要求分析图片时，直接回答，不提交生成任务。`
+      : '6. 本轮没有附图。需要编辑原图时，请用户先附加参考图。',
   ].join('\n');
 
   const tools = [
@@ -1713,7 +1718,6 @@ export async function callStudioAgentChat(
                   n: { type: 'integer', minimum: 1, maximum: 4 },
                   output_format: { type: 'string', enum: ['png', 'jpeg', 'webp'] },
                   background: { type: 'string', enum: ['auto', 'transparent', 'opaque'] },
-                  use_reference_images: { type: 'boolean' },
                 },
                 required: ['prompt'],
               },
@@ -1735,7 +1739,21 @@ export async function callStudioAgentChat(
       model: textModel,
       stream: false,
       max_tokens: 2048,
-      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+      messages: [
+        { role: 'system', content: systemPrompt },
+        ...messages.map(({ role, content, referenceImages }) => ({
+          role,
+          content: role === 'user' && referenceImages?.length
+            ? [
+                { type: 'text', text: content },
+                ...referenceImages.flatMap(({ src }, index) => [
+                  { type: 'text', text: `参考图${index + 1}` },
+                  { type: 'image_url', image_url: { url: src } },
+                ]),
+              ]
+            : content,
+        })),
+      ],
       tools,
       tool_choice: 'auto',
     }),
@@ -1843,7 +1861,6 @@ export async function callStudioAgentChat(
             output_format:
               typeof obj.output_format === 'string' ? obj.output_format.trim() : undefined,
             background: typeof obj.background === 'string' ? obj.background.trim() : undefined,
-            use_reference_images: Boolean(obj.use_reference_images),
           });
         }
         if (parsedTasks.length > 0) {

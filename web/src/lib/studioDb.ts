@@ -3,6 +3,10 @@ export interface StudioWorkRefImage {
   src: string;
 }
 
+export interface StudioAgentReference extends StudioWorkRefImage {
+  id: string;
+}
+
 export interface StudioWorkItem {
   id: string;
   prompt: string;
@@ -31,19 +35,60 @@ export interface StudioWorkItem {
 
 const DB_NAME = 'refract_creative_studio_v1';
 const STORE_NAME = 'works';
+const AGENT_DB_NAME = 'refract_studio_agent';
+const AGENT_REFERENCE_STORE = 'references';
 
-function openDb(): Promise<IDBDatabase> {
+function openDb(name = DB_NAME, storeName = STORE_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(name, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(storeName)) {
+        db.createObjectStore(storeName, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
+}
+
+export async function listStudioAgentReferences(ids: string[]): Promise<StudioAgentReference[]> {
+  if (!ids.length) return [];
+  const db = await openDb(AGENT_DB_NAME, AGENT_REFERENCE_STORE);
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(AGENT_REFERENCE_STORE, 'readonly');
+      const store = tx.objectStore(AGENT_REFERENCE_STORE);
+      const requests = ids.map((id) => store.get(id));
+      tx.oncomplete = () => resolve(requests.flatMap((request) => request.result ? [request.result] : []));
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveStudioAgentReferences(images: StudioAgentReference[], keepIds: string[]): Promise<void> {
+  const db = await openDb(AGENT_DB_NAME, AGENT_REFERENCE_STORE);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(AGENT_REFERENCE_STORE, 'readwrite');
+      const store = tx.objectStore(AGENT_REFERENCE_STORE);
+      const keep = new Set(keepIds);
+      for (const image of images) store.put(image);
+      const cursor = store.openKeyCursor();
+      cursor.onsuccess = () => {
+        const entry = cursor.result;
+        if (!entry) return;
+        if (!keep.has(String(entry.primaryKey))) store.delete(entry.primaryKey);
+        entry.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export async function listStudioWorks(): Promise<StudioWorkItem[]> {

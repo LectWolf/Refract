@@ -66,11 +66,15 @@ import {
 } from '../lib/imageCapabilities';
 import {
   deleteStudioWork,
+  listStudioAgentReferences,
   listStudioWorks,
   restoreStudioWorks,
+  saveStudioAgentReferences,
   saveStudioWork,
   toggleStudioWorkFavorite,
+  type StudioAgentReference,
   type StudioWorkItem,
+  type StudioWorkRefImage,
 } from '../lib/studioDb';
 import type { StudioJobRecord } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
@@ -93,6 +97,7 @@ interface AgentMessage {
   questionIntro?: string;
   tasks?: StudioAgentTaskSpec[];
   jobIds?: string[];
+  referenceIds?: string[];
   answersSubmitted?: boolean;
   selectedAnswers?: Record<string, string[]>;
   customAnswers?: Record<string, string>;
@@ -146,6 +151,7 @@ function sizeToRatio(size: string): string {
 
 const STUDIO_AGENT_STORAGE_KEY = 'refract_studio_agent_state_v1';
 const STUDIO_MODELS_STORAGE_KEY = 'refract_studio_models_v1';
+const MAX_AGENT_MESSAGES = 40;
 
 type StudioModelChoices = {
   gallery?: string;
@@ -176,6 +182,36 @@ const DEFAULT_AGENT_WELCOME: AgentMessage = {
   content:
     '你好！我是对话生图助手。你可以直接描述画面灵感或上传/拖入参考图；需求宽泛时我会先发出选择题确认风格、构图与比例等细节，确认后默认为你生成 1 张成品（如需多张可在对话中直接说明）。',
 };
+
+function StudioReferencePreviews({ images, label, onPreview }: {
+  images: StudioWorkRefImage[];
+  label: string;
+  onPreview: (image: StudioWorkRefImage) => void;
+}) {
+  if (!images.length) return null;
+  return (
+    <div className="space-y-1.5">
+      <div className="text-[11px] font-medium opacity-75">{label}</div>
+      <div className="flex flex-wrap gap-1.5">
+        {images.map((image, index) => (
+          <Tooltip key={index} content={image.name}>
+            <button
+              type="button"
+              aria-label={`查看参考图 ${index + 1}，${image.name}`}
+              onClick={() => onPreview(image)}
+              className="relative h-14 w-14 overflow-hidden rounded-lg border border-black/10 bg-neutral-100 dark:border-white/10 dark:bg-black/25"
+            >
+              <SafeImage src={image.src} alt={image.name} fallbackSize="xs" className="h-full w-full object-cover" />
+              <span className="pointer-events-none absolute bottom-0.5 left-0.5 rounded bg-black/75 px-1 text-[9px] text-white">
+                图{index + 1}
+              </span>
+            </button>
+          </Tooltip>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function readPersistedStudioState(): {
   tab: 'gallery' | 'agent';
@@ -267,6 +303,7 @@ export function StudioPage({ notify }: Props) {
   const [showMoreOpts, setShowMoreOpts] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [refImages, setRefImages] = useState<StudioReferenceImage[]>([]);
+  const [readingReferenceBatches, setReadingReferenceBatches] = useState(0);
   const [dragActive, setDragActive] = useState(false);
   const [addRefMenuOpen, setAddRefMenuOpen] = useState(false);
   const [urlModalOpen, setUrlModalOpen] = useState(false);
@@ -302,6 +339,8 @@ export function StudioPage({ notify }: Props) {
   const [agentSending, setAgentSending] = useState(false);
   const [agentDragActive, setAgentDragActive] = useState(false);
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>(persistedInit.agentMessages);
+  const [agentReferences, setAgentReferences] = useState<Record<string, StudioWorkRefImage>>({});
+  const [previewReference, setPreviewReference] = useState<StudioWorkRefImage | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -313,7 +352,7 @@ export function StudioPage({ notify }: Props) {
 
   useEffect(() => {
     try {
-      const compactMsgs = agentMessages.slice(-40).map((m) => ({ ...m, loading: false }));
+      const compactMsgs = agentMessages.slice(-MAX_AGENT_MESSAGES).map((m) => ({ ...m, loading: false }));
       window.localStorage.setItem(
         STUDIO_AGENT_STORAGE_KEY,
         JSON.stringify({
@@ -326,6 +365,19 @@ export function StudioPage({ notify }: Props) {
       // ignore storage quota errors
     }
   }, [tab, agentInput, agentMessages]);
+
+  useEffect(() => {
+    let active = true;
+    const ids = [...new Set(persistedInit.agentMessages.flatMap((message) => message.referenceIds ?? []))];
+    void listStudioAgentReferences(ids).then((images) => {
+      if (!active) return;
+      setAgentReferences((current) => ({
+        ...Object.fromEntries(images.map(({ id, name, src }) => [id, { name, src }])),
+        ...current,
+      }));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [persistedInit]);
 
   const activeImageModel = tab === 'agent' ? agentImageModel : model;
   const caps = useMemo(() => resolveImageCapabilities(activeImageModel), [activeImageModel]);
@@ -770,6 +822,10 @@ export function StudioPage({ notify }: Props) {
 
   const runAgentTurn = async (textOverride?: string) => {
     if (!studioKey || agentSending) return;
+    if (readingReferenceBatches > 0) {
+      notify('参考图正在读取，请稍候', 'info');
+      return;
+    }
     const content = (textOverride ?? agentInput).trim();
     if (!content) return;
     if (!agentModel) {
@@ -777,10 +833,15 @@ export function StudioPage({ notify }: Props) {
       return;
     }
 
+    const turnReferences: StudioAgentReference[] = refImages.map(({ id, name, src }) => ({
+      id, name, src,
+    }));
+    const referenceIds = turnReferences.map(({ id }) => id);
     const userMsg: AgentMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       content,
+      referenceIds: referenceIds.length ? referenceIds : undefined,
     };
     const loadingMsgId = `a-${Date.now() + 1}`;
     const historyForApi = [...agentMessages.filter((m) => m.id !== 'welcome'), userMsg].map(
@@ -792,10 +853,17 @@ export function StudioPage({ notify }: Props) {
         return {
           role: m.role,
           content: `${m.content}${taskNote}`,
+          referenceImages: m.id === userMsg.id ? turnReferences : undefined,
         };
       },
     );
 
+    if (turnReferences.length) {
+      setAgentReferences((current) => ({
+        ...current,
+        ...Object.fromEntries(turnReferences.map((image) => [image.id, image])),
+      }));
+    }
     setAgentMessages((prev) => [
       ...prev,
       userMsg,
@@ -805,27 +873,42 @@ export function StudioPage({ notify }: Props) {
       setAgentInput('');
     }
     setAgentSending(true);
+    const createdJobIds: string[] = [];
+    const submittedTasks: StudioAgentTaskSpec[] = [];
 
     try {
-      const availableImgIds = imageModelOptions.map((o) => o.value);
+      const retainedReferenceIds = [
+        ...agentMessages.slice(-(MAX_AGENT_MESSAGES - 2)).flatMap((message) => message.referenceIds ?? []),
+        ...referenceIds,
+      ];
+      if (retainedReferenceIds.length) {
+        void saveStudioAgentReferences(turnReferences, retainedReferenceIds).catch(() => {
+          notify('参考图已附加，但浏览器未能保存聊天附件', 'info');
+        });
+      }
+      const availableImgIds = imageModelOptions.map((option) => option.value).filter((id) => {
+        const operation = imagePolicies[id]?.operation;
+        return turnReferences.length ? operation !== 'generate' : operation !== 'edit';
+      });
+      const defaultImageModel = availableImgIds.includes(agentImageModel) ? agentImageModel : availableImgIds[0];
       const chatRes = await callStudioAgentChat(studioKey, historyForApi, agentModel, {
         availableImageModels: availableImgIds,
-        defaultImageModel: agentImageModel,
-        refImageCount: refImages.length,
+        defaultImageModel,
       });
 
-      const createdJobIds: string[] = [];
       let extraReply = '';
 
       if (chatRes.tasks && chatRes.tasks.length > 0) {
-        if (!agentImageModel) {
-          throw new Error('暂无可用图像模型，请先刷新或启用图像模型后再出图');
+        if (!defaultImageModel) {
+          throw new Error(turnReferences.length
+            ? '暂无可用图生图模型，请刷新模型后再试'
+            : '暂无可用文生图模型，需要编辑原图时请先添加参考图');
         }
         for (const taskSpec of chatRes.tasks) {
           const chosenModel =
             taskSpec.model && availableImgIds.includes(taskSpec.model)
               ? taskSpec.model
-              : agentImageModel;
+              : defaultImageModel;
           const taskCaps = resolveImageCapabilities(chosenModel);
           const chosenSize = taskSpec.size || effectiveSize || '1024x1024';
           const chosenQuality =
@@ -854,11 +937,6 @@ export function StudioPage({ notify }: Props) {
                 : undefined;
           const chosenN = Math.max(1, Math.min(4, Math.round(taskSpec.n ?? 1)));
           const chosenRatio = taskSpec.aspect_ratio || sizeToRatio(chosenSize);
-          const useRefs =
-            refImages.length > 0 && taskSpec.use_reference_images !== false
-              ? refImages.map((r) => ({ name: r.name, src: r.src }))
-              : [];
-
           const job = await createStudioJob({
             api_key: studioKey,
             model: chosenModel,
@@ -873,9 +951,10 @@ export function StudioPage({ notify }: Props) {
             aspect_ratio: chosenRatio,
             thinking_level: taskCaps.supportsThinkingLevel ? thinkingLevel : undefined,
             source: 'agent',
-            reference_images: useRefs,
+            reference_images: turnReferences.map(({ name, src }) => ({ name, src })),
           });
           createdJobIds.push(job.id);
+          submittedTasks.push({ ...taskSpec, model: job.model, size: job.size, quality: job.quality, n: job.n });
           setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
         }
         const totalImages = chatRes.tasks.reduce(
@@ -900,7 +979,7 @@ export function StudioPage({ notify }: Props) {
                 content: `${chatRes.reply}${extraReply}`,
                 questions: chatRes.questions,
                 questionIntro: chatRes.questionIntro,
-                tasks: chatRes.tasks,
+                tasks: submittedTasks,
                 jobIds: createdJobIds.length > 0 ? createdJobIds : undefined,
                 selectedAnswers: chatRes.questions ? initialSelected : undefined,
                 customAnswers: chatRes.questions ? initialCustom : undefined,
@@ -914,7 +993,9 @@ export function StudioPage({ notify }: Props) {
       const msg = normalizeErrorMessage((e as Error).message);
       setAgentMessages((prev) =>
         prev.map((m) =>
-          m.id === loadingMsgId ? { ...m, content: `对话出错：${msg}`, loading: false } : m,
+          m.id === loadingMsgId
+            ? { ...m, content: `对话出错：${msg}`, loading: false, tasks: submittedTasks, jobIds: createdJobIds }
+            : m,
         ),
       );
       notify(msg, 'error');
@@ -960,7 +1041,7 @@ export function StudioPage({ notify }: Props) {
   };
 
   const handleSubmitAgentQuestions = async (msg: AgentMessage) => {
-    if (!msg.questions || msg.answersSubmitted || agentSending) return;
+    if (!msg.questions || msg.answersSubmitted || agentSending || readingReferenceBatches > 0) return;
     const lines: string[] = [];
     for (const q of msg.questions) {
       const picked = msg.selectedAnswers?.[q.id] ?? [];
@@ -981,6 +1062,8 @@ export function StudioPage({ notify }: Props) {
   };
 
   const handleResetAgentChat = () => {
+    setAgentReferences({});
+    void saveStudioAgentReferences([], []).catch(() => {});
     setAgentMessages([
       {
         id: 'welcome',
@@ -1191,6 +1274,7 @@ export function StudioPage({ notify }: Props) {
       }
 
       const slice = incoming.slice(0, slotsLeft);
+      setReadingReferenceBatches((current) => current + 1);
       Promise.all(
         slice.map(
           (file) =>
@@ -1214,10 +1298,13 @@ export function StudioPage({ notify }: Props) {
         ),
       ).then((results) => {
         const valid = results.filter((x): x is StudioReferenceImage => Boolean(x));
-        if (valid.length === 0) return;
+        if (valid.length === 0) {
+          notify('参考图读取失败，请重新添加', 'error');
+          return;
+        }
         setRefImages((prev) => [...prev, ...valid].slice(0, 8));
-        notify(`已添加 ${valid.length} 张参考图，可输入 @ 指定引用`, 'success');
-      });
+        notify(`已添加 ${valid.length} 张参考图`, 'success');
+      }).finally(() => setReadingReferenceBatches((current) => current - 1));
     },
     [notify, refImages.length],
   );
@@ -1449,28 +1536,24 @@ export function StudioPage({ notify }: Props) {
   };
 
   const handleUseAsReference = (item: StudioWorkItem) => {
-    setRefImages((prev) => {
-      const existingIdx = prev.findIndex((r) => r.src === item.imageDataUrl);
-      if (existingIdx >= 0) {
-        notify(`该作品已在参考图列表（@图${existingIdx + 1}）`, 'info');
-        return prev;
-      }
-      const nextIdx = prev.length + 1;
-      notify(`已添加为参考图 @图${nextIdx}，可输入 @ 引用编辑`, 'success');
-      return [
-        ...prev,
-        {
-          id: `ref-gal-${Date.now()}`,
-          name: `${item.model}-作品${nextIdx}`,
-          src: item.imageDataUrl,
-          sourceType: 'gallery' as const,
-        },
-      ].slice(0, 8);
-    });
-    setPrompt(item.prompt);
-    setTab('gallery');
+    if (!attachExistingReference({ name: `${item.model} 作品`, src: item.imageDataUrl }, 'gallery')) return;
+    if (tab === 'gallery') setPrompt(item.prompt);
     setLightboxWork(null);
   };
+
+  function attachExistingReference(image: StudioWorkRefImage, sourceType: StudioReferenceImage['sourceType']) {
+    if (refImages.some(({ src }) => src === image.src)) {
+      notify('该图已在参考图列表中', 'info');
+      return true;
+    }
+    if (refImages.length >= 8) {
+      notify('最多支持同时附加 8 张参考图', 'info');
+      return false;
+    }
+    setRefImages((prev) => [...prev, { ...image, id: crypto.randomUUID(), sourceType }].slice(0, 8));
+    notify('已添加参考图', 'success');
+    return true;
+  }
 
   if (checkingKey) {
     return <div aria-busy="true" aria-label="正在验证生图工作台授权" />;
@@ -2021,6 +2104,10 @@ export function StudioPage({ notify }: Props) {
                 const linkedWorks = (msg.jobIds ?? []).length
                   ? works.filter((w) => msg.jobIds!.some((jid) => w.id.startsWith(`${jid}-`)))
                   : [];
+                const attachedImages = (msg.referenceIds ?? []).flatMap((id) => {
+                  const image = agentReferences[id];
+                  return image ? [image] : [];
+                });
 
                 return (
                   <div
@@ -2033,13 +2120,14 @@ export function StudioPage({ notify }: Props) {
                       </div>
                     )}
                     <div
-                      className={`max-w-2xl space-y-3 rounded-2xl px-4 py-3 text-xs leading-relaxed ${
+                      className={`min-w-0 max-w-2xl space-y-3 rounded-2xl px-4 py-3 text-xs leading-relaxed ${
                         msg.role === 'user'
                           ? 'border border-emerald-500/25 bg-emerald-500/10 text-neutral-900 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-neutral-50'
                           : 'border border-neutral-200/80 bg-neutral-50/90 text-neutral-800 dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-200'
                       }`}
                     >
-                      <div className="whitespace-pre-wrap">{msg.content}</div>
+                      {msg.content && <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>}
+                      <StudioReferencePreviews images={attachedImages} label="参考图" onPreview={setPreviewReference} />
                       {msg.loading && (
                         <div className="flex items-center gap-2 text-[11px] text-emerald-500">
                           <RefreshCw className="h-3.5 w-3.5 animate-spin" />
@@ -2110,7 +2198,7 @@ export function StudioPage({ notify }: Props) {
                               <>
                                 <button
                                   type="button"
-                                  disabled={agentSending}
+                                  disabled={agentSending || readingReferenceBatches > 0}
                                   onClick={() => {
                                     setAgentMessages((prev) =>
                                       prev.map((m) =>
@@ -2140,8 +2228,12 @@ export function StudioPage({ notify }: Props) {
                       {/* AI Planned Tasks Summary */}
                       {msg.tasks && msg.tasks.length > 0 && (
                         <div className="space-y-2">
-                          {msg.tasks.map((t, idx) => (
-                            <div
+                          {msg.tasks.map((t, idx) => {
+                            const jobId = msg.jobIds?.[idx];
+                            const job = linkedPending.find(({ id }) => id === jobId);
+                            const work = jobId ? linkedWorks.find(({ id }) => id.startsWith(`${jobId}-`)) : undefined;
+                            const references = job?.reference_images ?? work?.referenceImages ?? [];
+                            return <div
                               key={idx}
                               className="rounded-xl border border-neutral-200/70 bg-white/80 p-2.5 text-[11px] text-neutral-600 dark:border-white/8 dark:bg-black/30 dark:text-neutral-300"
                             >
@@ -2166,8 +2258,13 @@ export function StudioPage({ notify }: Props) {
                               <div className="font-mono-num line-clamp-3 text-[11px]">
                                 {t.prompt}
                               </div>
-                            </div>
-                          ))}
+                              {references.length > 0 && (
+                                <div className="mt-2">
+                                  <StudioReferencePreviews images={references} label="生成使用的参考图" onPreview={setPreviewReference} />
+                                </div>
+                              )}
+                            </div>;
+                          })}
                         </div>
                       )}
 
@@ -2276,14 +2373,26 @@ export function StudioPage({ notify }: Props) {
                   </span>
                 </div>
               )}
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
                 <Tooltip content="上传参考图片">
                   <button
                     type="button"
+                    aria-label="上传参考图"
                     onClick={() => fileInputRef.current?.click()}
-                    className="btn-secondary h-10 w-10 shrink-0 p-0"
+                    className="btn-secondary h-10 shrink-0 gap-1.5 px-2.5"
                   >
                     <ImagePlus className="h-4 w-4" />
+                    <span className="hidden text-xs sm:inline">参考图</span>
+                  </button>
+                </Tooltip>
+                <Tooltip content="添加参考图链接">
+                  <button
+                    type="button"
+                    aria-label="添加参考图链接"
+                    onClick={() => setUrlModalOpen(true)}
+                    className="btn-secondary h-10 w-8 shrink-0 p-0"
+                  >
+                    <Link2 className="h-4 w-4" />
                   </button>
                 </Tooltip>
                 <FormInput
@@ -2310,14 +2419,14 @@ export function StudioPage({ notify }: Props) {
                       void handleAgentSend();
                     }
                   }}
-                  placeholder="描述想生成的画面，支持拖入/粘贴参考图..."
-                  className="input-field h-10 flex-1 text-xs"
+                  placeholder={refImages.length ? '描述想保留或修改的内容' : '描述画面，可拖入或粘贴图片'}
+                  className="input-field h-10 min-w-0 flex-1 text-xs"
                 />
                 <button
                   type="button"
-                  disabled={agentSending || !agentInput.trim()}
+                  disabled={agentSending || readingReferenceBatches > 0 || !agentInput.trim()}
                   onClick={() => void handleAgentSend()}
-                  className="btn-primary h-10 px-4 text-xs disabled:opacity-50"
+                  className="btn-primary h-10 shrink-0 px-3 text-xs disabled:opacity-50 sm:px-4"
                 >
                   <Send className="h-3.5 w-3.5" />
                   {agentSending ? '思考中' : '发送'}
@@ -3080,7 +3189,7 @@ export function StudioPage({ notify }: Props) {
                     className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[10px] border border-emerald-500/35 bg-emerald-500/12 px-3 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                   >
                     <Pencil className="h-3.5 w-3.5" />
-                    编辑输出
+                    {tab === 'agent' ? '添加到对话参考图' : '编辑输出'}
                   </button>}
                   <button
                     type="button"
@@ -3109,6 +3218,35 @@ export function StudioPage({ notify }: Props) {
                   </Tooltip>
                 </div>
               </div>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(previewReference)}
+        onClose={() => setPreviewReference(null)}
+        title="参考图"
+        maxWidthClass="max-w-3xl"
+      >
+        {previewReference && (
+          <div className="space-y-3">
+            <SafeImage
+              src={previewReference.src}
+              alt={previewReference.name}
+              className="mx-auto max-h-[65dvh] max-w-full rounded-xl object-contain"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className="btn-secondary h-9 px-3 text-xs"
+                onClick={() => {
+                  if (attachExistingReference(previewReference, 'gallery')) setPreviewReference(null);
+                }}
+              >
+                <ImagePlus className="h-4 w-4" />
+                用于下一轮
+              </button>
             </div>
           </div>
         )}
