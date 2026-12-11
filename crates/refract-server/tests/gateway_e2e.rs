@@ -427,6 +427,112 @@ async fn responses_continuation_stays_with_the_original_account() {
 }
 
 #[tokio::test]
+async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_unstored_turns() {
+    use axum::{Json, Router, extract::ws::{Message, WebSocketUpgrade}, http::HeaderMap, routing::{get, post}};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio_tungstenite::{connect_async, tungstenite::{Message as ClientMessage, client::IntoClientRequest}};
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count_upgrades = connections.clone();
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let count_refreshes = refreshes.clone();
+    let mock = Router::new()
+        .route("/oauth/token", post(move |Json(body): Json<Value>| {
+            count_refreshes.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert_eq!(body["grant_type"], "refresh_token");
+                assert_eq!(body["refresh_token"], "refresh-old");
+                Json(json!({"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600}))
+            }
+        }))
+        .route("/backend-api/codex/responses", get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+            count_upgrades.fetch_add(1, Ordering::Relaxed);
+            let authorization = headers["authorization"].to_str().unwrap().to_owned();
+            async move { ws.on_upgrade(move |mut socket| async move {
+                if authorization == "Bearer access-old" {
+                    assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+                    let error = json!({"type": "error", "status": 401, "error": {"code": "invalid_token", "message": "Expired token"}});
+                    socket.send(Message::Text(error.to_string().into())).await.unwrap();
+                    return;
+                }
+                assert_eq!(authorization, "Bearer access-new");
+                for turn in 1..=2 {
+                    let Some(Ok(Message::Text(text))) = socket.next().await else { return; };
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(request["type"], "response.create");
+                    assert_eq!(request["store"], false);
+                    assert!(request.get("stream").is_none());
+                    assert_eq!(request["previous_response_id"], if turn == 1 {
+                        Value::Null
+                    } else {
+                        json!("resp_ws_1")
+                    });
+                    let event = json!({"type": "response.completed", "response": {
+                        "id": format!("resp_ws_{turn}"), "status": "completed", "store": false,
+                        "model": "ws-fixture", "output": [], "usage": {"input_tokens": 3, "output_tokens": 1}
+                    }});
+                    socket.send(Message::Text(event.to_string().into())).await.unwrap();
+                }
+            }) }
+        }));
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream_listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(upstream_listener, mock).await.unwrap() });
+
+    let app = build_app(AppState::new_local("admin-secret"));
+    for (path, data) in [
+        ("/admin/accounts", json!({
+            "id": "ws-fixture", "name": "ws-fixture", "priority": 0, "role": "primary",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "base_url": format!("http://{upstream_address}/backend-api/codex"),
+            "enabled_protocols": ["open_ai_responses"], "responses_websocket": true,
+            "credential": {"kind": "oauth", "provider": "chat_gpt_codex", "state": {
+                "access_token": "access-old", "refresh_token": "refresh-old",
+                "expires_at_epoch_secs": chrono::Utc::now().timestamp() + 3600,
+                "token_url": format!("http://{upstream_address}/oauth/token"),
+            }},
+        })),
+        ("/admin/prices", json!({
+            "model_id": "ws-fixture", "enabled": true,
+            "mode": {"mode": "per_token", "input_per_m_nano": 0, "output_per_m_nano": 0,
+                     "cache_read_per_m_nano": 0, "cache_write_5m_per_m_nano": 0, "cache_write_1h_per_m_nano": 0},
+        })),
+    ] {
+        let response = app.clone().oneshot(Request::post(path)
+            .header("Authorization", "Bearer admin-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(data.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{}", read_body_string(response).await);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut request = format!("ws://{address}/v1/responses").into_client_request().unwrap();
+    request.headers_mut().insert(
+        "Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}").parse().unwrap(),
+    );
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    for turn in 1..=2 {
+        let mut payload = json!({"type": "response.create", "model": "ws-fixture", "input": "hello", "store": false});
+        if turn == 2 {
+            payload["previous_response_id"] = json!("resp_ws_1");
+        }
+        socket.send(ClientMessage::Text(payload.to_string().into())).await.unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+            .await.unwrap().unwrap().unwrap();
+        let event: Value = serde_json::from_str(next.to_text().unwrap()).unwrap();
+        assert_eq!(event["type"], "response.completed", "{event}");
+        assert_eq!(event["response"]["id"], format!("resp_ws_{turn}"));
+    }
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(connections.load(Ordering::Relaxed), 2);
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn e2e_fast_billing_uses_the_request_tier() {
     use axum::{Json, Router, response::IntoResponse, routing::post};
 
@@ -1376,4 +1482,281 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
         .await
         .unwrap();
     assert_eq!(exp_resp.status(), StatusCode::OK);
+}
+
+/// The online gateway exposes free embedding models (`meta/muse-ember`,
+/// `meta/muse-ember-1.1`) behind the plain OpenAI-compatible endpoint; routing must
+/// honour the account model mapping and forward upstream errors verbatim.
+#[tokio::test]
+async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() {
+    use axum::{Json, Router, http::StatusCode as MockStatus, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorder = seen.clone();
+    let mock = Router::new().route("/v1/embeddings", post(move |Json(body): Json<Value>| {
+        let recorder = recorder.clone();
+        async move {
+            recorder.lock().unwrap().push(body.clone());
+            if body["model"] == "provider/embed-reject" {
+                return (
+                    MockStatus::BAD_REQUEST,
+                    Json(json!({"error": {"message": "input is too long", "type": "invalid_request_error"}})),
+                );
+            }
+            assert_eq!(body["model"], "provider/embed-fixture");
+            (
+                MockStatus::OK,
+                Json(json!({
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
+                    "model": "provider/embed-fixture",
+                    "usage": {"prompt_tokens": 3, "total_tokens": 3}
+                })),
+            )
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    for (path, payload) in [
+        ("/admin/groups", json!({
+            "id": "01930000-0000-7000-8000-000000000001",
+            "slug": "free", "name": "Free embedding group", "rate_multiplier_bps": 10_000,
+            "category": "open_ai", "supported_models": [], "restrict_models": false,
+            "fallback_protocols": ["open_ai_chat"]
+        })),
+        ("/admin/accounts", json!({
+            "id": "embedding-fixture",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Embedding relay",
+            "role": "primary", "priority": 0,
+            // No trailing /v1: the gateway has to join the version segment itself.
+            "base_url": format!("http://{addr}"),
+            "enabled_protocols": ["open_ai_chat"],
+            "upstream_models": [
+                "provider/embed-fixture", "provider/embed-reject",
+                "meta/muse-ember", "meta/muse-ember-1.1"
+            ],
+            "model_mapping": {
+                "meta/muse-ember*": "provider/embed-fixture",
+                "muse-reject": "provider/embed-reject"
+            },
+            "credential": {"kind": "api_key", "key": "fixture-key"}
+        })),
+    ] {
+        let response = app.clone().oneshot(
+            Request::post(path).header("Authorization", "Bearer admin-secret")
+                .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
+    }
+
+    for model in ["meta/muse-ember", "meta/muse-ember-1.1"] {
+        let response = app.clone().oneshot(
+            Request::post("/v1/embeddings")
+                .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"model": model, "input": ["alpha", "beta"]}).to_string()))
+                .unwrap(),
+        ).await.unwrap();
+        let status = response.status();
+        let text = read_body_string(response).await;
+        assert_eq!(status, StatusCode::OK, "{model}: {text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2, 0.3]));
+        assert_eq!(body["usage"]["prompt_tokens"], 3);
+    }
+
+    // Every turn reached the upstream with the mapped model and both inputs intact.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["input"], json!(["alpha", "beta"]));
+
+    // A rejected input is the caller's error: pass the upstream object through.
+    let response = app.clone().oneshot(
+        Request::post("/v1/embeddings")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"model": "muse-reject", "input": "x"}).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = read_body_string(response).await;
+    assert!(body.contains("input is too long"), "{body}");
+
+    // A 503 must say *why*: here no channel advertises the embedding model.
+    let response = app.clone().oneshot(
+        Request::post("/v1/embeddings")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"model": "text-embedding-3-small", "input": "x"}).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = read_body_string(response).await;
+    assert!(body.contains("没有渠道声明模型"), "{body}");
+
+    // A group may declare which endpoints a model is served on. Pinning
+    // `muse-reject` to chat must reject embeddings before any upstream call.
+    let response = app.clone().oneshot(
+        Request::post("/admin/groups")
+            .header("Authorization", "Bearer admin-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "id": "01930000-0000-7000-8000-000000000001",
+                "slug": "free", "name": "Free embedding group",
+                "category": "open_ai", "rate_multiplier_bps": 10_000,
+                "supported_models": [], "restrict_models": false,
+                "fallback_protocols": ["open_ai_chat"],
+                "model_endpoints": {
+                    "meta/muse-ember*": ["embeddings"],
+                    "muse-reject": ["chat"]
+                }
+            }).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", read_body_string(response).await);
+
+    let response = app.clone().oneshot(
+        Request::post("/v1/embeddings")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"model": "muse-reject", "input": "x"}).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = read_body_string(response).await;
+    assert!(body.contains("未为模型"), "{body}");
+
+    // The embeddings-only declaration is visible to clients as the `embedding`
+    // category, so `meta/muse-ember` is discoverable without a price rule.
+    let response = app.clone().oneshot(
+        Request::get("/v1/models")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .body(Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let models = body["data"].as_array().unwrap();
+    let muse = models.iter().find(|m| m["id"] == "meta/muse-ember")
+        .unwrap_or_else(|| panic!("meta/muse-ember must be advertised: {body}"));
+    assert_eq!(muse["category"], "embedding");
+    let embedding_protocol = json!([{
+        "protocol": "open_ai_embeddings",
+        "endpoint": "embeddings",
+        "converted": false,
+        "upstream_protocol": "open_ai_embeddings",
+        "probe": "untested"
+    }]);
+    assert_eq!(muse["protocols"], embedding_protocol);
+    let response = app.oneshot(
+        Request::get("/api/public/catalog").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let catalog: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let group = catalog["groups"].as_array().unwrap().iter()
+        .find(|group| group["slug"] == "free").unwrap();
+    assert_eq!(group["model_protocols"]["meta/muse-ember"], embedding_protocol);
+    assert!(group["unpriced_models"].as_array().unwrap().iter()
+        .any(|model| model["model_id"] == "meta/muse-ember"));
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn group_model_verification_respects_whitelist_and_deduplicates_converted_protocols() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = seen.clone();
+    let mock = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            let model = body["model"].as_str().unwrap().to_owned();
+            captured.lock().unwrap().push(model.clone());
+            let output = json!({"type": "response.completed", "response": {
+                "id": "resp_fixture", "status": "completed", "model": model,
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}]
+            }});
+            ([("Content-Type", "text/event-stream")], format!("event: response.completed\ndata: {output}\n\n"))
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    let group_id = "01930000-0000-7000-8000-000000000001";
+    let endpoint = format!("/admin/groups/{group_id}/model-protocols");
+    let call = |path: &str, payload: Value| {
+        app.clone().oneshot(Request::post(path).header("Authorization", "Bearer admin-secret")
+            .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap())
+    };
+    let group = |restrict_models| json!({
+        "id": group_id, "name": "验证分组", "slug": "verification", "category": "open_ai", "rate_multiplier_bps": 10_000,
+        "restrict_models": restrict_models, "supported_models": if restrict_models { vec!["another-model"] } else { vec![] },
+        "model_mapping": {"public-model": "mapped-model"},
+        "fallback_protocols": ["open_ai_responses"],
+    });
+    for (path, payload) in [
+        ("/admin/groups", group(true)),
+        ("/admin/accounts", json!({
+            "id": "verification-fixture", "group_id": group_id, "name": "Verification relay",
+            "role": "primary", "priority": 0, "base_url": format!("http://{addr}"),
+            "enabled_protocols": ["open_ai_responses"], "allowed_models": ["*"],
+            "upstream_models": ["mapped-model", "another-model", "channel-only"],
+            "credential": {"kind": "api_key", "key": "fixture-key"}
+        })),
+    ] {
+        let response = call(path, payload).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
+    }
+    let response = call(&endpoint, json!({"model": "channel-only", "whitelist_only": true})).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(seen.lock().unwrap().is_empty());
+
+    for model in ["public-model", "another-model"] {
+        let response = call(&endpoint, json!({"model": model, "whitelist_only": true})).await.unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let checks = body["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 4);
+        assert!(checks.iter().all(|check| check["protocol"]["probe"] == "supported"));
+    }
+    assert_eq!(*seen.lock().unwrap(), ["mapped-model", "another-model"]);
+
+    let response = app.clone().oneshot(Request::get(&endpoint).header("Authorization", "Bearer admin-secret")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    let body: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let models = body["items"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "{body}");
+    assert!(models.iter().all(|item| item["batch_eligible"] == true
+        && item["protocols"].as_array().unwrap().iter().all(|protocol| protocol["probe"] == "supported")));
+
+    assert_eq!(call("/admin/groups", group(false)).await.unwrap().status(), StatusCode::OK);
+    let response = call(&endpoint, json!({"model": "channel-only", "whitelist_only": true})).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = call(&endpoint, json!({"model": "channel-only"})).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", read_body_string(response).await);
+    assert_eq!(*seen.lock().unwrap(), ["mapped-model", "another-model", "channel-only"]);
+    upstream.abort();
+}
+
+#[test]
+fn embeddings_url_joining_never_doubles_the_version_segment() {
+    for (base, expected) in [
+        ("https://api.openai.com", "https://api.openai.com/v1/embeddings"),
+        ("https://api.openai.com/", "https://api.openai.com/v1/embeddings"),
+        ("https://api.openai.com/v1", "https://api.openai.com/v1/embeddings"),
+        ("https://sub.mcii.cc", "https://sub.mcii.cc/v1/embeddings"),
+        ("https://ark.cn-beijing.volces.com/api/v3/openai", "https://ark.cn-beijing.volces.com/api/v3/openai/embeddings"),
+        ("", ""),
+    ] {
+        assert_eq!(refract_server::routes::embeddings_upstream_url(base), expected, "{base}");
+    }
 }

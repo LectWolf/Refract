@@ -140,6 +140,25 @@ impl PgStore {
         ).bind(tenant).bind(from).bind(today).fetch_all(&self.pool).await
     }
 
+    pub async fn tenant_usage_cost(
+        &self,
+        tenant: Uuid,
+        from: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<i64, CanonicalError> {
+        sqlx::query_scalar(
+            "SELECT COALESCE(SUM(cost_nano_cny), 0)::bigint
+             FROM request_logs WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
+                AND status_code < 400 AND error_kind IS NULL",
+        )
+        .bind(tenant)
+        .bind(from)
+        .bind(until)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(pg_err)
+    }
+
     pub async fn visit_group_monitor_logs(
         &self,
         start: DateTime<Utc>,

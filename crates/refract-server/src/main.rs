@@ -3,7 +3,7 @@ use refract_server::{
     background::{
         spawn_balance_probe_loop, spawn_codex_version_sync_loop, spawn_failback_probe_loop,
         spawn_group_picker_cache_loop,
-        spawn_log_partition_maintenance_loop, spawn_oauth_quota_probe_loop,
+        spawn_log_partition_maintenance_loop, spawn_oauth_persistence_loop, spawn_oauth_quota_probe_loop,
         spawn_upstream_rate_probe_loop,
     },
     build_app,
@@ -45,6 +45,7 @@ async fn main() {
     spawn_log_partition_maintenance_loop(state.clone());
     spawn_upstream_rate_probe_loop(state.clone());
     spawn_balance_probe_loop(state.clone());
+    spawn_oauth_persistence_loop(state.clone());
     spawn_oauth_quota_probe_loop(state.clone());
     spawn_codex_version_sync_loop(state.clone());
     refract_server::background::spawn_managed_clash_loop(state.clone());

@@ -214,7 +214,7 @@ const NAV_ITEMS: { key: SettingsSection; label: string; desc: string; icon: Reac
   {
     key: 'upstream',
     label: '上游探测与日志',
-    desc: '倍率探测 · 分区清理',
+    desc: '渠道统计 · 倍率探测 · 分区清理',
     icon: <Activity className="h-4 w-4" />,
   },
   {
@@ -366,6 +366,7 @@ export function SettingsPage({
   // 6. Upstream Probe & Logs
   const [probeEnabled, setProbeEnabled] = useState(true);
   const [probeIntervalMins, setProbeIntervalMins] = useState('30');
+  const [channelCacheMinHitPct, setChannelCacheMinHitPct] = useState('50');
   const [probeMaxMul, setProbeMaxMul] = useState('100');
   const [probeStatus, setProbeStatus] = useState<UpstreamProbeRuntimeStatus | null>(null);
   const [probingNow, setProbingNow] = useState(false);
@@ -505,6 +506,7 @@ export function SettingsPage({
       setProbeIntervalMins(String(s.upstream_rate_probe.interval_minutes ?? 30));
       setProbeMaxMul(String(s.upstream_rate_probe.max_auto_multiplier ?? 100));
     }
+    setChannelCacheMinHitPct(String(s.channel_cache_min_hit_pct ?? 50));
 
     setCodexVersionOverride(s.openai_codex_client_version ?? '');
     setCodexVersionSynced(s.openai_codex_client_version_synced ?? '');
@@ -2740,6 +2742,42 @@ export function SettingsPage({
         {/* 6. Upstream Multiplier Probe & Log Lifecycle */}
         {section === 'upstream' && (
           <div className="space-y-5">
+            <form
+              className="surface-card space-y-4 rounded-2xl p-5 sm:p-6"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void savePartialSettings(
+                  { channel_cache_min_hit_pct: Number(channelCacheMinHitPct) },
+                  '渠道缓存率门槛已保存',
+                );
+              }}
+            >
+              <div>
+                <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">渠道状态统计</h3>
+                <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                  低于门槛的请求不参与缓存率平均值，仍计入请求数、可用率和首字统计。设为 0% 可关闭过滤。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="w-48 space-y-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                  <span>缓存率统计门槛（%）</span>
+                  <FormInput
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    required
+                    value={channelCacheMinHitPct}
+                    onChange={(event) => setChannelCacheMinHitPct(event.target.value)}
+                    className="input-field font-mono-num h-9 text-xs"
+                  />
+                </label>
+                <button type="submit" disabled={saving} className="btn-primary h-9 px-4 text-xs">
+                  <Save className="h-3.5 w-3.5" />
+                  保存统计设置
+                </button>
+              </div>
+            </form>
             <div className="surface-card space-y-5 rounded-2xl p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/70 pb-4 dark:border-white/8">
                 <div>

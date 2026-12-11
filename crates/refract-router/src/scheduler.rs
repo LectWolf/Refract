@@ -307,6 +307,13 @@ impl RouterEngine {
         }).collect()
     }
 
+    /// Read-only snapshot of a group, for handlers that must apply the same
+    /// endpoint/model policy the scheduler enforces.
+    pub fn group(&self, group_id: &str) -> Option<crate::group::GroupConfig> {
+        let guard = self.state.read().ok()?;
+        guard.groups.get(group_id).cloned()
+    }
+
     /// Selects a healthy account using model pinning, role, priority, session affinity,
     /// and load-adjusted weights, subject to quota and availability limits.
     pub fn select_account(
@@ -346,6 +353,17 @@ impl RouterEngine {
                 format!(
                     "分组「{}」未启用模型「{}」",
                     group.slug, req.requested_model
+                ),
+            ));
+        }
+        let endpoint_kind = refract_ir::EndpointKind::for_ingress(req.ingress_protocol);
+        if !group.allows_endpoint(&req.requested_model, endpoint_kind) {
+            return Err(CanonicalError::new(
+                ErrorKind::ModelNotFound,
+                404,
+                format!(
+                    "分组「{}」未为模型「{}」开放 {} 端点",
+                    group.slug, req.requested_model, endpoint_kind.label()
                 ),
             ));
         }
@@ -693,6 +711,7 @@ mod tests {
             web_search_price_per_call_nano: None,
             model_routing: Default::default(),
             fallback_group_id: None,
+            model_endpoints: Default::default(),
         });
 
         router.upsert_account(make_slot(

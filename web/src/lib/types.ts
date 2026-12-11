@@ -36,11 +36,50 @@ export type GroupCategory =
   | 'deep_seek'
   | { custom: string };
 
+/** One client-facing protocol a model can be called on (from `/v1/models`). */
+export interface ModelProtocolSupport {
+  protocol: Protocol | string;
+  endpoint: EndpointKind;
+  /** true = the gateway translates this protocol to the channel's protocol. */
+  converted: boolean;
+  upstream_protocol?: string;
+  /** `supported` = confirmed by a stored upstream probe, `untested` = config only. */
+  probe?: 'supported' | 'untested' | string;
+}
+
 export interface FailbackPolicy {
   intervals_secs: number[];
 }
 
 export type GroupVisibility = 'public' | 'exclusive';
+
+/** The caller-facing endpoint a model is served on (mirrors refract_ir::EndpointKind). */
+export type EndpointKind =
+  | 'chat'
+  | 'responses'
+  | 'messages'
+  | 'gemini'
+  | 'image'
+  | 'embeddings';
+
+/** Short Chinese label per endpoint, for badges. */
+export const ENDPOINT_LABELS: Record<EndpointKind, string> = {
+  chat: '对话',
+  responses: '响应',
+  messages: '消息',
+  gemini: 'Gemini',
+  image: '生图',
+  embeddings: '向量',
+};
+
+export const ENDPOINT_KINDS: { id: EndpointKind; label: string }[] = [
+  { id: 'chat', label: 'Chat' },
+  { id: 'responses', label: 'Responses' },
+  { id: 'messages', label: 'Messages' },
+  { id: 'gemini', label: 'Gemini' },
+  { id: 'image', label: 'Image' },
+  { id: 'embeddings', label: 'Embeddings' },
+];
 
 export interface GroupConfig {
   restrict_models?: boolean;
@@ -63,6 +102,8 @@ export interface GroupConfig {
   web_search_price_per_call_nano?: number | null;
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
+  /** Per-model endpoint allowlist (`model pattern -> allowed endpoints`). */
+  model_endpoints?: Record<string, EndpointKind[]>;
 }
 
 export interface TempUnschedulableRule {
@@ -96,9 +137,9 @@ export type AccountProxyConfig =
   | { mode: 'clash_node'; proxy_name: string }
   | { mode: 'clash_group'; group_name: string };
 
-export type ProfileKind = 'generic' | 'claude_code' | 'codex_cli' | 'cursor';
+export type ProfileKind = 'generic' | 'claude_code' | 'codex_cli' | 'cursor' | 'antigravity';
 
-export type OAuthProvider = 'chat_gpt_codex' | 'claude' | 'gemini';
+export type OAuthProvider = 'chat_gpt_codex' | 'claude' | 'gemini' | 'antigravity';
 
 export type AccountCredential =
   | { kind: 'api_key'; key: string; header_style?: string | null }
@@ -115,6 +156,9 @@ export type AccountCredential =
         email?: string | null;
         plan_type?: string | null;
         subscription_expires_at?: string | null;
+        project_id?: string | null;
+        device_os?: string | null;
+        device_arch?: string | null;
       };
     };
 
@@ -203,6 +247,7 @@ export interface ManagedProxyRecord {
   exit_ip?: string | null;
   exit_country?: string | null;
   platform_checks?: Record<string, boolean>;
+  gemini_warning?: 'rate_limited' | 'challenge';
 }
 
 export interface ClashSubscriptionRecord {
@@ -303,6 +348,20 @@ export interface AccountQuotaWindowStats {
   value_nano_cny?: number | null;
 }
 
+export interface AntigravityUsageSnapshot {
+  checked_at: string;
+  groups: {
+    name: string;
+    buckets: {
+      id: string;
+      name: string;
+      window: '5h' | 'weekly';
+      remaining_fraction: number | null;
+      reset_time: string | null;
+    }[];
+  }[];
+}
+
 export interface AccountWithHealth {
   monthly_cost?: boolean;
   account: AccountAdminRecord;
@@ -327,6 +386,7 @@ export interface AccountWithHealth {
   window_5h_stats?: AccountQuotaWindowStats | null;
   balance_window_stats?: Partial<Record<BalanceQuotaPeriod, AccountQuotaWindowStats>> | null;
   window_7d_stats?: AccountQuotaWindowStats | null;
+  antigravity_usage?: AntigravityUsageSnapshot | null;
 }
 
 export interface AccountWindowStats {
@@ -611,10 +671,13 @@ export interface OverviewData {
   by_protocol?: OverviewProtocolStat[];
 }
 
-export interface PublicCatalogModel {
+export interface PublicCatalogModelIdentity {
   model_id: string;
   vendor: 'openai' | 'anthropic' | 'google' | 'deepseek' | 'refract' | string;
   category: 'chat' | 'image' | 'hybrid' | string;
+}
+
+export interface PublicCatalogModel extends PublicCatalogModelIdentity {
   rule: ModelPriceRule;
 }
 
@@ -772,6 +835,7 @@ export interface SiteSettings {
   rectifier?: RectifierSettings;
   risk_control?: RiskControlSettings;
   upstream_rate_probe?: UpstreamRateProbeSettings;
+  channel_cache_min_hit_pct?: number;
   openai_codex_client_version?: string;
   openai_codex_client_version_synced?: string;
   openai_codex_client_version_effective?: string;
@@ -866,6 +930,9 @@ export interface PublicCatalog {
     rate_multiplier_bps: number;
     sort_order?: number;
     available_models?: string[];
+    /** model id -> protocols it accepts (native or translated). */
+    model_protocols?: Record<string, ModelProtocolSupport[]>;
+    unpriced_models?: PublicCatalogModelIdentity[];
   }[];
   models: PublicCatalogModel[];
 }

@@ -1,15 +1,15 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Activity,
   Bell,
+  ChartNoAxesCombined,
   ChevronDown,
+  ChevronsUpDown,
   Coins,
   ClipboardList,
   FileText,
   Gift,
-  Home,
   Image as ImageIcon,
   KeyRound,
   Layers,
@@ -19,6 +19,8 @@ import {
   Menu,
   Moon,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Server,
   Settings,
@@ -48,7 +50,7 @@ import {
   getPublicVersion,
   getSessionToken,
   getSettings,
-  getUserProfile,
+  getWalletSummary,
   listAccounts,
   listGroups,
   listPrices,
@@ -223,6 +225,7 @@ const adminOperations = {
 
 const SEEN_POPUPS_KEY = 'refract_seen_popup_announcements_v1';
 const SEEN_BELL_KEY = 'refract_seen_bell_stamp_v1';
+const SIDEBAR_COLLAPSED_KEY = 'refract_sidebar_collapsed';
 
 function readSeenPopupStamps(): string[] {
   try {
@@ -276,6 +279,11 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true',
+  );
+  const mobileNavTrigger = useRef<HTMLButtonElement | null>(null);
+  const mobileNavClose = useRef<HTMLButtonElement | null>(null);
   const [usageInitialUser, setUsageInitialUser] = useState<string | undefined>(undefined);
   const [usageInitialModel, setUsageInitialModel] = useState<string | undefined>(undefined);
   const [channelsInitialGroupFilter, setChannelsInitialGroupFilter] = useState<string | undefined>(
@@ -294,9 +302,10 @@ export function App() {
     () => localStorage.getItem(SEEN_BELL_KEY) || '',
   );
   const [balanceNano, setBalanceNano] = useState<number | null>(null);
+  const [todaySpendNano, setTodaySpendNano] = useState<number | null>(null);
+  const walletRefreshRun = useRef(0);
 
   const [avatarOpen, setAvatarOpen] = useState(false);
-  const [avatarMenuPos, setAvatarMenuPos] = useState<{ top: number; right: number } | null>(null);
   const avatarBtnRef = useRef<HTMLButtonElement | null>(null);
   const avatarMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -342,7 +351,7 @@ export function App() {
     if (unknownPath) navigate('/', true);
   }, [navigate, unknownPath]);
   const [openOperations, setOpenOperations] = useState<Partial<Record<keyof typeof adminOperations, boolean>>>({});
-  function renderOperations(mobile = false) {
+  function renderOperations() {
     if (!isAdmin) return null;
     return (Object.entries(adminOperations) as [keyof typeof adminOperations, typeof adminOperations[keyof typeof adminOperations]][]).map(([key, section]) => {
       const active = section.items.some((item) => item.path === path);
@@ -355,7 +364,7 @@ export function App() {
         </button>
         {open && <div className="mt-1.5 ml-5 space-y-0.5 border-l border-neutral-200 pl-2 dark:border-white/10">
           {section.items.map((item) => <button key={item.path} type="button" aria-current={path === item.path ? 'page' : undefined}
-            onClick={() => { if (mobile) setMobileNavOpen(false); navigate(item.path); }}
+            onClick={() => openSidebarPage(item.path)}
             className={`block w-full rounded-lg px-3 py-2 text-left text-xs ${path === item.path ? 'bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300' : 'text-neutral-600 hover:bg-neutral-200/50 dark:text-neutral-400 dark:hover:bg-white/6'}`}>
             {item.label}
           </button>)}
@@ -388,7 +397,40 @@ export function App() {
 
   useEffect(() => {
     setMobileNavOpen(false);
+    setAvatarOpen(false);
   }, [path]);
+
+  useEffect(() => {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const viewport = window.matchMedia('(min-width: 48rem)');
+    const onResize = () => {
+      if (viewport.matches) setMobileNavOpen(false);
+    };
+    viewport.addEventListener('change', onResize);
+    const oldOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    mobileNavClose.current?.focus();
+    return () => {
+      viewport.removeEventListener('change', onResize);
+      document.body.style.overflow = oldOverflow;
+    };
+  }, [mobileNavOpen]);
+
+  function closeMobileNav() {
+    setMobileNavOpen(false);
+    setAvatarOpen(false);
+    requestAnimationFrame(() => mobileNavTrigger.current?.focus());
+  }
+
+  function openSidebarPage(target: string) {
+    setMobileNavOpen(false);
+    setAvatarOpen(false);
+    navigate(target);
+  }
 
   // Implicit ?aff=<code> capture: validate against backend, overwrite old pending aff silently, clean URL
   useEffect(() => {
@@ -432,26 +474,24 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setMobileNavOpen(false);
+        setAvatarOpen(false);
         setCmdOpen((v) => !v);
       } else if (e.key === 'Escape') {
-        setMobileNavOpen(false);
+        if (avatarOpen) {
+          setAvatarOpen(false);
+          avatarBtnRef.current?.focus();
+        } else if (mobileNavOpen) {
+          closeMobileNav();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [avatarOpen, mobileNavOpen]);
 
   useEffect(() => {
     if (!avatarOpen) return;
-    const updatePos = () => {
-      const rect = avatarBtnRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      setAvatarMenuPos({
-        top: rect.bottom + 8,
-        right: Math.max(12, window.innerWidth - rect.right),
-      });
-    };
-    updatePos();
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (avatarBtnRef.current?.contains(target) || avatarMenuRef.current?.contains(target)) {
@@ -459,18 +499,9 @@ export function App() {
       }
       setAvatarOpen(false);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAvatarOpen(false);
-    };
-    window.addEventListener('resize', updatePos);
-    window.addEventListener('scroll', updatePos, true);
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('resize', updatePos);
-      window.removeEventListener('scroll', updatePos, true);
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
     };
   }, [avatarOpen]);
 
@@ -505,6 +536,8 @@ export function App() {
       setAdminToken('');
       setCurrentUser(null);
       setHasTokenAccess(false);
+      setBalanceNano(null);
+      setTodaySpendNano(null);
       if (!silent) {
         notify('登录状态已失效，请重新登录', 'info');
       }
@@ -553,16 +586,33 @@ export function App() {
     return () => { active = false; };
   }, [notify]);
 
-  const refreshBalance = useCallback(async () => {
+  const refreshBalance = useCallback(async (quiet = false) => {
     const token = getSessionToken();
     if (!token) return;
+    const run = ++walletRefreshRun.current;
     try {
-      const profile = await getUserProfile();
-      if (getSessionToken() === token) setBalanceNano(profile.balance_nano_cny);
+      const wallet = await getWalletSummary();
+      if (getSessionToken() !== token || walletRefreshRun.current !== run) return;
+      setBalanceNano(wallet.balance_nano_cny);
+      setTodaySpendNano(wallet.today_nano_cny);
     } catch (error) {
-      if (getSessionToken() === token) notify(error instanceof Error ? error.message : '余额刷新失败', 'error');
+      if (!quiet && getSessionToken() === token) notify(error instanceof Error ? error.message : '余额刷新失败', 'error');
     }
   }, [notify]);
+
+  useEffect(() => {
+    if (!isConsole || !authChecked || !currentUser?.id) return;
+    const refresh = () => {
+      if (!document.hidden) void refreshBalance(true);
+    };
+    refresh();
+    const interval = window.setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [authChecked, isConsole, currentUser?.id, refreshBalance]);
 
   const loadAdminView = useCallback(async (force: boolean) => {
     const session = getAdminToken();
@@ -666,6 +716,7 @@ export function App() {
 
   async function handleLogout() {
     setAvatarOpen(false);
+    setMobileNavOpen(false);
     writeBootSnapshot(null);
     adminRequests.current.clear();
     setOverview(null);
@@ -680,6 +731,8 @@ export function App() {
     setAdminToken('');
     setCurrentUser(null);
     setHasTokenAccess(false);
+    setBalanceNano(null);
+    setTodaySpendNano(null);
     notify('已退出登录', 'info');
     navigate('/');
   }
@@ -863,14 +916,6 @@ export function App() {
         icon: dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />,
         onSelect: toggleTheme,
       },
-      {
-        id: 'act-home',
-        label: '前往商业官网首页',
-        group: '页面导航',
-        keywords: 'home landing',
-        icon: <Home className="h-4 w-4" />,
-        onSelect: () => navigate('/'),
-      },
     ];
   }, [visibleNavGroups, navigate, dark, toggleTheme]);
 
@@ -1014,79 +1059,101 @@ export function App() {
         </div>
       )}
       <div className="flex min-h-screen">
-        {/* Sidebar (pinned to viewport; independent internal scroll on short heights) */}
-        <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col justify-between overflow-hidden border-r border-neutral-200/80 bg-[#F7F8F9] px-3.5 py-5 md:flex dark:border-white/8 dark:bg-[#0A0A0C]">
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex shrink-0 items-start gap-2 px-2">
-              <button
-                type="button"
-                onClick={() => navigate('/')}
-                className="flex min-w-0 items-center gap-2.5 text-left"
-              >
-                {siteSettings?.site_logo_data_url ? (
-                  <img
-                    src={siteSettings.site_logo_data_url}
-                    alt={siteBrandName}
-                    className="h-6.5 w-6.5 shrink-0 rounded-lg object-cover"
-                  />
-                ) : (
-                  <PrismLogo size={26} className="shrink-0" />
-                )}
-                <div className="min-w-0">
-                  <div className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
-                    {siteBrandName}
-                  </div>
-                  <div className="truncate text-[11px] text-neutral-400">{siteBrandSubtitle}</div>
-                </div>
-              </button>
-              {versionBadge}
+        <AnimatePresence>
+          {mobileNavOpen && (
+            <motion.div
+              aria-hidden="true"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={closeMobileNav}
+              className="fixed inset-0 z-60 bg-black/50 md:hidden"
+            />
+          )}
+        </AnimatePresence>
+        <aside
+          id="console-sidebar"
+          aria-label="控制台侧边栏"
+          role={mobileNavOpen ? 'dialog' : undefined}
+          aria-modal={mobileNavOpen || undefined}
+          className={`console-sidebar fixed inset-y-0 left-0 z-70 flex h-dvh w-[min(272px,85vw)] shrink-0 flex-col border-r border-neutral-200/80 bg-[#F7F8F9] md:sticky md:top-0 md:z-auto md:w-64 dark:border-white/8 dark:bg-[#0A0A0C] ${mobileNavOpen ? 'console-sidebar-open shadow-2xl' : ''} ${sidebarCollapsed ? 'md:hidden' : 'md:flex'}`}
+        >
+          <div className="flex h-15 shrink-0 items-center gap-2.5 border-b border-neutral-200/70 px-3.5 md:h-16 dark:border-white/8">
+            <button ref={mobileNavClose} type="button" onClick={closeMobileNav} aria-label="关闭导航菜单"
+              className="flex size-8 shrink-0 items-center justify-center rounded-lg text-neutral-600 hover:bg-neutral-200/60 md:hidden dark:text-neutral-300 dark:hover:bg-white/8">
+              <X className="size-4" />
+            </button>
+            {siteSettings?.site_logo_data_url ? (
+              <img src={siteSettings.site_logo_data_url} alt="" className="size-7 shrink-0 rounded-lg object-cover" />
+            ) : (
+              <PrismLogo size={28} className="shrink-0" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">{siteBrandName}</span>
+                {versionBadge}
+              </div>
+              <div className="truncate text-[11px] text-neutral-500 dark:text-neutral-400">{siteBrandSubtitle}</div>
             </div>
+          </div>
 
-            <button
-              type="button"
-              onClick={() => setCmdOpen(true)}
-              className="pill-btn mt-2.5 h-9 w-full shrink-0 justify-between px-3 text-xs"
-            >
+          <div className="hide-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pt-3.5 pb-4">
+            <button type="button" onClick={() => { setMobileNavOpen(false); setAvatarOpen(false); setCmdOpen(true); }}
+              className="pill-btn h-9 w-full justify-between px-2.5 text-xs">
               <span className="inline-flex items-center gap-2">
-                <Search className="h-3.5 w-3.5 text-neutral-400" />
-                <span>搜索页面</span>
+                <Search className="size-4 text-neutral-400" />
+                搜索页面
               </span>
-              <kbd className="rounded border border-neutral-200/90 bg-white px-1.5 py-0.5 text-[10px] text-neutral-400 dark:border-white/10 dark:bg-white/6">
-                ⌘K
+              <kbd className="hidden rounded border border-neutral-200/90 bg-white px-1.5 py-0.5 text-[10px] text-neutral-500 md:inline dark:border-white/10 dark:bg-white/6 dark:text-neutral-400">
+                {navigator.platform.startsWith('Mac') ? '⌘K' : 'Ctrl K'}
               </kbd>
             </button>
 
-            <nav className="mt-5 min-h-0 flex-1 space-y-5 overflow-y-auto pr-0.5">
+            {currentUser && (
+              <section aria-label="账户用量与充值" className="mt-3 border-b border-neutral-200/70 pb-3 dark:border-white/8">
+                <dl className="console-wallet space-y-1.5 rounded-xl px-3 py-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="inline-flex shrink-0 items-center gap-1.5 font-medium text-neutral-700 dark:text-neutral-200">
+                      <Wallet className="size-3.5 text-emerald-600 dark:text-emerald-400" />余额
+                    </dt>
+                    <dd className="font-mono-num min-w-0 truncate font-semibold text-neutral-900 dark:text-white" data-testid="sidebar-balance">
+                      {balanceNano == null ? '—' : formatCnyShort(balanceNano)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <dt className="shrink-0 text-neutral-500 dark:text-neutral-400">今日已用</dt>
+                    <dd className="font-mono-num min-w-0 truncate font-medium text-neutral-700 dark:text-neutral-200" data-testid="sidebar-today-spend">
+                      {todaySpendNano == null ? '—' : formatCnyShort(todaySpendNano)}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                  <button type="button" onClick={() => openSidebarPage('/portal/billing')} className="btn-primary h-8 text-xs">
+                    <Coins className="size-3.5" />充值
+                  </button>
+                  <button type="button" onClick={() => openSidebarPage('/portal/usage')} className="btn-secondary h-8 text-xs">
+                    <ChartNoAxesCombined className="size-3.5" />用量
+                  </button>
+                </div>
+              </section>
+            )}
+
+            <nav aria-label="控制台导航" className="mt-4 space-y-4">
               {visibleNavGroups.map((grp) => (
                 <div key={grp.group}>
-                  <div className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-                    {grp.group}
-                  </div>
+                  <div className="mb-1.5 px-2.5 text-[10px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400">{grp.group}</div>
                   <div className="space-y-0.5">
                     {grp.items.map((item) => {
                       const active = item.key === viewKey && !operationsPage;
                       return (
-                        <button
-                          key={item.path}
-                          type="button"
-                          onClick={() => navigate(item.path)}
-                          className={`relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
-                            active
-                              ? 'text-neutral-900 dark:text-white'
-                              : 'text-neutral-600 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/5 dark:hover:text-neutral-100'
-                          }`}
-                        >
-                          {active && (
-                            <motion.span
-                              layoutId="sidebar-active-pill"
-                              transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-                              className="absolute inset-0 rounded-xl border border-neutral-200/80 bg-white shadow-2xs dark:border-white/10 dark:bg-[#18181B]"
-                            />
-                          )}
-                          <span className="relative z-10 flex items-center gap-2.5">
-                            {item.icon}
-                            {item.label}
-                          </span>
+                        <button key={item.path} type="button" onClick={() => openSidebarPage(item.path)}
+                          aria-current={active ? 'page' : undefined}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors ${active
+                            ? 'bg-neutral-200/75 text-neutral-900 dark:bg-white/9 dark:text-white'
+                            : 'text-neutral-600 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/5 dark:hover:text-neutral-100'}`}>
+                          {item.icon}
+                          <span className="min-w-0 truncate">{item.label}</span>
                         </button>
                       );
                     })}
@@ -1097,362 +1164,111 @@ export function App() {
             </nav>
           </div>
 
-          <div className="shrink-0 space-y-1.5 border-t border-neutral-200/80 pt-3.5 dark:border-white/8">
-            <button
-              type="button"
-              onClick={() => navigate('/')}
-              className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-neutral-600 transition hover:bg-neutral-200/50 dark:text-neutral-300 dark:hover:bg-white/6"
-            >
-              <Home className="h-3.5 w-3.5" />
-              返回首页
+          <div className="relative z-10 shrink-0 border-t border-neutral-200/80 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] dark:border-white/8">
+            <button ref={avatarBtnRef} type="button" aria-label={`用户菜单 · ${displayName}`}
+              aria-expanded={avatarOpen} aria-controls={avatarOpen ? 'console-user-menu' : undefined}
+              onClick={() => setAvatarOpen((open) => !open)}
+              className="flex w-full items-center gap-2.5 rounded-xl px-1.5 py-1.5 text-left transition hover:bg-neutral-200/55 dark:hover:bg-white/7">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-emerald-500/12 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                {avatarInitial}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-xs font-semibold text-neutral-900 dark:text-neutral-100">{displayName}</span>
+              <ChevronsUpDown className="mr-0.5 size-3.5 shrink-0 text-neutral-400" />
             </button>
+            {avatarOpen && (
+              <div ref={avatarMenuRef} id="console-user-menu"
+                className="hide-scrollbar surface-card absolute inset-x-2 bottom-full mb-2 max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl border border-neutral-200/90 p-2 shadow-xl dark:border-white/12">
+                <div className="surface-subtle rounded-lg px-2.5 py-2">
+                  <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                    <span className="min-w-0 truncate">{displayName}</span>
+                    <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">{isAdmin ? '管理员' : '用户'}</span>
+                  </div>
+                  <p className="mt-0.5 truncate text-[11px] text-neutral-500 dark:text-neutral-400">{displayEmail}</p>
+                </div>
+                <dl className="space-y-1.5 px-2.5 py-2.5 text-[11px]">
+                  {currentUser && <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">余额</dt>
+                    <dd className="font-mono-num font-semibold">{balanceNano == null ? '—' : formatCnyShort(balanceNano)}</dd>
+                  </div>}
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">账号总并发</dt>
+                    <dd className="font-mono-num font-semibold">{currentUser?.concurrency_limit ?? 5}</dd>
+                  </div>
+                </dl>
+                {siteContactText && (
+                  <button type="button" onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(siteContactText);
+                      notify('已复制联系方式', 'success');
+                    } catch {
+                      notify('复制联系方式失败', 'error');
+                    }
+                  }} className="surface-subtle mb-1.5 block w-full rounded-lg px-2.5 py-1.5 text-left text-[11px]">
+                    <span className="text-neutral-500 dark:text-neutral-400">复制联系方式</span>
+                    <span className="block wrap-anywhere font-medium">{siteContactText}</span>
+                  </button>
+                )}
+                <div className="space-y-0.5 border-y border-neutral-200/70 py-1 dark:border-white/8">
+                  {[
+                    { label: 'API 密钥管理', target: '/portal/keys', Icon: KeyRound },
+                    { label: '生图工作台', target: '/studio', Icon: ImageIcon },
+                    { label: '模型与定价广场', target: '/portal/models', Icon: Coins },
+                  ].map(({ label, target, Icon }) => (
+                    <button key={target} type="button" onClick={() => openSidebarPage(target)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-neutral-100 dark:hover:bg-white/6">
+                      <Icon className="size-3.5 text-neutral-400" />{label}
+                    </button>
+                  ))}
+                  <button type="button" onClick={toggleTheme}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-neutral-100 dark:hover:bg-white/6">
+                    {dark ? <Sun className="size-3.5 text-neutral-400" /> : <Moon className="size-3.5 text-neutral-400" />}
+                    {dark ? '切换浅色外观' : '切换暗色外观'}
+                  </button>
+                </div>
+                <button type="button" onClick={handleLogout}
+                  className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-400">
+                  <LogOut className="size-3.5" />退出登录
+                </button>
+              </div>
+            )}
           </div>
         </aside>
 
-        {/* Main Area */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-neutral-200/80 bg-white/85 px-3.5 backdrop-blur-xl sm:h-16 sm:px-6 dark:border-white/8 dark:bg-[#09090B]/85">
-            <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(true)}
-                aria-label="打开导航菜单"
-                className="btn-secondary h-9 w-9 shrink-0 p-0 md:hidden"
-              >
-                <Menu className="h-4 w-4" />
+        <div className="flex min-w-0 flex-1 flex-col" inert={mobileNavOpen}>
+          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-neutral-200/80 bg-white/85 px-3.5 backdrop-blur-xl sm:h-16 sm:px-5 dark:border-white/8 dark:bg-[#09090B]/85">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button ref={mobileNavTrigger} type="button" onClick={() => { setAvatarOpen(false); setMobileNavOpen(true); }}
+                aria-label="打开导航菜单" aria-controls="console-sidebar" aria-expanded={mobileNavOpen}
+                className="btn-secondary size-8 shrink-0 p-0 md:hidden">
+                <Menu className="size-4" />
               </button>
-              <h1 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-neutral-900 sm:text-base dark:text-white">
-                <span className="truncate">{activeTitle}</span>
-              </h1>
+              <button type="button" onClick={() => { setAvatarOpen(false); setSidebarCollapsed((collapsed) => !collapsed); }}
+                aria-label={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'} aria-controls="console-sidebar" aria-expanded={!sidebarCollapsed}
+                className="btn-secondary hidden size-8 shrink-0 p-0 md:inline-flex">
+                {sidebarCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
+              </button>
+              <h1 className="min-w-0 truncate text-sm font-semibold text-neutral-900 sm:text-base dark:text-white">{activeTitle}</h1>
             </div>
-
-            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
-              {/* Models Plaza Quick Link */}
-              <button
-                type="button"
-                onClick={() => navigate('/portal/models')}
-                className="pill-btn hidden h-9 px-3 text-xs font-medium sm:inline-flex"
-              >
-                <Coins className="h-3.5 w-3.5 text-neutral-400" />
-                <span>模型广场</span>
-              </button>
-
-              {/* Balance Capsule */}
-              {balanceNano !== null && (
-                <Tooltip content="查看余额与充值">
-                  <button
-                    type="button"
-                    onClick={() => navigate('/portal/billing')}
-                    className="pill-btn font-mono-num hidden h-9 px-3 text-xs font-semibold sm:inline-flex"
-                  >
-                    <span className="status-dot-green" />
-                    <span>{formatCnyShort(balanceNano)}</span>
-                  </button>
-                </Tooltip>
-              )}
-
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <Tooltip content="站点公告">
-                <button
-                  type="button"
-                  onClick={openAnnouncementsDialog}
-                  aria-label="站点公告"
-                  className="btn-secondary relative h-9 w-9 p-0"
-                >
-                  <Bell className="h-4 w-4" />
-                  {hasUnreadAnnouncement && (
-                    <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-[#09090B]" />
-                  )}
+                <button type="button" onClick={openAnnouncementsDialog} aria-label="站点公告" className="btn-secondary relative size-8 p-0">
+                  <Bell className="size-4" />
+                  {hasUnreadAnnouncement && <span className="absolute top-1 right-1 size-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-[#09090B]" />}
                 </button>
               </Tooltip>
-
               <Tooltip content="切换明暗主题">
-                <button
-                  type="button"
-                  onClick={toggleTheme}
-                  className="btn-secondary h-9 w-9 p-0"
-                >
-                  {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                <button type="button" onClick={toggleTheme} aria-label="切换明暗主题" className="btn-secondary size-8 p-0">
+                  {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
                 </button>
               </Tooltip>
-
-              {/* Top-Right User Avatar Capsule */}
-              <button
-                ref={avatarBtnRef}
-                type="button"
-                onClick={() => setAvatarOpen((v) => !v)}
-                className="flex h-9 items-center gap-2.5 rounded-full border border-neutral-200/90 bg-white pr-2.5 pl-1.5 text-left transition hover:border-neutral-300 hover:bg-neutral-50 dark:border-white/12 dark:bg-[#141418] dark:hover:border-white/25 dark:hover:bg-[#1B1B21]"
-              >
-                <div className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-cyan-500 text-[11px] font-bold text-white shadow-xs">
-                  {avatarInitial}
-                </div>
-                <div className="hidden min-w-0 leading-tight sm:block">
-                  <div className="max-w-[140px] truncate text-xs font-semibold text-neutral-900 dark:text-neutral-100">
-                    {displayName}
-                  </div>
-                  <div className="max-w-[175px] truncate text-[10px] text-neutral-400">
-                    {displayEmail}
-                  </div>
-                </div>
-                <ChevronDown
-                  className={`h-3.5 w-3.5 text-neutral-400 transition-transform ${
-                    avatarOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
+              {balanceNano != null && (
+                <button type="button" onClick={() => openSidebarPage('/portal/billing')} aria-label={`余额 ${formatCnyShort(balanceNano)}`}
+                  className="console-wallet font-mono-num hidden h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold md:inline-flex">
+                  <Wallet className="size-3.5 text-emerald-600 dark:text-emerald-400" />{formatCnyShort(balanceNano)}
+                </button>
+              )}
             </div>
           </header>
-
-          {avatarOpen &&
-            avatarMenuPos &&
-            createPortal(
-              <div
-                ref={avatarMenuRef}
-                style={{
-                  position: 'fixed',
-                  top: avatarMenuPos.top,
-                  right: avatarMenuPos.right,
-                  zIndex: 80,
-                }}
-                className="w-64 origin-top-right rounded-2xl border border-neutral-200/90 bg-white/95 p-2 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#141418]/95"
-              >
-                <div className="flex items-center gap-3 rounded-xl bg-neutral-50/90 p-2.5 dark:bg-white/[0.04]">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-cyan-500 text-sm font-bold text-white">
-                    {avatarInitial}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-xs font-bold text-neutral-900 dark:text-white">
-                        {displayName}
-                      </span>
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                        {isAdmin ? '管理员' : '用户'}
-                      </span>
-                    </div>
-                    <div className="truncate text-[11px] text-neutral-500 dark:text-neutral-400">
-                      {displayEmail}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-2 space-y-1.5 px-2.5 py-1.5 text-[11px]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-neutral-500 dark:text-neutral-400">当前余额</span>
-                    <span className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
-                      {balanceNano !== null ? formatCnyShort(balanceNano) : '-'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-neutral-500 dark:text-neutral-400">账号总并发</span>
-                    <span className="font-mono-num font-semibold text-neutral-800 dark:text-neutral-200">
-                      {currentUser?.concurrency_limit ?? 5} 并发
-                    </span>
-                  </div>
-                  {siteContactText && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(siteContactText);
-                        notify(`已复制联系方式：${siteContactText}`, 'success');
-                      }}
-                      className="block w-full rounded-lg border border-neutral-200/80 bg-neutral-50/90 px-2.5 py-1.5 text-left transition hover:border-emerald-500/40 dark:border-white/10 dark:bg-white/[0.04]"
-                    >
-                      <div className="text-[10px] text-neutral-400">联系与售后（点击复制）</div>
-                      <div className="mt-0.5 break-all font-medium text-neutral-700 dark:text-neutral-200">
-                        {siteContactText}
-                      </div>
-                    </button>
-                  )}
-                </div>
-
-                <div className="my-1.5 border-t border-neutral-200/70 dark:border-white/8" />
-
-                <div className="space-y-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAvatarOpen(false);
-                      navigate('/portal/keys');
-                    }}
-                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
-                  >
-                    <KeyRound className="h-3.5 w-3.5 text-neutral-400" />
-                    API 密钥管理
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAvatarOpen(false);
-                      navigate('/studio');
-                    }}
-                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
-                  >
-                    <ImageIcon className="h-3.5 w-3.5 text-neutral-400" />
-                    生图工作台
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAvatarOpen(false);
-                      navigate('/portal/models');
-                    }}
-                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
-                  >
-                    <Coins className="h-3.5 w-3.5 text-neutral-400" />
-                    模型与定价广场
-                  </button>
-                  <button
-                    type="button"
-                    onClick={toggleTheme}
-                    className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/6"
-                  >
-                    <span className="flex items-center gap-2">
-                      {dark ? (
-                        <Sun className="h-3.5 w-3.5 text-amber-400" />
-                      ) : (
-                        <Moon className="h-3.5 w-3.5 text-neutral-400" />
-                      )}
-                      {dark ? '切换浅色外观' : '切换暗色外观'}
-                    </span>
-                  </button>
-                </div>
-
-                <div className="my-1.5 border-t border-neutral-200/70 dark:border-white/8" />
-
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400 dark:hover:bg-rose-500/15"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  退出登录
-                </button>
-              </div>,
-              document.body,
-            )}
-
-          {/* Mobile Slide-Over Drawer (replaces horizontal scroll bar) */}
-          <AnimatePresence>
-            {mobileNavOpen && (
-              <div className="fixed inset-0 z-70 flex md:hidden">
-                <motion.div
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.16 }}
-                  onClick={() => setMobileNavOpen(false)}
-                  className="fixed inset-0 bg-black/50 backdrop-blur-xs"
-                />
-                <motion.aside
-                  initial={{ x: '-100%' }}
-                  animate={{ x: 0 }}
-                  exit={{ x: '-100%' }}
-                  transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                  className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col justify-between border-r border-neutral-200/80 bg-[#F7F8F9] px-3.5 py-4 shadow-2xl dark:border-white/10 dark:bg-[#0A0A0C]"
-                >
-                  <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-                    <div className="flex items-center justify-between px-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMobileNavOpen(false);
-                          navigate('/');
-                        }}
-                        className="flex items-center gap-2.5 text-left"
-                      >
-                        {siteSettings?.site_logo_data_url ? (
-                          <img
-                            src={siteSettings.site_logo_data_url}
-                            alt={siteBrandName}
-                            className="h-6 w-6 shrink-0 rounded-lg object-cover"
-                          />
-                        ) : (
-                          <PrismLogo size={24} />
-                        )}
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
-                            {siteBrandName}
-                          </div>
-                          <div className="truncate text-[11px] text-neutral-400">
-                            {siteBrandSubtitle}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setMobileNavOpen(false)}
-                        aria-label="关闭导航菜单"
-                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-200/60 hover:text-neutral-700 dark:hover:bg-white/10 dark:hover:text-white"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMobileNavOpen(false);
-                        setCmdOpen(true);
-                      }}
-                      className="pill-btn mt-2.5 h-9 w-full justify-between px-3 text-xs"
-                    >
-                      <span className="inline-flex items-center gap-2">
-                        <Search className="h-3.5 w-3.5 text-neutral-400" />
-                        <span>搜索页面</span>
-                      </span>
-                    </button>
-
-                    <nav className="mt-4 space-y-4">
-                      {visibleNavGroups.map((grp) => (
-                        <div key={grp.group}>
-                          <div className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-                            {grp.group}
-                          </div>
-                          <div className="space-y-0.5">
-                            {grp.items.map((item) => {
-                              const active = item.key === viewKey && !operationsPage;
-                              return (
-                                <button
-                                  key={item.path}
-                                  type="button"
-                                  onClick={() => {
-                                    setMobileNavOpen(false);
-                                    navigate(item.path);
-                                  }}
-                                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
-                                    active
-                                      ? 'border border-neutral-200/80 bg-white text-neutral-900 shadow-2xs dark:border-white/10 dark:bg-[#18181B] dark:text-white'
-                                      : 'text-neutral-600 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/5 dark:hover:text-neutral-100'
-                                  }`}
-                                >
-                                  {item.icon}
-                                  {item.label}
-                                </button>
-                              );
-                            })}
-                            {grp.group === '网关与运营' && renderOperations(true)}
-                          </div>
-                        </div>
-                      ))}
-                    </nav>
-                  </div>
-
-                  <div className="mt-3 space-y-1.5 border-t border-neutral-200/80 pt-3 dark:border-white/8">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMobileNavOpen(false);
-                        navigate('/');
-                      }}
-                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-neutral-600 transition hover:bg-neutral-200/50 dark:text-neutral-300 dark:hover:bg-white/6"
-                    >
-                      <Home className="h-3.5 w-3.5" />
-                      返回首页
-                    </button>
-                  </div>
-                </motion.aside>
-              </div>
-            )}
-          </AnimatePresence>
 
           <main className="mx-auto w-full max-w-[1680px] flex-1 p-3 sm:px-5 sm:py-5">
             <AnimatePresence mode="wait">
@@ -1478,8 +1294,9 @@ export function App() {
                 )}
                 {viewKey === 'usage' && (
                   <UsageRecordsPage
-                    key={isAdmin ? 'admin-usage' : 'personal-usage'}
+                    key={isAdmin && path === '/console/logs' ? 'admin-usage' : 'personal-usage'}
                     isAdmin={isAdmin}
+                    personalView={path !== '/console/logs'}
                     initialUserQuery={usageInitialUser}
                     onConsumeInitialUserQuery={() => setUsageInitialUser(undefined)}
                     initialModelFilter={usageInitialModel}

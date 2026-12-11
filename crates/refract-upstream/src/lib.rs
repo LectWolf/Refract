@@ -1,4 +1,6 @@
+pub mod antigravity;
 pub mod auth;
+pub mod transport;
 mod command_code;
 pub mod open_design;
 pub mod probe;
@@ -6,6 +8,7 @@ pub mod profile;
 pub mod proxy;
 pub mod singleflight;
 pub mod driver;
+mod responses_ws;
 
 pub use auth::{
     AccountCredential, AuthHeaderStyle, CredentialManager, HttpOAuthRefresher, OAuthProvider,
@@ -16,6 +19,7 @@ pub use driver::{
     UpstreamDriver, UpstreamRateLimitSnapshot, UpstreamStreamOutcome, map_http_error,
 };
 pub use command_code::{command_code_model_protocols, is_command_code_endpoint};
+pub use antigravity::{AntigravityContext, DeviceIdentity};
 
 pub use probe::{
     BalanceProbeConfig, BalanceProbeResult, balance_probe_preset, execute_balance_probe, execute_health_probe,
@@ -30,3 +34,4 @@ pub use profile::{
 };
 pub use proxy::{AccountProxyConfig, HttpClientPool, MihomoConfig, MihomoController};
 pub use singleflight::Singleflight;
+pub use responses_ws::{ResponsesWebSocketSession, open_responses_websocket};

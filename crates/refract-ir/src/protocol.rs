@@ -13,6 +13,27 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub const ALL: [Self; 6] = [
+        Self::OpenAiChat,
+        Self::OpenAiResponses,
+        Self::AnthropicMessages,
+        Self::GeminiGenAi,
+        Self::OpenAiImage,
+        Self::GeminiImage,
+    ];
+
+    /// Stable wire id used by the admin API, the panel and `/v1/models`.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "open_ai_chat",
+            Self::OpenAiResponses => "open_ai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::GeminiGenAi => "gemini_gen_ai",
+            Self::OpenAiImage => "open_ai_image",
+            Self::GeminiImage => "gemini_image",
+        }
+    }
+
     /// Returns true if this protocol carries image generation/editing payloads.
     pub fn is_image(self) -> bool {
         matches!(self, Self::OpenAiImage | Self::GeminiImage)

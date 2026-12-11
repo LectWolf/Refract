@@ -42,6 +42,58 @@ async fn remember_response(state: &AppState, key: &ApiKeySnapshot, group: Uuid, 
     }
 }
 
+const CODEX_TURN_STATE: &str = "x-codex-turn-state";
+
+fn turn_state_key(key: &ApiKeySnapshot, value: &str) -> String {
+    format!("codex-turn:{}:{}:{:x}", key.tenant_id, key.api_key_id, Sha256::digest(value.as_bytes()))
+}
+
+async fn resolve_turn_state(
+    state: &AppState,
+    key: &ApiKeySnapshot,
+    headers: Option<&HeaderMap>,
+) -> Option<(String, String)> {
+    let value = headers?.get(CODEX_TURN_STATE)?.to_str().ok()?;
+    if value.trim().is_empty() || value.len() > 8192 {
+        return None;
+    }
+    let key = turn_state_key(key, value);
+    let account = match state.router.session_account(&key, Instant::now()) {
+        Some(account) => account,
+        None => state.redis.as_ref()?.get_ephemeral(&key).await.ok().flatten()?,
+    };
+    Some((account, value.to_owned()))
+}
+
+fn forward_turn_state(headers: &mut Vec<(String, String)>, turn: Option<&(String, String)>, account: &str) {
+    if let Some((_, value)) = turn.filter(|(origin, _)| origin == account) {
+        headers.push((CODEX_TURN_STATE.to_owned(), value.clone()));
+    }
+}
+
+async fn relay_turn_state(
+    response: &mut Response,
+    state: &AppState,
+    key: &ApiKeySnapshot,
+    account: &str,
+    ingress: Protocol,
+    value: Option<String>,
+) {
+    if ingress != Protocol::OpenAiResponses {
+        return;
+    }
+    if let Some(value) = value
+        && let Ok(header) = axum::http::HeaderValue::from_str(&value)
+    {
+        let key = turn_state_key(key, &value);
+        state.router.remember_session(key.clone(), account.to_owned(), Instant::now());
+        if let Some(redis) = &state.redis {
+            let _ = redis.set_ephemeral(&key, account, 3600).await;
+        }
+        response.headers_mut().insert(CODEX_TURN_STATE, header);
+    }
+}
+
 async fn remember_platform_session(
     state: &AppState,
     key: Option<&str>,
@@ -67,7 +119,8 @@ fn stored_response_id(value: &Value) -> Option<&str> {
 
 fn track_response_stream(
     stream: impl futures_util::Stream<Item = Result<Bytes, CanonicalError>>,
-    binding: Option<(AppState, ApiKeySnapshot, Uuid, String)>,
+    binding: Option<(AppState, ApiKeySnapshot, Uuid, String, bool)>,
+    websocket: Option<refract_upstream::ResponsesWebSocketSession>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, CanonicalError>> {
     use refract_codec::sse::{SseEvent, SseParser};
     let mut parser = SseParser::new();
@@ -81,13 +134,21 @@ fn track_response_stream(
                 }
                 let value: Value = serde_json::from_str(&frame.data).ok()?;
                 (value["type"] == "response.completed").then_some(())?;
-                stored_response_id(&value["response"]).map(str::to_owned)
+                let response = &value["response"];
+                let id = response["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 512)?;
+                Some((id.to_owned(), stored_response_id(response).is_some()))
             })
         } else { None };
         let completed = if found.is_some() { found.zip(binding.take()) } else { None };
+        let websocket = websocket.clone();
         async move {
-            if let Some((id, (state, key, group, account))) = completed {
-                remember_response(&state, &key, group, &account, &id).await;
+            if let Some(((id, stored), (state, key, group, account, track_stored))) = completed {
+                if let Some(session) = websocket {
+                    session.remember_response(&id, format!("{group}/{account}"));
+                }
+                if stored && track_stored {
+                    remember_response(&state, &key, group, &account, &id).await;
+                }
             }
             chunk
         }
@@ -759,14 +820,14 @@ pub fn normalize_deepseek_responses_body(raw: &Bytes) -> Bytes {
     serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
 }
 
-struct AccountConcGuard {
+pub(crate) struct AccountConcGuard {
     state: AppState,
     account_id: String,
     active: bool,
 }
 
 impl AccountConcGuard {
-    fn acquire(state: &AppState, account_id: &str, limit: Option<u32>) -> Option<Self> {
+    pub(crate) fn acquire(state: &AppState, account_id: &str, limit: Option<u32>) -> Option<Self> {
         if state.try_acquire_account_conc(account_id, limit) {
             Some(Self {
                 state: state.clone(),
@@ -2117,6 +2178,8 @@ async fn try_self_accounts_chat(
     path_suffix: Option<&str>,
     sticky_key: Option<String>,
     required_account_id: Option<&str>,
+    websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
+    turn_state: Option<&(String, String)>,
 ) -> Result<Response, Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiChat,
@@ -2187,6 +2250,7 @@ async fn try_self_accounts_chat(
             capabilities: acc.runtime.capabilities.clone(),
             proxy: acc.runtime.proxy.clone(),
             profile: acc.runtime.profile,
+            device: acc.runtime.device_for(&acc.id),
         };
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
         let mut effective_body = if upstream_model != model {
@@ -2220,17 +2284,21 @@ async fn try_self_accounts_chat(
         let mut did_rectify = false;
         let mut _self_pool_retries = 0u32;
         for _pass in 0..max_passes {
+            let mut extra_headers = extra_headers.to_vec();
+            forward_turn_state(&mut extra_headers, turn_state, &acc.id);
             let call = UpstreamCall {
                 ingress,
                 upstream: upstream_protocol,
                 execution_path,
                 model: upstream_model.clone(),
                 raw_body: effective_body.clone(),
-                extra_headers: extra_headers.to_vec(),
+                extra_headers,
                 path_suffix: path_suffix.map(str::to_string),
             };
             let call_res: Result<Response, CanonicalError> = if stream {
-                match state.driver.send_chat_stream(&runtime, call, &decode_ctx).await {
+                let websocket = websocket.filter(|_| acc.responses_websocket
+                    && ingress == Protocol::OpenAiResponses && upstream_protocol == ingress && path_suffix.is_none());
+                match state.driver.send_chat_stream_with_transport(&runtime, call, &decode_ctx, websocket).await {
                     Ok(outcome) => {
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
@@ -2324,7 +2392,10 @@ async fn try_self_accounts_chat(
                         });
 
                         let err_stream_model = model.to_string();
-                        let mapped_stream = track_response_stream(outcome.stream, track.then(|| (state.clone(), key_snap.clone(), key_snap.group_id, acc.id.clone()))).map(move |res| match res {
+                        let binding = (track || websocket.is_some()).then(|| (
+                            state.clone(), key_snap.clone(), key_snap.group_id, acc.id.clone(), track,
+                        ));
+                        let mapped_stream = track_response_stream(outcome.stream, binding, websocket.cloned()).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -2333,7 +2404,7 @@ async fn try_self_accounts_chat(
                                 &err_stream_model,
                             )),
                         });
-                        Ok(Response::builder()
+                        let mut response = Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                             .header(header::CACHE_CONTROL, "no-cache")
@@ -2342,7 +2413,10 @@ async fn try_self_accounts_chat(
                             .header("x-refract-request-id", request_id.to_string())
                             .header("x-refract-self-account", "true")
                             .body(Body::from_stream(mapped_stream))
-                            .unwrap())
+                            .unwrap();
+                        relay_turn_state(&mut response, state, key_snap, &acc.id, ingress,
+                            outcome.codex_turn_state).await;
+                        Ok(response)
                     }
                     Err(e) => Err(e),
                 }
@@ -2406,14 +2480,17 @@ async fn try_self_accounts_chat(
                         drop(acc_conc_guard.take());
                         RedisConcurrencyGuard::release(redis_concurrency).await;
 
-                        Ok(Response::builder()
+                        let mut response = Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "application/json")
                             .header("x-refract-path", path_label)
                             .header("x-refract-request-id", request_id.to_string())
                             .header("x-refract-self-account", "true")
                             .body(Body::from(outcome.body))
-                            .unwrap())
+                            .unwrap();
+                        relay_turn_state(&mut response, state, key_snap, &acc.id, ingress,
+                            outcome.codex_turn_state).await;
+                        Ok(response)
                     }
                     Err(e) => Err(e),
                 }
@@ -2592,9 +2669,27 @@ pub async fn execute_chat_request_full(
     client_headers: Option<&axum::http::HeaderMap>,
     path_suffix: Option<String>,
 ) -> Response {
+    execute_chat_request_with_transport(state, key_snap, ingress, raw_body, model_override,
+        stream_override, sticky_key, client_ip, client_headers, path_suffix, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_chat_request_with_transport(
+    state: AppState,
+    key_snap: ApiKeySnapshot,
+    ingress: Protocol,
+    raw_body: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+    sticky_key: Option<String>,
+    client_ip: Option<String>,
+    client_headers: Option<&axum::http::HeaderMap>,
+    path_suffix: Option<String>,
+    websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
+) -> Response {
     let guard = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let response = execute_chat_request_inner(state, key_snap, ingress, raw_body, model_override,
-        stream_override, sticky_key, client_ip, client_headers, path_suffix).await;
+        stream_override, sticky_key, client_ip, client_headers, path_suffix, websocket).await;
     if response.headers().get(header::CONTENT_TYPE).is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream")) {
         return response.map(|body| Body::from_stream(body.into_data_stream().map(move |chunk| {
             let _guard = &guard;
@@ -2616,6 +2711,7 @@ async fn execute_chat_request_inner(
     client_ip: Option<String>,
     client_headers: Option<&axum::http::HeaderMap>,
     path_suffix: Option<String>,
+    websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
 ) -> Response {
     let req_started = Instant::now();
     let (raw_body, has_compaction_trigger) = if ingress == Protocol::OpenAiResponses {
@@ -2638,6 +2734,11 @@ async fn execute_chat_request_inner(
         request_mode = "compact".to_string();
     }
     let forwarded_headers = extract_forwarded_upstream_headers(client_headers, has_compaction_trigger);
+    let turn_state = if ingress == Protocol::OpenAiResponses {
+        resolve_turn_state(&state, &key_snap, client_headers).await
+    } else {
+        None
+    };
     let reasoning_effort = extract_reasoning_effort(&raw_body);
     let request_id = Uuid::now_v7();
 
@@ -2740,12 +2841,15 @@ async fn execute_chat_request_inner(
         }
     }
 
-    let (required_group, required_account) = if ingress == Protocol::OpenAiResponses
+    let (required_group, required_account, local_ws_continuation) = if ingress == Protocol::OpenAiResponses
         && let Ok(value) = serde_json::from_slice::<Value>(&raw_body)
         && let Some(previous) = value["previous_response_id"].as_str().filter(|id| !id.trim().is_empty())
     {
         let key = response_affinity_key(&key_snap, previous);
-        let mut account = state.router.session_account(&key, Instant::now());
+        let local = websocket.and_then(|session| session.response_destination(previous));
+        let is_local = local.is_some();
+        let mut account = local
+            .or_else(|| state.router.session_account(&key, Instant::now()));
         if account.is_none() && let Some(redis) = &state.redis {
             account = redis.get_ephemeral(&key).await.ok().flatten();
         }
@@ -2753,7 +2857,7 @@ async fn execute_chat_request_inner(
             let (group, account) = destination.split_once('/')?;
             Some((Uuid::parse_str(group).ok()?, account.to_owned()))
         }) {
-            Some((group, account)) => (Some(group), Some(account)),
+            Some((group, account)) => (Some(group), Some(account), is_local),
             None => {
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 return error_to_http_response(&CanonicalError::bad_request(
@@ -2761,9 +2865,21 @@ async fn execute_chat_request_inner(
                 ), ingress);
             }
         }
-    } else { (None, None) };
+    } else { (None, None, false) };
     let required_is_self = if let Some(id) = &required_account {
-        state.records.read().await.accounts.get(id).is_some_and(|account| account.owner_tenant_id.is_some())
+        let (is_self, supports_ws) = state.records.read().await.accounts.get(id)
+            .map(|account| (
+                account.owner_tenant_id.is_some(),
+                account.responses_websocket && account.runtime.endpoint.enabled_protocols.contains(&ingress),
+            ))
+            .unwrap_or_default();
+        if local_ws_continuation && !supports_ws {
+            RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+            return error_to_http_response(&CanonicalError::bad_request(
+                "原渠道已关闭 WebSocket 续接，请发送完整上下文开启新请求",
+            ), ingress);
+        }
+        is_self
     } else { false };
 
     // 1.5 BYO Self-Account Routing (`self_only` or `self_first`): 0 CNY billing, full usage log.
@@ -2792,6 +2908,8 @@ async fn execute_chat_request_inner(
             path_suffix.as_deref(),
             self_sticky,
             required_account.as_deref(),
+            websocket,
+            turn_state.as_ref(),
         )
         .await
         {
@@ -3078,6 +3196,7 @@ async fn execute_chat_request_inner(
             acc_pool_retry_codes,
             acc_intercept_warmup,
             acc_blocked_betas,
+            acc_responses_websocket,
         ) = {
             let guard = state.records.read().await;
             let rt = guard.runtimes.get(&decision.account_id).cloned();
@@ -3142,6 +3261,7 @@ async fn execute_chat_request_inner(
                     .unwrap_or_else(|| vec![401, 403, 429]),
                 acc_rec.is_some_and(|a| a.intercept_warmup),
                 acc_rec.map(|a| a.blocked_betas.clone()).unwrap_or_default(),
+                acc_rec.is_some_and(|a| a.responses_websocket),
             )
         };
         let Some(runtime) = runtime else {
@@ -3248,8 +3368,9 @@ async fn execute_chat_request_inner(
         {
             effective_body = normalize_deepseek_responses_body(&effective_body);
         }
-        let account_forwarded_headers =
+        let mut account_forwarded_headers =
             filter_blocked_beta_headers(&forwarded_headers, &acc_blocked_betas);
+        forward_turn_state(&mut account_forwarded_headers, turn_state.as_ref(), &decision.account_id);
         let is_compact_stream_bridge = stream && path_suffix.as_deref() == Some("/compact");
         let decode_ctx = DecodeContext {
             request_model_override: Some(upstream_model.clone()),
@@ -3315,7 +3436,10 @@ async fn execute_chat_request_inner(
                 },
             };
             let call_res: Result<Response, CanonicalError> = if stream && !is_compact_stream_bridge {
-                match state.driver.send_chat_stream(&runtime, call, &decode_ctx).await {
+                let websocket = websocket.filter(|_| acc_responses_websocket
+                    && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
+                    && path_suffix.is_none());
+                match state.driver.send_chat_stream_with_transport(&runtime, call, &decode_ctx, websocket).await {
                     Ok(outcome) => {
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
@@ -3461,7 +3585,10 @@ async fn execute_chat_request_inner(
                         });
 
                         let err_stream_model = model.clone();
-                        let mapped_stream = track_response_stream(outcome.stream, track.then(|| (state.clone(), key_snap.clone(), eff_group_id, decision.account_id.clone()))).map(move |res| match res {
+                        let binding = (track || websocket.is_some()).then(|| (
+                            state.clone(), key_snap.clone(), eff_group_id, decision.account_id.clone(), track,
+                        ));
+                        let mapped_stream = track_response_stream(outcome.stream, binding, websocket.cloned()).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -3470,7 +3597,7 @@ async fn execute_chat_request_inner(
                                 &err_stream_model,
                             )),
                         });
-                        Ok(Response::builder()
+                        let mut response = Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                             .header(header::CACHE_CONTROL, "no-cache")
@@ -3478,7 +3605,10 @@ async fn execute_chat_request_inner(
                             .header("x-refract-path", path_label)
                             .header("x-refract-request-id", request_id.to_string())
                             .body(Body::from_stream(mapped_stream))
-                            .unwrap())
+                            .unwrap();
+                        relay_turn_state(&mut response, &state, &key_snap, &decision.account_id,
+                            ingress, outcome.codex_turn_state).await;
+                        Ok(response)
                     }
                     Err(e) => Err(e),
                 }
@@ -3582,10 +3712,10 @@ async fn execute_chat_request_inner(
                         drop(acc_conc_guard.take());
                         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
 
-                        if is_compact_stream_bridge {
+                        let mut response = if is_compact_stream_bridge {
                             let sse_bytes =
                                 bridge_compact_json_to_sse(&outcome.body, request_id, &model);
-                            Ok(Response::builder()
+                            Response::builder()
                                 .status(StatusCode::OK)
                                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                                 .header(header::CACHE_CONTROL, "no-cache")
@@ -3593,16 +3723,19 @@ async fn execute_chat_request_inner(
                                 .header("x-refract-path", path_label)
                                 .header("x-refract-request-id", request_id.to_string())
                                 .body(Body::from(sse_bytes))
-                                .unwrap())
+                                .unwrap()
                         } else {
-                            Ok(Response::builder()
+                            Response::builder()
                                 .status(StatusCode::OK)
                                 .header(header::CONTENT_TYPE, "application/json")
                                 .header("x-refract-path", path_label)
                                 .header("x-refract-request-id", request_id.to_string())
                                 .body(Body::from(outcome.body))
-                                .unwrap())
-                        }
+                                .unwrap()
+                        };
+                        relay_turn_state(&mut response, &state, &key_snap, &decision.account_id,
+                            ingress, outcome.codex_turn_state).await;
+                        Ok(response)
                     }
                     Err(e) => Err(e),
                 }
@@ -4034,6 +4167,7 @@ async fn try_self_accounts_image(
             capabilities: acc.runtime.capabilities.clone(),
             proxy: acc.runtime.proxy.clone(),
             profile: acc.runtime.profile,
+            device: acc.runtime.device_for(&acc.id),
         };
         let mapped = acc.model_mapping.get(model).cloned();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
@@ -4707,6 +4841,29 @@ pub fn flatten_usage_preview(usage: &NormalizedUsage) -> Value {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn codex_turn_state_is_forwarded_only_to_its_origin_for_the_same_key() {
+        let state = AppState::new_local("test-admin");
+        let key = state.authenticate_api_key(crate::state::DEFAULT_LOCAL_DEV_KEY).await.unwrap();
+        let mut response = Response::new(Body::empty());
+        relay_turn_state(
+            &mut response, &state, &key, "codex-original", Protocol::OpenAiResponses,
+            Some("opaque-turn-state".to_owned()),
+        ).await;
+        assert_eq!(response.headers()[CODEX_TURN_STATE], "opaque-turn-state");
+
+        let turn = resolve_turn_state(&state, &key, Some(response.headers())).await;
+        let mut forwarded = Vec::new();
+        forward_turn_state(&mut forwarded, turn.as_ref(), "codex-replacement");
+        assert!(forwarded.is_empty());
+        forward_turn_state(&mut forwarded, turn.as_ref(), "codex-original");
+        assert_eq!(forwarded, vec![(CODEX_TURN_STATE.to_owned(), "opaque-turn-state".to_owned())]);
+
+        let mut other = key;
+        other.api_key_id = Uuid::now_v7();
+        assert!(resolve_turn_state(&state, &other, Some(response.headers())).await.is_none());
+    }
+
     #[test]
     fn request_rectifier_handles_signature_budget_and_cyber() {
         assert!(is_thinking_signature_error(
@@ -4849,6 +5006,8 @@ mod tests {
             auth_error: None,
             last_balance: None,
             probe_results: std::collections::BTreeMap::new(),
+            protocol_probe_models: std::collections::BTreeMap::new(),
+            model_protocol_checks: std::collections::BTreeMap::new(),
             cost_multiplier_bps: 10000,
             declared_multiplier_bps: None,
             model_cost_multipliers_bps: std::collections::BTreeMap::new(),
@@ -4888,7 +5047,8 @@ mod tests {
                 capabilities: refract_ir::CapabilityFlags::default(),
                 proxy: refract_upstream::AccountProxyConfig::Direct,
                 profile: refract_upstream::ProfileKind::Generic,
-            },
+            device: None,
+        },
         };
         {
             let mut guard = state.records.write().await;

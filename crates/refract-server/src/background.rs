@@ -20,6 +20,18 @@ pub fn spawn_group_picker_cache_loop(state: AppState) {
     crate::group_cache::spawn_refresh(state);
 }
 
+pub fn spawn_oauth_persistence_loop(state: AppState) {
+    if state.pg.is_none() && state.site_state_path.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            state.creds.wait_for_refresh().await;
+            state.persist_site_state().await;
+        }
+    });
+}
+
 /// Periodically checks failed Primary accounts whose failback probe interval (5m -> 10m -> 10m) is due.
 pub fn spawn_failback_probe_loop(state: AppState) {
     tokio::spawn(async move {

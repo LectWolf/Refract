@@ -177,3 +177,84 @@ mod tests {
         );
     }
 }
+
+
+/// The caller-facing endpoint a model is served on.
+///
+/// [`Protocol`](crate::Protocol) describes the wire shape; this is the coarser
+/// bucket an operator configures per model in a group ("this model is embeddings
+/// only", "this one answers chat, not Responses", …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointKind {
+    /// `POST /v1/chat/completions`
+    Chat,
+    /// `POST /v1/responses`
+    Responses,
+    /// `POST /v1/messages`
+    Messages,
+    /// `POST /v1beta/models/{model}:generateContent`
+    Gemini,
+    /// `POST /v1/images/generations`
+    Image,
+    /// `POST /v1/embeddings`
+    Embeddings,
+}
+
+impl EndpointKind {
+    /// Maps an ingress wire protocol onto the endpoint bucket users configure.
+    pub const fn for_ingress(protocol: crate::Protocol) -> Self {
+        match protocol {
+            crate::Protocol::OpenAiChat => Self::Chat,
+            crate::Protocol::OpenAiResponses => Self::Responses,
+            crate::Protocol::AnthropicMessages => Self::Messages,
+            crate::Protocol::GeminiGenAi => Self::Gemini,
+            crate::Protocol::OpenAiImage | crate::Protocol::GeminiImage => Self::Image,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Responses => "responses",
+            Self::Messages => "messages",
+            Self::Gemini => "gemini",
+            Self::Image => "image",
+            Self::Embeddings => "embeddings",
+        }
+    }
+
+    /// Guesses the endpoint family from a model id for models an operator did not
+    /// declare explicitly. Deliberately conservative: only well-known families.
+    pub fn infer_model_kind(model: &str) -> Option<Self> {
+        let model = model.trim().to_ascii_lowercase();
+        let id = model.rsplit('/').next().unwrap_or(&model);
+        let embedding_token = id.split(['-', '_', '.', ':'])
+            .any(|part| matches!(part, "embed" | "embedding" | "embeddings"));
+        if embedding_token || ["muse-ember", "bge-", "gte-", "voyage-"]
+            .iter().any(|prefix| id.starts_with(prefix))
+        {
+            return Some(Self::Embeddings);
+        }
+        if id.starts_with("gpt-image") || id.contains("dall-e") {
+            return Some(Self::Image);
+        }
+        None
+    }
+
+    /// Every kind, in display order (used by admin UIs and validation).
+    pub const ALL: [Self; 6] = [
+        Self::Chat,
+        Self::Responses,
+        Self::Messages,
+        Self::Gemini,
+        Self::Image,
+        Self::Embeddings,
+    ];
+}
+
+impl std::fmt::Display for EndpointKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}

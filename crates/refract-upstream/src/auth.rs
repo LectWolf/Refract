@@ -8,11 +8,184 @@ use async_trait::async_trait;
 use refract_ir::{CanonicalError, ErrorKind, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
-use crate::singleflight::Singleflight;
+use crate::{antigravity, singleflight::Singleflight};
 
 const REFRESH_SKEW_SECS: i64 = 120;
+pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+/// Anthropic Claude Code subscription OAuth (mirrors the official CLI login).
+pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub const CLAUDE_AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
+pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+pub const CLAUDE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
+/// Login scopes: `org:create_api_key` is only accepted on the browser authorize step.
+pub const CLAUDE_LOGIN_SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
+/// Refresh scopes: the API rejects `org:create_api_key`; this is the CLI default set.
+pub const CLAUDE_REFRESH_SCOPES: &str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
+/// Optional scopes preserved from the granted set when refreshing.
+pub const CLAUDE_PROJECT_SCOPES: [&str; 2] = ["user:projects:read", "user:projects:write"];
+
+/// Authorization URL for the Claude Code subscription flow.
+pub fn claude_authorization_url(state: &str, code_challenge: &str) -> String {
+    format!(
+        "{CLAUDE_AUTHORIZE_URL}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        percent_encode_component(CLAUDE_OAUTH_CLIENT_ID),
+        percent_encode_component(CLAUDE_REDIRECT_URI),
+        percent_encode_component(CLAUDE_LOGIN_SCOPES),
+        percent_encode_component(state),
+        percent_encode_component(code_challenge),
+    )
+}
+
+/// Refresh scope: the CLI default set plus any granted `user:projects:*` scope.
+pub fn claude_refresh_scope(granted: &str) -> String {
+    let mut scopes: Vec<String> = CLAUDE_REFRESH_SCOPES
+        .split(' ')
+        .map(str::to_string)
+        .collect();
+    for scope in granted.split_whitespace() {
+        if CLAUDE_PROJECT_SCOPES.contains(&scope) && !scopes.iter().any(|s| s == scope) {
+            scopes.push(scope.to_string());
+        }
+    }
+    scopes.join(" ")
+}
+
+/// Splits the pasted callback value into `code` and `state`. The console shows
+/// `code#state`; a full callback URL or bare query string is accepted too.
+pub fn parse_claude_authorization_code(input: &str) -> (String, Option<String>) {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    if trimmed.contains("code=") {
+        let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or(trimmed);
+        let query = query.split('#').next().unwrap_or(query);
+        let mut code = None;
+        let mut state = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let value = decode_percent_utf8(v);
+                match k {
+                    "code" => code = Some(value),
+                    "state" => state = Some(value),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(code) = code.filter(|c| !c.is_empty()) {
+            return (code, state.filter(|s| !s.is_empty()));
+        }
+    }
+    match trimmed.split_once('#') {
+        Some((code, state)) => (
+            code.trim().to_string(),
+            Some(state.trim().to_string()).filter(|s| !s.is_empty()),
+        ),
+        None => (trimmed.to_string(), None),
+    }
+}
+
+/// Token response of the Claude OAuth endpoints.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ClaudeTokenBundle {
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// Exchanges an authorization code. The upstream requires the exact JSON field
+/// order below and rejects a missing `state` with "Invalid request format".
+pub async fn claude_exchange_code(
+    client: &reqwest::Client,
+    code: &str,
+    code_verifier: &str,
+    state: &str,
+) -> Result<ClaudeTokenBundle, CanonicalError> {
+    claude_exchange_code_at(client, CLAUDE_TOKEN_URL, code, code_verifier, state).await
+}
+
+pub async fn claude_exchange_code_at(
+    client: &reqwest::Client,
+    token_url: &str,
+    code: &str,
+    code_verifier: &str,
+    state: &str,
+) -> Result<ClaudeTokenBundle, CanonicalError> {
+    let body = serde_json::json!({
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": CLAUDE_REDIRECT_URI,
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
+        "code_verifier": code_verifier,
+        "state": state,
+    });
+    let resp = client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| {
+            CanonicalError::new(
+                ErrorKind::UpstreamUnavailable,
+                502,
+                format!("交换 Claude OAuth 令牌请求失败: {error}"),
+            )
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            status.as_u16(),
+            format!("Claude OAuth 令牌交换返回 {status}: {text}"),
+        ));
+    }
+    let bundle: ClaudeTokenBundle = serde_json::from_str(&text).map_err(|error| {
+        CanonicalError::codec(format!("Claude OAuth 响应解析失败: {error}"))
+    })?;
+    if bundle.access_token.trim().is_empty() {
+        return Err(CanonicalError::bad_request(
+            "Claude OAuth 响应未包含有效的 access_token",
+        ));
+    }
+    Ok(bundle)
+}
+
+/// Refresh request for a Claude subscription token, with the CLI's JSON shape.
+pub fn claude_refresh_request(
+    client: &reqwest::Client,
+    token_url: &str,
+    refresh_token: &str,
+    client_id: Option<&str>,
+    scope: &str,
+) -> reqwest::RequestBuilder {
+    let client_id = client_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(CLAUDE_OAUTH_CLIENT_ID);
+    client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+            "scope": scope,
+        }))
+}
+
+pub const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +202,8 @@ pub enum OAuthProvider {
     ChatGptCodex,
     Claude,
     Gemini,
+    /// Google Antigravity (Cloud Code) subscription account.
+    Antigravity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +222,15 @@ pub struct OAuthTokenState {
     pub plan_type: Option<String>,
     #[serde(default)]
     pub subscription_expires_at: Option<String>,
+    /// Antigravity `cloudaicompanionProject`; required by every `v1internal` call.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Pinned device OS for the Antigravity fingerprint (`darwin` / `linux` / `windows`).
+    #[serde(default)]
+    pub device_os: Option<String>,
+    /// Pinned device arch for the Antigravity fingerprint (`arm64` / `amd64`).
+    #[serde(default)]
+    pub device_arch: Option<String>,
 }
 
 fn decode_base64url_bytes(input: &str) -> Option<Vec<u8>> {
@@ -151,6 +335,7 @@ impl OAuthTokenState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // Keep OAuth snapshots inline for existing credential consumers.
 pub enum AccountCredential {
     ApiKey {
         key: String,
@@ -171,6 +356,15 @@ pub trait OAuthRefresher: Send + Sync {
         provider: OAuthProvider,
         current: &OAuthTokenState,
     ) -> Result<OAuthTokenState, CanonicalError>;
+
+    async fn refresh_for_account(
+        &self,
+        _account_id: &str,
+        provider: OAuthProvider,
+        current: &OAuthTokenState,
+    ) -> Result<OAuthTokenState, CanonicalError> {
+        self.refresh(provider, current).await
+    }
 }
 
 /// Standard HTTP OAuth2 refresh_token exchange supporting ChatGPT/Codex, Claude, and Gemini.
@@ -179,11 +373,56 @@ pub struct HttpOAuthRefresher {
     client: reqwest::Client,
 }
 
+impl HttpOAuthRefresher {
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
 impl Default for HttpOAuthRefresher {
     fn default() -> Self {
+        // Token endpoints are also provider traffic: use the same transport
+        // identity defaults as every other upstream call.
+        let identity = crate::transport::NetworkIdentity::new(
+            crate::profile::ProfileKind::CodexCli,
+            &crate::transport::DeviceProfile::default(),
+        );
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(identity.user_agent)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .build()
+                .expect("default OAuth HTTP client configuration"),
         }
+    }
+}
+
+pub fn openai_refresh_request(
+    client: &reqwest::Client,
+    token_url: &str,
+    refresh_token: &str,
+    client_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let client_id = client_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(CODEX_OAUTH_CLIENT_ID);
+    let request = client.post(token_url).header("Accept", "application/json");
+    if client_id == CODEX_OAUTH_CLIENT_ID {
+        request.json(&serde_json::json!({
+            "client_id": client_id,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }))
+    } else {
+        request.form(&[
+            ("client_id", client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("scope", "openid profile email"),
+        ])
     }
 }
 
@@ -196,35 +435,30 @@ impl OAuthRefresher for HttpOAuthRefresher {
     ) -> Result<OAuthTokenState, CanonicalError> {
         let resp = match provider {
             OAuthProvider::Claude => {
-                let mut body = serde_json::Map::new();
-                body.insert("grant_type".into(), Value::String("refresh_token".into()));
-                body.insert(
-                    "refresh_token".into(),
-                    Value::String(current.refresh_token.clone()),
-                );
-                body.insert(
-                    "client_id".into(),
-                    Value::String(
-                        current
-                            .client_id
-                            .clone()
-                            .unwrap_or_else(|| "9d1c250a-e61b-44d9-88ed-5944d1962f5e".into()),
-                    ),
-                );
-                body.insert(
-                    "scope".into(),
-                    Value::String(
-                        "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins".into(),
-                    ),
-                );
-                self.client
-                    .post(&current.token_url)
-                    .header("Accept", "application/json")
-                    .json(&Value::Object(body))
-                    .send()
-                    .await
+                let scope = claude_refresh_scope("");
+                claude_refresh_request(
+                    &self.client,
+                    &current.token_url,
+                    &current.refresh_token,
+                    current.client_id.as_deref(),
+                    &scope,
+                )
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
             }
-            OAuthProvider::ChatGptCodex | OAuthProvider::Gemini => {
+            OAuthProvider::ChatGptCodex => {
+                openai_refresh_request(
+                    &self.client,
+                    &current.token_url,
+                    &current.refresh_token,
+                    current.client_id.as_deref(),
+                )
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+            }
+            OAuthProvider::Gemini => {
                 let mut form = vec![
                     ("grant_type", "refresh_token".to_string()),
                     ("refresh_token", current.refresh_token.clone()),
@@ -232,22 +466,39 @@ impl OAuthRefresher for HttpOAuthRefresher {
                 if let Some(cid) = &current.client_id {
                     form.push(("client_id", cid.clone()));
                 }
-                let mut req = self
-                    .client
+                self.client
                     .post(&current.token_url)
-                    .header("Accept", "application/json");
-                if provider == OAuthProvider::ChatGptCodex {
-                    req = req
-                        .header("User-Agent", crate::profile::current_codex_user_agent())
-                        .header("Originator", crate::profile::CODEX_ORIGINATOR);
-                }
-                req.form(&form).send().await
+                    .header("Accept", "application/json")
+                    .form(&form)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await
+            }
+            OAuthProvider::Antigravity => {
+                let (client_id, client_secret) = antigravity::oauth_client_credentials()?;
+                let device = antigravity::resolve_device(
+                    current.device_os.as_deref(),
+                    current.device_arch.as_deref(),
+                );
+                self.client
+                    .post(&current.token_url)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", antigravity::user_agent(device))
+                    .form(&[
+                        ("grant_type", "refresh_token".to_string()),
+                        ("client_id", client_id),
+                        ("client_secret", client_secret),
+                        ("refresh_token", current.refresh_token.clone()),
+                    ])
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await
             }
         }
         .map_err(|e| {
             CanonicalError::new(
-                ErrorKind::UpstreamAuthExpired,
-                401,
+                ErrorKind::UpstreamUnavailable,
+                502,
                 format!("OAuth refresh request failed for {provider:?}: {e}"),
             )
         })?;
@@ -255,8 +506,15 @@ impl OAuthRefresher for HttpOAuthRefresher {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let kind = if status.is_server_error() {
+                ErrorKind::UpstreamUnavailable
+            } else if status.as_u16() == 429 {
+                ErrorKind::RateLimited
+            } else {
+                ErrorKind::UpstreamAuthExpired
+            };
             return Err(CanonicalError::new(
-                ErrorKind::UpstreamAuthExpired,
+                kind,
                 status.as_u16(),
                 format!("OAuth refresh rejected ({status}): {body_text}"),
             ));
@@ -273,6 +531,7 @@ impl OAuthRefresher for HttpOAuthRefresher {
         let access_token = val
             .get("access_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .ok_or_else(|| {
                 CanonicalError::new(
                     ErrorKind::UpstreamAuthExpired,
@@ -285,6 +544,7 @@ impl OAuthRefresher for HttpOAuthRefresher {
         let refresh_token = val
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| current.refresh_token.clone());
 
@@ -314,7 +574,7 @@ impl OAuthRefresher for HttpOAuthRefresher {
             .or_else(|| current.email.clone());
         let next_plan = jwt_plan.or(atk_plan).or_else(|| current.plan_type.clone());
 
-        Ok(OAuthTokenState {
+        let mut next = OAuthTokenState {
             access_token,
             refresh_token,
             expires_at_epoch_secs: now + expires_in,
@@ -324,7 +584,29 @@ impl OAuthRefresher for HttpOAuthRefresher {
             email: next_email,
             plan_type: next_plan,
             subscription_expires_at: current.subscription_expires_at.clone(),
-        })
+            project_id: current.project_id.clone(),
+            device_os: current.device_os.clone(),
+            device_arch: current.device_arch.clone(),
+        };
+        if provider == OAuthProvider::Antigravity {
+            let device = antigravity::resolve_device(
+                next.device_os.as_deref(),
+                next.device_arch.as_deref(),
+            );
+            if next.email.is_none() {
+                next.email = antigravity::fetch_email(&self.client, &next.access_token).await;
+            }
+            if next.project_id.as_deref().unwrap_or("").trim().is_empty()
+                && let Ok(discovery) =
+                    antigravity::discover_project(&self.client, &next.access_token, device).await
+            {
+                next.project_id = Some(discovery.project_id);
+                if next.plan_type.is_none() {
+                    next.plan_type = discovery.plan_type;
+                }
+            }
+        }
+        Ok(next)
     }
 }
 
@@ -332,7 +614,8 @@ impl OAuthRefresher for HttpOAuthRefresher {
 pub struct CredentialManager {
     store: Arc<RwLock<HashMap<String, AccountCredential>>>,
     refresher: Arc<dyn OAuthRefresher>,
-    sf: Singleflight<String, OAuthTokenState, CanonicalError>,
+    sf: Singleflight<(String, OAuthProvider), OAuthTokenState, CanonicalError>,
+    refresh_completed: Arc<Notify>,
 }
 
 impl CredentialManager {
@@ -341,6 +624,7 @@ impl CredentialManager {
             store: Arc::new(RwLock::new(HashMap::new())),
             refresher,
             sf: Singleflight::new(),
+            refresh_completed: Arc::new(Notify::new()),
         }
     }
 
@@ -371,6 +655,95 @@ impl CredentialManager {
         self.store.read().await.clone()
     }
 
+    /// Resolves the pinned Antigravity project + device for one account.
+    /// Returns `None` for non-Antigravity accounts or accounts without a project.
+    pub async fn antigravity_context(
+        &self,
+        account_id: &str,
+    ) -> Option<antigravity::AntigravityContext> {
+        let store = self.store.read().await;
+        let Some(AccountCredential::OAuth {
+            provider: OAuthProvider::Antigravity,
+            state,
+        }) = store.get(account_id)
+        else {
+            return None;
+        };
+        antigravity::AntigravityContext::from_parts(
+            state.project_id.as_deref(),
+            state.device_os.as_deref(),
+            state.device_arch.as_deref(),
+        )
+    }
+
+    /// `true` when the account holds an Antigravity OAuth credential.
+    pub async fn is_antigravity_account(&self, account_id: &str) -> bool {
+        let store = self.store.read().await;
+        matches!(
+            store.get(account_id),
+            Some(AccountCredential::OAuth {
+                provider: OAuthProvider::Antigravity,
+                ..
+            })
+        )
+    }
+
+    /// Stores the freshly discovered project id (and optional tier) on an account.
+    /// The OAuth provider backing an account, if its credential is an OAuth one.
+    pub async fn oauth_provider(&self, account_id: &str) -> Option<OAuthProvider> {
+        match self.store.read().await.get(account_id) {
+            Some(AccountCredential::OAuth { provider, .. }) => Some(*provider),
+            _ => None,
+        }
+    }
+
+    pub async fn set_antigravity_project(
+        &self,
+        account_id: &str,
+        project_id: &str,
+        plan_type: Option<&str>,
+    ) {
+        let mut store = self.store.write().await;
+        let Some(AccountCredential::OAuth {
+            provider: OAuthProvider::Antigravity,
+            state,
+        }) = store.get_mut(account_id)
+        else {
+            return;
+        };
+        let trimmed = project_id.trim();
+        if !trimmed.is_empty() {
+            state.project_id = Some(trimmed.to_string());
+        }
+        if let Some(plan_type) = plan_type.map(str::trim).filter(|value| !value.is_empty()) {
+            state.plan_type = Some(plan_type.to_string());
+        }
+    }
+
+    /// Pins the device used by the Antigravity fingerprint for one account.
+    pub async fn set_antigravity_device(
+        &self,
+        account_id: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+    ) {
+        let device = antigravity::resolve_device(os, arch);
+        let mut store = self.store.write().await;
+        let Some(AccountCredential::OAuth {
+            provider: OAuthProvider::Antigravity,
+            state,
+        }) = store.get_mut(account_id)
+        else {
+            return;
+        };
+        state.device_os = Some(device.os.to_string());
+        state.device_arch = Some(device.arch.to_string());
+    }
+
+    pub async fn wait_for_refresh(&self) {
+        self.refresh_completed.notified().await;
+    }
+
     pub async fn force_refresh(&self, account_id: &str) -> Result<OAuthTokenState, CanonicalError> {
         let cred = self.get(account_id).await.ok_or_else(|| {
             CanonicalError::bad_request(format!("未找到账号 '{account_id}' 的认证凭据"))
@@ -378,16 +751,58 @@ impl CredentialManager {
         let AccountCredential::OAuth { provider, state } = cred else {
             return Err(CanonicalError::bad_request("该账号不是 OAuth 认证类型"));
         };
-        if state.refresh_token.trim().is_empty() {
-            return Err(CanonicalError::bad_request("该账号未保存 Refresh Token，请重新执行 OAuth 授权"));
-        }
-        let store_c = self.store.clone();
-        let refresher_c = self.refresher.clone();
-        let acc_id = account_id.to_string();
+        self.refresh_oauth(account_id, provider, state.access_token, true).await
+    }
+
+    pub(crate) async fn refresh_after_unauthorized(
+        &self,
+        account_id: &str,
+        rejected_access_token: &str,
+    ) -> Result<bool, CanonicalError> {
+        let Some(AccountCredential::OAuth { provider, .. }) = self.get(account_id).await else {
+            return Ok(false);
+        };
+        self.refresh_oauth(account_id, provider, rejected_access_token.to_string(), true).await?;
+        Ok(true)
+    }
+
+    async fn refresh_oauth(
+        &self,
+        account_id: &str,
+        provider: OAuthProvider,
+        observed_access_token: String,
+        force: bool,
+    ) -> Result<OAuthTokenState, CanonicalError> {
+        let store = Arc::clone(&self.store);
+        let refresher = Arc::clone(&self.refresher);
+        let refresh_completed = Arc::clone(&self.refresh_completed);
+        let account_id = account_id.to_string();
         self.sf
-            .work(format!("force:{acc_id}"), move || async move {
-                let refreshed = refresher_c.refresh(provider, &state).await?;
-                store_refreshed_oauth(&store_c, &acc_id, provider, &state, refreshed).await
+            .work((account_id.clone(), provider), move || async move {
+                let Some(AccountCredential::OAuth { provider: current_provider, state }) =
+                    store.read().await.get(&account_id).cloned()
+                else {
+                    return Err(CanonicalError::bad_request("OAuth 凭据已变更，请重试"));
+                };
+                if current_provider != provider {
+                    return Err(CanonicalError::bad_request("OAuth 平台已变更，请重试"));
+                }
+                if state.access_token != observed_access_token
+                    || (!force && !state.is_expiring(now_epoch_secs()))
+                {
+                    return Ok(state);
+                }
+                if state.refresh_token.trim().is_empty() {
+                    return Err(CanonicalError::new(
+                        ErrorKind::UpstreamAuthExpired,
+                        401,
+                        "该账号未保存 Refresh Token，请重新执行 OAuth 授权",
+                    ));
+                }
+                let refreshed = refresher.refresh_for_account(&account_id, provider, &state).await?;
+                let active = store_refreshed_oauth(&store, &account_id, provider, &state, refreshed).await?;
+                refresh_completed.notify_one();
+                Ok(active)
             })
             .await
     }
@@ -432,21 +847,7 @@ impl CredentialManager {
             AccountCredential::OAuth { provider, state } => {
                 let now = now_epoch_secs();
                 let active_state = if force_refresh || state.is_expiring(now) {
-                    let store_c = self.store.clone();
-                    let refresher_c = self.refresher.clone();
-                    let acc_id = account_id.to_string();
-                    self.sf
-                        .work(acc_id.clone(), move || async move {
-                            // Re-read inside leader in case an earlier refresh already updated it.
-                            let Some(AccountCredential::OAuth { provider, state: latest }) = store_c.read().await.get(&acc_id).cloned() else {
-                                return Err(CanonicalError::bad_request("OAuth 凭据已变更，请重试"));
-                            };
-                            if !force_refresh && !latest.is_expiring(now_epoch_secs()) {
-                                return Ok(latest);
-                            }
-                            let refreshed = refresher_c.refresh(provider, &latest).await?;
-                            store_refreshed_oauth(&store_c, &acc_id, provider, &latest, refreshed).await
-                        })
+                    self.refresh_oauth(account_id, provider, state.access_token, force_refresh)
                         .await?
                 } else {
                     state
@@ -460,6 +861,10 @@ impl CredentialManager {
                     && let Some(acct) = active_state.account_id
                 {
                     headers.push(("ChatGPT-Account-Id".to_string(), acct));
+                }
+                if provider == OAuthProvider::Claude {
+                    // Subscription tokens are only accepted with the OAuth beta.
+                    headers.push(("anthropic-beta".to_string(), "oauth-2025-04-20".to_string()));
                 }
                 Ok(headers)
             }
@@ -487,6 +892,51 @@ async fn store_refreshed_oauth(
     Ok(state.clone())
 }
 
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn hex_val(byte: u8) -> Result<u8, ()> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(()),
+    }
+}
+
+fn decode_percent_utf8(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Ok(high), Ok(low)) = (hex_val(bytes[index + 1]), hex_val(bytes[index + 2]))
+        {
+            out.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        if bytes[index] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[index]);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -502,6 +952,7 @@ mod tests {
 
     struct MockRefresher {
         calls: Arc<AtomicUsize>,
+        gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait]
@@ -512,7 +963,11 @@ mod tests {
             current: &OAuthTokenState,
         ) -> Result<OAuthTokenState, CanonicalError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             Ok(OAuthTokenState {
                 access_token: "new_chatgpt_access_token".into(),
                 refresh_token: "new_refresh_token".into(),
@@ -523,8 +978,126 @@ mod tests {
                 email: current.email.clone(),
                 plan_type: current.plan_type.clone(),
                 subscription_expires_at: current.subscription_expires_at.clone(),
+                project_id: current.project_id.clone(),
+                device_os: current.device_os.clone(),
+                device_arch: current.device_arch.clone(),
             })
         }
+    }
+
+    #[test]
+    fn claude_authorization_url_carries_the_cli_parameters() {
+        let url = claude_authorization_url("st-1", "ch-1");
+        assert!(url.starts_with(CLAUDE_AUTHORIZE_URL));
+        for needle in [
+            "response_type=code",
+            "client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback",
+            "state=st-1",
+            "code_challenge=ch-1",
+            "code_challenge_method=S256",
+        ] {
+            assert!(url.contains(needle), "missing {needle} in {url}");
+        }
+        assert!(url.contains("org%3Acreate_api_key"));
+        assert!(!url.contains("org:create_api_key "));
+    }
+
+    #[test]
+    fn claude_refresh_scope_keeps_granted_project_scopes_only() {
+        assert_eq!(claude_refresh_scope(""), CLAUDE_REFRESH_SCOPES);
+        let with_projects = claude_refresh_scope("user:profile user:projects:read user:projects:write");
+        assert!(with_projects.contains("user:projects:read"));
+        assert!(with_projects.contains("user:projects:write"));
+        assert!(!with_projects.contains("user:profile user:profile"));
+        assert!(!claude_refresh_scope("user:inference").contains("user:projects"));
+    }
+
+    #[test]
+    fn claude_callback_paste_accepts_hash_url_and_bare_query() {
+        assert_eq!(
+            parse_claude_authorization_code("abc#st-9"),
+            ("abc".to_string(), Some("st-9".to_string()))
+        );
+        assert_eq!(
+            parse_claude_authorization_code(
+                "https://platform.claude.com/oauth/code/callback?code=abc&state=st-9"
+            ),
+            ("abc".to_string(), Some("st-9".to_string()))
+        );
+        assert_eq!(
+            parse_claude_authorization_code("  plain-code  "),
+            ("plain-code".to_string(), None)
+        );
+        assert_eq!(parse_claude_authorization_code(""), (String::new(), None));
+    }
+
+    #[tokio::test]
+    async fn claude_exchange_sends_the_cli_json_body_including_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["grant_type"], "authorization_code");
+            assert_eq!(value["redirect_uri"], CLAUDE_REDIRECT_URI);
+            assert_eq!(value["client_id"], CLAUDE_OAUTH_CLIENT_ID);
+            assert_eq!(value["code_verifier"], "verifier-1");
+            // The upstream answers 400 when `state` is missing.
+            assert_eq!(value["state"], "state-1");
+            let payload = r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"scope":"user:inference"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let bundle = claude_exchange_code_at(
+            &client,
+            &format!("http://{addr}/v1/oauth/token"),
+            "code-1",
+            "verifier-1",
+            "state-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bundle.access_token, "at-1");
+        assert_eq!(bundle.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(bundle.expires_in, Some(3600));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn openai_refresh_uses_json_for_codex_and_form_for_custom_client() {
+        let client = reqwest::Client::new();
+        let url = "https://example.com/oauth/token";
+        let codex = openai_refresh_request(&client, url, "example-token", None)
+            .build()
+            .unwrap();
+        assert_eq!(codex.headers()["content-type"], "application/json");
+        let payload: Value = serde_json::from_slice(codex.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(payload, serde_json::json!({
+            "client_id": CODEX_OAUTH_CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": "example-token",
+        }));
+
+        let custom = openai_refresh_request(&client, url, "example-token", Some("custom"))
+            .build()
+            .unwrap();
+        assert_eq!(custom.headers()["content-type"], "application/x-www-form-urlencoded");
+        let payload = std::str::from_utf8(custom.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert!(payload.split('&').any(|field| field == "client_id=custom"));
+        assert!(payload.split('&').any(|field| field == "scope=openid+profile+email"));
     }
 
     #[tokio::test]
@@ -532,6 +1105,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mgr = Arc::new(CredentialManager::new(Arc::new(MockRefresher {
             calls: calls.clone(),
+            gate: None,
         })));
 
         mgr.upsert(
@@ -548,6 +1122,9 @@ mod tests {
                     email: None,
                     plan_type: None,
                     subscription_expires_at: None,
+                    project_id: None,
+                    device_os: None,
+                    device_arch: None,
                 },
             },
         )
@@ -574,6 +1151,63 @@ mod tests {
                 "org_codex_99".to_string()
             )));
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_manual_refresh_still_updates_credential_for_http_retry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mgr = Arc::new(CredentialManager::new(Arc::new(MockRefresher {
+            calls: calls.clone(),
+            gate: Some(gate.clone()),
+        })));
+        mgr.upsert(
+            "codex",
+            AccountCredential::OAuth {
+                provider: OAuthProvider::ChatGptCodex,
+                state: OAuthTokenState {
+                    access_token: "old".into(),
+                    refresh_token: "old-refresh".into(),
+                    expires_at_epoch_secs: now_epoch_secs() + 600,
+                    account_id: None,
+                    token_url: "https://example.com/oauth/token".into(),
+                    client_id: None,
+                    email: None,
+                    plan_type: None,
+                    subscription_expires_at: None,
+                    project_id: None,
+                    device_os: None,
+                    device_arch: None,
+                },
+            },
+        )
+        .await;
+
+        let manual = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move { mgr.force_refresh("codex").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        manual.abort();
+        assert!(manual.await.unwrap_err().is_cancelled());
+        gate.notify_one();
+
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mgr.refresh_after_unauthorized("codex", "old"),
+        ).await.unwrap().unwrap());
+        assert!(mgr.refresh_after_unauthorized("codex", "old").await.unwrap());
+        let Some(AccountCredential::OAuth { state, .. }) = mgr.get("codex").await else {
+            panic!("OAuth credential is missing");
+        };
+        assert_eq!(state.refresh_token, "new_refresh_token");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

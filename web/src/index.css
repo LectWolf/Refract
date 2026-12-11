@@ -257,6 +257,40 @@ input[type='number'] {
   background-color: #71717a;
 }
 
+.hide-scrollbar {
+  scrollbar-width: none;
+}
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.console-wallet {
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, #10b981 53%, transparent);
+}
+button.console-wallet:hover {
+  border-color: color-mix(in srgb, #10b981 50%, var(--border-hairline));
+}
+
+@media (width < 48rem) {
+  .console-sidebar {
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform 180ms ease, visibility 0s linear 180ms;
+  }
+  .console-sidebar-open {
+    visibility: visible;
+    transform: translateX(0);
+    transition-delay: 0s;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .console-sidebar {
+    transition: none;
+  }
+}
+
 /* Custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

@@ -1,0 +1,63 @@
+# 分组模型端点（model_endpoints）
+
+## 为什么需要
+
+一个分组里混着三种模型：只回答 chat 的、只做 embedding 的、只出图的。在此之前的粒度是「分组 → 模型白名单」+「渠道 → 协议」，没有「这个模型对外只开放哪个端点」的表达方式。结果是：
+
+- embedding 专用模型（如 `meta/muse-ember`）出现在 `/v1/models` 里像普通 chat 模型，客户端拿它发 chat 直接吃定价 403 或上游 400；
+- 反过来，chat 模型发 `/v1/embeddings` 会一直跑到上游才失败。
+
+新增 `model_endpoints`：**模型模式 → 允许的端点集合**。
+
+## 语义
+
+```json
+"model_endpoints": {
+  "meta/muse-ember*": ["embeddings"],
+  "gpt-5.1": ["chat", "responses"]
+}
+```
+
+- **未列出的模型不受限制**（默认放行）——加一条限制不会顺手锁死整个分组；
+- 命中的模型只能走列出的端点，其它端点返回 404 并说明原因：
+  - 网关：`分组「x」未为模型「y」开放 chat 端点`；
+  - embeddings：`分组未为模型「y」开放 embeddings 端点`；
+- 模式匹配用现有的通配规则（`*` 后缀），**最长前缀优先**：同时写 `meta/*` 和 `meta/muse-ember*` 时后者生效；
+- 端点取值：`chat`（`/v1/chat/completions`）、`responses`、`messages`、`gemini`、`image`、`embeddings`。
+
+## 生效位置
+
+| 位置 | 行为 |
+|---|---|
+| 路由选择（`refract-router`） | 分组模型白名单之后、选渠道之前校验，未开放直接 404，不消耗渠道 |
+| `POST /v1/embeddings` | 先查分组端点策略，未开放直接 404 |
+| `GET /v1/models` | 只声明 embeddings 的模型标为 `"category": "embedding"`，即使没有价格规则也会列出来 |
+| 管理 API | `POST /admin/groups` 的 `model_endpoints` 字段；省略该字段保留旧值，`{}` 清空 |
+| 面板 | 分组编辑弹窗底部「模型端点」：每行一个模型模式 + 端点 chip（多选） |
+
+## 线上配置（日月橙子 / sub.mcii.cc）
+
+要让 `meta/muse-ember` 和 `meta/muse-ember-1.1` 走 embedding：
+
+1. 渠道（账号）的模型列表含 `meta/muse-ember`、`meta/muse-ember-1.1`（或用通配）；
+2. 渠道启用 `open_ai_chat`（embeddings 复用 OpenAI 兼容路径）；
+3. 分组 `supported_models` 放行这两个名字；
+4. 分组 `model_endpoints` 声明 `{"meta/muse-ember*": ["embeddings"]}`（可选，但推荐——能防误走 chat）；
+5. 缺价不影响 embeddings（按 0 计费）；chat 仍需要价格规则，0 价也算。
+
+## 测试
+
+- `refract-router::group::tests::endpoint_policy_is_open_until_a_model_is_declared`
+- `refract-router::group::tests::endpoint_policy_uses_the_most_specific_pattern`
+- `gateway_e2e::embeddings_route_with_model_mapping_and_pass_upstream_errors_through`：端点策略拒绝时 404 且不发上游请求；`/v1/models` 中 `meta/muse-ember` 的 `category` 为 `embedding`。
+
+
+## 模型支持哪些协议（展示）
+
+用户的模型广场和管理员的「查看模型终价」按分组及具体模型 ID 展示 `Chat`、`Responses`、`Messages`、`Gemini`、`Images` 和 `Embeddings`。`GET /api/public/catalog`、`GET /admin/groups/{id}/model-protocols` 和 `GET /v1/models` 使用同一套分组协议计算。
+
+- 悬浮具体模型 ID 查看「直连」与「转换」协议。按分组模型白名单、端点配置、分组及渠道映射和已启用的平台渠道计算。同一个协议同时具有直连与转换路径时，优先展示可直连。
+- 管理员可逐行验证、输入一个完整的模型 ID 或确认后批量验证。后台白名单列表和批量范围以分组白名单及分组映射入口为准。通配规则只匹配具体模型，`*` 不会展开为整个账号模型库。
+- 验证发送小样本请求并检查返回结果，按渠道、实际模型和上游协议保存结果。同一模型共享同一个上游路径的对外协议共用一次请求。测试结果供管理员查看，正常路由使用原有配置。
+- 保存、导入、启动和打开模型目录均不会触发推理协议检测。新增账号仍可同步模型元数据，限额刷新及故障恢复检查独立运行。
+- 模型或分组映射目标命中 `embed`、`embedding`、`embeddings` 等完整名称段，或以 `muse-ember`、`bge-`、`gte-`、`voyage-` 开头时，默认开放 Embeddings。`model_endpoints` 显式配置优先，能覆盖推断结果。`/v1/embeddings` 采用直传线路，缺少独立价格规则时按 0 计费。

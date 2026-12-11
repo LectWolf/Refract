@@ -1749,6 +1749,7 @@ dependencies = [
 name = "refract-server"
 version = "0.1.1"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bcrypt",
@@ -1821,6 +1822,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "uuid",
 ]

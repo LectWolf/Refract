@@ -36,6 +36,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
+import { AntigravityAccountUsage, AntigravityUsageCard } from '../components/AntigravityUsageCard';
 import { ProxySelect } from '../components/ProxySelect';
 import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ChannelMonthlyCost } from '../components/ChannelMonthlyCost';
@@ -102,6 +103,7 @@ import type {
   TempUnschedulableRule,
 } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
+import { OAuthBrowserAuthorization } from '../components/OAuthBrowserAuthorization';
 
 interface ToastAction {
   label: string;
@@ -120,7 +122,7 @@ interface Props {
 }
 
 type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'command_code' | 'open_design' | 'custom';
-type OAuthAddMethod = 'browser' | 'refresh_token' | 'setup_token' | 'token' | 'codex_json';
+type OAuthAddMethod = 'browser' | 'refresh_token' | 'token' | 'codex_json';
 
 const channelNameOrder = new Intl.Collator('en-US');
 
@@ -458,6 +460,7 @@ export function ChannelsPage({
   const [aOauthPlanType, setAOauthPlanType] = useState('');
   const [aOauthSubExpiresAt, setAOauthSubExpiresAt] = useState<string | null>(null);
   const [aOauthAccountId, setAOauthAccountId] = useState('');
+  const [aOauthProjectId, setAOauthProjectId] = useState('');
   const [aCodexJson, setACodexJson] = useState('');
 
   // Step 2 OAuth PKCE state
@@ -465,6 +468,7 @@ export function ChannelsPage({
   const [oauthExchanging, setOauthExchanging] = useState(false);
   const [oauthSessionId, setOauthSessionId] = useState('');
   const [oauthAuthUrl, setOauthAuthUrl] = useState('');
+  const oauthDraftGeneration = useRef(0);
   const [oauthCallbackInput, setOauthCallbackInput] = useState('');
 
   const [aProxyId, setAProxyId] = useState('');
@@ -676,6 +680,17 @@ export function ChannelsPage({
     [selectedPlatformSpec, aAccountType],
   );
   const isOAuthBrowserFlow = selectedTypeSpec.authMode === 'oauth' && aOauthMethod === 'browser';
+  const isLegacyOAuth = selectedTypeSpec.authMode !== 'oauth' && accounts.some(({ account }) =>
+    account.id === editingAccId && account.platform === aPlatform
+    && account.credential_kind.startsWith('oauth'),
+  );
+  const oauthProviderLabel = selectedTypeSpec.oauthProvider === 'chat_gpt_codex'
+    ? 'OpenAI Codex'
+    : selectedTypeSpec.oauthProvider === 'antigravity'
+      ? 'Antigravity（Google）'
+      : selectedTypeSpec.oauthProvider === 'claude'
+        ? 'Claude（Anthropic 订阅）'
+        : selectedPlatformSpec.label;
 
   const row1Platforms = useMemo(() => PLATFORM_CATALOG.filter((p) => p.row === 1), []);
   const row2Platforms = useMemo(() => PLATFORM_CATALOG.filter((p) => p.row === 2), []);
@@ -769,23 +784,24 @@ export function ChannelsPage({
     setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [accounts]);
 
-  const hasOAuthChannels = accounts.some(
+  const hasAccountUsage = accounts.some(
     (a) =>
       a.account.credential_kind?.startsWith('oauth') ||
       a.account.account_type === 'oauth' ||
       a.account.balance_probe?.template === 'command_code' ||
-      a.account.balance_probe?.template === 'open_design',
+      a.account.balance_probe?.template === 'open_design' ||
+      a.antigravity_usage,
   );
   const pendingCommandCodeBalance = accounts.some((row) => row.managed_command_code_balance
     && row.account.enabled && !row.last_balance_checked_at);
 
   useEffect(() => {
-    if (!hasOAuthChannels) return;
+    if (!hasAccountUsage) return;
     const id = window.setInterval(() => {
       onRefresh();
     }, pendingCommandCodeBalance ? 5_000 : 60_000);
     return () => window.clearInterval(id);
-  }, [hasOAuthChannels, onRefresh, pendingCommandCodeBalance]);
+  }, [hasAccountUsage, onRefresh, pendingCommandCodeBalance]);
 
   const parsedImportItems = useMemo(() => {
     if (!importText.trim()) return [];
@@ -804,25 +820,44 @@ export function ChannelsPage({
     setImportSelectedIdxs(parsedImportItems.map((_, idx) => idx));
   }, [parsedImportItems]);
 
+  function clearOAuthLink() {
+    oauthDraftGeneration.current += 1;
+    setOauthSessionId('');
+    setOauthAuthUrl('');
+    setOauthCallbackInput('');
+    setOauthGenerating(false);
+    setOauthExchanging(false);
+  }
+
+  function resetOAuthDraft() {
+    clearOAuthLink();
+    setAOauthAccess('');
+    setAOauthRefresh('');
+    setAOauthExpiresAt(null);
+    setAOauthTokenUrl('https://auth.openai.com/oauth/token');
+    setAOauthClientId('');
+    setAOauthEmail('');
+    setAOauthPlanType('');
+    setAOauthSubExpiresAt(null);
+    setAOauthAccountId('');
+    setAOauthProjectId('');
+    setACodexJson('');
+  }
+
   function handleSelectPlatform(platId: PlatformKey) {
+    if (platId === aPlatform) return;
     const spec = getPlatformSpec(platId);
-    setAPlatform(platId);
     const defaultType = spec.accountTypes[0];
+    resetOAuthDraft();
+    setAPlatform(platId);
     setAAccountType(defaultType.id);
-    if (!editingAccId) {
-      setABaseUrl(defaultType.defaultBaseUrl ?? spec.defaultBaseUrl);
-    }
+    if (!editingAccId) setABaseUrl(defaultType.defaultBaseUrl ?? spec.defaultBaseUrl);
     setAOauthMethod('browser');
-    if (defaultType.oauthProvider === 'claude') {
-      setAOauthTokenUrl('https://platform.claude.com/v1/oauth/token');
-    } else if (defaultType.oauthProvider === 'gemini') {
-      setAOauthTokenUrl('https://oauth2.googleapis.com/token');
-    } else {
-      setAOauthTokenUrl('https://auth.openai.com/oauth/token');
-    }
   }
 
   function handleSelectAccountType(typeSpec: AccountTypeSpec) {
+    if (typeSpec.id === aAccountType) return;
+    resetOAuthDraft();
     setAAccountType(typeSpec.id);
     if (!editingAccId && typeSpec.defaultBaseUrl) {
       setABaseUrl(typeSpec.defaultBaseUrl);
@@ -852,19 +887,7 @@ export function ChannelsPage({
     setAOverrideGemini('');
     setAKey('');
     setShowKey(false);
-    setAOauthAccess('');
-    setAOauthRefresh('');
-    setAOauthExpiresAt(null);
-    setAOauthTokenUrl('https://auth.openai.com/oauth/token');
-    setAOauthClientId('');
-    setAOauthEmail('');
-    setAOauthPlanType('');
-    setAOauthSubExpiresAt(null);
-    setAOauthAccountId('');
-    setACodexJson('');
-    setOauthSessionId('');
-    setOauthAuthUrl('');
-    setOauthCallbackInput('');
+    resetOAuthDraft();
     setAProxyId('');
     setAResponsesWs(false);
     setAUpstreamModels([]);
@@ -895,13 +918,14 @@ export function ChannelsPage({
 
   function openEditModal(item: AccountWithHealth, reauthorize = false) {
     const acc = item.account;
-    const platKey = resolvePlatformKey(acc.platform ?? 'custom');
+    const platKey = reauthorize ? 'openai' : resolvePlatformKey(acc.platform ?? 'custom');
     const spec = getPlatformSpec(platKey);
-    const inferredType =
+    const inferredType = reauthorize ? 'oauth' : (
       acc.account_type ||
       (acc.credential_kind.startsWith('oauth')
         ? spec.accountTypes.find((t) => t.authMode === 'oauth')?.id || spec.accountTypes[0].id
-        : spec.accountTypes.find((t) => t.authMode !== 'oauth')?.id || spec.accountTypes[0].id);
+        : spec.accountTypes.find((t) => t.authMode !== 'oauth')?.id || spec.accountTypes[0].id)
+    );
 
     setEditingAccId(acc.id);
     setReauthorizing(reauthorize);
@@ -927,19 +951,11 @@ export function ChannelsPage({
     );
     setAKey('');
     setShowKey(false);
-    setAOauthAccess('');
-    setAOauthRefresh('');
+    resetOAuthDraft();
     setAOauthExpiresAt(item.oauth_expires_at ?? null);
-    setAOauthTokenUrl('https://auth.openai.com/oauth/token');
-    setAOauthClientId('');
     setAOauthEmail(item.oauth_email ?? '');
     setAOauthPlanType(item.oauth_plan_type ?? '');
     setAOauthSubExpiresAt(item.oauth_subscription_expires_at ?? null);
-    setAOauthAccountId('');
-    setACodexJson('');
-    setOauthSessionId('');
-    setOauthAuthUrl('');
-    setOauthCallbackInput('');
     setAProxyId(acc.proxy_id || '');
     setAResponsesWs(Boolean(acc.responses_websocket));
     setAUpstreamModels(acc.upstream_models ?? []);
@@ -1099,7 +1115,7 @@ export function ChannelsPage({
     | { kind: 'api_key'; key: string }
     | {
         kind: 'oauth';
-        provider: 'chat_gpt_codex' | 'claude' | 'gemini';
+        provider: NonNullable<AccountTypeSpec['oauthProvider']>;
         state: {
           access_token: string;
           refresh_token: string;
@@ -1110,6 +1126,9 @@ export function ChannelsPage({
           email?: string | null;
           plan_type?: string | null;
           subscription_expires_at?: string | null;
+          project_id?: string | null;
+          device_os?: string | null;
+          device_arch?: string | null;
         };
       }
     | null {
@@ -1136,9 +1155,6 @@ export function ChannelsPage({
           },
         };
       }
-      if (aOauthMethod === 'setup_token' && aKey.trim()) {
-        return { kind: 'api_key', key: aKey.trim() };
-      }
       if (aOauthAccess.trim()) {
         return {
           kind: 'oauth',
@@ -1153,6 +1169,7 @@ export function ChannelsPage({
             email: aOauthEmail.trim() || null,
             plan_type: aOauthPlanType.trim() || null,
             subscription_expires_at: aOauthSubExpiresAt || null,
+            project_id: aOauthProjectId.trim() || null,
           },
         };
       }
@@ -1216,7 +1233,7 @@ export function ChannelsPage({
       name: aName.trim(),
       note: aNote.trim(),
       platform: aPlatform,
-      account_type: selectedTypeSpec.id,
+      account_type: isLegacyOAuth && !cred ? prevAcc?.account_type : selectedTypeSpec.id,
       extra_meta: extraMeta,
       role: aRole,
       priority: aPriority.trim() ? Number(aPriority) : 10,
@@ -1293,13 +1310,16 @@ export function ChannelsPage({
   }
 
   async function handleGenerateOAuthLink() {
+    clearOAuthLink();
+    const generation = oauthDraftGeneration.current;
     setOauthGenerating(true);
     try {
       const res = await generateOAuthUrl({
         platform: aPlatform,
-        mode: aAccountType === 'claude_code' ? 'oauth' : 'oauth',
+        mode: 'oauth',
         proxy_id: aProxyId || null,
       });
+      if (generation !== oauthDraftGeneration.current) return;
       setOauthSessionId(res.session_id);
       setOauthAuthUrl(res.auth_url);
       setAOauthTokenUrl(res.token_url);
@@ -1308,9 +1328,9 @@ export function ChannelsPage({
         setABaseUrl(res.default_base_url);
       }
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setOauthGenerating(false);
+      if (generation === oauthDraftGeneration.current) setOauthGenerating(false);
     }
   }
 
@@ -1319,6 +1339,7 @@ export function ChannelsPage({
       onNotify('请先输入 Refresh Token', 'error');
       return;
     }
+    const generation = oauthDraftGeneration.current;
     setOauthExchanging(true);
     try {
       const tok = await refreshOAuthToken({
@@ -1326,6 +1347,7 @@ export function ChannelsPage({
         refresh_token: aOauthRefresh.trim(),
         proxy_id: aProxyId || null,
       });
+      if (generation !== oauthDraftGeneration.current) return;
       setAOauthAccess(tok.access_token);
       setAOauthRefresh(tok.refresh_token);
       setAOauthExpiresAt(tok.expires_at_epoch_secs);
@@ -1335,14 +1357,15 @@ export function ChannelsPage({
       setAOauthEmail(tok.email || '');
       setAOauthPlanType(tok.plan_type || '');
       setAOauthSubExpiresAt(tok.subscription_expires_at ?? null);
+      setAOauthProjectId(tok.project_id || '');
       if (tok.default_base_url && !editingAccId) {
         setABaseUrl(tok.default_base_url);
       }
       onNotify('Refresh Token 兑换成功，点击保存渠道即可完成入库', 'success');
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setOauthExchanging(false);
+      if (generation === oauthDraftGeneration.current) setOauthExchanging(false);
     }
   }
 
@@ -1351,12 +1374,14 @@ export function ChannelsPage({
       onNotify('请完成网页授权后粘贴回调 URL 或 Code', 'error');
       return;
     }
+    const generation = oauthDraftGeneration.current;
     setOauthExchanging(true);
     try {
       const tok = await exchangeOAuthCode({
         session_id: oauthSessionId,
         callback_input: oauthCallbackInput.trim(),
       });
+      if (generation !== oauthDraftGeneration.current) return;
       if (reauthorizing && editingAccId) {
         await replaceAccountOAuth(editingAccId, selectedTypeSpec.oauthProvider ?? 'chat_gpt_codex', tok);
         setModalOpen(false);
@@ -1372,6 +1397,7 @@ export function ChannelsPage({
       setAOauthEmail(tok.email || '');
       setAOauthPlanType(tok.plan_type || '');
       setAOauthSubExpiresAt(tok.subscription_expires_at ?? null);
+      setAOauthProjectId(tok.project_id || '');
       if (tok.default_base_url && !editingAccId) {
         setABaseUrl(tok.default_base_url);
       }
@@ -1388,12 +1414,15 @@ export function ChannelsPage({
           email: tok.email ?? null,
           plan_type: tok.plan_type ?? null,
           subscription_expires_at: tok.subscription_expires_at ?? null,
+          project_id: tok.project_id ?? null,
+          device_os: tok.device_os ?? null,
+          device_arch: tok.device_arch ?? null,
         },
       });
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setOauthExchanging(false);
+      if (generation === oauthDraftGeneration.current) setOauthExchanging(false);
     }
   }
 
@@ -1769,29 +1798,12 @@ export function ChannelsPage({
     }
   }
 
-  const radioMethods = useMemo<{ value: OAuthAddMethod; label: string }[]>(() => {
-    if (aPlatform === 'anthropic') {
-      return [
-        { value: 'browser', label: 'OAuth 浏览器授权' },
-        { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
-        { value: 'setup_token', label: 'Setup Token' },
-        { value: 'token', label: 'Access / Refresh 手动导入' },
-      ];
-    }
-    if (aPlatform === 'openai') {
-      return [
-        { value: 'browser', label: 'OAuth 浏览器授权' },
-        { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
-        { value: 'token', label: 'Access / Refresh 手动导入' },
-        { value: 'codex_json', label: 'Codex auth.json 导入' },
-      ];
-    }
-    return [
-      { value: 'browser', label: 'OAuth 浏览器授权' },
-      { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
-      { value: 'token', label: 'Token 直接导入' },
-    ];
-  }, [aPlatform]);
+  const radioMethods: { value: OAuthAddMethod; label: string }[] = [
+    { value: 'browser', label: 'OAuth 浏览器授权' },
+    { value: 'refresh_token', label: 'Refresh Token 快捷登录' },
+    { value: 'token', label: 'Access / Refresh 手动导入' },
+    { value: 'codex_json', label: 'Codex auth.json 导入' },
+  ];
 
   return (
     <div className="space-y-5">
@@ -1842,6 +1854,7 @@ export function ChannelsPage({
         </div>
       </div>
 
+      <AntigravityUsageCard />
       {/* Compact 1-row Filter Bar */}
       <div className="surface-card flex flex-wrap items-center gap-3 rounded-2xl p-3.5">
         <div className="relative min-w-0 w-full flex-1 sm:w-auto sm:min-w-[200px]">
@@ -2148,6 +2161,7 @@ export function ChannelsPage({
                             window7dStats={row.window_7d_stats}
                           />
                         </div>
+                        <AntigravityAccountUsage snapshot={row.antigravity_usage} />
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 align-middle">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -2295,6 +2309,7 @@ export function ChannelsPage({
                   {acc.credential_kind.startsWith('oauth') && acc.oauth_quota && (
                     <AccountUsageWindow compact isOAuth quota={acc.oauth_quota} window5hStats={row.window_5h_stats} window7dStats={row.window_7d_stats} />
                   )}
+                  <AntigravityAccountUsage snapshot={row.antigravity_usage} />
                   <div className="flex items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"
@@ -2353,18 +2368,20 @@ export function ChannelsPage({
           const acc = item.account;
           const isPendingDel = pendingDeleteAccId === acc.id;
           const isOAuth = acc.credential_kind.startsWith('oauth');
-          const isCodexOAuth = acc.credential_kind === 'oauth:ChatGptCodex' || (isOAuth && acc.platform === 'openai');
+          const isCodexOAuth = acc.credential_kind === 'oauth:ChatGptCodex';
           const oauthPending = pendingOAuthIds.includes(acc.id);
           const oauthActions = [
             { label: '查询额度', icon: Radar, action: () => void runOAuthAction(item, false) },
             { label: '刷新令牌', icon: RefreshCw, action: () => void runOAuthAction(item, true) },
-            { label: '重新授权', icon: KeyRound, action: () => { setMoreMenuState(null); openEditModal(item, true); } },
-            ...(isCodexOAuth ? [{ label: '查看重置次数', icon: CalendarClock, action: () => {
-              setMoreMenuState(null);
-              setCreditResult(null);
-              setCreditError('');
-              setCreditTarget(acc);
-            } }] : []),
+            ...(isCodexOAuth ? [
+              { label: '重新授权', icon: KeyRound, action: () => { setMoreMenuState(null); openEditModal(item, true); } },
+              { label: '查看重置次数', icon: CalendarClock, action: () => {
+                setMoreMenuState(null);
+                setCreditResult(null);
+                setCreditError('');
+                setCreditTarget(acc);
+              } },
+            ] : []),
           ];
           return createPortal(
             <div
@@ -2555,7 +2572,7 @@ export function ChannelsPage({
                 2
               </span>
               <span className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                {selectedPlatformSpec.label} 账号授权
+                {oauthProviderLabel} 账号授权
               </span>
             </div>
           </div>
@@ -2730,7 +2747,7 @@ export function ChannelsPage({
             {isOAuthBrowserFlow ? (
               <div className="space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-3.5">
                 <div className="font-medium text-emerald-700 dark:text-emerald-300">
-                  已选择 {selectedPlatformSpec.label} · {selectedTypeSpec.title} 浏览器 OAuth 授权
+                  已选择 {oauthProviderLabel} 浏览器授权
                 </div>
                 <p className="text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
                   确认下方代理与分组配置后点击右下角「下一步」，生成 PKCE 授权链接并粘贴回调 URL 即可完成授权。
@@ -2829,9 +2846,7 @@ export function ChannelsPage({
             ) : (
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
-                  {aOauthMethod === 'setup_token'
-                    ? 'Setup Token（长期有效）'
-                    : '上游 API Key / 认证密钥'}
+                  上游 API Key / 认证密钥
                 </label>
                 <div className="relative">
                   <FormInput
@@ -2970,7 +2985,10 @@ export function ChannelsPage({
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                   绑定出站代理（来自统一代理池）
                 </label>
-                <ProxySelect nodes={poolItems} value={aProxyId} onChange={setAProxyId} />
+                <ProxySelect nodes={poolItems} value={aProxyId} onChange={(value) => {
+                  if (value !== aProxyId) clearOAuthLink();
+                  setAProxyId(value);
+                }} />
               </div>
 
               <div>
@@ -3462,69 +3480,20 @@ export function ChannelsPage({
         ) : (
           /* Step 2: OAuth Authorization URL + Code Exchange */
           <div className="space-y-4 text-xs">
-            <div className="surface-subtle space-y-3 rounded-xl p-4">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-neutral-800 dark:text-neutral-100">
-                  第一步：前往官方页面完成 {selectedPlatformSpec.label} 授权
-                </span>
-                <button
-                  type="button"
-                  disabled={oauthGenerating}
-                  onClick={handleGenerateOAuthLink}
-                  className="btn-secondary h-8 px-3 text-[11px]"
-                >
-                  <RefreshCw className={`h-3 w-3 ${oauthGenerating ? 'animate-spin' : ''}`} />
-                  {oauthAuthUrl ? '重新生成链接' : '生成授权链接'}
-                </button>
-              </div>
-
-              {oauthAuthUrl && (
-                <div className="space-y-2.5">
-                  <div className="rounded-lg border border-neutral-200/80 bg-white/70 p-2.5 font-mono text-[11px] break-all text-neutral-600 dark:border-white/10 dark:bg-black/25 dark:text-neutral-300">
-                    {oauthAuthUrl}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <a
-                      href={oauthAuthUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="btn-primary h-8 px-3.5 text-xs"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      打开官方授权页
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(oauthAuthUrl);
-                        onNotify('授权链接已复制到剪贴板', 'success');
-                      }}
-                      className="btn-secondary h-8 px-3 text-xs"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      复制链接
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <label className="block text-[11px] font-medium text-neutral-500">
-                第二步：授权后把浏览器地址栏回调 URL（或页面显示的 Code#State）粘贴到下方
-              </label>
-              <FormTextarea
-                rows={3}
-                value={oauthCallbackInput}
-                onChange={(e) => setOauthCallbackInput(e.target.value)}
-                placeholder="例如：http://localhost:1455/auth/callback?code=...&state=... 或直接粘贴授权码"
-                className="input-field font-mono text-xs"
-              />
-            </div>
+            <OAuthBrowserAuthorization
+              providerLabel={oauthProviderLabel}
+              authorizationUrl={oauthAuthUrl}
+              callback={oauthCallbackInput}
+              generating={oauthGenerating || oauthExchanging || savingAcc}
+              onGenerate={() => void handleGenerateOAuthLink()}
+              onChange={setOauthCallbackInput}
+              onNotify={onNotify}
+            />
 
             <div className="flex items-center justify-between pt-2">
               <button
                 type="button"
+                disabled={oauthExchanging || savingAcc}
                 onClick={() => reauthorizing ? setModalOpen(false) : setStep(1)}
                 className="btn-secondary h-9 px-4 text-xs"
               >
@@ -3533,7 +3502,7 @@ export function ChannelsPage({
               </button>
               <button
                 type="button"
-                disabled={oauthExchanging || savingAcc}
+                disabled={oauthExchanging || savingAcc || !oauthSessionId || !oauthCallbackInput.trim()}
                 onClick={handleExchangeAndSave}
                 className="btn-primary h-9 px-5 text-xs"
               >
@@ -3722,16 +3691,10 @@ export function ChannelsPage({
             </div>
           </div>
           {balPreset === 'sub2api' && (
-            <label className="mt-3 flex items-center gap-2 text-[11px] text-neutral-500">
-              <input
-                type="checkbox"
-                checked={balFollowMultiplier}
-                onChange={(e) => setBalFollowMultiplier(e.target.checked)}
-                className="h-3.5 w-3.5 accent-emerald-500"
-              />
-              <span>跟随上游倍率</span>
-              <span className="text-neutral-400">关闭后保留渠道手动成本倍率</span>
-            </label>
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+              <Checkbox checked={balFollowMultiplier} onChange={setBalFollowMultiplier} label="跟随上游倍率" />
+              <span className="text-neutral-500 dark:text-neutral-400">关闭后使用渠道手动成本倍率</span>
+            </div>
           )}
 
           {balResult && (

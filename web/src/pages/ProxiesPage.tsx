@@ -118,8 +118,16 @@ function NodeTelemetry({ node, traffic }: {
       <div className="flex flex-wrap gap-1">
         {['OpenAI', 'Anthropic', 'Gemini', 'Grok'].map((platform) => {
           const ok = node.platform_checks?.[platform];
-          return <span key={platform} title={ok == null ? '待探测' : ok ? '接口可达' : '接口不可达'}
-            className={`rounded px-1.5 py-0.5 text-[10px] ${ok == null ? 'bg-neutral-100 text-neutral-500 dark:bg-white/8' : ok ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300' : 'bg-rose-500/12 text-rose-600 dark:text-rose-300'}`}>{platform}</span>;
+          const warning = platform === 'Gemini' ? node.gemini_warning : undefined;
+          const label = warning === 'rate_limited' ? 'Google 接口返回 429，暂时限流'
+            : warning === 'challenge' ? '探测请求遇到 Cloudflare 验证'
+              : ok == null ? '待探测' : ok ? '接口可达' : '接口不可达';
+          const tone = warning ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+            : ok == null ? 'bg-neutral-100 text-neutral-500 dark:bg-white/8'
+              : ok ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300' : 'bg-rose-500/12 text-rose-600 dark:text-rose-300';
+          return <Tooltip key={platform} content={label}>
+            <span className={`rounded px-1.5 py-0.5 text-[10px] ${tone}`}>{platform}</span>
+          </Tooltip>;
         })}
       </div>
     </div>

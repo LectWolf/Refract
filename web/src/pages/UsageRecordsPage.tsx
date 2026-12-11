@@ -54,6 +54,7 @@ import { FormInput } from '../components/ui/FormField';
 
 interface Props {
   isAdmin?: boolean;
+  personalView?: boolean;
   initialUserQuery?: string;
   onConsumeInitialUserQuery?: () => void;
   initialModelFilter?: string;
@@ -179,6 +180,7 @@ const LEDGER_KIND_LABELS: Record<string, string> = {
 
 export function UsageRecordsPage({
   isAdmin = false,
+  personalView = false,
   initialUserQuery,
   onConsumeInitialUserQuery,
   initialModelFilter,
@@ -197,7 +199,7 @@ export function UsageRecordsPage({
     null,
   );
   const [granularity, setGranularity] = useState<'hour' | 'day'>('hour');
-  const [scope, setScope] = useState<'self' | 'all'>(isAdmin ? 'all' : 'self');
+  const [scope, setScope] = useState<'self' | 'all'>(isAdmin && !personalView ? 'all' : 'self');
 
   // Detailed filters (collapsed by default)
   const [showMoreFilters, setShowMoreFilters] = useState(false);

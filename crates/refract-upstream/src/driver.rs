@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use refract_codec::{
     DecodeContext,
     registry::{image_codec, inbound_codec, outbound_codec, passthrough_tap},
@@ -21,11 +21,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::{
-    auth::{AccountCredential, CredentialManager},
+    auth::CredentialManager,
     profile::{
         ProfileKind, apply_profile_headers, enforce_codex_outbound_headers, is_codex_backend_url,
     },
     proxy::{AccountProxyConfig, HttpClientPool},
+    responses_ws::ResponsesWebSocketSession,
 };
 
 pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, CanonicalError>> + Send>>;
@@ -39,17 +40,25 @@ pub struct UpstreamAccountRuntime {
     pub capabilities: CapabilityFlags,
     pub proxy: AccountProxyConfig,
     pub profile: ProfileKind,
+    /// Per-account machine identity; every request for this account uses it.
+    pub device: crate::transport::DeviceProfile,
 }
 
 impl UpstreamAccountRuntime {
+    /// Wire-level identity derived from the account's profile and device.
+    pub fn identity(&self) -> crate::transport::NetworkIdentity {
+        crate::transport::NetworkIdentity::new(self.profile, &self.device)
+    }
+
     pub async fn client(&self, clients: &HttpClientPool) -> Result<reqwest::Client, CanonicalError> {
+        let identity = self.identity();
         if self.public_only {
             for url in std::iter::once(&self.endpoint.base_url).chain(self.endpoint.overrides.values()) {
                 crate::proxy::validate_public_url(url)?;
             }
-            clients.client_for_public().await
+            clients.client_for_public_network(&identity).await
         } else {
-            clients.client_for(&self.proxy).await
+            clients.client_for_network(&self.proxy, &identity).await
         }
     }
 }
@@ -189,6 +198,7 @@ pub struct NonStreamOutcome {
     pub execution_path: ExecutionPath,
     pub upstream_protocol: Protocol,
     pub rate_limits: Option<UpstreamRateLimitSnapshot>,
+    pub codex_turn_state: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +218,7 @@ pub struct UpstreamStreamOutcome {
     pub warnings: Vec<DegradeWarning>,
     pub execution_path: ExecutionPath,
     pub upstream_protocol: Protocol,
+    pub codex_turn_state: Option<String>,
 }
 
 /// Parameters for one upstream chat/image call executed by `UpstreamDriver`.
@@ -253,6 +264,35 @@ fn append_url_suffix(url: String, suffix: Option<&str>) -> String {
     }
 }
 
+/// Streaming `v1internal` SSE → plain Gemini SSE byte stream.
+fn unwrap_v1internal_stream(inner: ByteChunkStream) -> ByteChunkStream {
+    let state = (inner, crate::antigravity::SseUnwrapper::new(), false);
+    Box::pin(stream::unfold(state, |(mut inner, mut unwrapper, done)| async move {
+        if done {
+            return None;
+        }
+        loop {
+            match inner.next().await {
+                Some(Ok(chunk)) => {
+                    let out = unwrapper.push(&chunk);
+                    if out.is_empty() {
+                        continue;
+                    }
+                    return Some((Ok(Bytes::from(out)), (inner, unwrapper, false)));
+                }
+                Some(Err(error)) => return Some((Err(error), (inner, unwrapper, true))),
+                None => {
+                    let tail = unwrapper.finish();
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    return Some((Ok(Bytes::from(tail)), (inner, unwrapper, true)));
+                }
+            }
+        }
+    }))
+}
+
 /// Layer 4 driver combining CredentialManager + HttpClientPool + Profile + Codec FastPath/IrPath.
 pub struct UpstreamDriver {
     clients: Arc<HttpClientPool>,
@@ -287,6 +327,47 @@ impl UpstreamDriver {
             .and_then(|mut m| m.remove(account_id))
     }
 
+    /// `{base}/v1internal:{action}[?alt=sse]` for an Antigravity account.
+    fn antigravity_forward_url(base_url: &str, streaming: bool) -> String {
+        let bases = crate::antigravity::forward_bases_for(base_url);
+        let base = bases
+            .first()
+            .cloned()
+            .unwrap_or_else(|| crate::antigravity::PROD_BASE_URL.to_string());
+        let action = if streaming {
+            "streamGenerateContent"
+        } else {
+            "generateContent"
+        };
+        crate::antigravity::action_url(&base, action, streaming)
+    }
+
+    /// Pinned project + device for an Antigravity account.
+    ///
+    /// Errors when an Antigravity account has no project yet: a `v1internal` call
+    /// without `project` is rejected upstream, and silently failing over would hide
+    /// a half-onboarded account.
+    async fn antigravity_context_for(
+        &self,
+        account: &UpstreamAccountRuntime,
+        protocol: Protocol,
+    ) -> Result<Option<crate::antigravity::AntigravityContext>, CanonicalError> {
+        if !matches!(protocol, Protocol::GeminiGenAi | Protocol::GeminiImage) {
+            return Ok(None);
+        }
+        if let Some(context) = self.creds.antigravity_context(&account.account_id).await {
+            return Ok(Some(context));
+        }
+        if self.creds.is_antigravity_account(&account.account_id).await {
+            return Err(CanonicalError::new(
+                ErrorKind::UpstreamAuthExpired,
+                401,
+                "Antigravity 账号缺少项目 ID，请重新登录授权或刷新账号",
+            ));
+        }
+        Ok(None)
+    }
+
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -314,9 +395,13 @@ impl UpstreamDriver {
             .ok()
             .and_then(|v| v.get("image").cloned())
             .is_some();
-        let mut url = account
-            .endpoint
-            .resolve_url(call.upstream, Some(&call.model), false);
+        let antigravity = self.antigravity_context_for(account, call.upstream).await?;
+        let mut url = match &antigravity {
+            Some(_) => Self::antigravity_forward_url(&account.endpoint.base_url, false),
+            None => account
+                .endpoint
+                .resolve_url(call.upstream, Some(&call.model), false),
+        };
         if call.upstream == Protocol::OpenAiResponses {
             url = append_url_suffix(url, call.path_suffix.as_deref());
         }
@@ -342,6 +427,20 @@ impl UpstreamDriver {
         } else {
             outbound_body
         };
+        // Antigravity expects a Gemini body wrapped into the `v1internal` envelope
+        // (`project` / `requestId` / `model` / `request`).
+        let outbound_body = match &antigravity {
+            Some(context) => {
+                let mut options = crate::antigravity::WrapOptions::new(
+                    &context.project_id,
+                    &call.model,
+                    &account.account_id,
+                );
+                options.request_type = crate::antigravity::request_type_for(&outbound_body);
+                crate::antigravity::wrap_request(&outbound_body, &options)?
+            }
+            None => outbound_body,
+        };
 
         let resp = self
             .send_with_auth_retry_timeout(
@@ -355,6 +454,7 @@ impl UpstreamDriver {
             .await?;
 
         let rate_limits = parse_rate_limit_headers(resp.headers());
+        let codex_turn_state = read_codex_turn_state(&url, resp.headers());
         let is_sse_ct = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -367,7 +467,9 @@ impl UpstreamDriver {
                 format!("failed reading upstream response body: {e}"),
             )
         })?;
-        let raw_resp = if (codex_force_stream || is_sse_ct)
+        let raw_resp = if antigravity.is_some() {
+            crate::antigravity::unwrap_response(&raw_bytes)
+        } else if (codex_force_stream || is_sse_ct)
             && call.upstream == Protocol::OpenAiResponses
         {
             extract_completed_response_from_sse(&raw_bytes).unwrap_or(raw_bytes)
@@ -396,6 +498,7 @@ impl UpstreamDriver {
             execution_path: call.execution_path,
             upstream_protocol: call.upstream,
             rate_limits,
+            codex_turn_state,
         })
     }
 
@@ -404,6 +507,16 @@ impl UpstreamDriver {
         account: &UpstreamAccountRuntime,
         call: UpstreamCall,
         decode_ctx: &DecodeContext,
+    ) -> Result<UpstreamStreamOutcome, CanonicalError> {
+        self.send_chat_stream_with_transport(account, call, decode_ctx, None).await
+    }
+
+    pub async fn send_chat_stream_with_transport(
+        &self,
+        account: &UpstreamAccountRuntime,
+        call: UpstreamCall,
+        decode_ctx: &DecodeContext,
+        websocket: Option<&ResponsesWebSocketSession>,
     ) -> Result<UpstreamStreamOutcome, CanonicalError> {
         let started = Instant::now();
         let (outbound_body, warnings, mut extra_headers) = match call.execution_path {
@@ -422,27 +535,57 @@ impl UpstreamDriver {
             }
         }
 
-        let mut url = account
-            .endpoint
-            .resolve_url(call.upstream, Some(&call.model), true);
+        let antigravity = self.antigravity_context_for(account, call.upstream).await?;
+        let outbound_body = match &antigravity {
+            Some(context) => {
+                let mut options = crate::antigravity::WrapOptions::new(
+                    &context.project_id,
+                    &call.model,
+                    &account.account_id,
+                );
+                options.request_type = crate::antigravity::request_type_for(&outbound_body);
+                crate::antigravity::wrap_request(&outbound_body, &options)?
+            }
+            None => outbound_body,
+        };
+
+        let mut url = match &antigravity {
+            Some(_) => Self::antigravity_forward_url(&account.endpoint.base_url, true),
+            None => account
+                .endpoint
+                .resolve_url(call.upstream, Some(&call.model), true),
+        };
         if call.upstream == Protocol::OpenAiResponses {
             url = append_url_suffix(url, call.path_suffix.as_deref());
         }
-        let resp = self
-            .send_with_auth_retry(account, call.upstream, &url, outbound_body, extra_headers)
-            .await?;
-
-        let rate_limits = parse_rate_limit_headers(resp.headers());
-        let http_version = resp.version();
-        let byte_stream = resp.bytes_stream().map(move |item| {
-            item.map_err(|err| {
-                CanonicalError::new(
-                    ErrorKind::StreamInterrupted,
-                    502,
+        let (rate_limits, codex_turn_state, byte_stream, transport): (_, _, ByteChunkStream, _) = if let Some(session) =
+            websocket.filter(|_| call.upstream == Protocol::OpenAiResponses && call.path_suffix.is_none())
+        {
+            let (headers, stream) = self.send_responses_ws(
+                session, account, &url, outbound_body, &extra_headers,
+            ).await?;
+            (parse_rate_limit_headers(&headers), None, stream, "WebSocket".to_owned())
+        } else {
+            let resp = self
+                .send_with_auth_retry(account, call.upstream, &url, outbound_body, extra_headers)
+                .await?;
+            let rate_limits = parse_rate_limit_headers(resp.headers());
+            let codex_turn_state = read_codex_turn_state(&url, resp.headers());
+            let http_version = resp.version();
+            let stream = resp.bytes_stream().map(move |item| {
+                item.map_err(|err| CanonicalError::new(
+                    ErrorKind::StreamInterrupted, 502,
                     format!("upstream {http_version:?} stream read error: {}", err.without_url()),
-                )
-            })
-        });
+                ))
+            });
+            (rate_limits, codex_turn_state, Box::pin(stream), format!("{http_version:?}"))
+        };
+        // Strip the `v1internal` SSE envelope before the codec layer sees events.
+        let byte_stream: ByteChunkStream = if antigravity.is_some() {
+            unwrap_v1internal_stream(byte_stream)
+        } else {
+            byte_stream
+        };
         let (audit_tx, audit_rx) = oneshot::channel();
         let warnings_clone = warnings.clone();
 
@@ -484,7 +627,7 @@ impl UpstreamDriver {
             None => return Err(CanonicalError::new(
                 ErrorKind::UpstreamUnavailable,
                 502,
-                format!("upstream {http_version:?} stream ended before producing output"),
+                format!("upstream {transport} stream ended before producing output"),
             )),
         };
 
@@ -494,7 +637,54 @@ impl UpstreamDriver {
             warnings,
             execution_path: call.execution_path,
             upstream_protocol: call.upstream,
+            codex_turn_state,
         })
+    }
+
+    async fn send_responses_ws(
+        &self,
+        session: &ResponsesWebSocketSession,
+        account: &UpstreamAccountRuntime,
+        url: &str,
+        body: Bytes,
+        extra_headers: &[(String, String)],
+    ) -> Result<(reqwest::header::HeaderMap, ByteChunkStream), CanonicalError> {
+        if account.public_only {
+            crate::proxy::validate_public_url(url)?;
+        }
+        let client = if account.public_only {
+            self.clients.client_for_public().await?
+        } else {
+            self.clients.client_for_oauth(&account.proxy).await?
+        };
+        let protocol = Protocol::OpenAiResponses;
+        let (body, prompt_cache_key) = prepare_responses_body(url, protocol, body);
+        for attempt in 0..2 {
+            let mut headers = self.request_headers(
+                account, protocol, url, extra_headers, prompt_cache_key.as_deref(),
+            ).await?;
+            headers.retain(|(name, _)| !["accept", "content-type", "openai-beta"]
+                .iter().any(|key| name.eq_ignore_ascii_case(key)));
+            headers.push(("openai-beta".into(), "responses_websockets=2026-02-06".into()));
+            let result: Result<(_, ByteChunkStream), _> =
+                match session.send(&client, &account.account_id, url, &headers, &body, self.request_timeout).await {
+                    Ok((headers, mut stream)) => match stream.next().await {
+                        Some(Err(error)) if error.http_status == 401 => Err(error),
+                        first => Ok((headers, Box::pin(futures_util::stream::iter(first).chain(stream)))),
+                    },
+                    Err(error) => Err(error),
+                };
+            match result {
+                Err(error) if attempt == 0 && error.http_status == 401 => {
+                    let Some(rejected_token) = bearer_token(&headers) else { return Err(error); };
+                    if !self.creds.refresh_after_unauthorized(&account.account_id, rejected_token).await? {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+        }
+        unreachable!("WebSocket authentication can only retry once");
     }
 
     pub async fn send_image(
@@ -515,9 +705,13 @@ impl UpstreamDriver {
         let is_edit_op = call.path_suffix.as_deref() == Some("/edits")
             || serde_json::from_slice::<Value>(&outbound_body)
                 .is_ok_and(|value| value.get("image").is_some());
-        let mut url = account
-            .endpoint
-            .resolve_url(call.upstream, Some(&call.model), false);
+        let antigravity = self.antigravity_context_for(account, call.upstream).await?;
+        let mut url = match &antigravity {
+            Some(_) => Self::antigravity_forward_url(&account.endpoint.base_url, false),
+            None => account
+                .endpoint
+                .resolve_url(call.upstream, Some(&call.model), false),
+        };
         if call.upstream == Protocol::OpenAiResponses {
             url = append_url_suffix(url, call.path_suffix.as_deref());
         }
@@ -528,6 +722,18 @@ impl UpstreamDriver {
                 url.trim_end_matches("/images/generations")
             );
         }
+        let outbound_body = match &antigravity {
+            Some(context) => {
+                let mut options = crate::antigravity::WrapOptions::new(
+                    &context.project_id,
+                    &call.model,
+                    &account.account_id,
+                );
+                options.request_type = crate::antigravity::request_type_for(&outbound_body);
+                crate::antigravity::wrap_request(&outbound_body, &options)?
+            }
+            None => outbound_body,
+        };
         let timeout = Duration::from_secs(600);
         let resp = self
             .send_with_auth_retry_timeout(
@@ -549,6 +755,11 @@ impl UpstreamDriver {
                 format!("failed reading image response: {e}"),
             )
         })?;
+        let raw_resp = if antigravity.is_some() {
+            crate::antigravity::unwrap_response(&raw_resp)
+        } else {
+            raw_resp
+        };
         let total_ms = started.elapsed().as_millis() as u64;
 
         let ir_resp = image_codec(call.upstream)?.decode_image_response(&raw_resp)?;
@@ -569,6 +780,7 @@ impl UpstreamDriver {
             execution_path: call.execution_path,
             upstream_protocol: call.upstream,
             rate_limits: None,
+            codex_turn_state: None,
         })
     }
 
@@ -591,6 +803,94 @@ impl UpstreamDriver {
         .await
     }
 
+    async fn request_headers(
+        &self,
+        account: &UpstreamAccountRuntime,
+        upstream_protocol: Protocol,
+        url: &str,
+        extra_headers: &[(String, String)],
+        prompt_cache_key: Option<&str>,
+    ) -> Result<Vec<(String, String)>, CanonicalError> {
+        let is_codex = is_codex_backend_url(url);
+        let is_compact = url.trim_end_matches('/').ends_with("/compact");
+        let mut headers = self
+            .creds
+            .resolve_auth_headers(&account.account_id, upstream_protocol, false)
+            .await?;
+        for (k, v) in extra_headers {
+            if !is_codex && k.eq_ignore_ascii_case("x-codex-turn-state") {
+                continue;
+            }
+            if !headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                headers.push((k.clone(), v.clone()));
+            }
+        }
+        apply_profile_headers(account.profile, upstream_protocol, &account.device, &mut headers);
+        account
+            .identity()
+            .apply_default_headers(&mut headers, upstream_protocol);
+        if upstream_protocol == Protocol::AnthropicMessages
+            && self.creds.oauth_provider(&account.account_id).await
+                == Some(crate::auth::OAuthProvider::Claude)
+        {
+            crate::profile::apply_claude_oauth_identity(&mut headers);
+        }
+        if let Some(context) = self.creds.antigravity_context(&account.account_id).await {
+            // The account's pinned device owns the UA / Client-Metadata pair.
+            crate::antigravity::apply_fingerprint_headers(
+                &mut headers,
+                context.device,
+                url.contains("streamGenerateContent"),
+            );
+        }
+        if is_codex {
+            if upstream_protocol == Protocol::OpenAiResponses {
+                let isolate_id = |raw: &str| -> String {
+                    let mut hasher = Sha256::new();
+                    hasher.update(account.account_id.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(raw.as_bytes());
+                    let digest = hasher.finalize();
+                    format!(
+                        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        digest[0], digest[1], digest[2], digest[3],
+                        digest[4], digest[5],
+                        (digest[6] & 0x0f) | 0x40, digest[7],
+                        (digest[8] & 0x3f) | 0x80, digest[9],
+                        digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
+                    )
+                };
+                let mut has_session = false;
+                let mut has_conv = false;
+                for (k, v) in &mut headers {
+                    if k.eq_ignore_ascii_case("session_id") && !v.trim().is_empty() {
+                        *v = isolate_id(v.trim());
+                        has_session = true;
+                    } else if k.eq_ignore_ascii_case("conversation_id") && !v.trim().is_empty() {
+                        *v = isolate_id(v.trim());
+                        has_conv = true;
+                    }
+                }
+                if let Some(pck) = prompt_cache_key {
+                    let isolated = isolate_id(pck);
+                    if !has_session {
+                        headers.push(("session_id".to_string(), isolated.clone()));
+                    }
+                    if !has_conv {
+                        headers.push(("conversation_id".to_string(), isolated));
+                    }
+                }
+            }
+            enforce_codex_outbound_headers(
+                &mut headers,
+                is_compact,
+                upstream_protocol == Protocol::OpenAiResponses,
+            );
+        }
+
+        Ok(headers)
+    }
+
     async fn send_with_auth_retry_timeout(
         &self,
         account: &UpstreamAccountRuntime,
@@ -604,109 +904,12 @@ impl UpstreamDriver {
             crate::proxy::validate_public_url(url)?;
         }
         let client = account.client(&self.clients).await?;
-        let is_codex = is_codex_backend_url(url);
-        let is_compact = url.trim_end_matches('/').ends_with("/compact");
-        let parsed_body = serde_json::from_slice::<Value>(&body).ok();
-        let prompt_cache_key = parsed_body
-            .as_ref()
-            .and_then(|v| v.get("prompt_cache_key"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let effective_body = if is_codex && upstream_protocol == Protocol::OpenAiResponses && !is_compact {
-            if let Some(mut val) = parsed_body
-                && let Some(obj) = val.as_object_mut()
-            {
-                let mut changed = false;
-                if !obj.contains_key("store") {
-                    obj.insert("store".to_string(), Value::Bool(false));
-                    changed = true;
-                }
-                let missing_instructions = match obj.get("instructions") {
-                    None => true,
-                    Some(Value::Null) => true,
-                    Some(Value::String(s)) => s.trim().is_empty(),
-                    _ => false,
-                };
-                if missing_instructions {
-                    obj.insert(
-                        "instructions".to_string(),
-                        Value::String("You are a helpful coding assistant.".to_string()),
-                    );
-                    changed = true;
-                }
-                if changed {
-                    serde_json::to_vec(&val).map(Bytes::from).unwrap_or(body)
-                } else {
-                    body
-                }
-            } else {
-                body
-            }
-        } else {
-            body
-        };
-
+        let (body, prompt_cache_key) = prepare_responses_body(url, upstream_protocol, body);
         for attempt in 0..2 {
-            let force_refresh = attempt == 1;
-            let mut headers = self
-                .creds
-                .resolve_auth_headers(&account.account_id, upstream_protocol, force_refresh)
-                .await?;
-            for (k, v) in &extra_headers {
-                if !headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
-                    headers.push((k.clone(), v.clone()));
-                }
-            }
-            apply_profile_headers(account.profile, upstream_protocol, &mut headers);
-            if is_codex {
-                if upstream_protocol == Protocol::OpenAiResponses {
-                    let isolate_id = |raw: &str| -> String {
-                        let mut hasher = Sha256::new();
-                        hasher.update(account.account_id.as_bytes());
-                        hasher.update(b":");
-                        hasher.update(raw.as_bytes());
-                        let digest = hasher.finalize();
-                        format!(
-                            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                            digest[0], digest[1], digest[2], digest[3],
-                            digest[4], digest[5],
-                            (digest[6] & 0x0f) | 0x40, digest[7],
-                            (digest[8] & 0x3f) | 0x80, digest[9],
-                            digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
-                        )
-                    };
-                    let mut has_session = false;
-                    let mut has_conv = false;
-                    for (k, v) in &mut headers {
-                        if k.eq_ignore_ascii_case("session_id") && !v.trim().is_empty() {
-                            *v = isolate_id(v.trim());
-                            has_session = true;
-                        } else if k.eq_ignore_ascii_case("conversation_id") && !v.trim().is_empty() {
-                            *v = isolate_id(v.trim());
-                            has_conv = true;
-                        }
-                    }
-                    if let Some(ref pck) = prompt_cache_key {
-                        let isolated = isolate_id(pck);
-                        if !has_session {
-                            headers.push(("session_id".to_string(), isolated.clone()));
-                        }
-                        if !has_conv {
-                            headers.push(("conversation_id".to_string(), isolated));
-                        }
-                    }
-                }
-                enforce_codex_outbound_headers(
-                    &mut headers,
-                    is_compact,
-                    upstream_protocol == Protocol::OpenAiResponses,
-                );
-            }
+            let headers = self.request_headers(account, upstream_protocol, url, &extra_headers,
+                prompt_cache_key.as_deref()).await?;
 
-            let mut req = client.post(url).timeout(timeout).body(effective_body.clone());
+            let mut req = client.post(url).timeout(timeout).body(body.clone());
             if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
                 req = req.header("Content-Type", "application/json");
             }
@@ -759,10 +962,8 @@ impl UpstreamDriver {
             // For OAuth credentials, try one forced token refresh on HTTP 401 before failing over.
             if status.as_u16() == 401
                 && attempt == 0
-                && matches!(
-                    self.creds.get(&account.account_id).await,
-                    Some(AccountCredential::OAuth { .. })
-                )
+                && let Some(rejected_token) = bearer_token(&headers)
+                && self.creds.refresh_after_unauthorized(&account.account_id, rejected_token).await?
             {
                 continue;
             }
@@ -776,6 +977,100 @@ impl UpstreamDriver {
             "upstream auth failed after OAuth refresh retry",
         ))
     }
+}
+
+fn bearer_token(headers: &[(String, String)]) -> Option<&str> {
+    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.strip_prefix("Bearer "))
+}
+
+fn read_codex_turn_state(url: &str, headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if !is_codex_backend_url(url) {
+        return None;
+    }
+    headers.get("x-codex-turn-state").and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty() && value.len() <= 8192)
+        .map(str::to_owned)
+}
+
+fn prepare_responses_body(
+    url: &str,
+    upstream_protocol: Protocol,
+    body: Bytes,
+) -> (Bytes, Option<String>) {
+    let is_codex = is_codex_backend_url(url);
+    let is_compact = url.trim_end_matches('/').ends_with("/compact");
+    let parsed_body = serde_json::from_slice::<Value>(&body).ok();
+    let prompt_cache_key = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("prompt_cache_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let body = if is_codex && upstream_protocol == Protocol::OpenAiResponses && !is_compact {
+        if let Some(mut val) = parsed_body
+            && let Some(obj) = val.as_object_mut()
+        {
+            let mut changed = normalize_responses_tool_messages(obj);
+            if !obj.contains_key("store") {
+                obj.insert("store".to_string(), Value::Bool(false));
+                changed = true;
+            }
+            let missing_instructions = match obj.get("instructions") {
+                None => true,
+                Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if missing_instructions {
+                obj.insert(
+                    "instructions".to_string(),
+                    Value::String("You are a helpful coding assistant.".to_string()),
+                );
+                changed = true;
+            }
+            if changed {
+                serde_json::to_vec(&val).map(Bytes::from).unwrap_or(body)
+            } else {
+                body
+            }
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    (body, prompt_cache_key)
+}
+
+fn normalize_responses_tool_messages(body: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for item in input {
+        if item["role"] != "tool" || item.get("type").is_some_and(|kind| kind != "message") {
+            continue;
+        }
+        let Some(call_id) = ["call_id", "tool_call_id"].iter().find_map(|key| {
+            item[*key].as_str().map(str::trim).filter(|id| !id.is_empty())
+        }) else {
+            continue;
+        };
+        let output = item.get("output").or_else(|| item.get("content"))
+            .filter(|value| !value.is_null()).cloned().unwrap_or(Value::String(String::new()));
+        let output = match output {
+            Value::String(text) => text,
+            structured => structured.to_string(),
+        };
+        *item = serde_json::json!({
+            "type": "function_call_output", "call_id": call_id, "output": output,
+        });
+        changed = true;
+    }
+    changed
 }
 
 fn async_stream_fast_path(
@@ -1089,6 +1384,23 @@ pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_prepares_legacy_tool_messages_without_rewriting_responses_ids() {
+        let original = serde_json::json!({"input": [
+            {"role": "tool", "tool_call_id": "call_123", "content": "tool result"},
+            {"type": "function_call_output", "call_id": "call_456", "output": "unchanged"}
+        ]});
+        let (body, _) = prepare_responses_body(
+            "https://chatgpt.com/backend-api/codex/responses", Protocol::OpenAiResponses,
+            Bytes::from(original.to_string()),
+        );
+        let result: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["input"][0], serde_json::json!({
+            "type": "function_call_output", "call_id": "call_123", "output": "tool result"
+        }));
+        assert_eq!(result["input"][1], original["input"][1]);
+    }
     use reqwest::header::{HeaderMap, HeaderValue};
 
     #[test]

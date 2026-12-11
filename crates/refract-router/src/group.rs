@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use refract_ir::Protocol;
+use refract_ir::{EndpointKind, Protocol};
 use serde::{Deserialize, Serialize};
 
 /// Logical vendor/category grouping shown in admin & user billing.
@@ -33,6 +33,38 @@ impl GroupConfig {
         self.allows_all_models()
             || self.supported_models.iter().any(|pattern| crate::pool::matches_model_pattern(pattern, model))
             || self.mapped_model(model).is_some()
+    }
+
+    /// Endpoint allowlist for a model, or `None` when the group declares none.
+    pub fn model_endpoint_policy(&self, model: &str) -> Option<&[EndpointKind]> {
+        if self.model_endpoints.is_empty() {
+            return None;
+        }
+        crate::pool::resolve_wildcard_map(&self.model_endpoints, model)
+            .map(Vec::as_slice)
+    }
+
+    /// Explicit policy when declared, otherwise the endpoint family inferred from
+    /// the model id (embedding models are embedding-only without any config).
+    pub fn effective_model_endpoints(&self, model: &str) -> Option<Vec<EndpointKind>> {
+        if let Some(explicit) = self.model_endpoint_policy(model) {
+            return Some(explicit.to_vec());
+        }
+        EndpointKind::infer_model_kind(model)
+            .or_else(|| self.mapped_model(model).and_then(EndpointKind::infer_model_kind))
+            .map(|kind| vec![kind])
+    }
+
+    pub fn advertises_embeddings(&self, model: &str) -> bool {
+        self.effective_model_endpoints(model)
+            .is_some_and(|allowed| allowed.contains(&EndpointKind::Embeddings))
+    }
+
+    /// Whether `kind` may be served for `model`. Undeclared chat models stay open so
+    /// adding one restriction never silently locks the rest of the group.
+    pub fn allows_endpoint(&self, model: &str, kind: EndpointKind) -> bool {
+        self.effective_model_endpoints(model)
+            .is_none_or(|allowed| allowed.contains(&kind))
     }
 
     pub fn mapped_model(&self, model: &str) -> Option<&str> {
@@ -111,4 +143,77 @@ pub struct GroupConfig {
     /// Optional fallback group ID when requested model/accounts are unavailable.
     #[serde(default)]
     pub fallback_group_id: Option<String>,
+    /// Per-model endpoint allowlist (model pattern -> allowed [`EndpointKind`]s).
+    /// Empty = unrestricted; a matching pattern restricts that model to the listed
+    /// endpoints (`meta/muse-ember*: [embeddings]` means "embeddings only").
+    #[serde(default)]
+    pub model_endpoints: BTreeMap<String, Vec<EndpointKind>>,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use refract_ir::EndpointKind;
+
+    fn group_with(policy: &[(&str, &[EndpointKind])]) -> GroupConfig {
+        GroupConfig {
+            id: "g".into(),
+            slug: "g".into(),
+            name: "g".into(),
+            description: String::new(),
+            category: GroupCategory::OpenAi,
+            rate_multiplier_bps: 10_000,
+            supported_models: vec!["*".into()],
+            restrict_models: false,
+            fallback_protocols: vec![Protocol::OpenAiChat],
+            failback_policy: FailbackPolicy::default(),
+            visibility: GroupVisibility::default(),
+            min_profit_margin_bps: 0,
+            model_mapping: Default::default(),
+            system_prompt_enabled: false,
+            system_prompt: String::new(),
+            enabled: true,
+            sort_order: 0,
+            web_search_price_per_call_nano: None,
+            model_routing: Default::default(),
+            fallback_group_id: None,
+            model_endpoints: policy
+                .iter()
+                .map(|(pattern, kinds)| (pattern.to_string(), kinds.to_vec()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn endpoint_policy_is_open_until_a_model_is_declared() {
+        let open = group_with(&[]);
+        // No config needed: the model id already says it is an embedding model.
+        assert!(open.allows_endpoint("meta/muse-ember", EndpointKind::Embeddings));
+        assert!(!open.allows_endpoint("meta/muse-ember", EndpointKind::Chat));
+        assert!(open.allows_endpoint("gpt-5.1", EndpointKind::Chat));
+
+        // Declaring an endpoint for one model must not lock the rest of the group.
+        let restricted = group_with(&[("meta/muse-ember*", &[EndpointKind::Embeddings])]);
+        assert!(restricted.allows_endpoint("meta/muse-ember", EndpointKind::Embeddings));
+        assert!(!restricted.allows_endpoint("meta/muse-ember-1.1", EndpointKind::Chat));
+        assert!(restricted.allows_endpoint("gpt-5.1", EndpointKind::Chat));
+    }
+
+    #[test]
+    fn endpoint_policy_uses_the_most_specific_pattern() {
+        let group = group_with(&[
+            ("meta/*", &[EndpointKind::Chat]),
+            ("meta/muse-ember*", &[EndpointKind::Embeddings]),
+        ]);
+        assert_eq!(
+            group.model_endpoint_policy("meta/muse-ember-1.1"),
+            Some([EndpointKind::Embeddings].as_slice())
+        );
+        assert_eq!(
+            group.model_endpoint_policy("meta/other"),
+            Some([EndpointKind::Chat].as_slice())
+        );
+        assert!(!group.allows_endpoint("meta/other", EndpointKind::Embeddings));
+    }
 }

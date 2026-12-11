@@ -27,7 +27,7 @@ Refract is a single-port, Rust-powered AI relay gateway and commercial managemen
   - **Lossless Cross-Protocol IR**: Bidirectional translation across OpenAI Chat Completions, OpenAI Responses (including `/v1/responses/compact` remote compaction & `web_search` billing), Anthropic Messages (thinking signatures & prompt cache), and Google Gemini native endpoints.
 - **Resilient Upstream Pool & OAuth Subscription Management**
   - Priority & weighted scheduling with pre-first-byte `5xx` / `429` automatic failover and timed `5m -> 10m` primary recovery probing.
-  - Built-in PKCE browser authorization, one-click Refresh Token exchange, and live `5h` / `7d` quota window + expiry tracking for ChatGPT/Codex OAuth, Claude OAuth, and Gemini OAuth accounts.
+  - PKCE browser authorization and refresh token exchange for ChatGPT/Codex, Claude, and Antigravity accounts, with quota and expiry tracking where available.
   - Per-account outbound routing: Direct, Static HTTP/SOCKS5 proxies, or Clash/Mihomo subscription groups with live latency testing.
 - **Commercial Billing, Pricing & Risk Control**
   - Strict `403` pricing gate preventing unpriced model leaks, supporting shared aliases, per-model/per-group overrides, peak/off-peak UTC+8 multipliers, long-context length tiers, image resolution tiers, and `web_search` call fees.
@@ -48,7 +48,7 @@ flowchart LR
     Router -->|Cross-Protocol Required| IR["Canonical IR Codec\nLossless Request & SSE Translation"]
     FastPath --> Outbound["Outbound Pool\nDirect / Static Proxy / Mihomo"]
     IR --> Outbound
-    Outbound --> Upstreams["Upstream Providers\nOAuth (Codex / Claude / Gemini) · API Key Relays"]
+    Outbound --> Upstreams["Upstream Providers\nCodex / Claude / Antigravity OAuth · API Key Relays"]
     Edge --> Store["PostgreSQL 18 + Redis 8\n(or Zero-Dependency Local Store)"]
 ```
 
@@ -160,12 +160,24 @@ See [deploy/openresty/refract.conf.example](deploy/openresty/refract.conf.exampl
 | `REDIS_URL` | *(unset)* | Redis connection URI; falls back to in-memory state if unset |
 | `PG_MAX_CONNECTIONS` | `10` | Maximum PostgreSQL connection pool size |
 | `REFRACT_WEB_DIR` | `web/dist` | Directory containing built frontend assets |
+| `REFRACT_ANTIGRAVITY_CLI` | Unset | Absolute path to the official Antigravity CLI executable (v1.5.22 or newer) for the admin quota view |
+| `REFRACT_ANTIGRAVITY_QUOTA_DIR` | Unset | Absolute path to a directory of per-account Antigravity quota snapshots, named by Refract account UUID |
 | `REFRACT_LOCAL_LOGS_PATH` | `.refract-local/usage_logs.json` | Local fallback path for usage logs and sibling `site_state.json` |
 | `LEDGER_BATCH_SIZE` | `100` | Async request ledger flush batch size |
 | `LEDGER_FLUSH_MS` | `300` | Async request ledger flush interval (ms) |
 | `MIHOMO_CONTROLLER_URL` | *(unset)* | Optional Mihomo/Clash controller API URL |
 | `MIHOMO_CONTROLLER_SECRET` | *(unset)* | Optional Mihomo controller secret |
 | `MIHOMO_MIXED_PROXY_URL` | *(unset)* | Optional Mihomo mixed outbound proxy URL |
+
+### Antigravity quota on account cards
+
+Use the official Antigravity CLI v1.5.22 or later, signed in as the Google account you want to monitor. Export a quota snapshot for the matching Refract account UUID.
+
+```bash
+python3 scripts/export-antigravity-quota.py --account-id ACCOUNT_UUID --directory /path/to/quota
+```
+
+Point `REFRACT_ANTIGRAVITY_QUOTA_DIR` at the snapshot directory. For Docker, make that directory readable inside the container and set the variable to its container path. If exports run under separate system accounts, publish the resulting files through a trusted operator or job to the snapshot directory. Each recurring export replaces the previous snapshot for its account. Administrators see the snapshot on the channel row, and owners of self-hosted accounts see it in My Accounts.
 
 ---
 

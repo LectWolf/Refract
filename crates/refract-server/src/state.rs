@@ -18,7 +18,7 @@ use refract_store::{
 use refract_upstream::{
     AccountCredential, BalanceProbeConfig, BalanceProbeResult, CODEX_UPSTREAM_MIN_VERSION,
     CredentialManager, DEFAULT_CODEX_CLIENT_VERSION, HttpClientPool, HttpOAuthRefresher,
-    MihomoController, UpstreamAccountRuntime, UpstreamDriver, compare_codex_versions,
+    MihomoController, OAuthProvider, OAuthRefresher, OAuthTokenState, UpstreamAccountRuntime, UpstreamDriver, compare_codex_versions,
     normalize_codex_client_version, set_codex_client_version,
 };
 use serde::{Deserialize, Serialize};
@@ -189,15 +189,19 @@ pub struct ImageBatchRecord {
 pub struct OAuthPkceSession {
     pub owner_tenant_id: Option<Uuid>,
     pub session_id: String,
-    pub platform: String,
-    pub mode: String,
     pub state: String,
     pub code_verifier: String,
     pub client_id: String,
     pub redirect_uri: String,
     pub token_url: String,
+    #[serde(default = "default_oauth_provider")]
+    pub provider: refract_upstream::OAuthProvider,
     pub proxy_id: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+fn default_oauth_provider() -> refract_upstream::OAuthProvider {
+    refract_upstream::OAuthProvider::ChatGptCodex
 }
 
 pub(crate) struct OpenDesignDeviceSession {
@@ -250,6 +254,13 @@ impl OAuthQuotaSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiProxyWarning {
+    RateLimited,
+    Challenge,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedProxyRecord {
     pub id: String,
@@ -279,6 +290,8 @@ pub struct ManagedProxyRecord {
     pub exit_country: Option<String>,
     #[serde(default)]
     pub platform_checks: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_warning: Option<GeminiProxyWarning>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +349,10 @@ pub struct AccountAdminRecord {
     pub balance_probe: Option<BalanceProbeConfig>,
     pub last_balance: Option<BalanceProbeResult>,
     pub probe_results: BTreeMap<Protocol, ProtocolProbeStatus>,
+    #[serde(default)]
+    pub protocol_probe_models: BTreeMap<Protocol, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_protocol_checks: BTreeMap<String, BTreeMap<String, ProtocolProbeStatus>>,
     #[serde(default = "default_bps")]
     pub cost_multiplier_bps: u32,
     #[serde(default)]
@@ -409,6 +426,7 @@ impl AccountAdminRecord {
             capabilities: self.runtime.capabilities.clone(),
             proxy: self.runtime.proxy.clone(),
             profile: self.runtime.profile,
+            device: self.runtime.device_for(&self.id),
         }
     }
 
@@ -450,6 +468,18 @@ pub struct AccountRuntimeDto {
     pub capabilities: refract_ir::CapabilityFlags,
     pub proxy: refract_upstream::AccountProxyConfig,
     pub profile: refract_upstream::ProfileKind,
+    /// Pinned machine identity. `None` derives one deterministically from the
+    /// account id, so old state files keep loading and stay stable.
+    #[serde(default)]
+    pub device: Option<refract_upstream::transport::DeviceProfile>,
+}
+
+impl AccountRuntimeDto {
+    pub fn device_for(&self, account_id: &str) -> refract_upstream::transport::DeviceProfile {
+        self.device.clone().unwrap_or_else(|| {
+            refract_upstream::transport::DeviceProfile::for_account(account_id, self.profile)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -815,6 +845,10 @@ impl Default for UpstreamRateProbeSettings {
     }
 }
 
+const fn default_channel_cache_min_hit_pct() -> u8 {
+    50
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteSettings {
     #[serde(default)]
@@ -865,6 +899,8 @@ pub struct SiteSettings {
     pub risk_control: RiskControlSettings,
     #[serde(default)]
     pub upstream_rate_probe: UpstreamRateProbeSettings,
+    #[serde(default = "default_channel_cache_min_hit_pct")]
+    pub channel_cache_min_hit_pct: u8,
     #[serde(default)]
     pub openai_codex_client_version: String,
     #[serde(default)]
@@ -902,6 +938,7 @@ impl Default for SiteSettings {
             rectifier: RectifierSettings::default(),
             risk_control: RiskControlSettings::default(),
             upstream_rate_probe: UpstreamRateProbeSettings::default(),
+            channel_cache_min_hit_pct: default_channel_cache_min_hit_pct(),
             openai_codex_client_version: String::new(),
             openai_codex_client_version_synced: String::new(),
             openai_codex_version_auto_sync_enabled: true,
@@ -1016,6 +1053,7 @@ pub struct AdminSiteSettingsView {
     pub rectifier: RectifierSettings,
     pub risk_control: RiskControlSettings,
     pub upstream_rate_probe: UpstreamRateProbeSettings,
+    pub channel_cache_min_hit_pct: u8,
     pub openai_codex_client_version: String,
     pub openai_codex_client_version_synced: String,
     pub openai_codex_client_version_effective: String,
@@ -1081,6 +1119,7 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
             rectifier: s.rectifier.clone(),
             risk_control: s.risk_control.clone(),
             upstream_rate_probe: s.upstream_rate_probe.clone(),
+            channel_cache_min_hit_pct: s.channel_cache_min_hit_pct,
             openai_codex_client_version: s.openai_codex_client_version.clone(),
             openai_codex_client_version_synced: s.openai_codex_client_version_synced.clone(),
             openai_codex_client_version_effective: effective_codex_client_version(s),
@@ -1415,7 +1454,10 @@ pub(crate) fn use_provider_oauth_endpoint(credential: &mut AccountCredential) {
         state.token_url = match provider {
             refract_upstream::OAuthProvider::ChatGptCodex => "https://auth.openai.com/oauth/token",
             refract_upstream::OAuthProvider::Claude => "https://platform.claude.com/v1/oauth/token",
-            refract_upstream::OAuthProvider::Gemini => "https://oauth2.googleapis.com/token",
+            refract_upstream::OAuthProvider::Gemini =>
+                refract_upstream::auth::GOOGLE_OAUTH_TOKEN_URL,
+            refract_upstream::OAuthProvider::Antigravity =>
+                refract_upstream::antigravity::TOKEN_URL,
         }.to_string();
     }
 }
@@ -1631,6 +1673,39 @@ pub struct AppState {
     pub image_batches: Arc<RwLock<HashMap<String, ImageBatchRecord>>>,
 }
 
+struct AccountOAuthRefresher {
+    clients: Arc<HttpClientPool>,
+    records: Arc<RwLock<LocalRuntimeRecords>>,
+}
+
+#[async_trait::async_trait]
+impl OAuthRefresher for AccountOAuthRefresher {
+    async fn refresh(
+        &self,
+        provider: OAuthProvider,
+        current: &OAuthTokenState,
+    ) -> Result<OAuthTokenState, CanonicalError> {
+        HttpOAuthRefresher::default().refresh(provider, current).await
+    }
+
+    async fn refresh_for_account(
+        &self,
+        account_id: &str,
+        provider: OAuthProvider,
+        current: &OAuthTokenState,
+    ) -> Result<OAuthTokenState, CanonicalError> {
+        let runtime = self.records.read().await.runtimes.get(account_id).cloned()
+            .ok_or_else(|| CanonicalError::bad_request("OAuth 渠道配置已移除"))?;
+        let client = if runtime.public_only {
+            refract_upstream::proxy::validate_public_url(&current.token_url)?;
+            self.clients.client_for_public().await?
+        } else {
+            self.clients.client_for_oauth(&runtime.proxy).await?
+        };
+        HttpOAuthRefresher::with_client(client).refresh(provider, current).await
+    }
+}
+
 impl AppState {
     /// Creates a self-contained local state (zero DB/Redis dependency) preloaded with
     /// default vendor groups (`openai`, `claude`, `gemini`, `deepseek`) and a local dev tenant/key.
@@ -1693,9 +1768,11 @@ impl AppState {
 
     pub async fn from_config(cfg: &ServerConfig) -> Result<Self, CanonicalError> {
         let clients = Arc::new(HttpClientPool::new(cfg.mihomo.clone()));
-        let creds = Arc::new(CredentialManager::new(Arc::new(
-            HttpOAuthRefresher::default(),
-        )));
+        let runtime_records = Arc::new(RwLock::new(LocalRuntimeRecords::default()));
+        let creds = Arc::new(CredentialManager::new(Arc::new(AccountOAuthRefresher {
+            clients: clients.clone(),
+            records: runtime_records.clone(),
+        })));
         let driver = Arc::new(UpstreamDriver::new(clients.clone(), creds.clone()));
         let router = Arc::new(RouterEngine::default());
         let cache = Arc::new(HotCache::default());
@@ -1856,6 +1933,7 @@ impl AppState {
                         capabilities: acc.runtime.capabilities.clone(),
                         proxy: acc.runtime.proxy.clone(),
                         profile: acc.runtime.profile,
+                        device: acc.runtime.device_for(&acc.id),
                     };
                     records.runtimes.insert(acc.id.clone(), rt);
                     if acc.owner_tenant_id.is_none() {
@@ -1945,6 +2023,7 @@ impl AppState {
         }
         sync_runtime_codex_version(&records.site_settings);
 
+        *runtime_records.write().await = records;
         let built = Self {
             router,
             driver,
@@ -1955,7 +2034,7 @@ impl AppState {
             mem_logs,
             group_status_samples: Default::default(),
             group_picker_cache: Default::default(),
-            records: Arc::new(RwLock::new(records)),
+            records: runtime_records,
             pg,
             redis,
             mihomo,
@@ -3306,6 +3385,7 @@ fn seed_default_groups(router: &RouterEngine, records: &mut LocalRuntimeRecords)
             supported_models: vec!["*".to_string()],
             restrict_models: false,
             fallback_protocols,
+            model_endpoints: Default::default(),
             failback_policy: FailbackPolicy::default(),
             visibility: GroupVisibility::Public,
             min_profit_margin_bps: 0,
@@ -3649,6 +3729,8 @@ mod tests {
                     auth_error: None,
                     last_balance: None,
                     probe_results: BTreeMap::new(),
+                    protocol_probe_models: BTreeMap::new(),
+                    model_protocol_checks: BTreeMap::new(),
                     cost_multiplier_bps: 10000,
                     declared_multiplier_bps: None,
                     model_cost_multipliers_bps: BTreeMap::new(),
@@ -3683,7 +3765,8 @@ mod tests {
                         capabilities: refract_ir::CapabilityFlags::default(),
                         proxy: refract_upstream::AccountProxyConfig::Direct,
                         profile: refract_upstream::ProfileKind::Generic,
-                    },
+            device: None,
+        },
                 },
             );
             guard.accounts.insert(
@@ -3707,6 +3790,8 @@ mod tests {
                     auth_error: None,
                     last_balance: None,
                     probe_results: BTreeMap::new(),
+                    protocol_probe_models: BTreeMap::new(),
+                    model_protocol_checks: BTreeMap::new(),
                     cost_multiplier_bps: 10000,
                     declared_multiplier_bps: None,
                     model_cost_multipliers_bps: BTreeMap::new(),
@@ -3741,7 +3826,8 @@ mod tests {
                         capabilities: img_caps,
                         proxy: refract_upstream::AccountProxyConfig::Direct,
                         profile: refract_upstream::ProfileKind::Generic,
-                    },
+            device: None,
+        },
                 },
             );
         }
@@ -3777,6 +3863,7 @@ mod tests {
             web_search_price_per_call_nano: None,
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
+            model_endpoints: Default::default(),
         };
         let mut tenant = TenantRecord {
             id: Uuid::now_v7(),

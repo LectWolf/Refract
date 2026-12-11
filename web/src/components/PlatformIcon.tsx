@@ -5,6 +5,7 @@ export type PlatformKey =
   | 'anthropic'
   | 'openai'
   | 'gemini'
+  | 'antigravity'
   | 'custom'
   | 'image'
   | 'deepseek'
@@ -60,8 +61,8 @@ export const PLATFORM_CATALOG: PlatformSpec[] = [
     activeIconBg: 'bg-orange-500 text-white',
     defaultBaseUrl: 'https://api.anthropic.com',
     accountTypes: [
-      { id: 'claude_code', title: 'Claude Code', subtitle: 'OAuth / Setup Token', authMode: 'oauth', oauthProvider: 'claude', defaultBaseUrl: 'https://api.anthropic.com' },
       { id: 'claude_console', title: 'Claude Console', subtitle: 'API Key', authMode: 'api_key', defaultBaseUrl: 'https://api.anthropic.com' },
+      { id: 'oauth', title: 'Claude 订阅 OAuth', subtitle: 'Pro / Max 订阅（5h/7d）', authMode: 'oauth', oauthProvider: 'claude', defaultBaseUrl: 'https://api.anthropic.com' },
     ],
   },
   {
@@ -88,8 +89,21 @@ export const PLATFORM_CATALOG: PlatformSpec[] = [
     activeIconBg: 'bg-sky-500 text-white',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com',
     accountTypes: [
-      { id: 'gemini_oauth', title: 'OAuth', subtitle: 'Gemini OAuth 授权', authMode: 'oauth', oauthProvider: 'gemini', defaultBaseUrl: 'https://cloudcode-pa.googleapis.com' },
       { id: 'ai_studio', title: 'AI Studio', subtitle: 'Google API Key', authMode: 'api_key', defaultBaseUrl: 'https://generativelanguage.googleapis.com' },
+    ],
+  },
+  {
+    id: 'antigravity',
+    label: 'Antigravity',
+    row: 1,
+    accentText: 'text-fuchsia-600 dark:text-fuchsia-400',
+    badgeCls: 'bg-fuchsia-500/12 text-fuchsia-600 dark:bg-fuchsia-500/15 dark:text-fuchsia-400',
+    activeBorder: 'border-fuchsia-500 bg-fuchsia-500/8',
+    activeIconBg: 'bg-fuchsia-600 text-white',
+    defaultBaseUrl: 'https://cloudcode-pa.googleapis.com',
+    accountTypes: [
+      { id: 'oauth', title: 'Google 订阅 OAuth', subtitle: 'Antigravity / Cloud Code 订阅（5h/每周）', authMode: 'oauth', oauthProvider: 'antigravity', defaultBaseUrl: 'https://cloudcode-pa.googleapis.com' },
+      { id: 'api_key', title: 'API Key', subtitle: 'Gemini v1beta 兼容端点', authMode: 'api_key', defaultBaseUrl: 'https://cloudcode-pa.googleapis.com' },
     ],
   },
   {
@@ -214,7 +228,8 @@ export function resolvePlatformKey(
     return 'openai';
   }
   if (s === 'claude' || s === 'anthropic' || s.includes('anthropic') || s.includes('claude')) return 'anthropic';
-  if (s === 'gemini' || s.includes('gemini')) return 'gemini';
+  if (s === 'antigravity' || s === 'cloud_code' || s === 'cloudcode') return 'antigravity';
+  if (s === 'antigravity' || s.includes('gemini')) return 'gemini';
   if (s === 'kimi' || s === 'moonshot') return 'kimi';
   if (s === 'zhipu' || s === 'glm') return 'zhipu';
   if (s === 'deep_seek' || s === 'deepseek') return 'deepseek';
@@ -231,6 +246,8 @@ const PLATFORM_PILL_CLASSES: Record<PlatformKey, string> = {
     'border-orange-500/30 bg-orange-500/10 text-orange-700 dark:border-orange-400/25 dark:bg-orange-500/15 dark:text-orange-300',
   gemini:
     'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/25 dark:bg-sky-500/15 dark:text-sky-300',
+  antigravity:
+    'border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:border-fuchsia-400/25 dark:bg-fuchsia-500/15 dark:text-fuchsia-300',
   deepseek:
     'border-teal-500/30 bg-teal-500/10 text-teal-700 dark:border-teal-400/25 dark:bg-teal-500/15 dark:text-teal-300',
   kimi:
@@ -301,6 +318,12 @@ export function PlatformIcon({
     gemini: (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor">
         <path d="M12 2l1.89 7.2L21 12l-7.11 2.8L12 22l-1.89-7.2L3 12l7.11-2.8L12 2z" />
+      </svg>
+    ),
+    antigravity: (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+        <path d="M12 3.2l1.62 5.06a3.2 3.2 0 0 0 2.12 2.12L20.8 12l-5.06 1.62a3.2 3.2 0 0 0-2.12 2.12L12 20.8l-1.62-5.06a3.2 3.2 0 0 0-2.12-2.12L3.2 12l5.06-1.62a3.2 3.2 0 0 0 2.12-2.12L12 3.2z" />
+        <circle cx="19" cy="5.2" r="1.5" fill="currentColor" stroke="none" />
       </svg>
     ),
     kimi: (

@@ -6,20 +6,17 @@ import {
   Activity,
   Check,
   CheckCircle2,
-  Copy,
   Cpu,
   Edit3,
-  ExternalLink,
   FlaskConical,
   KeyRound,
-  Loader2,
   Plus,
   RefreshCw,
   Search,
-  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { AccountUsageWindow, BalanceUsageWindows } from '../components/AccountUsageWindow';
+import { AntigravityAccountUsage } from '../components/AntigravityUsageCard';
 import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon } from '../components/PlatformIcon';
@@ -45,6 +42,7 @@ import {
 import { compareAccountNames, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import type { AccountWithHealth, Protocol } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
+import { OAuthBrowserAuthorization } from '../components/OAuthBrowserAuthorization';
 
 interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
@@ -75,6 +73,12 @@ const SELF_PLATFORMS: {
     id: 'gemini',
     label: 'Google Gemini',
     defaultUrl: 'https://generativelanguage.googleapis.com',
+    defaultProtocols: ['gemini_gen_ai', 'gemini_image', 'open_ai_chat'],
+  },
+  {
+    id: 'antigravity',
+    label: 'Antigravity（Google 订阅）',
+    defaultUrl: 'https://cloudcode-pa.googleapis.com',
     defaultProtocols: ['gemini_gen_ai', 'gemini_image', 'open_ai_chat'],
     supportsOAuth: true,
   },
@@ -128,6 +132,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [oauthMode, setOauthMode] = useState<'browser' | 'refresh_token' | 'manual'>('browser');
   const [oauthSessionId, setOauthSessionId] = useState('');
   const [oauthAuthUrl, setOauthAuthUrl] = useState('');
+  const oauthDraftGeneration = useRef(0);
   const [oauthCallbackInput, setOauthCallbackInput] = useState('');
   const [oauthAccess, setOauthAccess] = useState('');
   const [oauthRefresh, setOauthRefresh] = useState('');
@@ -138,6 +143,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [oauthEmail, setOauthEmail] = useState('');
   const [oauthPlanType, setOauthPlanType] = useState('');
   const [oauthSubExpiresAt, setOauthSubExpiresAt] = useState<string | null>(null);
+  const [oauthProjectId, setOauthProjectId] = useState('');
   const [oauthBusy, setOauthBusy] = useState(false);
   const [restrictModels, setRestrictModels] = useState(false);
   const [selectedAllowedModels, setSelectedAllowedModels] = useState<string[]>([]);
@@ -183,27 +189,49 @@ export function MyAccountsPage({ onNotify }: Props) {
     return () => { loadRun.current += 1; };
   }, [load]);
 
-  const hasOAuthAccounts = items.some(
+  const hasAccountUsage = items.some(
     (item) =>
       item.account.credential_kind?.startsWith('oauth') ||
-      item.account.account_type === 'oauth' || item.managed_command_code_balance,
+      item.account.account_type === 'oauth' || item.managed_command_code_balance || item.antigravity_usage,
   );
   const pendingCommandCodeBalance = items.some((row) => row.managed_command_code_balance
     && row.account.enabled && !row.account.last_balance_checked_at);
 
   useEffect(() => {
-    if (!hasOAuthAccounts) return;
+    if (!hasAccountUsage) return;
     const id = window.setInterval(() => {
       void load(true);
     }, pendingCommandCodeBalance ? 5_000 : 60_000);
     return () => window.clearInterval(id);
-  }, [hasOAuthAccounts, load, pendingCommandCodeBalance]);
+  }, [hasAccountUsage, load, pendingCommandCodeBalance]);
 
   useEffect(() => {
     if (!pendingDeleteId) return;
     const t = window.setTimeout(() => setPendingDeleteId(null), 3500);
     return () => window.clearTimeout(t);
   }, [pendingDeleteId]);
+
+  function clearOAuthLink() {
+    oauthDraftGeneration.current += 1;
+    setOauthSessionId('');
+    setOauthAuthUrl('');
+    setOauthCallbackInput('');
+  }
+
+  function resetOAuthDraft() {
+    clearOAuthLink();
+    setOauthBusy(false);
+    setOauthAccess('');
+    setOauthRefresh('');
+    setOauthExpiresAt(null);
+    setOauthAccountId('');
+    setOauthTokenUrl('');
+    setOauthClientId('');
+    setOauthEmail('');
+    setOauthPlanType('');
+    setOauthSubExpiresAt(null);
+    setOauthProjectId('');
+  }
 
   function openCreate() {
     setEditingId(null);
@@ -217,18 +245,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setOauthMode('browser');
     setBaseUrl('https://api.openai.com');
     setApiKey('');
-    setOauthSessionId('');
-    setOauthAuthUrl('');
-    setOauthCallbackInput('');
-    setOauthAccess('');
-    setOauthRefresh('');
-    setOauthExpiresAt(null);
-    setOauthAccountId('');
-    setOauthTokenUrl('');
-    setOauthClientId('');
-    setOauthEmail('');
-    setOauthPlanType('');
-    setOauthSubExpiresAt(null);
+    resetOAuthDraft();
     setRestrictModels(false);
     setSelectedAllowedModels([]);
     setModelSearch('');
@@ -252,15 +269,8 @@ export function MyAccountsPage({ onNotify }: Props) {
     setOauthMode('browser');
     setBaseUrl(acc.runtime.endpoint.base_url || '');
     setApiKey('');
-    setOauthSessionId('');
-    setOauthAuthUrl('');
-    setOauthCallbackInput('');
-    setOauthAccess('');
-    setOauthRefresh('');
+    resetOAuthDraft();
     setOauthExpiresAt(entry.oauth_expires_at ?? null);
-    setOauthAccountId('');
-    setOauthTokenUrl('');
-    setOauthClientId('');
     setOauthEmail(entry.oauth_email || '');
     setOauthPlanType(entry.oauth_plan_type || '');
     setOauthSubExpiresAt(entry.oauth_subscription_expires_at ?? null);
@@ -315,9 +325,12 @@ export function MyAccountsPage({ onNotify }: Props) {
   }
 
   async function handleGenOAuth() {
+    clearOAuthLink();
+    const generation = oauthDraftGeneration.current;
     setOauthBusy(true);
     try {
       const res = await generateUserOAuthUrl({ platform });
+      if (generation !== oauthDraftGeneration.current) return;
       setOauthSessionId(res.session_id);
       setOauthAuthUrl(res.auth_url);
       setOauthTokenUrl(res.token_url);
@@ -327,9 +340,9 @@ export function MyAccountsPage({ onNotify }: Props) {
       }
       onNotify('授权链接已生成，请在浏览器中完成授权后粘贴回调链接或 Code', 'info');
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setOauthBusy(false);
+      if (generation === oauthDraftGeneration.current) setOauthBusy(false);
     }
   }
 
@@ -338,12 +351,14 @@ export function MyAccountsPage({ onNotify }: Props) {
       onNotify('请先生成授权链接并粘贴回调 URL / Code', 'error');
       return;
     }
+    const generation = oauthDraftGeneration.current;
     setOauthBusy(true);
     try {
       const tok = await exchangeUserOAuthCode({
         session_id: oauthSessionId,
         callback_input: oauthCallbackInput.trim(),
       });
+      if (generation !== oauthDraftGeneration.current) return;
       setOauthAccess(tok.access_token);
       setOauthRefresh(tok.refresh_token);
       setOauthExpiresAt(tok.expires_at_epoch_secs);
@@ -353,14 +368,15 @@ export function MyAccountsPage({ onNotify }: Props) {
       setOauthEmail(tok.email || '');
       setOauthPlanType(tok.plan_type || '');
       setOauthSubExpiresAt(tok.subscription_expires_at ?? null);
+      setOauthProjectId(tok.project_id || '');
       if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
       onNotify('OAuth 授权交换成功', 'success');
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setOauthBusy(false);
+      if (generation === oauthDraftGeneration.current) setOauthBusy(false);
     }
   }
 
@@ -369,12 +385,14 @@ export function MyAccountsPage({ onNotify }: Props) {
       onNotify('请先填写 Refresh Token', 'error');
       return;
     }
+    const generation = oauthDraftGeneration.current;
     setOauthBusy(true);
     try {
       const tok = await refreshUserOAuthToken({
         platform,
         refresh_token: oauthRefresh.trim(),
       });
+      if (generation !== oauthDraftGeneration.current) return;
       setOauthAccess(tok.access_token);
       setOauthRefresh(tok.refresh_token);
       setOauthExpiresAt(tok.expires_at_epoch_secs);
@@ -384,14 +402,15 @@ export function MyAccountsPage({ onNotify }: Props) {
       setOauthEmail(tok.email || '');
       setOauthPlanType(tok.plan_type || '');
       setOauthSubExpiresAt(tok.subscription_expires_at ?? null);
+      setOauthProjectId(tok.project_id || '');
       if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
       onNotify('Refresh Token 兑换登录成功', 'success');
     } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
+      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
     } finally {
-      setOauthBusy(false);
+      if (generation === oauthDraftGeneration.current) setOauthBusy(false);
     }
   }
 
@@ -404,19 +423,18 @@ export function MyAccountsPage({ onNotify }: Props) {
       onNotify('请填写上游基准 URL', 'error');
       return;
     }
-    const spec = SELF_PLATFORMS.find((p) => p.id === platform) ?? SELF_PLATFORMS[4];
+    const spec = SELF_PLATFORMS.find((p) => p.id === platform)
+      ?? SELF_PLATFORMS[SELF_PLATFORMS.length - 1];
     let credential: Record<string, unknown> | undefined;
     if (authType === 'oauth') {
       if (oauthAccess.trim()) {
-        const provider =
-          platform === 'anthropic'
-            ? 'claude'
-            : platform === 'gemini'
-              ? 'gemini'
-              : 'chat_gpt_codex';
         credential = {
           kind: 'oauth',
-          provider,
+          provider: platform === 'antigravity'
+            ? 'antigravity'
+            : platform === 'anthropic'
+              ? 'claude'
+              : 'chat_gpt_codex',
           state: {
             access_token: oauthAccess.trim(),
             refresh_token: oauthRefresh.trim(),
@@ -427,6 +445,7 @@ export function MyAccountsPage({ onNotify }: Props) {
             email: oauthEmail.trim() || null,
             plan_type: oauthPlanType.trim() || null,
             subscription_expires_at: oauthSubExpiresAt || null,
+            project_id: oauthProjectId.trim() || null,
           },
         };
       } else if (!editingId) {
@@ -701,6 +720,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                         }
                       }}
                     />
+                    <AntigravityAccountUsage snapshot={entry.antigravity_usage} />
                   </div>
                 </div>
 
@@ -769,7 +789,7 @@ export function MyAccountsPage({ onNotify }: Props) {
               <FormInput
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如：我的 Claude Pro"
+                placeholder="例如：我的 OpenAI 账号"
                 className="input-field h-9.5 px-3 text-xs"
               />
             </div>
@@ -780,7 +800,10 @@ export function MyAccountsPage({ onNotify }: Props) {
               <Select
                 size="sm"
                 value={platform}
+                disabled={oauthBusy}
                 onChange={(next) => {
+                  if (next === platform) return;
+                  resetOAuthDraft();
                   setPlatform(next);
                   const spec = SELF_PLATFORMS.find((p) => p.id === next);
                   if (spec && !editingId && spec.defaultUrl) {
@@ -874,6 +897,8 @@ export function MyAccountsPage({ onNotify }: Props) {
                 className="input-field font-mono-num h-9.5 px-3 text-xs"
               />
             </div>
+          ) : platform !== 'openai' ? (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">现有 OAuth 凭据随账号保留</p>
           ) : (
             <div className="space-y-3 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-3.5 dark:border-white/10 dark:bg-white/[0.03]">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -894,60 +919,21 @@ export function MyAccountsPage({ onNotify }: Props) {
 
               {oauthMode === 'browser' && (
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-neutral-500">
-                      第一步：生成官方 PKCE 授权链接并登录，完成后粘贴回调 URL 或 Code
-                    </span>
+                  <OAuthBrowserAuthorization
+                    providerLabel={SELF_PLATFORMS.find((item) => item.id === platform)?.label ?? ''}
+                    authorizationUrl={oauthAuthUrl}
+                    callback={oauthCallbackInput}
+                    generating={oauthBusy}
+                    onGenerate={() => void handleGenOAuth()}
+                    onChange={setOauthCallbackInput}
+                    onNotify={onNotify}
+                  />
+                  <div className="flex justify-end">
                     <button
                       type="button"
-                      disabled={oauthBusy}
-                      onClick={() => void handleGenOAuth()}
-                      className="btn-secondary h-8 px-3 text-[11px]"
-                    >
-                      {oauthBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3 text-emerald-500" />}
-                      生成授权链接
-                    </button>
-                  </div>
-                  {oauthAuthUrl && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={oauthAuthUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        打开官方授权页完成登录
-                      </a>
-                      <button
-                        type="button"
-                        className="btn-secondary h-7 px-2.5 text-[11px]"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(oauthAuthUrl);
-                            onNotify('授权链接已复制', 'success');
-                          } catch {
-                            onNotify('无法读取剪贴板权限，可右键复制授权链接', 'error');
-                          }
-                        }}
-                      >
-                        <Copy className="h-3 w-3" />
-                        复制链接
-                      </button>
-                    </div>
-                  )}
-                  <div className="flex gap-2">
-                    <FormInput
-                      value={oauthCallbackInput}
-                      onChange={(e) => setOauthCallbackInput(e.target.value)}
-                      placeholder="粘贴授权成功后的完整回调链接或 Code#State"
-                      className="input-field font-mono-num h-8.5 flex-1 px-2.5 text-[11px]"
-                    />
-                    <button
-                      type="button"
-                      disabled={oauthBusy || !oauthSessionId}
+                      disabled={oauthBusy || !oauthSessionId || !oauthCallbackInput.trim()}
                       onClick={() => void handleExchangeOAuth()}
-                      className="btn-primary h-8.5 px-3 text-[11px] disabled:opacity-50"
+                      className="btn-primary h-8.5 px-3 text-[11px]"
                     >
                       换取令牌
                     </button>

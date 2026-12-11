@@ -37,37 +37,35 @@ where
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
+        K: Send + 'static,
+        V: Send + 'static,
+        E: Send + 'static,
+        Fut: Send + 'static,
     {
-        let mut rx_opt = None;
-        let mut tx_owner = None;
-
-        {
+        let mut receiver = {
             let mut guard = self.flights.lock().await;
             if let Some(existing_tx) = guard.get(&key) {
-                rx_opt = Some(existing_tx.subscribe());
+                existing_tx.subscribe()
             } else {
-                let (tx, _rx) = broadcast::channel(1);
+                let (tx, receiver) = broadcast::channel(1);
                 guard.insert(key.clone(), tx.clone());
-                tx_owner = Some(tx);
+                let flights = Arc::clone(&self.flights);
+                let operation = op();
+                // A disconnected caller must not cancel a refresh that may already
+                // have consumed a rotating refresh token at the provider.
+                tokio::spawn(async move {
+                    let result = operation.await;
+                    let mut guard = flights.lock().await;
+                    guard.remove(&key);
+                    let _ = tx.send(result);
+                });
+                receiver
             }
-        }
-
-        if let Some(mut rx) = rx_opt {
-            // Leader is already executing; wait for shared result.
-            return rx
-                .recv()
-                .await
-                .expect("singleflight leader dropped without sending");
-        }
-
-        let tx = tx_owner.expect("tx_owner must exist for leader");
-        let res = op().await;
-        {
-            let mut guard = self.flights.lock().await;
-            guard.remove(&key);
-        }
-        let _ = tx.send(res.clone());
-        res
+        };
+        receiver
+            .recv()
+            .await
+            .expect("singleflight operation ended without sending")
     }
 }
 

@@ -8,7 +8,7 @@ pub mod stream;
 pub mod usage;
 
 pub use capability::{CapabilityFlags, DegradePolicy, DegradeWarning, ReasoningRoundtripPolicy};
-pub use endpoint::{ProtocolEndpointConfig, ProtocolProbeStatus};
+pub use endpoint::{EndpointKind, ProtocolEndpointConfig, ProtocolProbeStatus};
 pub use error::{CanonicalError, ErrorKind, FirstByteBarrier, RetryDisposition};
 pub use protocol::{ExecutionPath, Protocol, RequestKind};
 pub use request::{

@@ -215,7 +215,7 @@ pub fn validate_public_url(raw: &str) -> Result<(), CanonicalError> {
     if valid { Ok(()) } else { Err(CanonicalError::bad_request("自建账号须使用公网 HTTP 或 HTTPS 地址")) }
 }
 
-struct PublicDns;
+pub(crate) struct PublicDns;
 
 impl reqwest::dns::Resolve for PublicDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -245,6 +245,14 @@ impl HttpClientPool {
             clash_nodes: Default::default(),
             public_client: Default::default(),
         }
+    }
+
+    pub(crate) async fn cached_client(&self, key: &str) -> Option<reqwest::Client> {
+        self.clients.read().await.get(key).cloned()
+    }
+
+    pub(crate) async fn store_client(&self, key: String, client: reqwest::Client) {
+        self.clients.write().await.insert(key, client);
     }
 
     pub async fn client_for_public(&self) -> Result<reqwest::Client, CanonicalError> {
@@ -311,10 +319,26 @@ impl HttpClientPool {
         &self,
         cfg: &AccountProxyConfig,
     ) -> Result<reqwest::Client, CanonicalError> {
+        self.client_with_redirect_policy(cfg, true).await
+    }
+
+    pub async fn client_for_oauth(
+        &self,
+        cfg: &AccountProxyConfig,
+    ) -> Result<reqwest::Client, CanonicalError> {
+        self.client_with_redirect_policy(cfg, false).await
+    }
+
+    async fn client_with_redirect_policy(
+        &self,
+        cfg: &AccountProxyConfig,
+        follow_redirects: bool,
+    ) -> Result<reqwest::Client, CanonicalError> {
         let proxy_url = self.resolve_proxy_url(cfg)?;
-        let cache_key = proxy_url
-            .clone()
-            .unwrap_or_else(|| "__direct__".to_string());
+        let cache_key = format!(
+            "{follow_redirects}:{}",
+            proxy_url.as_deref().unwrap_or("__direct__"),
+        );
 
         if let Some(existing) = self.clients.read().await.get(&cache_key).cloned() {
             return Ok(existing);
@@ -324,6 +348,9 @@ impl HttpClientPool {
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30));
+        if !follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
 
         if let Some(url) = proxy_url {
             let proxy = reqwest::Proxy::all(&url).map_err(|e| {

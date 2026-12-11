@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ModelIcon } from '../components/ModelIcon';
+import { ModelProtocolBadges } from '../components/ModelProtocolBadges';
 import {
   PLATFORM_CATALOG,
   PlatformIcon,
@@ -21,6 +22,7 @@ import {
   resolvePlatformKey,
   type PlatformKey,
 } from '../components/PlatformIcon';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Dialog } from '../components/ui/Dialog';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
@@ -32,10 +34,21 @@ import {
   normalizeErrorMessage,
   reorderGroups,
   upsertGroup,
+  adminGroupModelProtocols,
+  adminVerifyGroupModel,
+  type GroupModelCheck,
+  type GroupModelProtocolItem,
 } from '../lib/api';
 import { formatCnyShort, formatMultiplier } from '../lib/format';
 import { sortResolutionTiers } from '../lib/pricing';
-import type { AccountWithHealth, GroupCategory, GroupConfig, ModelPriceRule } from '../lib/types';
+import type {
+  AccountWithHealth,
+  EndpointKind,
+  GroupCategory,
+  GroupConfig,
+  ModelPriceRule,
+} from '../lib/types';
+import { ENDPOINT_KINDS } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
 
 interface ToastAction {
@@ -57,6 +70,11 @@ interface Props {
 interface MappingRow {
   from: string;
   to: string;
+}
+
+interface EndpointRow {
+  model: string;
+  endpoints: EndpointKind[];
 }
 
 export function GroupsPage({
@@ -98,6 +116,19 @@ export function GroupsPage({
 
   const [showMapping, setShowMapping] = useState(false);
   const [gMappingRows, setGMappingRows] = useState<MappingRow[]>([]);
+  const [gEndpointRows, setGEndpointRows] = useState<EndpointRow[]>([]);
+  const [groupModelMatrix, setGroupModelMatrix] = useState<{
+    groupId: string;
+    items: GroupModelProtocolItem[];
+    error?: string;
+  } | null>(null);
+  const [verification, setVerification] = useState<{ groupId: string; model: string; done: number; total: number } | null>(null);
+  const [verifiedModels, setVerifiedModels] = useState<Record<string, {
+    checks?: GroupModelCheck[];
+    error?: string;
+  }>>({});
+  const [manualTestModel, setManualTestModel] = useState('');
+  const [batchConfirmation, setBatchConfirmation] = useState<{ groupId: string; models: string[] } | null>(null);
   const [gFallbackGroupId, setGFallbackGroupId] = useState('');
   const [gModelRoutingRows, setGModelRoutingRows] = useState<{ model: string; accounts: string }[]>([]);
   const [reordering, setReordering] = useState(false);
@@ -258,6 +289,51 @@ export function GroupsPage({
     return catalogModelIds.filter((id) => id.toLowerCase().includes(q));
   }, [catalogModelIds, modelSearch]);
 
+  useEffect(() => {
+    const groupId = priceModalGroup?.id;
+    if (!groupId) return;
+    let cancelled = false;
+    adminGroupModelProtocols(groupId)
+      .then((items) => {
+        if (!cancelled) setGroupModelMatrix({ groupId, items });
+      })
+      .catch((error: Error) => {
+        if (!cancelled) setGroupModelMatrix({ groupId, items: [], error: normalizeErrorMessage(error.message) });
+      });
+    return () => { cancelled = true; };
+  }, [priceModalGroup?.id]);
+
+  async function verifyGroupModels(groupId: string, models: string[], whitelistOnly: boolean) {
+    if (verification || models.length === 0) return;
+    let passed = 0;
+    try {
+      for (const [index, model] of models.entries()) {
+        setVerification({ groupId, model, done: index, total: models.length });
+        const key = `${groupId}:${model}`;
+        try {
+          const { item, checks } = await adminVerifyGroupModel(groupId, model, whitelistOnly);
+          if (checks.length > 0 && checks.every((check) => check.protocol.probe === 'supported')) passed += 1;
+          setVerifiedModels((current) => ({ ...current, [key]: { checks } }));
+          setGroupModelMatrix((current) => current?.groupId !== groupId ? current : {
+            groupId,
+            items: [...current.items.filter((candidate) => candidate.model !== model), item]
+              .sort((a, b) => a.model.localeCompare(b.model)),
+          });
+        } catch (error) {
+          const detail = normalizeErrorMessage((error as Error).message);
+          setVerifiedModels((current) => ({ ...current, [key]: { error: detail } }));
+          if (models.length === 1) {
+            onNotify(detail, 'error');
+            return;
+          }
+        }
+      }
+      onNotify(`协议验证完成，${passed}/${models.length} 个模型全部通过`, passed === models.length ? 'success' : 'info');
+    } finally {
+      setVerification(null);
+    }
+  }
+
   function openCreateModal() {
     setEditingGroupId(null);
     setGName('');
@@ -277,6 +353,7 @@ export function GroupsPage({
     setCustomModelDraft('');
     setShowMapping(false);
     setGMappingRows([]);
+    setGEndpointRows([]);
     setGFallbackGroupId('');
     setGModelRoutingRows([]);
     setModalOpen(true);
@@ -314,6 +391,12 @@ export function GroupsPage({
     const rows = Object.entries(grp.model_mapping ?? {}).map(([from, to]) => ({ from, to }));
     setGMappingRows(rows);
     setShowMapping(rows.length > 0);
+    setGEndpointRows(
+      Object.entries(grp.model_endpoints ?? {}).map(([model, endpoints]) => ({
+        model,
+        endpoints: endpoints ?? [],
+      })),
+    );
     setGFallbackGroupId(grp.fallback_group_id ?? '');
     setGModelRoutingRows(
       Object.entries(grp.model_routing ?? {}).map(([model, ids]) => ({
@@ -422,6 +505,11 @@ export function GroupsPage({
           ? Math.max(0, Math.round((Number(gSearchPriceCny) || 0) * 1_000_000_000))
           : null,
         model_mapping: modelMapping,
+        model_endpoints: Object.fromEntries(
+          gEndpointRows
+            .map((row) => [row.model.trim(), row.endpoints] as const)
+            .filter(([model, kinds]) => Boolean(model) && kinds.length > 0),
+        ),
         system_prompt_enabled: gSysPromptEnabled,
         system_prompt: gSysPrompt,
         enabled: gEnabled,
@@ -663,6 +751,8 @@ export function GroupsPage({
                           type="button"
                           onClick={() => {
                             setGroupModelSearch('');
+                            setManualTestModel('');
+                            setGroupModelMatrix(null);
                             setPriceModalGroup(grp);
                           }}
                           className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 transition hover:bg-emerald-500/20 dark:text-emerald-400"
@@ -1245,6 +1335,91 @@ export function GroupsPage({
             )}
           </div>
 
+          <div className="space-y-2 rounded-xl border border-neutral-200/70 p-3 dark:border-neutral-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-medium">模型端点</div>
+                <div className="text-[11px] text-neutral-400">
+                  声明模型只开放哪些调用端点（如 embeddings 专用）。未列出的模型按默认放行。
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGEndpointRows((prev) => [...prev, { model: '', endpoints: ['chat'] }])}
+                className="btn-secondary h-8 px-2.5 text-[11px]"
+              >
+                <Plus className="h-3 w-3" />
+                添加端点规则
+              </button>
+            </div>
+            {gEndpointRows.length === 0 ? (
+              <div className="text-[11px] text-neutral-400">
+                例如 <code className="font-mono">meta/muse-ember*</code> → Embeddings，表示该模型只能走 /v1/embeddings。
+              </div>
+            ) : (
+              gEndpointRows.map((row, rIdx) => (
+                <div
+                  key={rIdx}
+                  className="space-y-1.5 rounded-lg border border-neutral-200/60 p-2 dark:border-neutral-800"
+                >
+                  <div className="flex items-center gap-2">
+                    <FormInput
+                      value={row.model}
+                      onChange={(e) =>
+                        setGEndpointRows((prev) =>
+                          prev.map((item, i) => (i === rIdx ? { ...item, model: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="模型或通配（如 meta/muse-ember*）"
+                      className="input-field h-8 font-mono text-xs"
+                    />
+                    <Tooltip content="移除规则">
+                      <button
+                        type="button"
+                        onClick={() => setGEndpointRows((prev) => prev.filter((_, i) => i !== rIdx))}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-rose-500 hover:bg-rose-500/10"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </Tooltip>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ENDPOINT_KINDS.map((kind) => {
+                      const active = row.endpoints.includes(kind.id);
+                      return (
+                        <button
+                          key={kind.id}
+                          type="button"
+                          onClick={() =>
+                            setGEndpointRows((prev) =>
+                              prev.map((item, i) =>
+                                i === rIdx
+                                  ? {
+                                      ...item,
+                                      endpoints: active
+                                        ? item.endpoints.filter((k) => k !== kind.id)
+                                        : [...item.endpoints, kind.id],
+                                    }
+                                  : item,
+                              ),
+                            )
+                          }
+                          className={`h-7 rounded-md border px-2 text-[11px] transition ${
+                            active
+                              ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                              : 'border-neutral-200 text-neutral-500 hover:border-neutral-300 dark:border-neutral-800 dark:text-neutral-400'
+                          }`}
+                        >
+                          {kind.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -1278,7 +1453,13 @@ export function GroupsPage({
       >
         {priceModalGroup && (() => {
           const mulRatio = priceModalGroup.rate_multiplier_bps / 10000;
-          const allModels = computeGroupAvailableModels(priceModalGroup);
+          const groupId = priceModalGroup.id;
+          const matrix = groupModelMatrix?.groupId === groupId ? groupModelMatrix : null;
+          const items = matrix?.items ?? null;
+          const allModels = items?.map((item) => item.model) ?? [];
+          const itemsByModel = new Map(items?.map((item) => [item.model, item]));
+          const batchModels = items?.filter((item) => item.batch_eligible)
+            .map((item) => item.model) ?? [];
           const q = groupModelSearch.trim().toLowerCase();
           const filtered = q ? allModels.filter((m) => m.toLowerCase().includes(q)) : allModels;
 
@@ -1299,9 +1480,43 @@ export function GroupsPage({
                 </span>
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 border-y border-neutral-200/80 py-2.5 dark:border-white/10">
+                <form className="flex min-w-0 flex-1 flex-wrap items-center gap-2" onSubmit={(event) => {
+                  event.preventDefault();
+                  if (manualTestModel.trim()) void verifyGroupModels(groupId, [manualTestModel.trim()], false);
+                }}>
+                  <FormInput
+                    value={manualTestModel}
+                    onChange={(event) => setManualTestModel(event.target.value)}
+                    aria-label="手动验证的模型 ID"
+                    placeholder="输入模型 ID"
+                    className="input-field h-8 w-44 min-w-0 text-xs"
+                  />
+                  <button type="submit" disabled={!!verification || !manualTestModel.trim() || priceModalGroup.enabled === false}
+                    className="btn-secondary h-8 px-2.5 text-[11px] disabled:opacity-50">
+                    验证指定模型
+                  </button>
+                </form>
+                <button
+                  type="button"
+                  disabled={!!verification || batchModels.length === 0 || priceModalGroup.enabled === false}
+                  onClick={() => setBatchConfirmation({ groupId, models: batchModels })}
+                  className="btn-secondary h-8 px-2.5 text-[11px] disabled:opacity-50"
+                >
+                  验证白名单{batchModels.length > 0 && `（${batchModels.length}）`}
+                </button>
+              </div>
+              {verification?.groupId === groupId && (
+                <p role="status" className="wrap-anywhere text-neutral-500 dark:text-neutral-400">
+                  正在验证 {verification.done + 1}/{verification.total} · {verification.model}
+                </p>
+              )}
+
               {filtered.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-neutral-200 p-8 text-center text-neutral-400 dark:border-white/10">
-                  当前分组下暂无匹配的可用模型（请确认绑定渠道已启用且已拉取上游模型）。
+                  {matrix?.error ?? (items === null ? '正在加载分组模型…'
+                    : allModels.length === 0 ? '此分组暂无白名单模型，可输入模型 ID 单独验证。'
+                      : '暂无匹配的模型。')}
                 </div>
               ) : (
                 <div className="max-h-[420px] overflow-y-auto rounded-xl border border-neutral-200/80 dark:border-white/10">
@@ -1311,19 +1526,31 @@ export function GroupsPage({
                         <th className="px-3.5 py-2.5 font-medium">模型 ID</th>
                         <th className="px-3 py-2.5 font-medium">对应定价方案</th>
                         <th className="px-3.5 py-2.5 font-medium">最终折后单价</th>
+                        <th className="px-3.5 py-2.5 font-medium">上游验证</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
                       {filtered.map((m) => {
                         const rule = findRuleForModel(m, priceModalGroup);
+                        const item = itemsByModel.get(m);
+                        const protocols = item?.protocols ?? [];
+                        const last = verifiedModels[`${groupId}:${m}`];
+                        const checks = last?.checks?.map((check) => check.protocol) ?? protocols;
+                        const verified = checks.filter((protocol) => protocol.probe === 'supported').length;
+                        const tested = checks.some((protocol) => protocol.probe !== 'untested');
+                        const resultDetails = last?.checks?.filter((check) => check.error)
+                          .map((check) => check.error).filter((message, index, messages) => messages.indexOf(message) === index);
                         return (
                           <tr key={m} className="hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]">
                             <td className="px-3.5 py-2.5">
                               <div className="flex items-center gap-2">
                                 <ModelIcon model={m} size={14} />
-                                <span className="font-mono-num font-medium text-neutral-900 dark:text-neutral-100">
-                                  {m}
-                                </span>
+                                <Tooltip disabled={protocols.length === 0}
+                                  content={<ModelProtocolBadges items={protocols} />}>
+                                  <span className="font-mono-num min-w-0 wrap-anywhere font-medium text-neutral-900 dark:text-neutral-100">
+                                    {m}
+                                  </span>
+                                </Tooltip>
                               </div>
                             </td>
                             <td className="px-3 py-2.5 text-neutral-500 dark:text-neutral-400">
@@ -1332,8 +1559,8 @@ export function GroupsPage({
                                   {rule.name?.trim() || rule.model_id}
                                 </span>
                               ) : (
-                                <span className="rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
-                                  未配置定价
+                                <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                                  {protocols.length > 0 && protocols.every((protocol) => protocol.endpoint === 'embeddings') ? '免费' : '未配置定价'}
                                 </span>
                               )}
                             </td>
@@ -1421,6 +1648,32 @@ export function GroupsPage({
                                 <span className="text-neutral-500">混合计费</span>
                               )}
                             </td>
+                            <td className="px-3.5 py-2.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {(last || tested || protocols.length > 0) && (
+                                  <Tooltip content={
+                                    <div className="space-y-1.5">
+                                      <ModelProtocolBadges items={checks} showVerification />
+                                      {(last?.error || resultDetails?.length) ? <div>{last?.error ?? resultDetails?.join('\n')}</div> : null}
+                                    </div>
+                                  }>
+                                    <span className={`whitespace-nowrap text-[10px] ${verified > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-neutral-500 dark:text-neutral-400'}`}>
+                                      {last?.error ? '未完成' : tested ? `${verified}/${checks.length} 通过` : '未验证'}
+                                    </span>
+                                  </Tooltip>
+                                )}
+                                {item?.batch_eligible && protocols.length === 0 && !last && (
+                                  <span className="text-[10px] text-neutral-500 dark:text-neutral-400">无可用协议</span>
+                                )}
+                                {item?.batch_eligible && (
+                                  <button type="button" aria-label={`验证 ${m}`} disabled={!!verification || priceModalGroup.enabled === false}
+                                    className="btn-secondary h-6 px-1.5 text-[10px] disabled:opacity-50"
+                                    onClick={() => void verifyGroupModels(groupId, [m], true)}>
+                                    {verification?.groupId === groupId && verification.model === m ? '验证中' : '验证'}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
                           </tr>
                         );
                       })}
@@ -1432,6 +1685,17 @@ export function GroupsPage({
           );
         })()}
       </Dialog>
+      <ConfirmDialog
+        open={batchConfirmation !== null}
+        onClose={() => setBatchConfirmation(null)}
+        onConfirm={() => {
+          if (batchConfirmation) void verifyGroupModels(batchConfirmation.groupId, batchConfirmation.models, true);
+        }}
+        title="验证分组白名单"
+        description={`将依次验证 ${batchConfirmation?.models.length ?? 0} 个模型。验证会向上游发送请求，可能产生费用。`}
+        confirmLabel="开始验证"
+        danger={false}
+      />
     </div>
   );
 }

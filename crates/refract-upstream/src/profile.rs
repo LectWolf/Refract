@@ -90,10 +90,21 @@ pub fn compare_codex_versions(a: &str, b: &str) -> Ordering {
 
 /// Formats the canonical Codex TUI `User-Agent` from a version string.
 pub fn build_codex_user_agent(version: &str) -> String {
+    build_codex_user_agent_for(
+        version,
+        "Ubuntu 22.4.0",
+        "x86_64",
+        "xterm-256color",
+    )
+}
+
+/// Same as [`build_codex_user_agent`] but for an explicit device pair, which is
+/// what the per-account [`crate::transport::DeviceProfile`] carries.
+pub fn build_codex_user_agent_for(version: &str, os: &str, arch: &str, terminal: &str) -> String {
     let ver = normalize_codex_client_version(version)
         .filter(|v| compare_codex_versions(v, CODEX_UPSTREAM_MIN_VERSION) != Ordering::Less)
         .unwrap_or_else(|| DEFAULT_CODEX_CLIENT_VERSION.to_string());
-    format!("{CODEX_ORIGINATOR}/{ver}{CODEX_USER_AGENT_SUFFIX}")
+    format!("{CODEX_ORIGINATOR}/{ver} ({os}; {arch}) {terminal}")
 }
 
 /// Returns the active effective Codex client version (`>= 0.144.0`, defaulting to `0.175.0`).
@@ -171,12 +182,53 @@ pub enum ProfileKind {
     ClaudeCode,
     CodexCli,
     Cursor,
+    /// Google Antigravity desktop client (`antigravity/<ver> <goos>/<goarch>`).
+    Antigravity,
 }
 
-/// Injects protocol- and client-specific compatibility headers without polluting Layer 1/2/3.
+/// Claude Code CLI version reported in headers and user agents.
+pub const CLAUDE_CLI_VERSION: &str = "2.1.287";
+
+/// User-Agent the official Claude Code CLI reports; subscription OAuth tokens
+/// are only accepted alongside a CLI-shaped identity.
+pub const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.287 (external, cli)";
+
+/// Applies the Claude Code identity required by subscription OAuth tokens:
+/// the `claude-cli` UA, the OAuth beta flag and `x-app: cli`.
+pub fn apply_claude_oauth_identity(headers: &mut Vec<(String, String)>) {
+    let beta = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let mut flags: Vec<&str> = beta
+        .split(',')
+        .map(str::trim)
+        .filter(|flag| !flag.is_empty())
+        .collect();
+    if !flags.contains(&"oauth-2025-04-20") {
+        flags.insert(0, "oauth-2025-04-20");
+    }
+    let beta = flags.join(",");
+    upsert_header(headers, "user-agent", CLAUDE_CLI_USER_AGENT);
+    upsert_header(headers, "x-app", "cli");
+    upsert_header(headers, "anthropic-beta", &beta);
+}
+
+fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    match headers
+        .iter_mut()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+    {
+        Some(slot) => slot.1 = value.to_string(),
+        None => headers.push((name.to_string(), value.to_string())),
+    }
+}
+
 pub fn apply_profile_headers(
     profile: ProfileKind,
     protocol: Protocol,
+    device: &crate::transport::DeviceProfile,
     headers: &mut Vec<(String, String)>,
 ) {
     if protocol == Protocol::AnthropicMessages
@@ -189,7 +241,11 @@ pub fn apply_profile_headers(
 
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
         let ua = match (profile, protocol) {
-            (_, Protocol::OpenAiResponses) | (ProfileKind::CodexCli, _) => current_codex_user_agent(),
+            (ProfileKind::Antigravity, _) => {
+                crate::antigravity::user_agent(crate::antigravity::default_device())
+            }
+            (ProfileKind::ClaudeCode, _) => device.claude_user_agent(),
+            (_, Protocol::OpenAiResponses) | (ProfileKind::CodexCli, _) => device.codex_user_agent(),
             _ => "Refract-Gateway/1.0".to_string(),
         };
         headers.push(("user-agent".to_string(), ua));
@@ -215,11 +271,20 @@ pub fn apply_profile_headers(
                     headers.push(("originator".to_string(), CODEX_ORIGINATOR.to_string()));
                 }
                 if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("version")) {
-                    headers.push(("version".to_string(), current_codex_client_version()));
+                    headers.push(("version".to_string(), device.cli_version.clone()));
                 }
             }
         }
         ProfileKind::Cursor => {}
+        ProfileKind::Antigravity => {
+            // Device-specific UA/metadata is re-applied by the driver once the
+            // account's pinned device is known; this is the safe default.
+            crate::antigravity::apply_fingerprint_headers(
+                headers,
+                crate::antigravity::default_device(),
+                false,
+            );
+        }
     }
 }
 

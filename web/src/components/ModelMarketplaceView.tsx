@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Check,
-  Copy,
+  Database,
   Image as ImageIcon,
   Layers,
   Search,
@@ -16,9 +16,11 @@ import {
   formatMultiplierBadge,
   sortResolutionTiers,
 } from '../lib/pricing';
-import type { ModelPriceRule, PublicCatalog, PublicCatalogModel } from '../lib/types';
+import type { ModelPriceRule, PublicCatalog } from '../lib/types';
 import { HoverCard } from './HoverCard';
 import { ModelIcon } from './ModelIcon';
+import { ModelProtocolBadges } from './ModelProtocolBadges';
+import { Tooltip } from './ui/Tooltip';
 import { PlatformIcon } from './PlatformIcon';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { LoadingSkeleton } from './ui/LoadingSkeleton';
@@ -310,7 +312,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [search, setSearch] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<'all' | 'chat' | 'image'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'chat' | 'image' | 'embedding'>('all');
   const [selectedGroupSlug, setSelectedGroupSlug] = useState<string>('');
 
   useEffect(() => {
@@ -336,34 +338,30 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const activeMultiplierRatio = activeGroup ? activeGroup.rate_multiplier_bps / 10000 : 1;
 
   const filteredModels = useMemo(() => {
-    const list = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
+    const priced = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
       (!rule.group_ids?.length || (activeGroup?.id != null && rule.group_ids.includes(activeGroup.id))));
-    const availSet = activeGroup ? new Set(activeGroup.available_models ?? []) : null;
-    const applicable = list.filter((m: PublicCatalogModel) => {
-      if (availSet) {
-        const covered = [m.model_id, ...(m.rule.model_aliases ?? [])];
-        if (!covered.some((id) => availSet.has(id))) return false;
-      }
-      const q = search.trim().toLowerCase();
-      if (q) {
-        const aliasHit = (m.rule.model_aliases ?? []).some((a) => a.toLowerCase().includes(q));
-        const nameHit = (m.rule.name ?? '').toLowerCase().includes(q);
-        if (
-          !m.model_id.toLowerCase().includes(q) &&
-          !m.vendor.toLowerCase().includes(q) &&
-          !aliasHit &&
-          !nameHit
-        ) {
-          return false;
-        }
-      }
-      if (categoryFilter === 'chat' && m.category === 'image') return false;
-      if (categoryFilter === 'image' && m.category !== 'image') return false;
-      return true;
-    });
-    const groupModels = new Set(applicable.filter(({ rule }) => rule.group_ids?.length)
+    const groupModels = new Set(priced.filter(({ rule }) => rule.group_ids?.length)
       .flatMap(({ model_id, rule }) => [model_id, ...(rule.model_aliases ?? [])]));
-    return applicable.filter(({ model_id, rule }) => rule.group_ids?.length || !groupModels.has(model_id));
+    const list = [
+      ...priced.filter(({ model_id, rule }) => rule.group_ids?.length || !groupModels.has(model_id)),
+      ...(activeGroup?.unpriced_models ?? []).map((model) => ({ ...model, rule: null })),
+    ];
+    const available = activeGroup ? new Set(activeGroup.available_models ?? []) : null;
+    const query = search.trim().toLowerCase();
+    return list.flatMap((item) => {
+      const ids = [...new Set([item.model_id, ...(item.rule?.model_aliases ?? [])])]
+        .filter((id) => !available || available.has(id));
+      if (ids.length === 0) return [];
+      const entries = ids.map((id) => ({ id, protocols: activeGroup?.model_protocols?.[id] ?? [] }));
+      const vectorOnly = entries.every(({ protocols }) => protocols.length > 0
+        && protocols.every((protocol) => protocol.endpoint === 'embeddings'));
+      const category = vectorOnly ? 'embedding' : item.category;
+      const matches = [item.model_id, item.rule?.name ?? '', item.vendor, ...ids]
+        .some((value) => value.toLowerCase().includes(query));
+      if (!matches || (categoryFilter === 'chat' && ['image', 'embedding'].includes(category))
+        || (categoryFilter !== 'all' && categoryFilter !== 'chat' && categoryFilter !== category)) return [];
+      return [{ ...item, category, entries }];
+    });
   }, [catalog, search, categoryFilter, activeGroup]);
 
   const copyText = (id: string, text: string) => {
@@ -423,6 +421,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
               { value: 'all', label: '全部' },
               { value: 'chat', label: '对话推理' },
               { value: 'image', label: '图像生成' },
+              { value: 'embedding', label: '向量' },
             ]}
           />
         </div>
@@ -470,68 +469,60 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
         <div className="surface-card rounded-2xl p-10 text-center text-xs text-neutral-500 dark:text-neutral-400">
           {activeGroup && (activeGroup.available_models?.length ?? 0) === 0
             ? `分组「${activeGroup.name}」下暂无绑定可用模型，请先在「渠道管理」中为其配置上游渠道并同步模型。`
-            : '当前没有匹配的已启用定价模型。'}
+            : '当前没有匹配的模型。'}
         </div>
       ) : (
         <div key={selectedGroupSlug} className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
           {filteredModels.map((item, idx) => (
             <motion.div
-              key={item.rule.id || item.model_id}
+              key={item.rule?.id || item.model_id}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.24, delay: Math.min(idx * 0.04, 0.25) }}
               className="surface-card flex flex-col justify-between rounded-2xl p-5 transition hover:-translate-y-0.5"
             >
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <VendorBadge vendor={item.vendor} />
-                      <span className="inline-flex items-center gap-1 text-[11px] text-neutral-400">
-                        {item.category === 'image' ? (
-                          <ImageIcon className="h-3 w-3" />
-                        ) : (
-                          <Activity className="h-3 w-3" />
-                        )}
-                        {item.category === 'image' ? '生图' : '文本/多模态'}
-                      </span>
-                    </div>
-                    <h3 className="mt-2.5 flex items-center gap-2 truncate text-base font-semibold text-neutral-900 dark:text-white">
-                      <ModelIcon model={item.model_id} size={18} />
-                      <span className="truncate">{item.rule.name?.trim() || item.model_id}</span>
-                    </h3>
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {[item.model_id, ...(item.rule.model_aliases ?? [])].filter((id) => !activeGroup || activeGroup.available_models?.includes(id)).map((alias) => (
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <VendorBadge vendor={item.vendor} />
+                  <span className="inline-flex items-center gap-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {item.category === 'image' ? <ImageIcon className="h-3 w-3" />
+                      : item.category === 'embedding' ? <Database className="h-3 w-3" />
+                        : <Activity className="h-3 w-3" />}
+                    {item.category === 'image' ? '生图' : item.category === 'embedding' ? '向量' : '文本/多模态'}
+                  </span>
+                </div>
+                <h3 className="mt-2.5 flex items-center gap-2 text-base font-semibold text-neutral-900 dark:text-white">
+                  <ModelIcon model={item.model_id} size={18} />
+                  <span className="min-w-0 wrap-anywhere">{item.rule?.name?.trim() || item.model_id}</span>
+                </h3>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {item.entries.map(({ id, protocols }) => {
+                    const copyId = `${item.rule?.id ?? item.model_id}-${id}`;
+                    return (
+                      <Tooltip
+                        key={id}
+                        className="max-w-full"
+                        disabled={protocols.length === 0}
+                        content={<ModelProtocolBadges items={protocols} />}
+                      >
                         <button
                           type="button"
-                          key={alias}
-                          onClick={() => copyText(`alias-${item.model_id}-${alias}`, alias)}
-                          aria-label={`复制模型 ID ${alias}`}
-                          className="font-mono-num min-w-0 max-w-full rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-left text-[10px] wrap-anywhere text-neutral-500 transition hover:border-emerald-500/50 hover:text-emerald-700 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400 dark:hover:text-emerald-300"
+                          onClick={() => copyText(copyId, id)}
+                          aria-label={`复制模型 ID ${id}`}
+                          className="font-mono-num max-w-full rounded border border-neutral-200/80 bg-neutral-50 px-1.5 py-0.5 text-left text-[10px] wrap-anywhere text-neutral-500 transition hover:border-emerald-500/50 hover:text-emerald-700 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400 dark:hover:text-emerald-300"
                         >
-                          {alias}
-                          {copiedId === `alias-${item.model_id}-${alias}` && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
+                          {id}
+                          {copiedId === copyId && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
                         </button>
-                      ))}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => copyText(`model-${item.model_id}`, item.model_id)}
-                    aria-label="复制模型 ID"
-                    className="rounded-lg p-1.5 text-neutral-400 transition hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-white/8 dark:hover:text-neutral-100"
-                  >
-                    {copiedId === `model-${item.model_id}` ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-500" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                  </button>
+                      </Tooltip>
+                    );
+                  })}
                 </div>
               </div>
 
               <div className="mt-4">
-                <ModelPriceSummary rule={item.rule} multiplierRatio={activeMultiplierRatio} />
+                {item.rule ? <ModelPriceSummary rule={item.rule} multiplierRatio={activeMultiplierRatio} />
+                  : <span className="text-xs text-neutral-500 dark:text-neutral-400">免费</span>}
               </div>
             </motion.div>
           ))}

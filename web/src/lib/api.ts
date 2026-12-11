@@ -1,5 +1,6 @@
 import type {
   AccountAdminRecord,
+  AntigravityUsageSnapshot,
   AccountCostSettings,
   AccountProxyConfig,
   AccountTestResult,
@@ -587,11 +588,39 @@ export async function upsertGroup(payload: {
   enabled?: boolean;
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
+  model_endpoints?: Record<string, import('./types').EndpointKind[]>;
 }): Promise<GroupConfig> {
   return apiFetch('/admin/groups', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export interface GroupModelProtocolItem {
+  model: string;
+  protocols: import('./types').ModelProtocolSupport[];
+  endpoints: import('./types').EndpointKind[] | null;
+  batch_eligible: boolean;
+}
+
+/** Per-model protocol matrix for a group (which protocols, and which are translated). */
+export async function adminGroupModelProtocols(id: string): Promise<GroupModelProtocolItem[]> {
+  const res = await apiFetch<{ items: GroupModelProtocolItem[] }>(
+    `/admin/groups/${encodeURIComponent(id)}/model-protocols`,
+  );
+  return res.items ?? [];
+}
+
+export interface GroupModelCheck {
+  protocol: import('./types').ModelProtocolSupport;
+  error: string | null;
+}
+
+export function adminVerifyGroupModel(id: string, model: string, whitelistOnly: boolean) {
+  return apiFetch<{ item: GroupModelProtocolItem; checks: GroupModelCheck[] }>(
+    `/admin/groups/${encodeURIComponent(id)}/model-protocols`,
+    { method: 'POST', body: JSON.stringify({ model, whitelist_only: whitelistOnly }) },
+  );
 }
 
 export async function deleteGroup(id: string): Promise<{ deleted: string }> {
@@ -932,6 +961,9 @@ export interface OAuthTokenExchangeResult {
   email?: string | null;
   plan_type?: string | null;
   subscription_expires_at?: string | null;
+  project_id?: string | null;
+  device_os?: string | null;
+  device_arch?: string | null;
   default_base_url?: string | null;
 }
 
@@ -946,6 +978,7 @@ export async function generateOAuthUrl(payload: {
   redirect_uri: string;
   token_url: string;
   client_id: string;
+  provider?: string;
   default_base_url?: string;
 }> {
   return apiFetch('/admin/oauth/generate-url', {
@@ -1005,6 +1038,10 @@ export async function getAccountResetCredits(id: string, signal?: AbortSignal): 
   expirations: string[];
 }> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/quota-reset-credits`, { signal });
+}
+
+export function getAntigravityUsage(signal: AbortSignal): Promise<{ snapshot: AntigravityUsageSnapshot | null }> {
+  return apiFetch('/admin/antigravity/usage', { signal, cache: 'no-store' });
 }
 
 export async function replaceAccountOAuth(id: string, provider: string, token: OAuthTokenExchangeResult): Promise<void> {
@@ -1391,6 +1428,10 @@ export async function refreshClashSubscription(id: string): Promise<ClashSubscri
 
 export async function getUserProfile(): Promise<UserProfileData> {
   return apiFetch('/api/user/profile', {}, 'user');
+}
+
+export function getWalletSummary(): Promise<{ balance_nano_cny: number; today_nano_cny: number }> {
+  return apiFetch('/api/user/wallet-summary', {}, 'user');
 }
 
 export async function listUserLogs(limit = 50): Promise<ChargeLogItem[]> {
