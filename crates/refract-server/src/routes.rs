@@ -1017,7 +1017,8 @@ fn group_model_accounts<'a>(
 
 fn account_routes_embeddings(account: &AccountAdminRecord) -> bool {
     let protocols = &account.runtime.endpoint.enabled_protocols;
-    !is_codex_backend_url(&account.runtime.endpoint.base_url)
+    !refract_upstream::is_command_code_endpoint(&account.runtime.endpoint.base_url)
+        && !is_codex_backend_url(&account.runtime.endpoint.base_url)
         && (protocols.is_empty() || protocols.contains(&Protocol::OpenAiChat)
             || protocols.contains(&Protocol::OpenAiResponses))
 }
@@ -1101,8 +1102,7 @@ fn model_protocol_routes<'a>(
     let mut routes = Vec::new();
     for ingress in Protocol::ALL {
         let kind = EndpointKind::for_ingress(ingress);
-        if ingress == Protocol::GeminiImage
-            || (kind == EndpointKind::Image && !image_priced)
+        if (kind == EndpointKind::Image && !image_priced)
             || (kind != EndpointKind::Image && image_only)
             || !group.allows_endpoint(model, kind)
         {
@@ -1121,7 +1121,9 @@ fn model_protocol_routes<'a>(
                 upstream = std::iter::once(ingress).chain(protocols.iter().copied())
                     .find(|candidate| protocols.contains(candidate) && endpoint.enabled_protocols.contains(candidate))?;
             }
-            (ingress.is_image() == upstream.is_image()).then_some(ModelProtocolRoute {
+            (ingress.is_image() == upstream.is_image()
+                && (ingress != Protocol::GeminiImage || upstream == Protocol::GeminiImage))
+                .then_some(ModelProtocolRoute {
                 ingress: Some(ingress), upstream: Some(upstream), account, upstream_model,
             })
         }));
@@ -1637,6 +1639,20 @@ async fn handle_gemini(
         .unwrap_or((model_action.as_str(), "generateContent"));
     let stream = action.starts_with("streamGenerateContent");
     let client_ip = extract_client_ip(&headers, peer);
+    if !stream && serde_json::from_slice::<Value>(&body).is_ok_and(|value| {
+        value.get("generationConfig").or_else(|| value.get("generation_config"))
+            .and_then(|config| config.get("responseModalities").or_else(|| config.get("response_modalities")))
+            .and_then(Value::as_array)
+            .is_some_and(|modalities| modalities.iter().any(|modality| modality == "IMAGE"))
+    }) {
+        let outcome = match ImageRequest::parse_gemini(model.to_owned(), body) {
+            Ok(request) => execute_prepared_image_with_ip(
+                state, key_snap, Protocol::GeminiImage, request, Some(client_ip),
+            ).await,
+            Err(error) => Err(error),
+        };
+        return image_http_response(outcome, Protocol::GeminiImage);
+    }
     execute_chat_request_full(
         state,
         key_snap,
@@ -7427,7 +7443,8 @@ async fn verify_group_model_upstream(
         let edit = price.is_some_and(|price| price.image_operation == Some(refract_ir::ImageOperation::Edit));
         let size = price.filter(|price| price.strict_resolution)
             .and_then(|price| ["1k", "1.5k", "2k", "3k", "4k"].into_iter()
-                .find(|tier| price.resolution_price(tier).is_some()));
+                .find(|tier| price.resolution_price(tier).is_some()))
+            .and_then(crate::pipeline::image_tier_dimensions);
         let prompt = "A green circle on a white background";
         let mut body = json!({"model": model, "prompt": prompt, "n": 1});
         if let Some(size) = size {

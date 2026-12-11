@@ -37,10 +37,10 @@
 
 网关侧要能命中，三处都要齐：
 
-1. 渠道（账号）的 `upstream_models` 或 `allowed_models` 含 `meta/muse-ember`、`meta/muse-ember-1.1`（或写通配 `meta/muse-ember*`）；
+1. 渠道（账号）的 `upstream_models` 或 `allowed_models` 含 `text-embedding-3-small`、`text-embedding-3-large`（或写通配 `text-embedding-*`）；
 2. 该渠道要启用 `open_ai_chat`（embeddings 走 OpenAI 兼容路径，没有独立的 embedding 协议）；
 3. **分组 `supported_models` 必须放行这两个模型**——这是最常见的“暂无可用 Embedding 渠道”来源，分组没放行时连候选都进不来。
-4. 若上游模型名与网关对外名不同，用 `model_mapping: {"meta/muse-ember*": "<上游名>"}`。
+4. 若上游模型名与网关对外名不同，用 `model_mapping: {"text-embedding-*": "<上游名>"}`。
 
 免费模型没有价格行时成本按 0 计，不会因为缺价直接 402；chat 侧缺价仍会报 `ModelPriceNotConfigured`，两条路径互不影响。
 
@@ -83,7 +83,7 @@ Web 侧：`PLATFORM_CATALOG` 的 anthropic 增加 `Claude 订阅 OAuth` 账号�
 
 ## 补充：分组模型端点（2026-12-11）
 
-embeddings 复用 `open_ai_chat` 协议，所以「这个模型只能走 embeddings」以前无处表达。现在分组有 `model_endpoints`：`{"meta/muse-ember*": ["embeddings"]}`。语义与生效位置见 [group-model-endpoints.md](group-model-endpoints.md)。
+embeddings 复用 `open_ai_chat` 协议，所以「这个模型只能走 embeddings」以前无处表达。现在分组有 `model_endpoints`：`{"text-embedding-*": ["embeddings"]}`。语义与生效位置见 [group-model-endpoints.md](group-model-endpoints.md)。
 
 同时把 503 拆成可诊断的三种：
 

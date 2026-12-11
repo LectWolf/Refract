@@ -231,7 +231,7 @@ impl EndpointKind {
         let id = model.rsplit('/').next().unwrap_or(&model);
         let embedding_token = id.split(['-', '_', '.', ':'])
             .any(|part| matches!(part, "embed" | "embedding" | "embeddings"));
-        if embedding_token || ["muse-ember", "bge-", "gte-", "voyage-"]
+        if embedding_token || ["bge-", "gte-", "voyage-"]
             .iter().any(|prefix| id.starts_with(prefix))
         {
             return Some(Self::Embeddings);

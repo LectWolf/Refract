@@ -1354,7 +1354,7 @@ export function GroupsPage({
             </div>
             {gEndpointRows.length === 0 ? (
               <div className="text-[11px] text-neutral-400">
-                例如 <code className="font-mono">meta/muse-ember*</code> → Embeddings，表示该模型只能走 /v1/embeddings。
+                例如 <code className="font-mono">text-embedding-*</code> → Embeddings，表示该模型只能走 /v1/embeddings。
               </div>
             ) : (
               gEndpointRows.map((row, rIdx) => (
@@ -1370,7 +1370,7 @@ export function GroupsPage({
                           prev.map((item, i) => (i === rIdx ? { ...item, model: e.target.value } : item)),
                         )
                       }
-                      placeholder="模型或通配（如 meta/muse-ember*）"
+                      placeholder="模型或通配（如 text-embedding-*）"
                       className="input-field h-8 font-mono text-xs"
                     />
                     <Tooltip content="移除规则">

@@ -76,11 +76,17 @@ impl ImageForm {
         self.parts.iter().filter(|part| part.is_reference()).count() as u32
     }
 
-    pub async fn encode_with_model(&self, model: &str) -> Result<(Bytes, String), CanonicalError> {
+    pub async fn encode_for_upstream(
+        &self,
+        model: &str,
+        size: Option<&str>,
+    ) -> Result<(Bytes, String), CanonicalError> {
         let mut form = Form::new();
         for field in &self.parts {
             let part = if field.is_text("model") {
                 Part::text(model.to_owned())
+            } else if field.is_text("size") && let Some(size) = size {
+                Part::text(size.to_owned())
             } else {
                 let mut part = Part::stream(field.data.clone());
                 if let Some(filename) = &field.filename {

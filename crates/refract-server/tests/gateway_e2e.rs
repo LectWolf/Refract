@@ -151,7 +151,7 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
             .part("image[]", image())
             .text("model", "edit-fixture")
             .part("image[]", image())
-            .text("size", "1024x1024");
+            .text("size", "1K");
         let content_type = format!("multipart/form-data; boundary=\"{}\"", form.boundary());
         let mut stream = Box::pin(form.into_stream());
         let mut body = BytesMut::new();
@@ -1484,8 +1484,8 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
     assert_eq!(exp_resp.status(), StatusCode::OK);
 }
 
-/// The online gateway exposes free embedding models (`meta/muse-ember`,
-/// `meta/muse-ember-1.1`) behind the plain OpenAI-compatible endpoint; routing must
+/// The gateway supports embedding model aliases (`text-embedding-3-large`,
+/// `text-embedding-3-large-v2`) behind the plain OpenAI-compatible endpoint; routing must
 /// honour the account model mapping and forward upstream errors verbatim.
 #[tokio::test]
 async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() {
@@ -1539,11 +1539,11 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
             "enabled_protocols": ["open_ai_chat"],
             "upstream_models": [
                 "provider/embed-fixture", "provider/embed-reject",
-                "meta/muse-ember", "meta/muse-ember-1.1"
+                "text-embedding-3-large", "text-embedding-3-large-v2"
             ],
             "model_mapping": {
-                "meta/muse-ember*": "provider/embed-fixture",
-                "muse-reject": "provider/embed-reject"
+                "text-embedding-3-large*": "provider/embed-fixture",
+                "embedding-reject": "provider/embed-reject"
             },
             "credential": {"kind": "api_key", "key": "fixture-key"}
         })),
@@ -1555,7 +1555,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
     }
 
-    for model in ["meta/muse-ember", "meta/muse-ember-1.1"] {
+    for model in ["text-embedding-3-large", "text-embedding-3-large-v2"] {
         let response = app.clone().oneshot(
             Request::post("/v1/embeddings")
                 .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
@@ -1581,7 +1581,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         Request::post("/v1/embeddings")
             .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
             .header("Content-Type", "application/json")
-            .body(Body::from(json!({"model": "muse-reject", "input": "x"}).to_string()))
+            .body(Body::from(json!({"model": "embedding-reject", "input": "x"}).to_string()))
             .unwrap(),
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1601,7 +1601,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert!(body.contains("没有渠道声明模型"), "{body}");
 
     // A group may declare which endpoints a model is served on. Pinning
-    // `muse-reject` to chat must reject embeddings before any upstream call.
+    // `embedding-reject` to chat must reject embeddings before any upstream call.
     let response = app.clone().oneshot(
         Request::post("/admin/groups")
             .header("Authorization", "Bearer admin-secret")
@@ -1613,8 +1613,8 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
                 "supported_models": [], "restrict_models": false,
                 "fallback_protocols": ["open_ai_chat"],
                 "model_endpoints": {
-                    "meta/muse-ember*": ["embeddings"],
-                    "muse-reject": ["chat"]
+                    "text-embedding-3-large*": ["embeddings"],
+                    "embedding-reject": ["chat"]
                 }
             }).to_string()))
             .unwrap(),
@@ -1625,7 +1625,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         Request::post("/v1/embeddings")
             .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
             .header("Content-Type", "application/json")
-            .body(Body::from(json!({"model": "muse-reject", "input": "x"}).to_string()))
+            .body(Body::from(json!({"model": "embedding-reject", "input": "x"}).to_string()))
             .unwrap(),
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -1633,7 +1633,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert!(body.contains("未为模型"), "{body}");
 
     // The embeddings-only declaration is visible to clients as the `embedding`
-    // category, so `meta/muse-ember` is discoverable without a price rule.
+    // category, so `text-embedding-3-large` is discoverable without a price rule.
     let response = app.clone().oneshot(
         Request::get("/v1/models")
             .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
@@ -1643,9 +1643,9 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
     let models = body["data"].as_array().unwrap();
-    let muse = models.iter().find(|m| m["id"] == "meta/muse-ember")
-        .unwrap_or_else(|| panic!("meta/muse-ember must be advertised: {body}"));
-    assert_eq!(muse["category"], "embedding");
+    let embedding = models.iter().find(|m| m["id"] == "text-embedding-3-large")
+        .unwrap_or_else(|| panic!("text-embedding-3-large must be advertised: {body}"));
+    assert_eq!(embedding["category"], "embedding");
     let embedding_protocol = json!([{
         "protocol": "open_ai_embeddings",
         "endpoint": "embeddings",
@@ -1653,16 +1653,16 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         "upstream_protocol": "open_ai_embeddings",
         "probe": "untested"
     }]);
-    assert_eq!(muse["protocols"], embedding_protocol);
+    assert_eq!(embedding["protocols"], embedding_protocol);
     let response = app.oneshot(
         Request::get("/api/public/catalog").body(Body::empty()).unwrap(),
     ).await.unwrap();
     let catalog: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
     let group = catalog["groups"].as_array().unwrap().iter()
         .find(|group| group["slug"] == "free").unwrap();
-    assert_eq!(group["model_protocols"]["meta/muse-ember"], embedding_protocol);
+    assert_eq!(group["model_protocols"]["text-embedding-3-large"], embedding_protocol);
     assert!(group["unpriced_models"].as_array().unwrap().iter()
-        .any(|model| model["model_id"] == "meta/muse-ember"));
+        .any(|model| model["model_id"] == "text-embedding-3-large"));
     upstream.abort();
 }
 

@@ -4019,7 +4019,34 @@ pub(crate) struct ImageRequest {
     billing: ImageRequestBillingMeta,
 }
 
+pub(crate) fn image_tier_dimensions(tier: &str) -> Option<&'static str> {
+    match tier {
+        "1k" => Some("1024x1024"),
+        "1.5k" => Some("1536x1536"),
+        "2k" => Some("2048x2048"),
+        "3k" => Some("3072x3072"),
+        "4k" => Some("4096x4096"),
+        _ => None,
+    }
+}
+
 impl ImageRequest {
+    pub(crate) fn parse_gemini(model: String, raw_body: Bytes) -> Result<Self, CanonicalError> {
+        let image = refract_codec::registry::image_codec(Protocol::GeminiImage)?
+            .decode_image_request(&raw_body)?;
+        Ok(Self {
+            model,
+            raw_body,
+            form: None,
+            edit: !image.input_images.is_empty(),
+            billing: ImageRequestBillingMeta {
+                reference_image_count: image.input_images.len() as u32,
+                size: image.size,
+                quality: image.quality,
+            },
+        })
+    }
+
     pub async fn parse(
         raw_body: Bytes,
         content_type: Option<&str>,
@@ -4085,20 +4112,34 @@ impl ImageRequest {
         execution_path: ExecutionPath,
         model: String,
         force_edit: bool,
+        resolution_tier: Option<&str>,
     ) -> Result<UpstreamCall, CanonicalError> {
         let mut extra_headers = Vec::new();
+        let size = resolution_tier
+            .filter(|tier| self.billing.size.as_deref().is_some_and(|value| value.eq_ignore_ascii_case(tier)))
+            .and_then(image_tier_dimensions);
         let raw_body = match &self.form {
             Some(form) if execution_path == ExecutionPath::IrPath => form.to_image_json(&model)?,
             Some(form) => {
-                let (body, content_type) = if form.text("model") == Some(model.as_str()) {
+                let (body, content_type) = if form.text("model") == Some(model.as_str()) && size.is_none() {
                     (self.raw_body.clone(), form.content_type.clone())
                 } else {
-                    form.encode_with_model(&model).await?
+                    form.encode_for_upstream(&model, size).await?
                 };
                 extra_headers.push(("Content-Type".to_owned(), content_type));
                 body
             }
-            None if model != self.model => rewrite_body_model(&self.raw_body, &model),
+            None if ingress == Protocol::GeminiImage && execution_path == ExecutionPath::FastPath =>
+                self.raw_body.clone(),
+            None if size.is_some() => {
+                let mut body: Value = serde_json::from_slice(&self.raw_body)
+                    .map_err(|error| CanonicalError::bad_request(error.to_string()))?;
+                body["model"] = json!(model);
+                body["size"] = json!(size);
+                Bytes::from(body.to_string())
+            }
+            None if model != self.model || ingress == Protocol::GeminiImage =>
+                rewrite_body_model(&self.raw_body, &model),
             None => self.raw_body.clone(),
         };
         Ok(UpstreamCall {
@@ -4172,7 +4213,7 @@ async fn try_self_accounts_image(
         let mapped = acc.model_mapping.get(model).cloned();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
         let call_started = Instant::now();
-        let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model, false).await {
+        let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model, false, None).await {
             Ok(call) => state.driver.send_image(&runtime, call).await,
             Err(err) => Err(err),
         };
@@ -4468,6 +4509,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
             decision.execution_path,
             upstream_model.clone(),
             edit_only,
+            resolution_tier,
         ).await?;
 
         let call_started = Instant::now();

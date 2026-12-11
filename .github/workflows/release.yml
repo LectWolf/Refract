@@ -48,6 +48,11 @@ jobs:
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
 
+      - name: Resolve shared build cache
+        id: build-cache
+        shell: bash
+        run: echo "ref=${REGISTRY}/${GITHUB_REPOSITORY,,}:build-cache" >> "$GITHUB_OUTPUT"
+
       - name: Build and push image
         id: image
         uses: docker/build-push-action@v6
@@ -57,8 +62,8 @@ jobs:
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ steps.build-cache.outputs.ref }}
+          cache-to: type=registry,ref=${{ steps.build-cache.outputs.ref }},mode=max,ignore-error=true
 
   release:
     name: Package Image Artifacts & Publish Release

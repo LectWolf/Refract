@@ -145,7 +145,7 @@ pub struct GroupConfig {
     pub fallback_group_id: Option<String>,
     /// Per-model endpoint allowlist (model pattern -> allowed [`EndpointKind`]s).
     /// Empty = unrestricted; a matching pattern restricts that model to the listed
-    /// endpoints (`meta/muse-ember*: [embeddings]` means "embeddings only").
+    /// endpoints (`text-embedding-*: [embeddings]` means "embeddings only").
     #[serde(default)]
     pub model_endpoints: BTreeMap<String, Vec<EndpointKind>>,
 }
@@ -189,31 +189,34 @@ mod tests {
     fn endpoint_policy_is_open_until_a_model_is_declared() {
         let open = group_with(&[]);
         // No config needed: the model id already says it is an embedding model.
-        assert!(open.allows_endpoint("meta/muse-ember", EndpointKind::Embeddings));
-        assert!(!open.allows_endpoint("meta/muse-ember", EndpointKind::Chat));
+        assert!(open.advertises_embeddings("text-embedding-3-small"));
+        assert!(!open.allows_endpoint("text-embedding-3-small", EndpointKind::Chat));
+        assert!(!open.advertises_embeddings("meta/muse-ember-1.1:free"));
+        assert!(open.allows_endpoint("meta/muse-ember-1.1:free", EndpointKind::Chat));
+        assert!(open.allows_endpoint("meta/muse-ember-1.1:free", EndpointKind::Responses));
         assert!(open.allows_endpoint("gpt-5.1", EndpointKind::Chat));
 
         // Declaring an endpoint for one model must not lock the rest of the group.
-        let restricted = group_with(&[("meta/muse-ember*", &[EndpointKind::Embeddings])]);
-        assert!(restricted.allows_endpoint("meta/muse-ember", EndpointKind::Embeddings));
-        assert!(!restricted.allows_endpoint("meta/muse-ember-1.1", EndpointKind::Chat));
+        let restricted = group_with(&[("provider/custom-vector*", &[EndpointKind::Embeddings])]);
+        assert!(restricted.allows_endpoint("provider/custom-vector-1", EndpointKind::Embeddings));
+        assert!(!restricted.allows_endpoint("provider/custom-vector-1", EndpointKind::Chat));
         assert!(restricted.allows_endpoint("gpt-5.1", EndpointKind::Chat));
     }
 
     #[test]
     fn endpoint_policy_uses_the_most_specific_pattern() {
         let group = group_with(&[
-            ("meta/*", &[EndpointKind::Chat]),
-            ("meta/muse-ember*", &[EndpointKind::Embeddings]),
+            ("provider/*", &[EndpointKind::Chat]),
+            ("provider/custom-vector*", &[EndpointKind::Embeddings]),
         ]);
         assert_eq!(
-            group.model_endpoint_policy("meta/muse-ember-1.1"),
+            group.model_endpoint_policy("provider/custom-vector-1"),
             Some([EndpointKind::Embeddings].as_slice())
         );
         assert_eq!(
-            group.model_endpoint_policy("meta/other"),
+            group.model_endpoint_policy("provider/other"),
             Some([EndpointKind::Chat].as_slice())
         );
-        assert!(!group.allows_endpoint("meta/other", EndpointKind::Embeddings));
+        assert!(!group.allows_endpoint("provider/other", EndpointKind::Embeddings));
     }
 }
