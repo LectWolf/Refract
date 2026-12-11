@@ -37,6 +37,15 @@ interface HoveredBucketState {
   rect: DOMRect;
 }
 
+function availabilityStyle(rate: number | null | undefined) {
+  if (rate == null) return { text: 'text-neutral-400', bar: 'h-1.5 bg-neutral-200 dark:bg-white/15' };
+  if (rate <= 10) return { text: 'text-rose-600 dark:text-rose-400', bar: 'bg-rose-500 hover:bg-rose-400' };
+  if (rate < 50) return { text: 'text-amber-600 dark:text-amber-400', bar: 'bg-amber-500 hover:bg-amber-400' };
+  if (rate < 75) return { text: 'text-emerald-600/80 dark:text-emerald-400/80', bar: 'bg-emerald-500/55 hover:bg-emerald-400/65' };
+  if (rate < 95) return { text: 'text-emerald-600 dark:text-emerald-400', bar: 'bg-emerald-500/75 hover:bg-emerald-400/85' };
+  return { text: 'text-emerald-700 dark:text-emerald-300', bar: 'bg-emerald-500 hover:bg-emerald-400' };
+}
+
 function formatLocalRangeText(startIso: string, endIso: string, range: RangeKey): string {
   const s = new Date(startIso);
   const e = new Date(endIso);
@@ -337,7 +346,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                             ].map(([label, value]) => (
                               <div key={label} className="min-w-0 rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2 py-2 dark:border-white/8 dark:bg-white/[0.025]">
                                 <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">{label}</div>
-                                <div className={`font-mono-num mt-1 whitespace-nowrap text-xs font-semibold ${label === '成功率' && hasRequests ? 'text-emerald-600 dark:text-emerald-400' : 'text-neutral-800 dark:text-neutral-100'}`}>{value}</div>
+                                <div className={`font-mono-num mt-1 whitespace-nowrap text-xs font-semibold ${label === '成功率' ? availabilityStyle(grp.success_rate).text : 'text-neutral-800 dark:text-neutral-100'}`}>{value}</div>
                               </div>
                             ))}
                           </div>
@@ -353,19 +362,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                           </div>
                           <div className="flex h-8 items-end gap-1">
                             {grp.buckets.map((b, idx) => {
-                              const rate = b.success_rate ?? 0;
-                              const barCls =
-                                b.total === 0
-                                  ? 'h-1.5 bg-neutral-200 dark:bg-white/15'
-                                  : rate >= 95
-                                    ? 'bg-emerald-500 hover:bg-emerald-400'
-                                    : rate >= 80
-                                      ? 'bg-amber-500 hover:bg-amber-400'
-                                      : 'bg-rose-500 hover:bg-rose-400';
-                              const barHeight =
-                                b.total === 0
-                                  ? undefined
-                                  : `${Math.max(30, Math.round(rate * 0.96))}%`;
+                              const rate = b.total > 0 ? b.success_rate : null;
+                              const barCls = availabilityStyle(rate).bar;
+                              const barHeight = rate == null ? undefined : `${Math.max(30, Math.round(rate * 0.96))}%`;
                               return (
                                 <button
                                   key={idx}
@@ -433,10 +432,8 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
           );
           const placeAbove = rect.top >= cardH + 14;
           const top = placeAbove ? rect.top - cardH - 10 : Math.min(window.innerHeight - cardH - 8, rect.bottom + 10);
-          const availText =
-            bucket.total === 0
-              ? '暂无请求'
-              : `${bucket.success_rate?.toFixed(1) ?? '100.0'}%`;
+          const availability = bucket.total > 0 ? bucket.success_rate : null;
+          const availText = availability == null ? '暂无请求' : `${availability.toFixed(1)}%`;
           const cacheText =
             bucket.cache_hit_rate !== null && bucket.cache_hit_rate !== undefined
               ? formatPercent(
@@ -462,13 +459,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                 <div className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">可用率</span>
                   <span
-                    className={`font-mono-num font-semibold ${
-                      bucket.total === 0
-                        ? 'text-neutral-400'
-                        : (bucket.success_rate ?? 0) >= 95
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-amber-500'
-                    }`}
+                    className={`font-mono-num font-semibold ${availabilityStyle(availability).text}`}
                   >
                     {availText}
                   </span>

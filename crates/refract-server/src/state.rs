@@ -846,7 +846,7 @@ impl Default for UpstreamRateProbeSettings {
 }
 
 const fn default_channel_cache_min_hit_pct() -> u8 {
-    50
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

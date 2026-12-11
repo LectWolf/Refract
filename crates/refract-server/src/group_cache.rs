@@ -17,6 +17,9 @@ pub(crate) struct CacheSnapshot {
     pub hit_rate: f64,
     pub requests: u64,
     pub sampled_at: DateTime<Utc>,
+    // Snapshots written before the filter included every eligible request.
+    #[serde(default)]
+    pub min_hit_pct: u8,
 }
 
 #[derive(Default)]
@@ -28,7 +31,9 @@ struct MinuteSample {
 fn latest_snapshot(
     minutes: &BTreeMap<i64, MinuteSample>,
     previous: Option<CacheSnapshot>,
+    min_hit_pct: u8,
 ) -> Option<CacheSnapshot> {
+    let previous = previous.filter(|sample| sample.min_hit_pct == min_hit_pct);
     let after = previous.map_or(i64::MIN, |sample| {
         sample.sampled_at.timestamp().div_euclid(60)
     });
@@ -56,6 +61,7 @@ fn latest_snapshot(
                 hit_rate: (hit_sum / requests as f64).clamp(0.0, 100.0),
                 requests,
                 sampled_at,
+                min_hit_pct,
             });
             window.clear();
             requests = 0;
@@ -65,10 +71,11 @@ fn latest_snapshot(
     latest
 }
 
-async fn refresh(state: &AppState, history: TimeDelta) -> Result<(), CanonicalError> {
+async fn refresh(state: &AppState, history: TimeDelta, min_hit_pct: u8) -> Result<(), CanonicalError> {
     // Ignore the current partial minute so a sample cannot be counted twice.
     let end = DateTime::from_timestamp(Utc::now().timestamp().div_euclid(60) * 60, 0).unwrap();
     let start = end - history;
+    let min_hit_rate = f64::from(min_hit_pct) / 100.0;
     let mut by_group = HashMap::<Uuid, BTreeMap<i64, MinuteSample>>::new();
     let mut add = |id: Uuid, timestamp: DateTime<Utc>, hit: f64| {
         let entry = by_group
@@ -80,7 +87,7 @@ async fn refresh(state: &AppState, history: TimeDelta) -> Result<(), CanonicalEr
         entry.hit_sum += hit;
     };
     if let Some(pg) = &state.pg {
-        for row in pg.group_cache_samples(start, end).await? {
+        for row in pg.group_cache_samples(start, end, min_hit_rate).await? {
             by_group.entry(row.group_id).or_default().insert(
                 row.minute,
                 MinuteSample {
@@ -93,17 +100,19 @@ async fn refresh(state: &AppState, history: TimeDelta) -> Result<(), CanonicalEr
         let batches = state.mem_logs.batches.lock().await;
         for event in batches.iter().flatten() {
             let timestamp = crate::routes::event_timestamp(event);
+            let hit_rate = event.usage.cache_hit_rate();
             if timestamp >= start
                 && timestamp < end
                 && !event.is_self_account
                 && (200..300).contains(&event.status_code)
                 && event.error_kind.is_none()
                 && event.usage.total_input_tokens() > 0
+                && hit_rate >= min_hit_rate
             {
                 add(
                     event.group_id,
                     timestamp,
-                    event.usage.cache_hit_rate() * 100.0,
+                    hit_rate * 100.0,
                 );
             }
         }
@@ -115,7 +124,7 @@ async fn refresh(state: &AppState, history: TimeDelta) -> Result<(), CanonicalEr
     let mut changed = false;
     for (group_id, minutes) in by_group {
         let previous = snapshots.get(&group_id).copied();
-        if let Some(snapshot) = latest_snapshot(&minutes, previous)
+        if let Some(snapshot) = latest_snapshot(&minutes, previous, min_hit_pct)
             && Some(snapshot) != previous
         {
             snapshots.insert(group_id, snapshot);
@@ -138,6 +147,7 @@ pub(crate) fn spawn_refresh(state: AppState) {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut initialized = false;
+        let mut last_min_hit_pct = None;
         loop {
             ticker.tick().await;
             if !initialized && let Some(pg) = &state.pg {
@@ -155,13 +165,17 @@ pub(crate) fn spawn_refresh(state: AppState) {
                     }
                 }
             }
-            let history = if initialized {
+            let min_hit_pct = state.records.read().await.site_settings.channel_cache_min_hit_pct;
+            let history = if last_min_hit_pct == Some(min_hit_pct) {
                 TimeDelta::minutes(WINDOW_MINUTES)
             } else {
                 TimeDelta::hours(24)
             };
-            match refresh(&state, history).await {
-                Ok(()) => initialized = true,
+            match refresh(&state, history, min_hit_pct).await {
+                Ok(()) => {
+                    initialized = true;
+                    last_min_hit_pct = Some(min_hit_pct);
+                }
                 Err(error) => {
                     tracing::warn!(%error, "failed to update API key group cache samples")
                 }
@@ -178,22 +192,30 @@ mod tests {
     fn sparse_traffic_keeps_last_reliable_snapshot_and_dense_traffic_replaces_it() {
         let row = |requests, hit_sum| MinuteSample { requests, hit_sum };
         let mut minutes = BTreeMap::from([(0, row(90, 8820.0)), (89, row(10, 980.0))]);
-        let first = latest_snapshot(&minutes, None).unwrap();
+        let first = latest_snapshot(&minutes, None, 0).unwrap();
         assert_eq!(first.requests, 100);
         assert_eq!(first.hit_rate, 98.0);
-        assert_eq!(latest_snapshot(&BTreeMap::new(), Some(first)), Some(first));
+        assert_eq!(latest_snapshot(&BTreeMap::new(), Some(first), 0), Some(first));
         minutes.insert(91, row(3, 0.0));
-        assert_eq!(latest_snapshot(&minutes, Some(first)), Some(first));
-        assert_eq!(latest_snapshot(&minutes, None), Some(first));
+        assert_eq!(latest_snapshot(&minutes, Some(first), 0), Some(first));
+        assert_eq!(latest_snapshot(&minutes, None, 0), Some(first));
         minutes.insert(180, row(97, 4850.0));
-        let second = latest_snapshot(&minutes, Some(first)).unwrap();
+        let second = latest_snapshot(&minutes, Some(first), 0).unwrap();
         assert_eq!(second.requests, 100);
         assert_eq!(second.hit_rate, 48.5);
         assert!(second.sampled_at > first.sampled_at);
         assert!(
+            latest_snapshot(&BTreeMap::new(), Some(first), 30).is_none()
+        );
+        let filtered = BTreeMap::from([(0, row(100, 8500.0))]);
+        let rebuilt = latest_snapshot(&filtered, Some(second), 30).unwrap();
+        assert_eq!(rebuilt.hit_rate, 85.0);
+        assert_eq!(rebuilt.min_hit_pct, 30);
+        assert!(
             latest_snapshot(
                 &BTreeMap::from([(0, row(90, 8820.0)), (90, row(10, 980.0))]),
-                None
+                None,
+                0,
             )
             .is_none()
         );

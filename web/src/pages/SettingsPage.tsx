@@ -366,7 +366,7 @@ export function SettingsPage({
   // 6. Upstream Probe & Logs
   const [probeEnabled, setProbeEnabled] = useState(true);
   const [probeIntervalMins, setProbeIntervalMins] = useState('30');
-  const [channelCacheMinHitPct, setChannelCacheMinHitPct] = useState('50');
+  const [channelCacheMinHitPct, setChannelCacheMinHitPct] = useState('10');
   const [probeMaxMul, setProbeMaxMul] = useState('100');
   const [probeStatus, setProbeStatus] = useState<UpstreamProbeRuntimeStatus | null>(null);
   const [probingNow, setProbingNow] = useState(false);
@@ -506,7 +506,7 @@ export function SettingsPage({
       setProbeIntervalMins(String(s.upstream_rate_probe.interval_minutes ?? 30));
       setProbeMaxMul(String(s.upstream_rate_probe.max_auto_multiplier ?? 100));
     }
-    setChannelCacheMinHitPct(String(s.channel_cache_min_hit_pct ?? 50));
+    setChannelCacheMinHitPct(String(s.channel_cache_min_hit_pct ?? 10));
 
     setCodexVersionOverride(s.openai_codex_client_version ?? '');
     setCodexVersionSynced(s.openai_codex_client_version_synced ?? '');
@@ -2755,7 +2755,7 @@ export function SettingsPage({
               <div>
                 <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">渠道状态统计</h3>
                 <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                  低于门槛的请求不参与缓存率平均值，仍计入请求数、可用率和首字统计。设为 0% 可关闭过滤。
+                  渠道状态和 API 密钥分组选择共用此门槛。低于门槛的请求不参与缓存率计算，仍计入请求数、可用率和首字统计。设为 0% 可关闭过滤。
                 </p>
               </div>
               <div className="flex flex-wrap items-end gap-3">

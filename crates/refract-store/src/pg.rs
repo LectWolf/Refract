@@ -182,6 +182,7 @@ impl PgStore {
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        min_hit_rate: f64,
     ) -> Result<Vec<GroupCacheMinute>, CanonicalError> {
         sqlx::query_as(
             "SELECT group_id, floor(extract(epoch FROM created_at) / 60)::bigint AS minute,
@@ -189,12 +190,14 @@ impl PgStore {
              FROM request_logs
              WHERE created_at >= $1 AND created_at < $2 AND NOT is_self_account
                AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
+               AND cache_hit_rate >= $3
                AND (uncached_input_tokens > 0 OR cache_read_tokens > 0
                     OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0)
              GROUP BY group_id, minute",
         )
         .bind(start)
         .bind(end)
+        .bind(min_hit_rate)
         .fetch_all(&self.pool)
         .await
         .map_err(pg_err)

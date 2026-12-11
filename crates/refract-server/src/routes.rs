@@ -4180,7 +4180,8 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             let recent_requests = agg.map(|a| a.total).unwrap_or(0);
             let cache_sample = Uuid::parse_str(&g.id)
                 .ok()
-                .and_then(|id| cache_snapshots.get(&id));
+                .and_then(|id| cache_snapshots.get(&id))
+                .filter(|sample| sample.min_hit_pct == guard.site_settings.channel_cache_min_hit_pct);
             let success_rate = agg
                 .filter(|a| a.total > 0)
                 .map(|a| (a.success as f64 / a.total as f64) * 100.0);
@@ -18237,12 +18238,12 @@ mod tests {
         };
         let low_cache_event = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(),
-            usage: refract_ir::NormalizedUsage { uncached_input_tokens: 80, cache_read_tokens: 20, ..Default::default() },
+            usage: refract_ir::NormalizedUsage { uncached_input_tokens: 95, cache_read_tokens: 5, ..Default::default() },
             ..platform_event.clone()
         };
         let threshold_event = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(),
-            usage: refract_ir::NormalizedUsage { uncached_input_tokens: 50, cache_read_tokens: 50, ..Default::default() },
+            usage: refract_ir::NormalizedUsage { uncached_input_tokens: 90, cache_read_tokens: 10, ..Default::default() },
             ..platform_event.clone()
         };
         state.mem_logs.batches.lock().await.push(vec![event, platform_event, low_cache_event, threshold_event]);
@@ -18260,10 +18261,10 @@ mod tests {
         let group = groups["items"].as_array().unwrap().iter().find(|item| item["id"] == group_id).unwrap();
         assert_eq!(group["total_requests"], 3);
         assert_eq!(group["success_count"], 3);
-        assert_eq!(group["cache_hit_rate"], 0.7);
+        assert_eq!(group["cache_hit_rate"], 0.5);
         let last_bucket = &group["buckets"][17];
         assert_eq!(last_bucket["success"], 3);
-        assert_eq!(last_bucket["cache_hit_rate"], 0.7);
+        assert_eq!(last_bucket["cache_hit_rate"], 0.5);
 
         let update = Request::builder().method("PUT").uri("/admin/settings/general")
             .header("Authorization", "Bearer adm-secret")
@@ -18276,7 +18277,7 @@ mod tests {
         )).await.unwrap()).await;
         let group = groups["items"].as_array().unwrap().iter().find(|item| item["id"] == group_id).unwrap();
         assert_eq!(group["total_requests"], 3);
-        assert!((group["cache_hit_rate"].as_f64().unwrap() - 1.6 / 3.0).abs() < 1e-10);
+        assert!((group["cache_hit_rate"].as_f64().unwrap() - 0.35).abs() < 1e-10);
 
         let stats_url = format!("/api/user/accounts/{account_id}/stats?range=90m");
         let stats = read(app.clone().oneshot(request("GET", &stats_url, Body::empty())).await.unwrap()).await;
