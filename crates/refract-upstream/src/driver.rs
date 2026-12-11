@@ -528,6 +528,7 @@ impl UpstreamDriver {
                 url.trim_end_matches("/images/generations")
             );
         }
+        let timeout = Duration::from_secs(600);
         let resp = self
             .send_with_auth_retry_timeout(
                 account,
@@ -535,10 +536,13 @@ impl UpstreamDriver {
                 &url,
                 outbound_body,
                 call.extra_headers,
-                Duration::from_secs(120),
+                timeout,
             )
             .await?;
         let raw_resp = resp.bytes().await.map_err(|e| {
+            if e.is_timeout() {
+                return upstream_timeout(timeout);
+            }
             CanonicalError::new(
                 ErrorKind::StreamInterrupted,
                 502,
@@ -712,11 +716,7 @@ impl UpstreamDriver {
 
             let resp = req.send().await.map_err(|e| {
                 if e.is_timeout() {
-                    CanonicalError::new(
-                        ErrorKind::UpstreamTimeout,
-                        504,
-                        format!("上游请求超时（超过 {} 秒），请稍后重试", timeout.as_secs()),
-                    )
+                    upstream_timeout(timeout)
                 } else {
                     CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
@@ -980,6 +980,14 @@ fn tokio_stream_from_mpsc(
     Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     }))
+}
+
+fn upstream_timeout(timeout: Duration) -> CanonicalError {
+    CanonicalError::new(
+        ErrorKind::UpstreamTimeout,
+        504,
+        format!("上游请求超时（超过 {} 秒），请稍后重试", timeout.as_secs()),
+    )
 }
 
 pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> CanonicalError {

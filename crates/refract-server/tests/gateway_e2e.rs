@@ -205,6 +205,70 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
 }
 
 #[tokio::test]
+async fn image_timeout_survives_an_incompatible_backup() {
+    use axum::{Router, routing::post};
+
+    let mock = Router::new().route("/primary/v1/images/generations", post(|| async {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            axum::Json(json!({"error": {"message": "Image generation timed out"}})),
+        )
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    let primary_id = "01930000-0000-7000-8000-000000000401";
+    let model = "image-timeout-fixture";
+    for (path, payload) in [
+        ("/admin/prices", json!({
+            "model_id": model, "enabled": true,
+            "mode": {"mode": "per_image", "default_per_image_nano": 250_000}
+        })),
+        ("/admin/accounts", json!({
+            "id": primary_id, "name": "Image primary",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "role": "primary", "priority": 0,
+            "base_url": format!("http://{addr}/primary"),
+            "enabled_protocols": ["open_ai_image"], "upstream_models": [model],
+            "credential": {"kind": "api_key", "key": "fixture"}
+        })),
+        ("/admin/accounts", json!({
+            "id": "01930000-0000-7000-8000-000000000402", "name": "Image backup",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "role": "backup", "priority": 0,
+            "base_url": format!("http://{addr}/backup"),
+            "enabled_protocols": ["open_ai_image"], "upstream_models": ["image-other-fixture"],
+            "credential": {"kind": "api_key", "key": "fixture"}
+        })),
+    ] {
+        let response = app.clone().oneshot(
+            Request::post(path).header("Authorization", "Bearer admin-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(payload.to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
+    }
+
+    for expected in [StatusCode::GATEWAY_TIMEOUT, StatusCode::SERVICE_UNAVAILABLE] {
+        let response = app.clone().oneshot(
+            Request::post("/v1/images/generations")
+                .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"model": model, "prompt": "A blue circle"}).to_string()))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), expected, "{}", read_body_string(response).await);
+    }
+    assert!(matches!(
+        state.router.get_account(primary_id).unwrap().health,
+        AccountHealth::ProbingFailback { .. },
+    ));
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn responses_continuation_stays_with_the_original_account() {
     use axum::{Json, Router, extract::Path, http::HeaderMap, response::IntoResponse, routing::post};
     use bytes::Bytes;

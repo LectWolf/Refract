@@ -21,6 +21,7 @@ export interface StudioWorkItem {
   source?: 'studio' | 'agent';
   status?: 'completed' | 'failed';
   errorMessage?: string;
+  requestedCount?: number;
   referenceImages?: StudioWorkRefImage[];
   imageDataUrl: string;
   keyName: string;

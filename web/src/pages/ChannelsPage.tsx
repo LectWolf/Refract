@@ -1685,7 +1685,7 @@ export function ChannelsPage({
     setClearingStatusId(accId);
     try {
       await clearAccountStatus(accId);
-      onNotify('已清除临时不可调度与限流冷却状态', 'success');
+      onNotify('已清除渠道的临时限制与等待恢复状态', 'success');
       onRefresh();
     } catch (e) {
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
@@ -2021,7 +2021,9 @@ export function ChannelsPage({
                   const checked = selectedIds.includes(acc.id);
                   const spec = getPlatformSpec(acc.platform || 'custom');
                   const status = channelStatus(row, statusNow);
-                  const hasRecoverableBlock = status.kind === 'cooldown' || status.kind === 'auth_expired';
+                  const hasRecoverableBlock = status.kind === 'cooldown'
+                    || status.kind === 'auth_expired'
+                    || status.kind === 'probing_failback';
                   const statusClass = {
                     healthy: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
                     cooldown: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',

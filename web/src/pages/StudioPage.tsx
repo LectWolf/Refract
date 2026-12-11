@@ -430,6 +430,7 @@ export function StudioPage({ notify }: Props) {
               source: job.source === 'agent' ? 'agent' : 'studio',
               status: 'failed',
               errorMessage: normalizeErrorMessage(job.error || '图像生成失败，请重试'),
+              requestedCount: job.n,
               referenceImages: job.reference_images,
               imageDataUrl: '',
               keyName: job.key_name || '创作工作台专用 Key',
@@ -738,7 +739,7 @@ export function StudioPage({ notify }: Props) {
         prompt: item.prompt,
         size: item.size || '1024x1024',
         quality: item.quality || 'high',
-        n: 1,
+        n: item.requestedCount ?? 1,
         complexity: item.complexity,
         output_format: item.outputFormat,
         background: item.background,
@@ -752,7 +753,7 @@ export function StudioPage({ notify }: Props) {
       setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
       if (item.source === 'agent') {
         setAgentMessages((previous) => previous.map((message) => {
-          const jobIds = message.jobIds?.map((id) => item.id === `${id}-failed` ? job.id : id);
+          const jobIds = message.jobIds?.map((id) => item.id === `${id}-err` ? job.id : id);
           return jobIds?.includes(job.id) ? { ...message, jobIds } : message;
         }));
       }

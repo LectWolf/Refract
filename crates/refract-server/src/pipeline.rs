@@ -4232,6 +4232,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
 
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
+    let mut last_upstream_failure = None;
     let route_req = RouteRequest {
         group_id: eff_group_id.to_string(),
         ingress_protocol: ingress,
@@ -4249,14 +4250,12 @@ pub(crate) async fn execute_prepared_image_with_ip(
             .select_account(&route_req, &excluded, Instant::now())
         {
             Ok(d) => d,
-            Err(e) => {
-                if saw_model_unsupported {
-                    return Err(CanonicalError::bad_request(format!(
-                        "当前分组暂无支持生图模型 \"{model}\" 的可用渠道"
-                    )));
-                }
+            Err(e) if last_upstream_failure.is_none()
+                && (!saw_model_unsupported || e.kind != ErrorKind::UpstreamUnavailable) =>
+            {
                 return Err(e);
             }
+            Err(_) => break,
         };
         let (
             runtime,
@@ -4457,7 +4456,12 @@ pub(crate) async fn execute_prepared_image_with_ip(
                         Instant::now(),
                     );
                     if disp == RetryDisposition::FailoverNextAccount {
-                        excluded.push(decision.account_id);
+                        excluded.push(decision.account_id.clone());
+                        last_upstream_failure = Some((
+                            decision,
+                            err,
+                            call_started.elapsed().as_millis() as u64,
+                        ));
                         continue;
                     }
                 }
@@ -4484,36 +4488,45 @@ pub(crate) async fn execute_prepared_image_with_ip(
         }
     }
 
-    let exhausted = if saw_model_unsupported {
-        CanonicalError::bad_request(format!(
-            "当前分组暂无支持生图模型 \"{model}\" 的可用渠道"
-        ))
-    } else {
-        CanonicalError::new(
-            ErrorKind::UpstreamUnavailable,
-            503,
-            "当前分组暂无可用的健康生图渠道，请检查渠道配置与状态",
-        )
+    let (account_id, protocol, path, error, duration_ms) = match last_upstream_failure {
+        Some((decision, error, duration_ms)) => (
+            Uuid::parse_str(&decision.account_id).ok(),
+            decision.upstream_protocol,
+            decision.execution_path,
+            error,
+            duration_ms,
+        ),
+        None => (
+            None,
+            ingress,
+            ExecutionPath::FastPath,
+            CanonicalError::new(
+                ErrorKind::UpstreamUnavailable,
+                503,
+                format!("当前分组暂无可用渠道生成 \"{model}\"，请稍后重试或选择其他生图模型"),
+            ),
+            0,
+        ),
     };
     enqueue_failed_charge_event(
         &state,
         request_id,
         &key_snap,
         eff_group_id,
-        None,
+        account_id,
         &model,
         ingress,
-        ingress,
-        ExecutionPath::FastPath,
+        protocol,
+        path,
         "image".to_string(),
         None,
-        &exhausted,
-        0,
+        &error,
+        duration_ms,
         false,
         client_ip.as_deref(),
     )
     .await;
-    Err(exhausted)
+    Err(error)
 }
 
 struct RedisConcurrencyGuard {
