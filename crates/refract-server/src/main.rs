@@ -3,7 +3,8 @@ use refract_server::{
     background::{
         spawn_balance_probe_loop, spawn_codex_version_sync_loop, spawn_failback_probe_loop,
         spawn_group_picker_cache_loop,
-        spawn_log_partition_maintenance_loop, spawn_oauth_persistence_loop, spawn_oauth_quota_probe_loop,
+        spawn_log_partition_maintenance_loop, spawn_oauth_persistence_loop,
+        spawn_oauth_refresh_loop, spawn_oauth_quota_probe_loop,
         spawn_upstream_rate_probe_loop,
     },
     build_app,
@@ -46,6 +47,7 @@ async fn main() {
     spawn_upstream_rate_probe_loop(state.clone());
     spawn_balance_probe_loop(state.clone());
     spawn_oauth_persistence_loop(state.clone());
+    spawn_oauth_refresh_loop(state.clone());
     spawn_oauth_quota_probe_loop(state.clone());
     spawn_codex_version_sync_loop(state.clone());
     refract_server::background::spawn_managed_clash_loop(state.clone());
@@ -61,13 +63,26 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("Shutting down Refract gateway, flushing pending ledger events...");
-        })
-        .await
-        .expect("server exited with error");
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server exited with error");
 
     state.shutdown_ledger().await;
     state.flush_proxy_traffic().await;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).expect("register SIGTERM handler");
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.expect("listen for SIGINT"),
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.expect("listen for Ctrl-C");
+
+    info!("Shutting down Refract gateway, draining active HTTP requests");
 }

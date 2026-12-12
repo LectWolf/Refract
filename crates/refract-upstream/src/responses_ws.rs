@@ -47,6 +47,11 @@ fn interrupted(message: &'static str) -> CanonicalError {
     CanonicalError::new(ErrorKind::StreamInterrupted, 502, message)
 }
 
+pub fn responses_continuation_error(reason: &str) -> CanonicalError {
+    CanonicalError::bad_request(format!("{reason}，请发送完整上下文开启新请求"))
+        .with_upstream_meta(Some("previous_response_not_found".into()), None, None)
+}
+
 impl ResponsesWebSocketSession {
     pub fn remember_response(&self, id: &str, destination: String) {
         if let Ok(mut continuation) = self.continuation.lock() {
@@ -87,6 +92,13 @@ impl ResponsesWebSocketSession {
             .get("previous_response_id")
             .and_then(Value::as_str)
             .is_some_and(|id| self.response_destination(id).is_some());
+        let connection_failure = move |reason: &'static str| {
+            if previous_is_local {
+                responses_continuation_error(reason)
+            } else {
+                interrupted(reason)
+            }
+        };
         let frame = Message::Text(payload.to_string().into());
 
         let mut identity = Sha256::new();
@@ -103,15 +115,18 @@ impl ResponsesWebSocketSession {
         }
         let identity: [u8; 32] = identity.finalize().into();
         let mut slot = self.connection.clone().lock_owned().await;
-        let cached = slot
-            .take()
-            .filter(|connection| connection.identity == identity);
+        let cached = slot.take();
+        let changed = cached.as_ref().is_some_and(|connection| connection.identity != identity);
+        let cached = cached.filter(|connection| connection.identity == identity);
         let (mut socket, response_headers) = match cached {
             Some(connection) => (connection.socket, reqwest::header::HeaderMap::new()),
             None if previous_is_local => {
-                return Err(CanonicalError::bad_request(
-                    "原 WebSocket 连接已失效，请发送完整上下文",
-                ));
+                let reason = if changed {
+                    "原 WebSocket 的认证或连接参数已更新"
+                } else {
+                    "原 WebSocket 连接已失效"
+                };
+                return Err(responses_continuation_error(reason));
             }
             None => {
                 open_responses_websocket(client, url, headers, timeout.min(Duration::from_secs(20)))
@@ -123,7 +138,7 @@ impl ResponsesWebSocketSession {
             Ok(Ok(()))
         ) {
             return Err(if has_previous {
-                CanonicalError::bad_request("原 WebSocket 连接已断开，请发送完整上下文")
+                responses_continuation_error("原 WebSocket 连接已断开")
             } else {
                 interrupted("上游 WebSocket 发送失败")
             });
@@ -175,10 +190,13 @@ impl ResponsesWebSocketSession {
                             ) {
                                 continue;
                             }
-                            return Some((Err(interrupted("上游 WebSocket 心跳响应失败")), None));
+                            return Some((Err(connection_failure("上游 WebSocket 心跳响应失败")), None));
                         }
                         Ok(Some(Ok(Message::Pong(_)))) => continue,
                         Err(_) => {
+                            if previous_is_local {
+                                return Some((Err(connection_failure("原 WebSocket 已超时")), None));
+                            }
                             return Some((
                                 Err(CanonicalError::new(
                                     ErrorKind::UpstreamTimeout,
@@ -190,7 +208,7 @@ impl ResponsesWebSocketSession {
                         }
                         _ => {
                             return Some((
-                                Err(interrupted("上游 WebSocket 在请求完成前断开")),
+                                Err(connection_failure("上游 WebSocket 在请求完成前断开")),
                                 None,
                             ));
                         }
@@ -217,7 +235,7 @@ fn response_error(event: &Value) -> CanonicalError {
             "rate_limit_exceeded" | "insufficient_quota" => 429,
             "server_error" | "server_is_overloaded" => 503,
             "model_not_found" => 404,
-            "invalid_api_key" | "invalid_token" | "token_expired" | "unauthorized" => 401,
+            "invalid_api_key" | "invalid_token" | "token_expired" | "token_revoked" | "token_invalidated" | "unauthorized" => 401,
             _ if error["type"] == "authentication_error" => 401,
             _ => 400,
         });

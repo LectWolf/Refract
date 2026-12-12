@@ -24,6 +24,7 @@ pub struct ProtocolEndpointConfig {
     pub base_url: String,
     pub overrides: BTreeMap<Protocol, String>,
     pub enabled_protocols: BTreeSet<Protocol>,
+    pub codex_request_compression: bool,
 }
 
 impl ProtocolEndpointConfig {
@@ -32,6 +33,7 @@ impl ProtocolEndpointConfig {
             base_url: base_url.into(),
             overrides: BTreeMap::new(),
             enabled_protocols: BTreeSet::new(),
+            codex_request_compression: false,
         }
     }
 
@@ -43,6 +45,12 @@ impl ProtocolEndpointConfig {
     pub fn with_enabled_protocol(mut self, protocol: Protocol) -> Self {
         self.enabled_protocols.insert(protocol);
         self
+    }
+
+    pub fn same_protocol_routes(&self, other: &Self) -> bool {
+        self.base_url == other.base_url
+            && self.overrides == other.overrides
+            && self.enabled_protocols == other.enabled_protocols
     }
 
     /// Resolves the final request URL for `protocol` without duplicating `/v1` or `/v1beta`.

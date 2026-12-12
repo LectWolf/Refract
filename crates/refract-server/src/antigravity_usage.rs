@@ -170,7 +170,7 @@ async fn fetch_api_snapshot(
             .map(|account| account.runtime.proxy.clone())
             .unwrap_or_default()
     };
-    let client = app.clients.client_for(&proxy).await.ok()?;
+    let client = app.clients.client_for_antigravity(&proxy).await.ok()?;
     let summary = antigravity::retrieve_quota_summary(
         &client,
         &token.access_token,
@@ -185,7 +185,7 @@ async fn fetch_api_snapshot(
 /// Converts `retrieveUserQuotaSummary` buckets into the panel's 5h/weekly groups.
 fn snapshot_from_quota_summary(summary: &serde_json::Value) -> UsageSnapshot {
     let mut buckets: Vec<UsageBucket> = Vec::new();
-    let mut push = |value: &serde_json::Value| {
+    let mut push = |value: &serde_json::Value, group_name: Option<&str>| {
         let Some(window) = quota_window(value) else {
             return;
         };
@@ -198,6 +198,8 @@ fn snapshot_from_quota_summary(summary: &serde_json::Value) -> UsageSnapshot {
             name: value
                 .get("displayName")
                 .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .or(group_name)
                 .unwrap_or(window)
                 .to_string(),
             window: window.to_string(),
@@ -217,14 +219,19 @@ fn snapshot_from_quota_summary(summary: &serde_json::Value) -> UsageSnapshot {
     };
     if let Some(list) = summary.get("buckets").and_then(serde_json::Value::as_array) {
         for value in list {
-            push(value);
+            push(value, None);
         }
     }
     if let Some(groups) = summary.get("groups").and_then(serde_json::Value::as_array) {
         for group in groups {
+            let group_name = group
+                .get("displayName")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
             if let Some(list) = group.get("buckets").and_then(serde_json::Value::as_array) {
                 for value in list {
-                    push(value);
+                    push(value, group_name);
                 }
             }
         }

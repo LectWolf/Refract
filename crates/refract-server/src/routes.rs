@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -403,7 +404,7 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/admin/proxies/{group}", put(admin_select_proxy))
         .fallback(spa_or_api_fallback)
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(crate::request_encoding::MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(panel_cache_policy))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1557,6 +1558,10 @@ async fn handle_openai_responses(
         Ok(k) => k,
         Err(resp) => return resp,
     };
+    let (headers, body) = match crate::request_encoding::decode_responses(headers, body).await {
+        Ok(decoded) => decoded,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiResponses),
+    };
     let client_ip = extract_client_ip(&headers, peer);
     execute_chat_request_full(
         state,
@@ -1582,6 +1587,10 @@ async fn handle_openai_responses_compact(
     let key_snap = match authenticate_ingress(&state, &headers, Protocol::OpenAiResponses).await {
         Ok(k) => k,
         Err(resp) => return resp,
+    };
+    let (headers, body) = match crate::request_encoding::decode_responses(headers, body).await {
+        Ok(decoded) => decoded,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiResponses),
     };
     let client_ip = extract_client_ip(&headers, peer);
     execute_chat_request_full(
@@ -1814,7 +1823,15 @@ async fn run_openai_responses_ws_loop(
 ) {
     let upstream_session = refract_upstream::ResponsesWebSocketSession::default();
     let sticky_key = extract_sticky_key(&headers).or_else(|| Some(Uuid::now_v7().to_string()));
-    while let Some(Ok(msg)) = socket.next().await {
+    let mut pending = None;
+    loop {
+        let msg = match pending.take() {
+            Some(message) => message,
+            None => match socket.next().await {
+                Some(Ok(message)) => message,
+                _ => break,
+            },
+        };
         match msg {
             WsMessage::Text(txt) => {
                 let raw_val = match serde_json::from_str::<Value>(txt.as_str()) {
@@ -1853,7 +1870,7 @@ async fn run_openai_responses_ws_loop(
                 obj.remove("type");
                 obj.insert("stream".to_string(), Value::Bool(true));
                 let req_bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
-                let resp = crate::pipeline::execute_chat_request_with_transport(
+                let request = crate::pipeline::execute_chat_request_with_transport(
                     state.clone(),
                     key_snap.clone(),
                     Protocol::OpenAiResponses,
@@ -1865,10 +1882,24 @@ async fn run_openai_responses_ws_loop(
                     Some(&headers),
                     None,
                     Some(&upstream_session),
-                )
-                .await;
+                );
+                tokio::pin!(request);
+                let resp = loop {
+                    tokio::select! {
+                        response = &mut request => break response,
+                        message = socket.next(), if pending.is_none() => match message {
+                            None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
+                            Some(Ok(WsMessage::Ping(data))) => {
+                                if socket.send(WsMessage::Pong(data)).await.is_err() { return; }
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {}
+                            Some(Ok(message)) => pending = Some(message),
+                        },
+                    }
+                };
 
-                let is_ok = resp.status().is_success();
+                let status = resp.status();
+                let is_ok = status.is_success();
                 let mut stream = resp.into_body().into_data_stream();
                 let mut buf = BytesMut::new();
                 while let Some(chunk) = stream.next().await {
@@ -1907,7 +1938,7 @@ async fn run_openai_responses_ws_loop(
                     let detail = payload.get("error").cloned().unwrap_or_else(|| json!({
                         "code": "request_failed", "message": "请求失败"
                     }));
-                    let event = json!({"type":"error","error":detail});
+                    let event = json!({"type":"error","status":status.as_u16(),"error":detail});
                     if socket.send(WsMessage::Text(event.to_string().into())).await.is_err() { return; }
                 }
             }
@@ -2510,6 +2541,10 @@ async fn handle_responses_input_tokens(
             Ok(k) => k,
             Err(resp) => return resp,
         };
+    let (_headers, body) = match crate::request_encoding::decode_responses(headers, body).await {
+        Ok(decoded) => decoded,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiResponses),
+    };
     let req_model = serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
@@ -7978,6 +8013,8 @@ struct UpsertAccountReq {
     concurrency_limit: Option<Option<u32>>,
     #[serde(default)]
     responses_websocket: Option<bool>,
+    #[serde(default)]
+    codex_request_compression: Option<bool>,
     base_url: String,
     #[serde(default)]
     protocol_overrides: BTreeMap<Protocol, String>,
@@ -8146,6 +8183,9 @@ async fn admin_upsert_account(
     };
 
     let (primary_group_id, group_ids) = normalize_account_groups(req.group_id, req.group_ids);
+    endpoint.codex_request_compression = req.codex_request_compression.unwrap_or_else(|| {
+        existing.as_ref().is_some_and(|account| account.runtime.endpoint.codex_request_compression)
+    });
     let slot = AccountSlot {
         id: id.clone(),
         group_id: primary_group_id.clone(),
@@ -8224,13 +8264,13 @@ async fn admin_upsert_account(
         balance_probe,
         last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
         probe_results: existing.as_ref()
-            .filter(|account| !cred_supplied && account.runtime.endpoint == endpoint)
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint))
             .map(|account| account.probe_results.clone()).unwrap_or_default(),
         protocol_probe_models: existing.as_ref()
-            .filter(|account| !cred_supplied && account.runtime.endpoint == endpoint)
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint))
             .map(|account| account.protocol_probe_models.clone()).unwrap_or_default(),
         model_protocol_checks: existing.as_ref()
-            .filter(|account| !cred_supplied && account.runtime.endpoint == endpoint
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
                 && account.runtime.proxy == resolved_proxy && account.runtime.profile == req.profile)
             .map(|account| account.model_protocol_checks.clone()).unwrap_or_default(),
         cost_multiplier_bps: req.cost_multiplier_bps,
@@ -8528,6 +8568,7 @@ async fn admin_export_accounts(
             "weight": acc.weight,
             "concurrency_limit": acc.concurrency_limit,
             "responses_websocket": acc.responses_websocket,
+            "codex_request_compression": acc.runtime.endpoint.codex_request_compression,
             "base_url": acc.runtime.endpoint.base_url,
             "protocol_overrides": acc.runtime.endpoint.overrides,
             "enabled_protocols": acc.runtime.endpoint.enabled_protocols,
@@ -8579,6 +8620,7 @@ async fn admin_import_accounts(
         let id = item.id.unwrap_or_else(|| Uuid::now_v7().to_string());
         let base_url_non_empty = !item.base_url.trim().is_empty();
         let mut endpoint = ProtocolEndpointConfig::new(item.base_url);
+        endpoint.codex_request_compression = item.codex_request_compression.unwrap_or(false);
         for (p, u) in item.protocol_overrides {
             endpoint = endpoint.with_override(p, u);
         }
@@ -10005,10 +10047,13 @@ async fn test_account_connection_inner(
         })).into_response();
     }
 
+    let sample_system = req.system_prompt.as_deref().filter(|_| req.model_sample);
+    let mut test_prompt = AccountTestPrompt::new(prompt_text, sample_system);
+    test_prompt.chat_compat = mode == "chat";
     if req.model_sample && req.stream_sample {
         let (_, builder) = account_test_request(
             &client, &runtime, &auth_headers, proto, &effective_model,
-            AccountTestPrompt::new(prompt_text, req.system_prompt.as_deref()), AccountTestKind::StreamingSample,
+            test_prompt, AccountTestKind::StreamingSample,
         );
         return stream_account_model_sample(id, builder, proto, mode, effective_model, started).await;
     }
@@ -10019,7 +10064,7 @@ async fn test_account_connection_inner(
         &auth_headers,
         proto,
         &effective_model,
-        AccountTestPrompt::new(prompt_text, req.system_prompt.as_deref().filter(|_| req.model_sample)),
+        test_prompt,
         req.model_sample,
     )
     .await;
@@ -10238,11 +10283,16 @@ enum AccountTestKind {
 struct AccountTestPrompt<'a> {
     text: &'a str,
     system: Option<&'a str>,
+    chat_compat: bool,
 }
 
 impl<'a> AccountTestPrompt<'a> {
     fn new(text: &'a str, system: Option<&'a str>) -> Self {
-        Self { text, system: system.filter(|value| !value.trim().is_empty()) }
+        Self {
+            text,
+            system: system.filter(|value| !value.trim().is_empty()),
+            chat_compat: false,
+        }
     }
 }
 
@@ -10288,8 +10338,6 @@ fn account_test_request(
             });
             if !model_sample {
                 payload["instructions"] = json!("You are a helpful coding assistant.");
-            } else if is_codex {
-                payload["instructions"] = json!("");
             }
             if model_sample && !is_codex {
                 payload["max_output_tokens"] = json!(output_tokens);
@@ -10325,6 +10373,16 @@ fn account_test_request(
                 ]);
             }
             Protocol::OpenAiImage | Protocol::GeminiImage => {}
+        }
+    }
+    if model_sample && is_codex && proto == Protocol::OpenAiResponses {
+        let ingress = if prompt.chat_compat {
+            Protocol::OpenAiChat
+        } else {
+            Protocol::OpenAiResponses
+        };
+        if let Some(body) = payload.as_object_mut() {
+            refract_upstream::apply_codex_instructions(body, ingress);
         }
     }
 
@@ -10693,6 +10751,78 @@ async fn admin_test_account_connection(
     test_account_connection_inner(state, id, req).await
 }
 
+/// Fresh window for the Antigravity catalogue, mirroring LinkSyncx.
+const ANTIGRAVITY_MODELS_FRESH: Duration = Duration::from_secs(60);
+/// How long a stale catalogue may still be served while it refreshes.
+const ANTIGRAVITY_MODELS_TTL: Duration = Duration::from_secs(300);
+
+type AntigravityModelCache = std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>;
+
+fn antigravity_models_cache() -> &'static AntigravityModelCache {
+    static CACHE: std::sync::OnceLock<AntigravityModelCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn store_antigravity_models(account_id: &str, names: &[String]) {
+    if account_id.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = antigravity_models_cache().lock() {
+        guard.insert(account_id.to_string(), (Instant::now(), names.to_vec()));
+    }
+}
+
+async fn fetch_antigravity_models(
+    client: &reqwest::Client,
+    access_token: &str,
+    context: &refract_upstream::antigravity::AntigravityContext,
+) -> Result<Vec<String>, CanonicalError> {
+    let value = refract_upstream::antigravity::fetch_available_models(
+        client,
+        access_token,
+        &context.project_id,
+        context.device,
+    )
+    .await?;
+    Ok(refract_upstream::antigravity::available_model_names(&value))
+}
+
+/// Catalogue lookup with a 60-second fresh window and a 5-minute stale window
+/// that refreshes in the background, so opening the panel twice does not hit
+/// upstream twice.
+async fn antigravity_account_models(
+    client: &reqwest::Client,
+    account_id: &str,
+    access_token: &str,
+    context: &refract_upstream::antigravity::AntigravityContext,
+) -> Result<Vec<String>, CanonicalError> {
+    let cached = antigravity_models_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(account_id).cloned());
+    if let Some((fetched_at, names)) = cached {
+        let age = Instant::now().saturating_duration_since(fetched_at);
+        if age < ANTIGRAVITY_MODELS_FRESH {
+            return Ok(names);
+        }
+        if age < ANTIGRAVITY_MODELS_TTL {
+            let client = client.clone();
+            let account_id = account_id.to_string();
+            let access_token = access_token.to_string();
+            let context = context.clone();
+            tokio::spawn(async move {
+                if let Ok(names) = fetch_antigravity_models(&client, &access_token, &context).await {
+                    store_antigravity_models(&account_id, &names);
+                }
+            });
+            return Ok(names);
+        }
+    }
+    let names = fetch_antigravity_models(client, access_token, context).await?;
+    store_antigravity_models(account_id, &names);
+    Ok(names)
+}
+
 async fn fetch_account_models_inner(
     state: AppState,
     req: FetchAccountModelsReq,
@@ -10770,8 +10900,16 @@ async fn fetch_account_models_inner(
     let proxy_cfg = stored_proxy_cfg
         .or_else(|| stored_runtime.as_ref().map(|r| r.proxy.clone()))
         .unwrap_or_default();
+    let antigravity_context = match req.account_id.as_deref() {
+        Some(aid) => state.creds.antigravity_context(aid).await,
+        None => None,
+    };
     let client = match if public_only {
         state.clients.client_for_public().await
+    } else if antigravity_context.is_some() {
+        // The catalogue call carries a bearer token, so redirects are pinned to
+        // Antigravity's own hosts (LinkSyncx does the same for this endpoint).
+        state.clients.client_for_antigravity(&proxy_cfg).await
     } else {
         state.clients.client_for(&proxy_cfg).await
     } {
@@ -10779,27 +10917,23 @@ async fn fetch_account_models_inner(
         Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
     };
 
-    let antigravity_context = match req.account_id.as_deref() {
-        Some(aid) => state.creds.antigravity_context(aid).await,
-        None => None,
-    };
     let (models, val) = match antigravity_context {
         // Antigravity has no `/v1beta/models`; the catalogue lives behind
         // `v1internal:fetchAvailableModels`.
-        Some(context) => match refract_upstream::antigravity::fetch_available_models(
-            &client,
-            token.as_deref().unwrap_or_default(),
-            &context.project_id,
-            context.device,
-        )
-        .await
-        {
-            Ok(value) => (
-                refract_upstream::antigravity::available_model_names(&value),
-                json!({}),
-            ),
-            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
-        },
+        Some(context) => {
+            let account_id = req.account_id.clone().unwrap_or_default();
+            match antigravity_account_models(
+                &client,
+                &account_id,
+                token.as_deref().unwrap_or_default(),
+                &context,
+            )
+            .await
+            {
+                Ok(names) => (names, json!({})),
+                Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
+            }
+        }
         None => match fetch_models_from_upstream(
             &client,
             &base_url,
@@ -15223,8 +15357,9 @@ async fn oauth_generate_url_inner(
     if let Err(error) = validate_oauth_entry(&plat, req.mode.as_deref()) {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
-    // 64 random bytes -> 86 base64url characters, the length the official CLIs use.
-    let mut verifier_bytes = [0u8; 64];
+    // 32 random bytes -> 43 base64url characters (RFC 7636 minimum, what the
+    // official Antigravity client and LinkSyncx generate).
+    let mut verifier_bytes = [0u8; 32];
     if getrandom::getrandom(&mut verifier_bytes).is_err() {
         return error_to_http_response(
             &CanonicalError::new(ErrorKind::Internal, 500, "无法生成 OAuth 授权会话"),
@@ -15307,7 +15442,7 @@ async fn oauth_generate_url_inner(
     };
     {
         let mut sessions = state.oauth_sessions.lock().expect("oauth_sessions lock");
-        let cutoff = Utc::now() - chrono::Duration::minutes(10);
+        let cutoff = Utc::now() - chrono::Duration::minutes(30);
         sessions.retain(|_, session| session.created_at > cutoff);
         sessions.insert(session_id.clone(), sess);
     }
@@ -15732,6 +15867,9 @@ async fn antigravity_exchange_response(
     };
     let device = refract_upstream::antigravity::default_device();
     let email = refract_upstream::antigravity::fetch_email(client, &bundle.access_token).await;
+    // Project discovery is best effort, mirroring LinkSyncx: a slow or broken
+    // loadCodeAssist must not throw away a freshly issued token. The periodic
+    // refresh fills the project in later once upstream recovers.
     let discovery = match refract_upstream::antigravity::discover_project(
         client,
         &bundle.access_token,
@@ -15739,17 +15877,22 @@ async fn antigravity_exchange_response(
     )
     .await
     {
-        Ok(discovery) => discovery,
-        Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        Ok(discovery) => Some(discovery),
+        Err(error) => {
+            tracing::warn!(%error, "Antigravity 项目发现失败，先创建账号稍后补齐 project_id");
+            None
+        }
     };
     // Privacy is best effort: a failed handshake must not block account creation.
-    let _ = refract_upstream::antigravity::ensure_privacy(
-        client,
-        &bundle.access_token,
-        &discovery.project_id,
-        device,
-    )
-    .await;
+    if let Some(discovery) = discovery.as_ref() {
+        let _ = refract_upstream::antigravity::ensure_privacy(
+            client,
+            &bundle.access_token,
+            &discovery.project_id,
+            device,
+        )
+        .await;
+    }
     let expires_at_epoch_secs = Utc::now().timestamp() + bundle.expires_in.max(60);
     Json(json!({
         "access_token": bundle.access_token,
@@ -15759,9 +15902,12 @@ async fn antigravity_exchange_response(
         "client_id": sess.client_id,
         "account_id": Value::Null,
         "email": email,
-        "plan_type": discovery.plan_type,
+        "plan_type": discovery.as_ref().and_then(|value| value.plan_type.clone()),
+        "subscription_status": discovery.as_ref().and_then(|value| value.subscription_status.clone()),
+        "subscription_error": discovery.as_ref().and_then(|value| value.subscription_error.clone()),
         "subscription_expires_at": Value::Null,
-        "project_id": discovery.project_id,
+        "project_id": discovery.as_ref().map(|value| value.project_id.clone()),
+        "project_id_missing": discovery.is_none(),
         "device_os": device.os,
         "device_arch": device.arch,
         "default_base_url": refract_upstream::antigravity::PROD_BASE_URL,
@@ -16083,9 +16229,23 @@ async fn antigravity_refresh_response(
     )
     .await
     {
-        Ok(discovery) => discovery,
-        Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        Ok(discovery) => Some(discovery),
+        Err(error) => {
+            tracing::warn!(%error, "Antigravity 刷新后项目发现失败，沿用旧的 project_id");
+            None
+        }
     };
+    // LinkSyncx `ValidateRefreshToken` also re-applies the privacy handshake on
+    // this path, so pasting a refresh token cannot leave telemetry enabled.
+    if let Some(project_id) = discovery.as_ref().map(|value| value.project_id.as_str()) {
+        let _ = refract_upstream::antigravity::ensure_privacy(
+            client,
+            &bundle.access_token,
+            project_id,
+            device,
+        )
+        .await;
+    }
     let next_refresh_token = if bundle.refresh_token.trim().is_empty() {
         refresh_token.trim().to_string()
     } else {
@@ -16100,9 +16260,12 @@ async fn antigravity_refresh_response(
         "client_id": client_id,
         "account_id": Value::Null,
         "email": email,
-        "plan_type": discovery.plan_type,
+        "plan_type": discovery.as_ref().and_then(|value| value.plan_type.clone()),
+        "subscription_status": discovery.as_ref().and_then(|value| value.subscription_status.clone()),
+        "subscription_error": discovery.as_ref().and_then(|value| value.subscription_error.clone()),
         "subscription_expires_at": Value::Null,
-        "project_id": discovery.project_id,
+        "project_id": discovery.as_ref().map(|value| value.project_id.clone()),
+        "project_id_missing": discovery.is_none(),
         "device_os": device.os,
         "device_arch": device.arch,
         "default_base_url": refract_upstream::antigravity::PROD_BASE_URL,
@@ -16302,18 +16465,10 @@ async fn admin_oauth_refresh_token(
 }
 
 async fn refresh_account_oauth_inner(state: AppState, id: String) -> Response {
-    let lock_owner = Uuid::now_v7().to_string();
-    let mut lock_acquired = false;
-    if let Some(redis) = &state.redis {
-        lock_acquired = redis
-            .acquire_oauth_lock(&id, &lock_owner, 15_000)
-            .await
-            .unwrap_or(false);
-    }
+    // `CredentialManager` takes the cross-replica refresh lease itself; taking
+    // it here as well would make this replica look like a busy peer.
     let res = state.creds.force_refresh(&id).await;
-    if lock_acquired && let Some(redis) = &state.redis {
-        let _ = redis.release_oauth_lock(&id, &lock_owner).await;
-    }
+    let updated = state.apply_oauth_refresh_updates().await;
     match res {
         Ok(mut tok) => {
             if let Some(AccountCredential::OAuth {
@@ -16370,7 +16525,12 @@ async fn refresh_account_oauth_inner(state: AppState, id: String) -> Response {
             }))
             .into_response()
         }
-        Err(e) => error_to_http_response(&e, Protocol::OpenAiChat),
+        Err(e) => {
+            if updated {
+                state.persist_site_state().await;
+            }
+            error_to_http_response(&e, Protocol::OpenAiChat)
+        }
     }
 }
 
@@ -17021,6 +17181,9 @@ async fn user_upsert_account(
     }
 
     let mut endpoint = ProtocolEndpointConfig::new(req.base_url);
+    endpoint.codex_request_compression = req.codex_request_compression.unwrap_or_else(|| {
+        existing.as_ref().is_some_and(|account| account.runtime.endpoint.codex_request_compression)
+    });
     for (p, u) in req.protocol_overrides {
         endpoint = endpoint.with_override(p, u);
     }
@@ -17133,13 +17296,13 @@ async fn user_upsert_account(
         balance_probe: req.balance_probe.or_else(|| existing.as_ref().and_then(|account| account.balance_probe.clone())),
         last_balance: existing.as_ref().and_then(|e| e.last_balance.clone()),
         probe_results: existing.as_ref()
-            .filter(|account| !cred_supplied && account.runtime.endpoint == endpoint)
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint))
             .map(|account| account.probe_results.clone()).unwrap_or_default(),
         protocol_probe_models: existing.as_ref()
-            .filter(|account| !cred_supplied && account.runtime.endpoint == endpoint)
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint))
             .map(|account| account.protocol_probe_models.clone()).unwrap_or_default(),
         model_protocol_checks: existing.as_ref()
-            .filter(|account| !cred_supplied && account.runtime.endpoint == endpoint
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
                 && account.runtime.proxy == resolved_proxy && account.runtime.profile == req.profile)
             .map(|account| account.model_protocol_checks.clone()).unwrap_or_default(),
         cost_multiplier_bps: 10000,
@@ -17791,7 +17954,12 @@ mod tests {
         let upstream = Router::new().route(
             "/backend-api/codex/responses",
             post(|Json(body): Json<serde_json::Value>| async move {
-                assert_eq!(body["instructions"], "");
+                let instructions = body["instructions"].as_str().unwrap();
+                match body["input"][0]["content"][0]["text"].as_str() {
+                    Some("chat") => assert!(instructions.is_empty()),
+                    Some("responses") => assert!(instructions.len() > 1000),
+                    sample => panic!("unexpected OAuth model sample: {sample:?}"),
+                }
                 assert_eq!(body["stream"], true);
                 assert_eq!(body["store"], false);
                 assert!(body.get("max_output_tokens").is_none());
@@ -17825,16 +17993,18 @@ mod tests {
             }}
         }))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        for stream in [true, false] {
-            let response = app.clone().oneshot(request("/admin/accounts/oauth-test-fixture/test", json!({
-                "mode":"responses", "model":"fixture-gpt", "prompt":"sample",
-                "model_sample":true, "stream_sample":stream
-            }))).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = to_bytes(response.into_body(), 8192).await.unwrap();
-            let body = std::str::from_utf8(&body).unwrap();
-            assert!(body.contains("\"ok\":false") && body.contains("token_revoked"), "{body}");
-            assert!(state.records.read().await.accounts["oauth-test-fixture"].auth_error.is_none());
+        for mode in ["chat", "responses"] {
+            for stream in [true, false] {
+                let response = app.clone().oneshot(request("/admin/accounts/oauth-test-fixture/test", json!({
+                    "mode":mode, "model":"fixture-gpt", "prompt":mode,
+                    "model_sample":true, "stream_sample":stream
+                }))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                let body = std::str::from_utf8(&body).unwrap();
+                assert!(body.contains("\"ok\":false") && body.contains("token_revoked"), "{body}");
+                assert!(state.records.read().await.accounts["oauth-test-fixture"].auth_error.is_none());
+            }
         }
         task.abort();
     }

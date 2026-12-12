@@ -55,6 +55,21 @@ pub const IDENTITY_USER_AGENT: &str = "antigravity";
 pub const PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
 pub const DAILY_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 
+/// Hosts a credential-bearing Antigravity request may be redirected to.
+/// Mirrors LinkSyncx `isAllowedFetchAvailableModelsRedirectHost`.
+pub fn is_allowed_google_api_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    [PROD_BASE_URL, DAILY_BASE_URL].iter().any(|base| {
+        reqwest::Url::parse(base)
+            .ok()
+            .and_then(|url| url.host_str().map(|known| known.eq_ignore_ascii_case(&host)))
+            .unwrap_or(false)
+    })
+}
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn upstream_error(status: u16, message: impl Into<String>) -> CanonicalError {
@@ -74,11 +89,20 @@ fn decode_error(message: impl Into<String>) -> CanonicalError {
 
 // ── Runtime configuration ───────────────────────────────────────────────────
 
+/// Default public OAuth client identifier for the desktop flow.
+pub const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+
 pub fn oauth_client_credentials() -> Result<(String, String), CanonicalError> {
-    let configured = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
-    configured(CLIENT_ID_ENV).zip(configured(CLIENT_SECRET_ENV))
-        .map(|(id, secret)| (id.trim().to_owned(), secret.trim().to_owned()))
-        .ok_or_else(|| CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "服务端尚未配置 Antigravity OAuth 客户端"))
+    let configured = |name| {
+        std::env::var(name).ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let secret = configured(CLIENT_SECRET_ENV).ok_or_else(|| {
+        CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "服务端尚未配置反重力 OAuth 密钥")
+    })?;
+    let client_id = configured(CLIENT_ID_ENV).unwrap_or_else(|| CLIENT_ID.to_owned());
+    Ok((client_id, secret))
 }
 
 fn ua_version_cell() -> &'static RwLock<String> {
@@ -224,11 +248,13 @@ pub fn apply_fingerprint_headers(
     upsert(headers, "User-Agent", user_agent(device));
     upsert(headers, "X-Goog-Api-Client", GOOGLE_CLOUD_SDK_API_CLIENT.to_string());
     upsert(headers, "Client-Metadata", client_metadata(device));
-    upsert(
-        headers,
-        "Accept",
-        if streaming { "text/event-stream" } else { "application/json" }.to_string(),
-    );
+    if streaming {
+        upsert(headers, "Accept", "text/event-stream".to_string());
+    } else {
+        // The official client (and LinkSyncx) sends no Accept header for the
+        // non-streaming call.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("accept"));
+    }
     // The gateway never speaks the browser SDK; strip the Gemini API-key header
     // that would otherwise mark this as an API-key caller.
     headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-api-key"));
@@ -282,7 +308,6 @@ async fn post_token_form(
 ) -> Result<TokenBundle, CanonicalError> {
     let resp = client
         .post(TOKEN_URL)
-        .header("Accept", "application/json")
         .header("User-Agent", user_agent(default_device()))
         .form(&form)
         .timeout(HTTP_TIMEOUT)
@@ -291,7 +316,7 @@ async fn post_token_form(
         .map_err(|error| {
             CanonicalError::new(
                 ErrorKind::UpstreamUnavailable,
-                502,
+                TRANSPORT_FAILURE_STATUS,
                 format!("Antigravity OAuth 请求失败: {error}"),
             )
         })?;
@@ -327,6 +352,15 @@ pub async fn exchange_code(
         return Err(upstream_error(502, "Antigravity OAuth 响应缺少 access_token"));
     }
     Ok(bundle)
+}
+
+/// Marks a transport-level failure (DNS/TCP/TLS/timeout) as opposed to an HTTP
+/// error response; LinkSyncx `IsConnectionError` makes the same distinction.
+const TRANSPORT_FAILURE_STATUS: u16 = 504;
+
+/// `true` when the token call failed before receiving an HTTP response.
+pub fn is_connection_error(error: &CanonicalError) -> bool {
+    error.http_status == TRANSPORT_FAILURE_STATUS
 }
 
 /// Refresh tokens that must never be retried (the refresh token itself is dead).
@@ -368,6 +402,11 @@ pub async fn refresh_access_token(
             }
             Err(error) => {
                 if is_non_retryable_refresh_error(&error) {
+                    return Err(error);
+                }
+                // LinkSyncx returns immediately on proxy/connection failures
+                // instead of burning the retry budget on a dead route.
+                if is_connection_error(&error) {
                     return Err(error);
                 }
                 last_error = Some(error);
@@ -605,6 +644,18 @@ pub struct TierInfo {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct AllowedTier {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, rename = "isDefault")]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct LoadCodeAssistResponse {
     #[serde(default, rename = "cloudaicompanionProject")]
     pub project: Option<Value>,
@@ -612,6 +663,8 @@ pub struct LoadCodeAssistResponse {
     pub current_tier: Option<TierInfo>,
     #[serde(default, rename = "paidTier")]
     pub paid_tier: Option<TierInfo>,
+    #[serde(default, rename = "allowedTiers")]
+    pub allowed_tiers: Vec<AllowedTier>,
     #[serde(default, rename = "ineligibleTiers")]
     pub ineligible_tiers: Vec<Value>,
 }
@@ -629,19 +682,59 @@ impl LoadCodeAssistResponse {
             .or_else(|| self.current_tier.as_ref().filter(|tier| !tier.id.is_empty()))
             .map(|tier| tier.id.clone())
     }
+
+    /// Tier LinkSyncx onboards with: the `allowedTiers` entry flagged `isDefault`.
+    pub fn default_tier_id(&self) -> Option<String> {
+        self.allowed_tiers
+            .iter()
+            .find(|tier| tier.is_default)
+            .map(|tier| tier.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Human-readable reason an account cannot use a tier, when upstream sends one.
+    pub fn ineligible_reason(&self) -> Option<String> {
+        let first = self.ineligible_tiers.first()?;
+        first
+            .get("reasonMessage")
+            .or_else(|| first.get("reason_message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Display plan name, degrading to `Abnormal` when every tier is ineligible.
+    pub fn plan_type(&self) -> String {
+        let mut plan = self
+            .tier()
+            .and_then(|tier| plan_type_from_tier(&tier))
+            .unwrap_or_else(|| "Free".to_string());
+        if !self.ineligible_tiers.is_empty() && (plan == "Free" || plan.is_empty()) {
+            plan = "Abnormal".to_string();
+        }
+        plan
+    }
+
+    /// `abnormal` when upstream rejected the account's tier, else `normal`.
+    pub fn subscription_status(&self) -> Option<String> {
+        (!self.ineligible_tiers.is_empty()).then(|| "abnormal".to_string())
+    }
 }
 
-/// Normalizes the upstream tier id into a display plan (`free` / `pro` / `ultra`).
+/// Normalizes the upstream tier id into the display plan LinkSyncx stores in
+/// credentials (`Free` / `Pro` / `Ultra`, anything else passed through).
 pub fn plan_type_from_tier(tier: &str) -> Option<String> {
-    let lowered = tier.trim().to_ascii_lowercase();
-    if lowered.is_empty() {
+    let raw = tier.trim();
+    if raw.is_empty() {
         return None;
     }
+    let lowered = raw.to_ascii_lowercase();
     Some(match lowered.as_str() {
-        "free-tier" | "free" => "free",
-        "g1-pro-tier" | "pro" => "pro",
-        "g1-ultra-tier" | "ultra" => "ultra",
-        other => other,
+        "free-tier" | "free" => "Free",
+        "g1-pro-tier" | "pro" => "Pro",
+        "g1-ultra-tier" | "ultra" => "Ultra",
+        _ => raw,
     }
     .to_string())
 }
@@ -682,7 +775,9 @@ pub async fn onboard_user(
     tier_id: &str,
 ) -> Result<String, CanonicalError> {
     let tier_id = tier_id.trim();
-    let tier_id = if tier_id.is_empty() { "free-tier" } else { tier_id };
+    if tier_id.is_empty() {
+        return Err(upstream_error(502, "onboardUser 缺少 tier：loadCodeAssist 未返回默认 tier"));
+    }
     let body = json!({
         "tierId": tier_id,
         "metadata": {
@@ -731,6 +826,9 @@ pub struct Discovery {
     pub project_id: String,
     pub tier: Option<String>,
     pub plan_type: Option<String>,
+    /// `abnormal` when the account's tier was rejected upstream.
+    pub subscription_status: Option<String>,
+    pub subscription_error: Option<String>,
     pub raw: Value,
 }
 
@@ -759,13 +857,16 @@ impl AntigravityContext {
 }
 
 /// Full project discovery with bounded retries, onboarding fallback and plan detection.
+///
+/// The onboarding tier mirrors LinkSyncx: the `allowedTiers` entry flagged
+/// `isDefault`, falling back to the account's current/paid tier. No tier means no
+/// onboarding attempt, so a broken response cannot fabricate a project.
 pub async fn discover_project(
     client: &reqwest::Client,
     access_token: &str,
     device: DeviceIdentity,
 ) -> Result<Discovery, CanonicalError> {
     let mut last_error: Option<CanonicalError> = None;
-    let mut last_tier: Option<String> = None;
     for attempt in 0..=3u32 {
         if attempt > 0 {
             let backoff = Duration::from_secs((1u64 << (attempt - 1).min(3)).min(8));
@@ -773,26 +874,31 @@ pub async fn discover_project(
         }
         match load_code_assist(client, access_token, device).await {
             Ok((parsed, raw)) => {
-                if let Some(tier) = parsed.tier() {
-                    last_tier = Some(tier);
-                }
+                let mut discovery = Discovery {
+                    project_id: String::new(),
+                    tier: parsed.tier(),
+                    plan_type: Some(parsed.plan_type()),
+                    subscription_status: parsed.subscription_status(),
+                    subscription_error: parsed.ineligible_reason(),
+                    raw,
+                };
                 if let Some(project_id) = parsed.project_id() {
-                    return Ok(Discovery {
-                        project_id,
-                        plan_type: last_tier.as_deref().and_then(plan_type_from_tier),
-                        tier: last_tier,
-                        raw,
-                    });
+                    discovery.project_id = project_id;
+                    return Ok(discovery);
                 }
-                let tier = last_tier.clone().unwrap_or_else(|| "free-tier".to_string());
-                match onboard_user(client, access_token, device, &tier).await {
+                // LinkSyncx `resolveDefaultTierID` only accepts the tier flagged
+                // `isDefault`; there is no fallback to the current tier.
+                let Some(tier_id) = parsed.default_tier_id() else {
+                    last_error = Some(upstream_error(
+                        502,
+                        "loadCodeAssist 未返回可用的默认 tier，无法初始化项目",
+                    ));
+                    continue;
+                };
+                match onboard_user(client, access_token, device, &tier_id).await {
                     Ok(project_id) => {
-                        return Ok(Discovery {
-                            project_id,
-                            plan_type: last_tier.as_deref().and_then(plan_type_from_tier),
-                            tier: last_tier,
-                            raw,
-                        });
+                        discovery.project_id = project_id;
+                        return Ok(discovery);
                     }
                     Err(error) => last_error = Some(error),
                 }
@@ -953,14 +1059,8 @@ pub async fn retrieve_quota_summary(
 // ── v1internal inference wire format ────────────────────────────────────────
 
 fn fresh_request_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("agent-{nanos:032x}{seq:08x}")
+    // LinkSyncx `agent-` + `uuid.NewString()`: a plain RFC 4122 v4 UUID.
+    format!("agent-{}", uuid::Uuid::new_v4())
 }
 
 // ── Official-client identity emulation ──────────────────────────────────────
@@ -1065,20 +1165,93 @@ fn sanitize_system_text(text: &str) -> String {
 }
 
 /// `-<positive i64>` session id, the only shape the official client emits.
-pub fn derive_session_id(account_seed: &str, first_user_text: &str) -> String {
-    use sha2::{Digest, Sha256};
+pub fn derive_session_id(
+    account_seed: &str,
+    session_hint: Option<&str>,
+    first_user_text: &str,
+    masked: bool,
+) -> String {
     let seed = account_seed.trim();
+    let hint = session_hint.map(str::trim).filter(|value| !value.is_empty());
     let text = first_user_text.trim();
-    let material = if text.is_empty() {
-        format!("refract:ag-ambient-session:v1:{seed}")
+    // Mirrors LinkSyncx `DeriveAntigravitySessionID`: masked bucket wins, then
+    // the downstream client session hint, then the first user message.
+    let material = if masked && !seed.is_empty() {
+        let bucket = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() / SESSION_MASK_WINDOW_SECS)
+            .unwrap_or_default();
+        format!("refract:ag-masked-session:v1:{seed}:{bucket}")
+    } else if let Some(hint) = hint {
+        format!("refract:ag-session:v1:{seed}:{hint}")
+    } else if !text.is_empty() {
+        format!("refract:ag-msg-session:v1:{seed}:{text}")
     } else {
-        format!("refract:ag-session:v1:{seed}:{text}")
+        format!("refract:ag-ambient-session:v1:{seed}")
     };
+    hash_session_material(&material)
+}
+
+fn hash_session_material(material: &str) -> String {
+    use sha2::{Digest, Sha256};
     let digest = Sha256::digest(material.as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     let value = (u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff).max(1);
     format!("-{value}")
+}
+
+/// 15-minute per-account session convergence window (LinkSyncx
+/// `antigravitySessionMaskWindow`).
+const SESSION_MASK_WINDOW_SECS: u64 = 900;
+
+static SESSION_MASKING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Account-level session masking, off by default like LinkSyncx. Enable with
+/// `REFRACT_ANTIGRAVITY_SESSION_MASKING=1`.
+pub fn session_masking_enabled() -> bool {
+    *SESSION_MASKING.get_or_init(|| {
+        std::env::var("REFRACT_ANTIGRAVITY_SESSION_MASKING")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Extracts the downstream session hint (`metadata.user_id`) from a raw inbound
+/// body, mirroring LinkSyncx `ExtractClientSessionHint`.
+pub fn session_hint_from_body(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let raw = value.get("metadata")?.get("user_id")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(normalize_session_hint(raw))
+}
+
+fn normalize_session_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && let Some(id) = parsed.get("session_id").and_then(Value::as_str)
+    {
+        let id = id.trim();
+        if !id.is_empty() {
+            return id.to_string();
+        }
+    }
+    if let Some(index) = trimmed.find("_session_") {
+        let tail = trimmed[index + "_session_".len()..].trim();
+        if !tail.is_empty() {
+            return tail.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 fn first_user_text(request: &Value) -> String {
@@ -1285,9 +1458,14 @@ pub fn wrap_request(body: &[u8], options: &WrapOptions<'_>) -> Result<Bytes, Can
         .session_hint
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| first_user_text(&inner));
-    let session_id = derive_session_id(options.account_seed, &hint);
+        .map(str::to_string);
+    let first_text = first_user_text(&inner);
+    let session_id = derive_session_id(
+        options.account_seed,
+        hint.as_deref(),
+        &first_text,
+        session_masking_enabled(),
+    );
 
     apply_identity_patch(&mut inner, model);
     apply_dummy_thought_signatures(&mut inner, model);
@@ -1518,10 +1696,70 @@ mod tests {
 
     #[test]
     fn tier_maps_to_display_plan() {
-        assert_eq!(plan_type_from_tier("free-tier").as_deref(), Some("free"));
-        assert_eq!(plan_type_from_tier("g1-pro-tier").as_deref(), Some("pro"));
-        assert_eq!(plan_type_from_tier("G1-ULTRA-TIER").as_deref(), Some("ultra"));
+        assert_eq!(plan_type_from_tier("free-tier").as_deref(), Some("Free"));
+        assert_eq!(plan_type_from_tier("g1-pro-tier").as_deref(), Some("Pro"));
+        assert_eq!(plan_type_from_tier("G1-ULTRA-TIER").as_deref(), Some("Ultra"));
         assert!(plan_type_from_tier("  ").is_none());
+    }
+
+    #[test]
+    fn onboarding_prefers_the_default_allowed_tier() {
+        let parsed: LoadCodeAssistResponse = serde_json::from_value(json!({
+            "allowedTiers": [
+                {"id": "g1-pro-tier", "isDefault": false},
+                {"id": "free-tier", "isDefault": true}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.default_tier_id().as_deref(), Some("free-tier"));
+        assert_eq!(parsed.plan_type(), "Free");
+        assert!(parsed.subscription_status().is_none());
+
+        let none: LoadCodeAssistResponse = serde_json::from_value(json!({})).unwrap();
+        assert!(none.default_tier_id().is_none());
+    }
+
+    #[test]
+    fn ineligible_tier_reports_abnormal() {
+        let parsed: LoadCodeAssistResponse = serde_json::from_value(json!({
+            "currentTier": {"id": "free-tier"},
+            "ineligibleTiers": [{"reasonMessage": "Your account is not eligible"}]
+        }))
+        .unwrap();
+        assert_eq!(parsed.plan_type(), "Abnormal");
+        assert_eq!(parsed.subscription_status().as_deref(), Some("abnormal"));
+        assert_eq!(
+            parsed.ineligible_reason().as_deref(),
+            Some("Your account is not eligible")
+        );
+
+        let paid: LoadCodeAssistResponse = serde_json::from_value(json!({
+            "paidTier": {"id": "g1-ultra-tier"},
+            "ineligibleTiers": [{"reasonMessage": "ignored"}]
+        }))
+        .unwrap();
+        assert_eq!(paid.plan_type(), "Ultra");
+    }
+
+    #[test]
+    fn transport_failures_are_not_retried() {
+        let transport = CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            TRANSPORT_FAILURE_STATUS,
+            "Antigravity OAuth 请求失败: connection refused",
+        );
+        assert!(is_connection_error(&transport));
+        let http_error = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "HTTP 502");
+        assert!(!is_connection_error(&http_error));
+    }
+
+    #[test]
+    fn redirect_hosts_are_pinned_to_antigravity() {
+        assert!(is_allowed_google_api_host("cloudcode-pa.googleapis.com"));
+        assert!(is_allowed_google_api_host("DAILY-cloudcode-pa.googleapis.com"));
+        assert!(!is_allowed_google_api_host("example.com"));
+        assert!(!is_allowed_google_api_host("evil.googleapis.com"));
+        assert!(!is_allowed_google_api_host("  "));
     }
 
     #[test]
@@ -1533,13 +1771,46 @@ mod tests {
 
     #[test]
     fn session_id_matches_the_official_shape() {
-        let id = derive_session_id("acct-1", "hello");
+        let id = derive_session_id("acct-1", None, "hello", false);
         assert!(id.starts_with('-'));
         assert!((2..=21).contains(&id.len()), "unexpected session id length: {id}");
         assert!(id[1..].bytes().all(|byte| byte.is_ascii_digit()));
         assert_ne!(id.as_bytes()[1], b'0');
-        assert_eq!(id, derive_session_id("acct-1", "hello"));
-        assert_ne!(id, derive_session_id("acct-2", "hello"));
+        assert_eq!(id, derive_session_id("acct-1", None, "hello", false));
+        assert_ne!(id, derive_session_id("acct-2", None, "hello", false));
+    }
+
+    #[test]
+    fn session_hint_wins_over_the_first_message() {
+        let hinted = derive_session_id("acct-1", Some("conv-42"), "hello", false);
+        let textual = derive_session_id("acct-1", None, "hello", false);
+        assert_ne!(hinted, textual);
+        assert_eq!(hinted, derive_session_id("acct-1", Some("conv-42"), "other", false));
+        // A hint must never leak across accounts.
+        assert_ne!(hinted, derive_session_id("acct-2", Some("conv-42"), "hello", false));
+    }
+
+    #[test]
+    fn session_hint_is_read_from_metadata_user_id() {
+        let body = br#"{"metadata":{"user_id":"user_abc_account_123e4567-e89b-12d3-a456-426614174000"}}"#;
+        assert_eq!(
+            session_hint_from_body(body).as_deref(),
+            Some("user_abc_account_123e4567-e89b-12d3-a456-426614174000")
+        );
+        let json_uid = br#"{"metadata":{"user_id":"{\"session_id\":\"conv-9\"}"}}"#;
+        assert_eq!(session_hint_from_body(json_uid).as_deref(), Some("conv-9"));
+        let legacy = br#"{"metadata":{"user_id":"user_x_session_1b9d6bcd"}}"#;
+        assert_eq!(session_hint_from_body(legacy).as_deref(), Some("1b9d6bcd"));
+        assert!(session_hint_from_body(b"{}").is_none());
+    }
+
+    #[test]
+    fn request_id_is_a_plain_uuid_v4() {
+        let id = fresh_request_id();
+        let value = id.strip_prefix("agent-").expect("agent- prefix");
+        assert_eq!(value.len(), 36);
+        assert_eq!(value.as_bytes()[14], b'4', "version nibble: {value}");
+        assert_ne!(id, fresh_request_id());
     }
 
     #[test]

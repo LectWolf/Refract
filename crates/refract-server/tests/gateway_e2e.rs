@@ -386,7 +386,12 @@ async fn responses_continuation_stays_with_the_original_account() {
     }));
     assert_eq!(app.clone().oneshot(price).await.unwrap().status(), StatusCode::OK);
     assert_eq!(app.clone().oneshot(account("original", 100, true)).await.unwrap().status(), StatusCode::OK);
-    let response = app.clone().oneshot(request(None, true)).await.unwrap();
+    let mut zipped_request = request(None, true);
+    let input = axum::body::to_bytes(std::mem::take(zipped_request.body_mut()), 4096)
+        .await.unwrap();
+    *zipped_request.body_mut() = Body::from(zstd::bulk::compress(&input, 3).unwrap());
+    zipped_request.headers_mut().insert("Content-Encoding", "zstd".parse().unwrap());
+    let response = app.clone().oneshot(zipped_request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(read_body_string(response).await.contains("resp_original"));
 
@@ -480,7 +485,8 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
     let upstream_address = upstream_listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move { axum::serve(upstream_listener, mock).await.unwrap() });
 
-    let app = build_app(AppState::new_local("admin-secret"));
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
     for (path, data) in [
         ("/admin/accounts", json!({
             "id": "ws-fixture", "name": "ws-fixture", "priority": 0, "role": "primary",
@@ -526,9 +532,86 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
         assert_eq!(event["type"], "response.completed", "{event}");
         assert_eq!(event["response"]["id"], format!("resp_ws_{turn}"));
     }
+    let mut credential = state.creds.get("ws-fixture").await.unwrap();
+    if let refract_upstream::AccountCredential::OAuth { state, .. } = &mut credential {
+        state.access_token = "access-rotated".into();
+    }
+    state.creds.upsert("ws-fixture", credential).await;
+    let payload = json!({
+        "type": "response.create", "model": "ws-fixture", "input": "continue",
+        "store": false, "previous_response_id": "resp_ws_2",
+    });
+    socket.send(ClientMessage::Text(payload.to_string().into())).await.unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await.unwrap().unwrap().unwrap();
+    let event: Value = serde_json::from_str(next.to_text().unwrap()).unwrap();
+    assert_eq!(event["type"], "error", "{event}");
+    assert_eq!(event["status"], 400, "{event}");
+    assert_eq!(event["error"]["code"], "previous_response_not_found", "{event}");
     assert_eq!(refreshes.load(Ordering::Relaxed), 1);
     assert_eq!(connections.load(Ordering::Relaxed), 2);
     gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn openai_oauth_refresh_updates_channel_state_without_clearing_other_cooldowns() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+
+    let status = Arc::new(AtomicU8::new(0));
+    let server_status = status.clone();
+    let mock = Router::new().route("/oauth/token", post(move || {
+        let response = match server_status.load(Ordering::SeqCst) {
+            0 => (StatusCode::OK, json!({"access_token":"fresh","refresh_token":"rotated","expires_in":3600})),
+            1 => (StatusCode::TOO_MANY_REQUESTS, json!({"error":"rate_limit_exceeded"})),
+            _ => (StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"})),
+        };
+        async move { (response.0, Json(response.1)).into_response() }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    let payload = json!({
+        "id":"oauth-state-fixture", "name":"OAuth state fixture", "role":"primary", "priority":0,
+        "base_url":format!("http://{address}/backend-api/codex"),
+        "credential":{"kind":"oauth","provider":"chat_gpt_codex","state":{
+            "access_token":"old","refresh_token":"old-refresh",
+            "expires_at_epoch_secs":chrono::Utc::now().timestamp()+3600,
+            "token_url":format!("http://{address}/oauth/token")
+        }}
+    });
+    let request = Request::post("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(payload.to_string())).unwrap();
+    assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+
+    let id = "oauth-state-fixture";
+    let pause_until = chrono::Utc::now() + chrono::Duration::minutes(5);
+    for reason in ["管理员暂停", "Upstream 401 temporary cooldown (1/2)"] {
+        {
+            let mut records = state.records.write().await;
+            let account = records.accounts.get_mut(id).unwrap();
+            account.temp_unschedulable_until = Some(pause_until);
+            account.temp_unschedulable_reason = Some(reason.into());
+        }
+        state.creds.force_refresh(id).await.unwrap();
+        assert!(state.apply_oauth_refresh_updates().await);
+        let records = state.records.read().await;
+        assert_eq!(records.accounts[id].temp_unschedulable_until, (reason == "管理员暂停").then_some(pause_until));
+    }
+
+    status.store(1, Ordering::SeqCst);
+    assert_eq!(state.creds.force_refresh(id).await.unwrap_err().http_status, 429);
+    assert!(!state.apply_oauth_refresh_updates().await);
+    assert!(state.records.read().await.accounts[id].auth_error.is_none());
+    status.store(2, Ordering::SeqCst);
+    assert_eq!(state.creds.force_refresh(id).await.unwrap_err().http_status, 401);
+    assert!(state.apply_oauth_refresh_updates().await);
+    assert!(state.records.read().await.accounts[id].auth_error.is_some());
     upstream.abort();
 }
 

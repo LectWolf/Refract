@@ -966,6 +966,7 @@ pub fn sync_runtime_codex_version(settings: &SiteSettings) {
     set_codex_client_version(Some(&eff));
 }
 
+
 /// Safe public site metadata returned on unauthenticated `/api/public/catalog`.
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicSiteSettings {
@@ -1802,6 +1803,13 @@ impl AppState {
         } else {
             None
         };
+        if let Some(redis) = &redis {
+            creds
+                .set_refresh_lock(Arc::new(crate::oauth_lock::RedisRefreshLock::new(
+                    redis.clone(),
+                )))
+                .await;
+        }
 
         let mihomo = cfg.mihomo.clone().map(MihomoController::new);
 
@@ -3099,26 +3107,45 @@ impl AppState {
         sync_account_constraints_with_router(&self.router, acc);
     }
 
-    pub async fn mark_revoked_openai_oauth(&self, id: &str, status: u16, detail: &str) -> bool {
-        let detail = detail.to_ascii_lowercase();
-        if status != 401 || !["token_invalidated", "token_revoked", "invalidated oauth token"]
-            .iter().any(|message| detail.contains(message)) {
-            return false;
-        }
-        {
-            let mut records = self.records.write().await;
-            let Some(account) = records.accounts.get_mut(id)
-                .filter(|account| account.credential_kind == "oauth:ChatGptCodex") else { return false };
-            if account.auth_error.is_some() { return true; }
-            account.auth_error = Some("OAuth 凭据已失效，请重新授权".to_string());
+    pub async fn apply_oauth_refresh_updates(&self) -> bool {
+        let mut records = self.records.write().await;
+        let updates = self.creds.take_refresh_updates();
+        let had_updates = !updates.is_empty();
+        for update in updates {
+            if update.provider != refract_upstream::OAuthProvider::ChatGptCodex {
+                continue;
+            }
+            let Some(account) = records.accounts.get_mut(&update.account_id) else { continue };
+            let Some(credential) = self.creds.get(&update.account_id).await else { continue };
+            if !update.matches(&credential) {
+                continue;
+            }
+            if update.revoked {
+                account.auth_error = Some(OPENAI_REFRESH_REAUTHORIZE.into());
+            } else {
+                if matches!(account.auth_error.as_deref(), Some(OPENAI_REFRESH_REAUTHORIZE | "OAuth 凭据已失效，请重新授权")) {
+                    account.auth_error = None;
+                }
+                if account.temp_unschedulable_reason.as_deref() == Some(OPENAI_401_COOLDOWN)
+                    && account.temp_unschedulable_until.is_none_or(|until| {
+                        until <= update.completed_at + chrono::Duration::minutes(5)
+                    })
+                {
+                    account.temp_unschedulable_until = None;
+                    account.temp_unschedulable_reason = None;
+                }
+            }
             if account.owner_tenant_id.is_none() {
-                self.router.set_account_auth_error(id, true);
+                self.sync_account_constraints_to_router(account);
             }
         }
-        self.persist_site_state().await;
-        true
+        had_updates
     }
+
 }
+
+pub(crate) const OPENAI_401_COOLDOWN: &str = "Upstream 401 temporary cooldown (1/2)";
+pub(crate) const OPENAI_REFRESH_REAUTHORIZE: &str = "OpenAI Refresh Token 已失效，请重新授权";
 
 pub fn sync_account_constraints_with_router(router: &RouterEngine, acc: &AccountAdminRecord) {
     router.set_account_auth_error(&acc.id, acc.auth_error.is_some());

@@ -173,6 +173,23 @@ impl MihomoController {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectPolicy {
+    Follow,
+    None,
+    AntigravityOnly,
+}
+
+impl RedirectPolicy {
+    fn cache_key(self) -> &'static str {
+        match self {
+            RedirectPolicy::Follow => "follow",
+            RedirectPolicy::None => "none",
+            RedirectPolicy::AntigravityOnly => "antigravity",
+        }
+    }
+}
+
 /// Connection-pooled `reqwest::Client` cache keyed by effective proxy URL.
 #[derive(Debug)]
 pub struct HttpClientPool {
@@ -262,6 +279,7 @@ impl HttpClientPool {
                 .redirect(reqwest::redirect::Policy::none())
                 .dns_resolver(Arc::new(PublicDns))
                 .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(600))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .tcp_keepalive(Duration::from_secs(30))
                 .build()
@@ -329,14 +347,37 @@ impl HttpClientPool {
         self.client_with_redirect_policy(cfg, false).await
     }
 
+    /// Client for Antigravity model-catalogue / quota calls: bearer-token
+    /// requests may only follow redirects back onto Antigravity's own hosts.
+    pub async fn client_for_antigravity(
+        &self,
+        cfg: &AccountProxyConfig,
+    ) -> Result<reqwest::Client, CanonicalError> {
+        self.client_with_policy(cfg, RedirectPolicy::AntigravityOnly).await
+    }
+
     async fn client_with_redirect_policy(
         &self,
         cfg: &AccountProxyConfig,
         follow_redirects: bool,
     ) -> Result<reqwest::Client, CanonicalError> {
+        let mode = if follow_redirects {
+            RedirectPolicy::Follow
+        } else {
+            RedirectPolicy::None
+        };
+        self.client_with_policy(cfg, mode).await
+    }
+
+    async fn client_with_policy(
+        &self,
+        cfg: &AccountProxyConfig,
+        mode: RedirectPolicy,
+    ) -> Result<reqwest::Client, CanonicalError> {
         let proxy_url = self.resolve_proxy_url(cfg)?;
         let cache_key = format!(
-            "{follow_redirects}:{}",
+            "{}:{}",
+            mode.cache_key(),
             proxy_url.as_deref().unwrap_or("__direct__"),
         );
 
@@ -346,10 +387,28 @@ impl HttpClientPool {
 
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(600))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30));
-        if !follow_redirects {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
+        match mode {
+            RedirectPolicy::Follow => {}
+            RedirectPolicy::None => builder = builder.redirect(reqwest::redirect::Policy::none()),
+            RedirectPolicy::AntigravityOnly => {
+                builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 10 {
+                        return attempt.error("stopped after 10 redirects");
+                    }
+                    let target = attempt.url();
+                    if target.scheme() == "https"
+                        && target.port_or_known_default() == Some(443)
+                        && target.host_str().is_some_and(crate::antigravity::is_allowed_google_api_host)
+                    {
+                        attempt.follow()
+                    } else {
+                        attempt.error("redirect to unsupported Antigravity endpoint")
+                    }
+                }))
+            }
         }
 
         if let Some(url) = proxy_url {

@@ -152,6 +152,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [upstreamModels, setUpstreamModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [responsesWs, setResponsesWs] = useState(true);
+  const [codexCompression, setCodexCompression] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -252,6 +253,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setCustomModelDraft('');
     setUpstreamModels([]);
     setResponsesWs(true);
+    setCodexCompression(false);
     setEnabled(true);
     setModalOpen(true);
   }
@@ -281,6 +283,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setCustomModelDraft('');
     setUpstreamModels(acc.upstream_models || []);
     setResponsesWs(acc.responses_websocket ?? true);
+    setCodexCompression(Boolean(acc.runtime.endpoint.codex_request_compression));
     setEnabled(acc.enabled ?? true);
     setModalOpen(true);
   }
@@ -495,6 +498,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         allowed_models: allowedModels,
         upstream_models: upstreamModels,
         responses_websocket: responsesWs,
+        codex_request_compression: codexCompression,
         enabled,
         ...(credential ? { credential } : {}),
       });
@@ -1171,6 +1175,13 @@ export function MyAccountsPage({ onNotify }: Props) {
             </div>
             <Switch size="sm" checked={responsesWs} onChange={setResponsesWs} />
           </div>
+
+          {platform === 'openai' && authType === 'oauth' && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200/80 px-3.5 py-2.5 dark:border-white/10">
+              <span>压缩 Codex HTTP 请求（zstd）</span>
+              <Switch size="sm" checked={codexCompression} onChange={setCodexCompression} />
+            </div>
+          )}
 
           <div className="flex items-center justify-between rounded-xl border border-neutral-200/80 px-3.5 py-2.5 dark:border-white/10">
             <span>启用该自建账号</span>

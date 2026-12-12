@@ -201,6 +201,7 @@ export interface ProtocolEndpointConfig {
   base_url: string;
   overrides: Partial<Record<Protocol, string>>;
   enabled_protocols: Protocol[];
+  codex_request_compression?: boolean;
 }
 
 export interface CapabilityFlags {

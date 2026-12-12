@@ -1,6 +1,7 @@
 pub mod antigravity;
 pub mod auth;
 pub mod transport;
+mod codex_instructions;
 mod command_code;
 pub mod open_design;
 pub mod probe;
@@ -20,6 +21,7 @@ pub use driver::{
 };
 pub use command_code::{command_code_model_protocols, is_command_code_endpoint};
 pub use antigravity::{AntigravityContext, DeviceIdentity};
+pub use codex_instructions::apply_codex_instructions;
 
 pub use probe::{
     BalanceProbeConfig, BalanceProbeResult, balance_probe_preset, execute_balance_probe, execute_health_probe,
@@ -34,4 +36,4 @@ pub use profile::{
 };
 pub use proxy::{AccountProxyConfig, HttpClientPool, MihomoConfig, MihomoController};
 pub use singleflight::Singleflight;
-pub use responses_ws::{ResponsesWebSocketSession, open_responses_websocket};
+pub use responses_ws::{ResponsesWebSocketSession, open_responses_websocket, responses_continuation_error};

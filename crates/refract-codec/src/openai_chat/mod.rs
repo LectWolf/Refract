@@ -197,6 +197,14 @@ impl InboundCodec for OpenAiChatCodec {
             cached_content_id: None,
         };
 
+        if let Some(instructions) = obj.get("instructions").and_then(Value::as_str)
+            && !instructions.trim().is_empty()
+        {
+            system.push(SystemBlock {
+                text: instructions.to_owned(),
+                cache_hint: None,
+            });
+        }
         let extra = collect_extra(obj, KNOWN_CHAT_REQUEST_KEYS);
 
         Ok(CanonicalRequest {
@@ -1203,6 +1211,7 @@ const KNOWN_CHAT_REQUEST_KEYS: &[&str] = &[
     "stream",
     "stream_options",
     "messages",
+    "instructions",
     "tools",
     "tool_choice",
     "parallel_tool_calls",

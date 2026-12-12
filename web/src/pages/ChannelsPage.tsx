@@ -473,6 +473,7 @@ export function ChannelsPage({
 
   const [aProxyId, setAProxyId] = useState('');
   const [aResponsesWs, setAResponsesWs] = useState(false);
+  const [codexCompression, setCodexCompression] = useState(false);
 
   // Models: fetched upstream + whitelist + mapping
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -890,6 +891,7 @@ export function ChannelsPage({
     resetOAuthDraft();
     setAProxyId('');
     setAResponsesWs(false);
+    setCodexCompression(false);
     setAUpstreamModels([]);
     setARestrictModels(false);
     setAAllowedModels([]);
@@ -958,6 +960,7 @@ export function ChannelsPage({
     setAOauthSubExpiresAt(item.oauth_subscription_expires_at ?? null);
     setAProxyId(acc.proxy_id || '');
     setAResponsesWs(Boolean(acc.responses_websocket));
+    setCodexCompression(Boolean(acc.runtime.endpoint.codex_request_compression));
     setAUpstreamModels(acc.upstream_models ?? []);
     const allowed = acc.allowed_models ?? [];
     setARestrictModels(allowed.length > 0 && !allowed.includes('*'));
@@ -1240,6 +1243,7 @@ export function ChannelsPage({
       weight,
       concurrency_limit: aConcurrency.trim() ? Math.max(1, Number(aConcurrency) || 1) : null,
       responses_websocket: aResponsesWs,
+      codex_request_compression: codexCompression,
       base_url: aBaseUrl.trim(),
       protocol_overrides: overrides,
       enabled_protocols: prevAcc?.runtime.endpoint.enabled_protocols ?? [],
@@ -3001,6 +3005,14 @@ export function ChannelsPage({
                   </span>
                   <Switch size="sm" checked={aResponsesWs} onChange={setAResponsesWs} />
                 </div>
+                {selectedTypeSpec.oauthProvider === 'chat_gpt_codex' && (
+                  <div className="mt-2 flex min-h-9 items-center justify-between gap-3 rounded-[10px] border border-neutral-200/90 bg-[#F1F2F4] px-3 dark:border-white/10 dark:bg-[#18181B]">
+                    <span className="text-xs font-medium text-neutral-800 dark:text-neutral-100">
+                      压缩 Codex HTTP 请求（zstd）
+                    </span>
+                    <Switch size="sm" checked={codexCompression} onChange={setCodexCompression} />
+                  </div>
+                )}
               </div>
             </div>
 

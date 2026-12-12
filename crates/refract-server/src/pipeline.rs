@@ -155,9 +155,8 @@ fn track_response_stream(
     })
 }
 
-fn tracks_response(ingress: Protocol, upstream: Protocol, body: &Bytes, suffix: Option<&str>) -> bool {
-    ingress == Protocol::OpenAiResponses && upstream == ingress && suffix.is_none()
-        && serde_json::from_slice::<Value>(body).is_ok_and(|value| value["store"] != false)
+fn tracks_response(ingress: Protocol, upstream: Protocol, store: bool, suffix: Option<&str>) -> bool {
+    ingress == Protocol::OpenAiResponses && upstream == ingress && suffix.is_none() && store
 }
 
 async fn billing_model_for_group(
@@ -268,102 +267,107 @@ fn is_chat_or_responses_image_part(part: &Value) -> bool {
 /// (JSON + multipart), Gemini `generateContent`, OpenAI Chat/Responses, and Anthropic formats.
 pub fn extract_reference_image_count(raw_body: &Bytes, content_type: Option<&str>) -> u32 {
     if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
-        let mut best = 0u32;
-        for key in [
-            "image",
-            "images",
-            "input_image",
-            "input_images",
-            "reference_image",
-            "reference_images",
-        ] {
-            match val.get(key) {
-                Some(Value::Array(arr)) => {
-                    let c = arr.iter().filter(|v| !v.is_null()).count() as u32;
-                    best = best.max(c);
-                }
-                Some(Value::String(s)) if !s.trim().is_empty() => {
-                    best = best.max(1);
-                }
-                Some(Value::Object(_)) => {
-                    best = best.max(1);
-                }
-                _ => {}
-            }
-        }
-        if best > 0 {
-            return best;
-        }
-
-        if let Some(contents) = val.get("contents").and_then(Value::as_array) {
-            let mut gem_count = 0u32;
-            for item in contents {
-                if let Some(parts) = item.get("parts").and_then(Value::as_array) {
-                    gem_count = gem_count
-                        .saturating_add(parts.iter().filter(|p| is_gemini_image_part(p)).count() as u32);
-                }
-            }
-            if gem_count > 0 {
-                return gem_count;
-            }
-        }
-
-        let mut msg_img_count = 0u32;
-        for arr_key in ["messages", "input"] {
-            if let Some(items) = val.get(arr_key).and_then(Value::as_array) {
-                for item in items {
-                    if is_chat_or_responses_image_part(item) {
-                        msg_img_count = msg_img_count.saturating_add(1);
-                    }
-                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                        msg_img_count = msg_img_count.saturating_add(
-                            parts
-                                .iter()
-                                .filter(|p| is_chat_or_responses_image_part(p))
-                                .count() as u32,
-                        );
-                    }
-                }
-            }
-        }
-        return msg_img_count;
+        return count_json_reference_images(&val);
     }
-
     let looks_multipart = content_type
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"))
         || raw_body.trim_ascii_start().starts_with(b"--");
     if looks_multipart {
         return count_multipart_reference_images(raw_body);
     }
-
     0
+}
+
+fn count_json_reference_images(val: &Value) -> u32 {
+    let mut best = 0u32;
+    for key in [
+        "image",
+        "images",
+        "input_image",
+        "input_images",
+        "reference_image",
+        "reference_images",
+    ] {
+        match val.get(key) {
+            Some(Value::Array(arr)) => {
+                let c = arr.iter().filter(|v| !v.is_null()).count() as u32;
+                best = best.max(c);
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                best = best.max(1);
+            }
+            Some(Value::Object(_)) => {
+                best = best.max(1);
+            }
+            _ => {}
+        }
+    }
+    if best > 0 {
+        return best;
+    }
+
+    if let Some(contents) = val.get("contents").and_then(Value::as_array) {
+        let mut gem_count = 0u32;
+        for item in contents {
+            if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+                gem_count = gem_count
+                    .saturating_add(parts.iter().filter(|p| is_gemini_image_part(p)).count() as u32);
+            }
+        }
+        if gem_count > 0 {
+            return gem_count;
+        }
+    }
+
+    let mut msg_img_count = 0u32;
+    for arr_key in ["messages", "input"] {
+        if let Some(items) = val.get(arr_key).and_then(Value::as_array) {
+            for item in items {
+                if is_chat_or_responses_image_part(item) {
+                    msg_img_count = msg_img_count.saturating_add(1);
+                }
+                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                    msg_img_count = msg_img_count.saturating_add(
+                        parts
+                            .iter()
+                            .filter(|p| is_chat_or_responses_image_part(p))
+                            .count() as u32,
+                    );
+                }
+            }
+        }
+    }
+    msg_img_count
 }
 
 fn extract_image_request_meta(
     raw_body: &Bytes,
     content_type: Option<&str>,
 ) -> ImageRequestBillingMeta {
-    let reference_image_count = extract_reference_image_count(raw_body, content_type);
-    let (size, quality) = if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
-        (
-            val.get("size")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            val.get("quality")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        )
-    } else {
-        (None, None)
+    if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+        return json_image_request_meta(&val);
+    }
+    ImageRequestBillingMeta {
+        reference_image_count: if content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"))
+            || raw_body.trim_ascii_start().starts_with(b"--")
+        {
+            count_multipart_reference_images(raw_body)
+        } else {
+            0
+        },
+        ..Default::default()
+    }
+}
+
+fn json_image_request_meta(val: &Value) -> ImageRequestBillingMeta {
+    let read_field = |key: &str| {
+        val.get(key).and_then(Value::as_str).map(str::trim)
+            .filter(|text| !text.is_empty()).map(str::to_owned)
     };
     ImageRequestBillingMeta {
-        reference_image_count,
-        size,
-        quality,
+        reference_image_count: count_json_reference_images(val),
+        size: read_field("size"),
+        quality: read_field("quality"),
     }
 }
 
@@ -541,13 +545,18 @@ pub fn derive_cyber_session_keys(
     sticky_key: Option<&str>,
     raw_body: &Bytes,
 ) -> Vec<String> {
+    let parsed = serde_json::from_slice::<Value>(raw_body).ok();
+    cyber_session_keys(api_key_id, sticky_key, parsed.as_ref())
+}
+
+fn cyber_session_keys(api_key_id: Uuid, sticky_key: Option<&str>, parsed: Option<&Value>) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     if let Some(sk) = sticky_key
         && !sk.trim().is_empty()
     {
         candidates.push(format!("explicit:{}", sk.trim()));
     }
-    if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+    if let Some(val) = parsed {
         for field in ["prompt_cache_key", "session_id", "conversation_id"] {
             if let Some(s) = val.get(field).and_then(Value::as_str)
                 && !s.trim().is_empty()
@@ -570,7 +579,7 @@ pub fn derive_cyber_session_keys(
                     m.get("role").and_then(Value::as_str) == Some("user")
                 })
             {
-                let snippet: String = first_user.to_string().chars().take(240).collect();
+                let snippet = json_transcript_prefix(first_user);
                 if !snippet.is_empty() {
                     candidates.push(format!("transcript:{snippet}"));
                 }
@@ -591,6 +600,26 @@ pub fn derive_cyber_session_keys(
         }
     }
     out
+}
+
+fn json_transcript_prefix(value: &Value) -> String {
+    struct PrefixWriter<'a>(&'a mut [u8]);
+    impl std::io::Write for PrefixWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::io::Write::write(&mut self.0, bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    const CHARS: usize = 240;
+    let mut prefix = [0; CHARS * 4];
+    let mut writer = PrefixWriter(&mut prefix);
+    // The writer stops once it has enough bytes for 240 UTF-8 characters.
+    let _ = serde_json::to_writer(&mut writer, value);
+    let length = CHARS * 4 - writer.0.len();
+    String::from_utf8_lossy(&prefix[..length]).chars().take(CHARS).collect()
 }
 
 pub fn check_key_policies(key_snap: &ApiKeySnapshot, model: &str) -> Result<(), CanonicalError> {
@@ -696,6 +725,10 @@ pub fn normalize_compaction_trigger_order(raw: &Bytes) -> (Bytes, bool) {
     let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
         return (raw.clone(), false);
     };
+    normalize_compaction_json(raw, &mut val)
+}
+
+fn normalize_compaction_json(raw: &Bytes, val: &mut Value) -> (Bytes, bool) {
     let Some(obj) = val.as_object_mut() else {
         return (raw.clone(), false);
     };
@@ -729,7 +762,7 @@ pub fn normalize_compaction_trigger_order(raw: &Bytes) -> (Bytes, bool) {
     }
     reordered.push(json!({ "type": "compaction_trigger" }));
     *items = reordered;
-    let encoded = serde_json::to_vec(&val)
+    let encoded = serde_json::to_vec(val)
         .map(Bytes::from)
         .unwrap_or_else(|_| raw.clone());
     (encoded, true)
@@ -875,6 +908,17 @@ pub fn extract_sticky_key_8_tier(
     model: &str,
     explicit_hint: Option<&str>,
 ) -> Option<String> {
+    let parsed = serde_json::from_slice::<Value>(raw_body).ok();
+    let signal = sticky_signal(headers, parsed.as_ref(), model, explicit_hint);
+    scope_sticky_key(api_key_id, group_id, signal.as_deref())
+}
+
+fn sticky_signal(
+    headers: Option<&HeaderMap>,
+    parsed: Option<&Value>,
+    model: &str,
+    explicit_hint: Option<&str>,
+) -> Option<String> {
     let mut raw_signal: Option<String> = explicit_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -901,7 +945,7 @@ pub fn extract_sticky_key_8_tier(
     }
 
     if raw_signal.is_none()
-        && let Ok(val) = serde_json::from_slice::<Value>(raw_body)
+        && let Some(val) = parsed
     {
         for key in ["prompt_cache_key", "previous_response_id"] {
             if let Some(s) = val.get(key).and_then(Value::as_str)
@@ -972,23 +1016,39 @@ pub fn extract_sticky_key_8_tier(
                 .or_else(|| val.get("input"))
                 .or_else(|| val.get("contents"))
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .map(|v| v.to_string());
-            if let Some(turn) = first_turn
-                && !turn.is_empty()
-            {
+                .and_then(|arr| arr.first());
+            if let Some(turn) = first_turn {
                 let mut hasher = Sha256::new();
                 hasher.update(model.as_bytes());
                 if let Some(sys) = val.get("system").or_else(|| val.get("instructions")) {
-                    hasher.update(sys.to_string().as_bytes());
+                    hash_json(&mut hasher, sys);
                 }
-                hasher.update(turn.as_bytes());
+                hash_json(&mut hasher, turn);
                 raw_signal = Some(format!("turn:{:x}", hasher.finalize()));
             }
         }
     }
 
-    raw_signal.map(|sig| {
+    raw_signal
+}
+
+fn hash_json(hasher: &mut Sha256, value: &Value) {
+    struct HashWriter<'a>(&'a mut Sha256);
+    impl std::io::Write for HashWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let _ = serde_json::to_writer(HashWriter(hasher), value);
+}
+
+fn scope_sticky_key(api_key_id: Uuid, group_id: Uuid, signal: Option<&str>) -> Option<String> {
+    signal.map(|sig| {
         let mut h = Sha256::new();
         h.update(b"refract:sticky:v2:");
         h.update(api_key_id.as_bytes());
@@ -1134,12 +1194,18 @@ async fn handle_upstream_account_failure(
         state.apply_rate_limit_snapshot(account_id, &rl).await;
     }
     let raw_body = state.driver.take_raw_error_body(account_id);
+    if err.upstream_code.as_deref() == Some(refract_upstream::auth::OAUTH_REFRESH_REVOKED) {
+        if state.apply_oauth_refresh_updates().await {
+            state.persist_site_state().await;
+        }
+        return (true, raw_body);
+    }
+    if err.upstream_code.as_deref() == Some("oauth_refresh_unavailable") {
+        return (true, raw_body);
+    }
     if upstream_model_unsupported(err) {
         state.mark_model_unsupported(account_id, model);
         return (false, raw_body);
-    }
-    if state.mark_revoked_openai_oauth(account_id, err.http_status, raw_body.as_deref().unwrap_or(&err.message)).await {
-        return (true, raw_body);
     }
     let body_lower = raw_body
         .as_deref()
@@ -1199,6 +1265,14 @@ async fn handle_upstream_account_failure(
                         }
                     }
                 }
+                401 if acc.credential_kind == "oauth:ChatGptCodex" => {
+                    if acc.temp_unschedulable_until.is_none_or(|until| until <= now) {
+                        acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(5));
+                        acc.temp_unschedulable_reason = Some(crate::state::OPENAI_401_COOLDOWN.into());
+                        persist = true;
+                    }
+                    handled_by_constraint = true;
+                }
                 401 => {
                     let was_401 = acc
                         .temp_unschedulable_reason
@@ -1207,7 +1281,7 @@ async fn handle_upstream_account_failure(
                     if !was_401 || acc.owner_tenant_id.is_some() {
                         acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(5));
                         acc.temp_unschedulable_reason =
-                            Some("Upstream 401 temporary cooldown (1/2)".to_string());
+                            Some(crate::state::OPENAI_401_COOLDOWN.to_string());
                         if !was_401 && acc.credential_kind.starts_with("oauth") {
                             refresh_oauth = true;
                         }
@@ -1603,6 +1677,10 @@ pub fn extract_bearer_or_api_key(headers: &HeaderMap) -> Option<String> {
 
 pub fn extract_reasoning_effort(raw: &[u8]) -> Option<String> {
     let val: Value = serde_json::from_slice(raw).ok()?;
+    reasoning_effort_from_json(&val)
+}
+
+fn reasoning_effort_from_json(val: &Value) -> Option<String> {
     let direct = val
         .get("reasoning")
         .and_then(|r| r.get("effort"))
@@ -1654,7 +1732,12 @@ pub fn detect_request_mode(raw: &[u8], stream: bool, is_image: bool) -> String {
     if is_image {
         return "image".to_string();
     }
-    if let Ok(val) = serde_json::from_slice::<Value>(raw) {
+    let parsed = serde_json::from_slice::<Value>(raw).ok();
+    request_mode_from_json(parsed.as_ref(), stream).to_owned()
+}
+
+fn request_mode_from_json(parsed: Option<&Value>, stream: bool) -> &'static str {
+    if let Some(val) = parsed {
         let has_trigger = val
             .get("input")
             .and_then(Value::as_array)
@@ -1669,13 +1752,13 @@ pub fn detect_request_mode(raw: &[u8], stream: bool, is_image: bool) -> String {
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.eq_ignore_ascii_case("compact"));
         if is_compact {
-            return "compact".to_string();
+            return "compact";
         }
     }
     if stream {
-        "stream".to_string()
+        "stream"
     } else {
-        "sync".to_string()
+        "sync"
     }
 }
 
@@ -2046,17 +2129,17 @@ pub fn extract_model_and_stream(
     model_override: Option<String>,
     stream_override: Option<bool>,
 ) -> Result<(String, bool), CanonicalError> {
-    let fields = extract_request_fields(raw, model_override, stream_override)?;
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|e| CanonicalError::bad_request(format!("invalid JSON body: {e}")))?;
+    let fields = extract_request_fields(&val, model_override, stream_override)?;
     Ok((fields.model, fields.stream))
 }
 
 fn extract_request_fields(
-    raw: &[u8],
+    val: &Value,
     model_override: Option<String>,
     stream_override: Option<bool>,
 ) -> Result<RequestFields, CanonicalError> {
-    let val: Value = serde_json::from_slice(raw)
-        .map_err(|e| CanonicalError::bad_request(format!("invalid JSON body: {e}")))?;
     let model = model_override
         .or_else(|| val.get("model").and_then(Value::as_str).map(str::to_string))
         .ok_or_else(|| CanonicalError::bad_request("missing 'model' field"))?;
@@ -2180,6 +2263,8 @@ async fn try_self_accounts_chat(
     required_account_id: Option<&str>,
     websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
     turn_state: Option<&(String, String)>,
+    req_img_meta: &ImageRequestBillingMeta,
+    store: bool,
 ) -> Result<Response, Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiChat,
@@ -2187,7 +2272,6 @@ async fn try_self_accounts_chat(
         Protocol::AnthropicMessages,
         Protocol::GeminiGenAi,
     ];
-    let req_img_meta = extract_image_request_meta(raw_body, None);
     let now = Utc::now();
     let candidates = {
         let guard = state.records.read().await;
@@ -2258,20 +2342,18 @@ async fn try_self_accounts_chat(
         } else {
             raw_body.clone()
         };
-        if upstream_protocol == Protocol::OpenAiResponses
+        let stateless_responses = upstream_protocol == Protocol::OpenAiResponses
             && (acc.platform == "deepseek"
-                || upstream_model.to_ascii_lowercase().contains("deepseek"))
-        {
+                || upstream_model.to_ascii_lowercase().contains("deepseek"));
+        if stateless_responses {
             effective_body = normalize_deepseek_responses_body(&effective_body);
         }
         let decode_ctx = DecodeContext {
             request_model_override: Some(upstream_model.clone()),
             ..DecodeContext::default()
         };
-        let track = tracks_response(ingress, upstream_protocol, &effective_body, path_suffix);
-        if required_account_id.is_some() && !serde_json::from_slice::<Value>(&effective_body)
-            .is_ok_and(|value| value["previous_response_id"].is_string())
-        {
+        let track = tracks_response(ingress, upstream_protocol, store && !stateless_responses, path_suffix);
+        if required_account_id.is_some() && stateless_responses {
             continue;
         }
 
@@ -2432,7 +2514,7 @@ async fn try_self_accounts_chat(
                         {
                             remember_response(state, key_snap, key_snap.group_id, &acc.id, id).await;
                         }
-                        attach_image_request_billing_meta(&mut outcome.usage, &req_img_meta);
+                        attach_image_request_billing_meta(&mut outcome.usage, req_img_meta);
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
                             ExecutionPath::IrPath => "ir_path",
@@ -2714,8 +2796,14 @@ async fn execute_chat_request_inner(
     websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
 ) -> Response {
     let req_started = Instant::now();
+    let mut parsed = match serde_json::from_slice::<Value>(&raw_body) {
+        Ok(value) => value,
+        Err(error) => return error_to_http_response(
+            &CanonicalError::bad_request(format!("invalid JSON body: {error}")), ingress,
+        ),
+    };
     let (raw_body, has_compaction_trigger) = if ingress == Protocol::OpenAiResponses {
-        normalize_compaction_trigger_order(&raw_body)
+        normalize_compaction_json(&raw_body, &mut parsed)
     } else {
         (raw_body, false)
     };
@@ -2723,23 +2811,31 @@ async fn execute_chat_request_inner(
         model,
         stream,
         requested_fast,
-    } = match extract_request_fields(&raw_body, model_override, stream_override) {
+    } = match extract_request_fields(&parsed, model_override, stream_override) {
         Ok(fields) => fields,
         Err(e) => return error_to_http_response(&e, ingress),
     };
     let requested_fast = requested_fast
         && matches!(ingress, Protocol::OpenAiChat | Protocol::OpenAiResponses);
-    let mut request_mode = detect_request_mode(&raw_body, stream, false);
-    if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
-        request_mode = "compact".to_string();
-    }
+    let request_mode = if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
+        "compact"
+    } else {
+        request_mode_from_json(Some(&parsed), stream)
+    }.to_owned();
+    let reasoning_effort = reasoning_effort_from_json(&parsed);
+    let signal = sticky_signal(client_headers, Some(&parsed), &model, sticky_key.as_deref());
+    let cyber_keys = cyber_session_keys(key_snap.api_key_id, sticky_key.as_deref(), Some(&parsed));
+    let req_img_meta = json_image_request_meta(&parsed);
+    let store = parsed["store"] != false;
+    let previous = parsed["previous_response_id"].as_str()
+        .filter(|id| !id.trim().is_empty()).map(str::to_owned);
+    drop(parsed);
     let forwarded_headers = extract_forwarded_upstream_headers(client_headers, has_compaction_trigger);
     let turn_state = if ingress == Protocol::OpenAiResponses {
         resolve_turn_state(&state, &key_snap, client_headers).await
     } else {
         None
     };
-    let reasoning_effort = extract_reasoning_effort(&raw_body);
     let request_id = Uuid::now_v7();
 
     // 0. Check key expiration and allowed_models policy.
@@ -2773,7 +2869,6 @@ async fn execute_chat_request_inner(
             guard.site_settings.rectifier.clone(),
         )
     };
-    let cyber_keys = derive_cyber_session_keys(key_snap.api_key_id, sticky_key.as_deref(), &raw_body);
     if risk_cfg.enabled
         && risk_cfg.cyber_session_block_enabled
         && !cyber_keys.is_empty()
@@ -2807,15 +2902,17 @@ async fn execute_chat_request_inner(
     let conc_scope = format!("key:{}", key_snap.api_key_id);
     let mut redis_concurrency = None;
     if let (Some(redis), Some(limit)) = (&state.redis, key_snap.concurrency_limit) {
-        match redis.acquire_concurrency(&conc_scope, limit, 120).await {
-            Ok(true) => redis_concurrency = Some(RedisConcurrencyGuard {
-                redis: redis.clone(), scope: conc_scope,
-            }),
-            Ok(false) => {
+        match RedisConcurrencyGuard::acquire_request(redis, &conc_scope, limit, websocket.is_some()).await {
+            Ok(Some(guard)) => redis_concurrency = Some(guard),
+            Ok(None) => {
                 let err = CanonicalError::new(
                     ErrorKind::RateLimited,
                     429,
-                    "已达到用户最大并发请求上限，请稍后重试",
+                    if websocket.is_some() {
+                        "WebSocket 请求等待并发名额超时或队列已满，请稍后重试"
+                    } else {
+                        "已达到用户最大并发请求上限，请稍后重试"
+                    },
                 );
                 enqueue_failed_charge_event(
                     &state,
@@ -2842,8 +2939,7 @@ async fn execute_chat_request_inner(
     }
 
     let (required_group, required_account, local_ws_continuation) = if ingress == Protocol::OpenAiResponses
-        && let Ok(value) = serde_json::from_slice::<Value>(&raw_body)
-        && let Some(previous) = value["previous_response_id"].as_str().filter(|id| !id.trim().is_empty())
+        && let Some(previous) = previous.as_deref()
     {
         let key = response_affinity_key(&key_snap, previous);
         let local = websocket.and_then(|session| session.response_destination(previous));
@@ -2860,8 +2956,8 @@ async fn execute_chat_request_inner(
             Some((group, account)) => (Some(group), Some(account), is_local),
             None => {
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
-                return error_to_http_response(&CanonicalError::bad_request(
-                    "无法找到 previous_response_id 的原渠道，请发送完整上下文开启新请求",
+                return error_to_http_response(&refract_upstream::responses_continuation_error(
+                    "无法找到 previous_response_id 的原渠道",
                 ), ingress);
             }
         }
@@ -2875,8 +2971,8 @@ async fn execute_chat_request_inner(
             .unwrap_or_default();
         if local_ws_continuation && !supports_ws {
             RedisConcurrencyGuard::release(&mut redis_concurrency).await;
-            return error_to_http_response(&CanonicalError::bad_request(
-                "原渠道已关闭 WebSocket 续接，请发送完整上下文开启新请求",
+            return error_to_http_response(&refract_upstream::responses_continuation_error(
+                "原渠道已关闭 WebSocket 续接",
             ), ingress);
         }
         is_self
@@ -2886,8 +2982,8 @@ async fn execute_chat_request_inner(
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     if is_self_routing && (required_account.is_none() || required_is_self) {
-        let self_sticky = extract_sticky_key_8_tier(
-            key_snap.api_key_id, key_snap.tenant_id, client_headers, &raw_body, &model, sticky_key.as_deref(),
+        let self_sticky = scope_sticky_key(
+            key_snap.api_key_id, key_snap.tenant_id, signal.as_deref(),
         ).map(|key| format!("self:{key}"));
         match try_self_accounts_chat(
             &state,
@@ -2910,6 +3006,8 @@ async fn execute_chat_request_inner(
             required_account.as_deref(),
             websocket,
             turn_state.as_ref(),
+            &req_img_meta,
+            store,
         )
         .await
         {
@@ -3112,18 +3210,7 @@ async fn execute_chat_request_inner(
 
     let mut failover = PlatformFailover::default();
     let mut saw_model_unsupported = false;
-    let content_type_hdr = client_headers
-        .and_then(|h| h.get(header::CONTENT_TYPE))
-        .and_then(|v| v.to_str().ok());
-    let req_img_meta = extract_image_request_meta(&raw_body, content_type_hdr);
-    let sticky_key = extract_sticky_key_8_tier(
-        key_snap.api_key_id,
-        eff_group_id,
-        client_headers,
-        &raw_body,
-        &model,
-        sticky_key.as_deref(),
-    );
+    let sticky_key = scope_sticky_key(key_snap.api_key_id, eff_group_id, signal.as_deref());
     let redis_sticky_key = sticky_key.as_ref().map(|key| format!("sticky:{eff_group_id}:{key}"));
     let redis_sticky_account = match (&state.redis, &redis_sticky_key) {
         (Some(redis), Some(key)) => redis.get_ephemeral(key).await.ok().flatten(),
@@ -3362,10 +3449,10 @@ async fn execute_chat_request_inner(
         if let Some(sys_prompt) = &grp_sys_prompt {
             effective_body = inject_system_prompt(&effective_body, ingress, sys_prompt);
         }
-        if decision.upstream_protocol == Protocol::OpenAiResponses
+        let stateless_responses = decision.upstream_protocol == Protocol::OpenAiResponses
             && (acc_platform == "deepseek"
-                || upstream_model.to_ascii_lowercase().contains("deepseek"))
-        {
+                || upstream_model.to_ascii_lowercase().contains("deepseek"));
+        if stateless_responses {
             effective_body = normalize_deepseek_responses_body(&effective_body);
         }
         let mut account_forwarded_headers =
@@ -3376,10 +3463,8 @@ async fn execute_chat_request_inner(
             request_model_override: Some(upstream_model.clone()),
             ..DecodeContext::default()
         };
-        let track = tracks_response(ingress, decision.upstream_protocol, &effective_body, path_suffix.as_deref());
-        if required_account.is_some() && !serde_json::from_slice::<Value>(&effective_body)
-            .is_ok_and(|value| value["previous_response_id"].is_string())
-        {
+        let track = tracks_response(ingress, decision.upstream_protocol, store && !stateless_responses, path_suffix.as_deref());
+        if required_account.is_some() && stateless_responses {
             failover.skip(&decision, "续接参数无法发送到原渠道");
             continue;
         }
@@ -4711,6 +4796,66 @@ struct RedisConcurrencyGuard {
 }
 
 impl RedisConcurrencyGuard {
+    async fn try_acquire(
+        redis: &refract_store::RedisCoordinator,
+        scope: &str,
+        limit: u32,
+        ttl: u64,
+    ) -> Result<Option<Self>, CanonicalError> {
+        Ok(redis.acquire_concurrency(scope, limit, ttl).await?.then(|| Self {
+            redis: redis.clone(),
+            scope: scope.to_owned(),
+        }))
+    }
+
+    async fn acquire_request(
+        redis: &refract_store::RedisCoordinator,
+        scope: &str,
+        limit: u32,
+        websocket: bool,
+    ) -> Result<Option<Self>, CanonicalError> {
+        if !websocket {
+            return Self::try_acquire(redis, scope, limit, 120).await;
+        }
+        let slot = Self::try_acquire_for_websocket(redis, scope, limit, 120).await?;
+        if slot.is_some() {
+            return Ok(slot);
+        }
+        let waiting_scope = format!("ws-wait:{scope}");
+        let Some(_waiting) = Self::try_acquire_for_websocket(redis, &waiting_scope, 16, 65).await? else {
+            return Ok(None);
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let interval = std::time::Duration::from_millis(250 + u64::from(Uuid::new_v4().as_bytes()[0]));
+        loop {
+            tokio::time::sleep_until((tokio::time::Instant::now() + interval).min(deadline)).await;
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            match tokio::time::timeout_at(deadline, Self::try_acquire_for_websocket(redis, scope, limit, 120)).await {
+                Ok(Ok(Some(slot))) => return Ok(Some(slot)),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
+    async fn try_acquire_for_websocket(
+        redis: &refract_store::RedisCoordinator,
+        scope: &str,
+        limit: u32,
+        ttl: u64,
+    ) -> Result<Option<Self>, CanonicalError> {
+        // When the downstream closes during the Redis call, the detached task
+        // still receives the acquired guard and drops it.
+        let redis = redis.clone();
+        let scope = scope.to_owned();
+        tokio::spawn(async move { Self::try_acquire(&redis, &scope, limit, ttl).await })
+            .await
+            .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "并发名额申请失败"))?
+    }
+
     async fn release(guard: &mut Option<Self>) {
         if let Some(mut guard) = guard.take()
             && let Some(task) = guard.start_release()
@@ -4882,6 +5027,16 @@ pub fn flatten_usage_preview(usage: &NormalizedUsage) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_transcript_fingerprint_preserves_existing_json_prefix_and_hash() {
+        let input = json!({"role":"user","content":"测试🧪\n\"".repeat(2048)});
+        let serialized = input.to_string();
+        assert_eq!(json_transcript_prefix(&input), serialized.chars().take(240).collect::<String>());
+        let mut streamed = Sha256::new();
+        hash_json(&mut streamed, &input);
+        assert_eq!(streamed.finalize(), Sha256::digest(serialized.as_bytes()));
+    }
 
     #[tokio::test]
     async fn codex_turn_state_is_forwarded_only_to_its_origin_for_the_same_key() {
@@ -5134,8 +5289,8 @@ mod tests {
         {
             let guard = state.records.read().await;
             let account = &guard.accounts["acc_self"];
-            assert!(account.auth_error.is_some());
-            assert!(!self_account_available(account, "gpt-4o", Utc::now() + chrono::Duration::days(1)));
+            assert!(account.auth_error.is_none(), "access-token 401 alone is recoverable");
+            assert!(self_account_available(account, "gpt-4o", Utc::now() + chrono::Duration::days(1)));
         }
 
         // 3. Custom temp_unschedulable rule match

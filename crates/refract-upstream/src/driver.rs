@@ -380,6 +380,7 @@ impl UpstreamDriver {
         decode_ctx: &DecodeContext,
     ) -> Result<NonStreamOutcome, CanonicalError> {
         let started = Instant::now();
+        let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
         let (outbound_body, warnings) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new()),
             ExecutionPath::IrPath => {
@@ -437,6 +438,7 @@ impl UpstreamDriver {
                     &account.account_id,
                 );
                 options.request_type = crate::antigravity::request_type_for(&outbound_body);
+                options.session_hint = session_hint.as_deref();
                 crate::antigravity::wrap_request(&outbound_body, &options)?
             }
             None => outbound_body,
@@ -445,11 +447,11 @@ impl UpstreamDriver {
         let resp = self
             .send_with_auth_retry_timeout(
                 account,
-                call.upstream,
+                (call.ingress, call.upstream),
                 &url,
                 outbound_body,
                 call.extra_headers,
-                Duration::from_secs(120),
+                Some(Duration::from_secs(120)),
             )
             .await?;
 
@@ -519,6 +521,7 @@ impl UpstreamDriver {
         websocket: Option<&ResponsesWebSocketSession>,
     ) -> Result<UpstreamStreamOutcome, CanonicalError> {
         let started = Instant::now();
+        let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
         let (outbound_body, warnings, mut extra_headers) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new(), Vec::new()),
             ExecutionPath::IrPath => {
@@ -544,6 +547,7 @@ impl UpstreamDriver {
                     &account.account_id,
                 );
                 options.request_type = crate::antigravity::request_type_for(&outbound_body);
+                options.session_hint = session_hint.as_deref();
                 crate::antigravity::wrap_request(&outbound_body, &options)?
             }
             None => outbound_body,
@@ -562,12 +566,15 @@ impl UpstreamDriver {
             websocket.filter(|_| call.upstream == Protocol::OpenAiResponses && call.path_suffix.is_none())
         {
             let (headers, stream) = self.send_responses_ws(
-                session, account, &url, outbound_body, &extra_headers,
+                session, account, call.ingress, &url, outbound_body, &extra_headers,
             ).await?;
             (parse_rate_limit_headers(&headers), None, stream, "WebSocket".to_owned())
         } else {
             let resp = self
-                .send_with_auth_retry(account, call.upstream, &url, outbound_body, extra_headers)
+                .send_with_auth_retry_timeout(
+                    account, (call.ingress, call.upstream), &url, outbound_body, extra_headers,
+                    None,
+                )
                 .await?;
             let rate_limits = parse_rate_limit_headers(resp.headers());
             let codex_turn_state = read_codex_turn_state(&url, resp.headers());
@@ -645,6 +652,7 @@ impl UpstreamDriver {
         &self,
         session: &ResponsesWebSocketSession,
         account: &UpstreamAccountRuntime,
+        ingress: Protocol,
         url: &str,
         body: Bytes,
         extra_headers: &[(String, String)],
@@ -658,7 +666,7 @@ impl UpstreamDriver {
             self.clients.client_for_oauth(&account.proxy).await?
         };
         let protocol = Protocol::OpenAiResponses;
-        let (body, prompt_cache_key) = prepare_responses_body(url, protocol, body);
+        let (body, prompt_cache_key) = prepare_responses_body(url, ingress, protocol, body);
         for attempt in 0..2 {
             let mut headers = self.request_headers(
                 account, protocol, url, extra_headers, prompt_cache_key.as_deref(),
@@ -693,6 +701,7 @@ impl UpstreamDriver {
         call: UpstreamCall,
     ) -> Result<NonStreamOutcome, CanonicalError> {
         let started = Instant::now();
+        let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
         let (outbound_body, warnings) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new()),
             ExecutionPath::IrPath => {
@@ -730,6 +739,7 @@ impl UpstreamDriver {
                     &account.account_id,
                 );
                 options.request_type = crate::antigravity::request_type_for(&outbound_body);
+                options.session_hint = session_hint.as_deref();
                 crate::antigravity::wrap_request(&outbound_body, &options)?
             }
             None => outbound_body,
@@ -738,11 +748,11 @@ impl UpstreamDriver {
         let resp = self
             .send_with_auth_retry_timeout(
                 account,
-                call.upstream,
+                (call.ingress, call.upstream),
                 &url,
                 outbound_body,
                 call.extra_headers,
-                timeout,
+                Some(timeout),
             )
             .await?;
         let raw_resp = resp.bytes().await.map_err(|e| {
@@ -782,25 +792,6 @@ impl UpstreamDriver {
             rate_limits: None,
             codex_turn_state: None,
         })
-    }
-
-    async fn send_with_auth_retry(
-        &self,
-        account: &UpstreamAccountRuntime,
-        upstream_protocol: Protocol,
-        url: &str,
-        body: Bytes,
-        extra_headers: Vec<(String, String)>,
-    ) -> Result<reqwest::Response, CanonicalError> {
-        self.send_with_auth_retry_timeout(
-            account,
-            upstream_protocol,
-            url,
-            body,
-            extra_headers,
-            self.request_timeout,
-        )
-        .await
     }
 
     async fn request_headers(
@@ -894,37 +885,61 @@ impl UpstreamDriver {
     async fn send_with_auth_retry_timeout(
         &self,
         account: &UpstreamAccountRuntime,
-        upstream_protocol: Protocol,
+        protocols: (Protocol, Protocol),
         url: &str,
         body: Bytes,
         extra_headers: Vec<(String, String)>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<reqwest::Response, CanonicalError> {
+        let (ingress, upstream_protocol) = protocols;
         if account.public_only {
             crate::proxy::validate_public_url(url)?;
         }
         let client = account.client(&self.clients).await?;
-        let (body, prompt_cache_key) = prepare_responses_body(url, upstream_protocol, body);
+        let (body, prompt_cache_key) = prepare_responses_body(url, ingress, upstream_protocol, body);
+        let compress = account.endpoint.codex_request_compression
+            && upstream_protocol == Protocol::OpenAiResponses
+            && is_official_codex_responses_url(url)
+            && !body.is_empty()
+            && !extra_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+            && self.creds.oauth_provider(&account.account_id).await == Some(crate::OAuthProvider::ChatGptCodex);
+        let body = if compress {
+            compress_codex_body(body).await?
+        } else {
+            body
+        };
         for attempt in 0..2 {
             let headers = self.request_headers(account, upstream_protocol, url, &extra_headers,
                 prompt_cache_key.as_deref()).await?;
 
-            let mut req = client.post(url).timeout(timeout).body(body.clone());
+            let mut req = client.post(url).body(body.clone());
+            if let Some(timeout) = timeout {
+                req = req.timeout(timeout);
+            }
             if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
                 req = req.header("Content-Type", "application/json");
             }
+            if compress {
+                req = req.header("Content-Encoding", "zstd");
+            }
             for (k, v) in &headers {
+                if compress && k.eq_ignore_ascii_case("content-length") {
+                    continue;
+                }
                 req = req.header(k.as_str(), v.as_str());
             }
 
             let resp = req.send().await.map_err(|e| {
                 if e.is_timeout() {
-                    upstream_timeout(timeout)
+                    timeout.map_or_else(
+                        || CanonicalError::new(ErrorKind::UpstreamTimeout, 504, "上游连接或读取超时，请稍后重试"),
+                        upstream_timeout,
+                    )
                 } else {
                     CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
                         502,
-                        format!("上游网络传输失败: {e}"),
+                        format!("上游网络传输失败: {}", e.without_url()),
                     )
                 }
             })?;
@@ -979,6 +994,30 @@ impl UpstreamDriver {
     }
 }
 
+fn is_official_codex_responses_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("chatgpt.com")
+            && url.port().is_none()
+            && url.path().trim_end_matches('/') == "/backend-api/codex/responses"
+    })
+}
+
+async fn compress_codex_body(body: Bytes) -> Result<Bytes, CanonicalError> {
+    static COMPRESSORS: std::sync::LazyLock<tokio::sync::Semaphore> =
+        std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
+    let permit = COMPRESSORS.acquire().await
+        .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "Codex 请求压缩任务不可用"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        zstd::bulk::compress(&body, 3)
+    })
+    .await
+    .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "Codex 请求压缩任务失败"))?
+    .map(Bytes::from)
+    .map_err(|_| CanonicalError::new(ErrorKind::Internal, 500, "Codex 请求压缩失败"))
+}
+
 fn bearer_token(headers: &[(String, String)]) -> Option<&str> {
     headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .and_then(|(_, value)| value.strip_prefix("Bearer "))
@@ -995,6 +1034,7 @@ fn read_codex_turn_state(url: &str, headers: &reqwest::header::HeaderMap) -> Opt
 
 fn prepare_responses_body(
     url: &str,
+    ingress: Protocol,
     upstream_protocol: Protocol,
     body: Bytes,
 ) -> (Bytes, Option<String>) {
@@ -1009,26 +1049,16 @@ fn prepare_responses_body(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let body = if is_codex && upstream_protocol == Protocol::OpenAiResponses && !is_compact {
+    let body = if is_codex && upstream_protocol == Protocol::OpenAiResponses {
         if let Some(mut val) = parsed_body
             && let Some(obj) = val.as_object_mut()
         {
-            let mut changed = normalize_responses_tool_messages(obj);
-            if !obj.contains_key("store") {
-                obj.insert("store".to_string(), Value::Bool(false));
-                changed = true;
+            let mut changed = crate::apply_codex_instructions(obj, ingress);
+            if !is_compact {
+                changed |= normalize_responses_tool_messages(obj);
             }
-            let missing_instructions = match obj.get("instructions") {
-                None => true,
-                Some(Value::Null) => true,
-                Some(Value::String(s)) => s.trim().is_empty(),
-                _ => false,
-            };
-            if missing_instructions {
-                obj.insert(
-                    "instructions".to_string(),
-                    Value::String("You are a helpful coding assistant.".to_string()),
-                );
+            if !is_compact && !obj.contains_key("store") {
+                obj.insert("store".to_string(), Value::Bool(false));
                 changed = true;
             }
             if changed {
@@ -1385,6 +1415,61 @@ pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn codex_http_compression_uses_the_final_body_and_matches_only_the_official_endpoint() {
+        assert!(is_official_codex_responses_url("https://chatgpt.com/backend-api/codex/responses"));
+        assert!(!is_official_codex_responses_url("https://chatgpt.com/backend-api/codex/responses/compact"));
+        assert!(!is_official_codex_responses_url("https://relay.example/backend-api/codex/responses"));
+        let (body, _) = prepare_responses_body(
+            "https://chatgpt.com/backend-api/codex/responses",
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiResponses,
+            Bytes::from_static(br#"{"model":"gpt-6.2-sol","input":"sample"}"#),
+        );
+        let compressed = compress_codex_body(body.clone()).await.unwrap();
+        assert_eq!(zstd::bulk::decompress(&compressed, body.len()).unwrap(), body);
+    }
+
+    #[test]
+    fn codex_chat_conversion_keeps_caller_instructions_and_leaves_samples_empty() {
+        let codec = inbound_codec(Protocol::OpenAiChat).unwrap();
+        let responses = outbound_codec(Protocol::OpenAiResponses).unwrap();
+        for with_system in [false, true] {
+            let mut chat = serde_json::json!({
+                "model": "gpt-6.2-sol", "stream": true,
+                "messages": [{"role": "user", "content": "sample"}],
+            });
+            if with_system {
+                chat["messages"].as_array_mut().unwrap().insert(
+                    0,
+                    serde_json::json!({"role": "system", "content": "Use JSON."}),
+                );
+                chat["instructions"] = serde_json::json!("Keep it short.");
+                chat["response_format"] = serde_json::json!({"type": "json_object"});
+            }
+            let request = codec
+                .decode_request(&serde_json::to_vec(&chat).unwrap(), &DecodeContext::default())
+                .unwrap();
+            let encoded = responses
+                .encode_request(&request, &CapabilityFlags::default())
+                .unwrap();
+            let (body, _) = prepare_responses_body(
+                "https://chatgpt.com/backend-api/codex/responses",
+                Protocol::OpenAiChat,
+                Protocol::OpenAiResponses,
+                encoded.body,
+            );
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            if with_system {
+                assert_eq!(body["instructions"], "Use JSON.\n\nKeep it short.");
+                assert_eq!(body["input"][0]["role"], "developer");
+            } else {
+                assert_eq!(body["instructions"], "");
+                assert_eq!(body["input"][0]["role"], "user");
+            }
+        }
+    }
+
     #[test]
     fn codex_prepares_legacy_tool_messages_without_rewriting_responses_ids() {
         let original = serde_json::json!({"input": [
@@ -1392,7 +1477,8 @@ mod tests {
             {"type": "function_call_output", "call_id": "call_456", "output": "unchanged"}
         ]});
         let (body, _) = prepare_responses_body(
-            "https://chatgpt.com/backend-api/codex/responses", Protocol::OpenAiResponses,
+            "https://chatgpt.com/backend-api/codex/responses",
+            Protocol::OpenAiResponses, Protocol::OpenAiResponses,
             Bytes::from(original.to_string()),
         );
         let result: Value = serde_json::from_slice(&body).unwrap();

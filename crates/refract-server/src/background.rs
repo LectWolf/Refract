@@ -20,14 +20,68 @@ pub fn spawn_group_picker_cache_loop(state: AppState) {
     crate::group_cache::spawn_refresh(state);
 }
 
+/// Refreshes OAuth tokens ahead of expiry so a request never starts inside the
+/// last five minutes of a token's life. Matches LinkSyncx's background
+/// `token_refresh_service` structure, but keeps the shared 5-minute window:
+/// one tick per minute, accounts inside the window are refreshed once.
+pub fn spawn_oauth_refresh_loop(state: AppState) {
+    tokio::spawn(async move {
+        const TICK: Duration = Duration::from_secs(60);
+        const WINDOW_SECS: i64 = 300;
+        const MAX_BACKOFF_SECS: u64 = 600;
+        let mut failures: HashMap<String, (i64, u32)> = HashMap::new();
+        let mut ticker = tokio::time::interval(TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = refract_upstream::auth::now_epoch_secs();
+            for (account_id, provider, expires_at, has_refresh_token) in
+                state.creds.oauth_accounts().await
+            {
+                if !has_refresh_token || now + WINDOW_SECS < expires_at {
+                    continue;
+                }
+                if let Some((retry_at, _)) = failures.get(&account_id)
+                    && now < *retry_at
+                {
+                    continue;
+                }
+                if provider == refract_upstream::OAuthProvider::ChatGptCodex
+                    && state.records.read().await.accounts.get(&account_id).is_some_and(|account| {
+                        account.auth_error.as_deref() == Some(crate::state::OPENAI_REFRESH_REAUTHORIZE)
+                    })
+                {
+                    failures.remove(&account_id);
+                    continue;
+                }
+                match state.creds.refresh_if_due(&account_id, WINDOW_SECS).await {
+                    Ok(_) => {
+                        failures.remove(&account_id);
+                    }
+                    Err(error) => {
+                        let attempt = failures.get(&account_id).map(|(_, n)| *n).unwrap_or(0) + 1;
+                        let delay = (30u64 << attempt.min(4)).min(MAX_BACKOFF_SECS);
+                        warn!(
+                            account_id = %account_id,
+                            "OAuth 后台刷新失败（{}s 后重试）: {}",
+                            delay,
+                            error.message
+                        );
+                        failures.insert(account_id, (now + delay as i64, attempt));
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn spawn_oauth_persistence_loop(state: AppState) {
-    if state.pg.is_none() && state.site_state_path.is_none() {
-        return;
-    }
     tokio::spawn(async move {
         loop {
             state.creds.wait_for_refresh().await;
-            state.persist_site_state().await;
+            if state.apply_oauth_refresh_updates().await {
+                state.persist_site_state().await;
+            }
         }
     });
 }
