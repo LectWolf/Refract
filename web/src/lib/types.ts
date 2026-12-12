@@ -1146,6 +1146,8 @@ export interface UsageReportData {
   summary: {
     total_requests: number;
     error_requests?: number;
+    detail_count: number;
+    error_count: number;
     total_tokens: number;
     input_tokens: number;
     output_tokens: number;
@@ -1170,8 +1172,6 @@ export interface UsageReportData {
     groups: { id: string; name: string }[];
   };
   series: UsageSeriesPoint[];
-  items: UsageRecordItem[];
-  error_items?: UsageRecordItem[];
 }
 
 export interface UserGroupOption {

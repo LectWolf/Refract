@@ -1000,6 +1000,29 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     let personal_errors = personal["error_items"].as_array().unwrap();
     assert!(personal_errors.iter().all(|event| event["error_kind"] != "RouteFailover"));
     assert!(personal_errors.iter().any(|event| event["status_code"] == 403));
+    let usage_view = |params: &str| Request::builder()
+        .uri(format!("/api/user/usage?{params}"))
+        .header("Authorization", format!("Bearer {session}"))
+        .body(Body::empty()).unwrap();
+    let summary = app.clone().oneshot(usage_view("scope=all&view=summary")).await.unwrap();
+    let summary: Value = serde_json::from_str(&read_body_string(summary).await).unwrap();
+    assert!(summary.get("items").is_none());
+    assert_eq!(summary["summary"]["detail_count"], 2);
+    assert_eq!(summary["summary"]["error_count"], 3);
+    for key in ["total_requests", "error_requests", "actual_cost_nano_cny", "avg_cache_hit_rate"] {
+        assert_eq!(summary["summary"][key], report["summary"][key]);
+    }
+    for page in 1..=2 {
+        let detail = app.clone().oneshot(usage_view(&format!(
+            "scope=all&view=details&page_size=1&page={page}"
+        ))).await.unwrap();
+        let detail: Value = serde_json::from_str(&read_body_string(detail).await).unwrap();
+        assert_eq!(detail["items"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["items"][0], report["items"][page - 1]);
+    }
+    let errors = app.clone().oneshot(usage_view("scope=self&view=errors")).await.unwrap();
+    let errors: Value = serde_json::from_str(&read_body_string(errors).await).unwrap();
+    assert_eq!(errors["items"], personal["error_items"]);
     assert!(billed_items[0]["cost_nano_cny"].as_i64().unwrap() > 0);
     assert!((billed_items[0]["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 

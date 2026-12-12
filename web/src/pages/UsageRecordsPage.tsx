@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, XAxis, YAxis } from 'recharts';
 import { ChartTooltip, ChartTooltipPanel } from '../components/ui/ChartTooltip';
@@ -32,7 +32,7 @@ import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
 import { Tooltip } from '../components/ui/Tooltip';
-import { getTenantDetail, getUsageReport, normalizeErrorMessage } from '../lib/api';
+import { getTenantDetail, getUsagePage, getUsageReport, normalizeErrorMessage } from '../lib/api';
 import {
   formatCompactTokens,
   formatCny,
@@ -218,6 +218,7 @@ export function UsageRecordsPage({
 
   const [report, setReport] = useState<UsageReportData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pageRows, setPageRows] = useState<{ key: string; items: UsageRecordItem[] } | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'errors' | 'ranking'>('details');
   const [selectedError, setSelectedError] = useState<UsageRecordItem | null>(null);
   const [userBillingModal, setUserBillingModal] = useState<{
@@ -274,103 +275,85 @@ export function UsageRecordsPage({
     return RANGE_PRESETS.find((r) => r.value === preset)?.label ?? '近24小时';
   }, [preset, appliedCustom]);
 
-  const load = useCallback(async (signal: AbortSignal) => {
-    try {
-      let start: string | undefined;
-      let end: string | undefined;
-      if (preset === 'custom' && appliedCustom) {
-        const s = new Date(`${appliedCustom.startDate}T00:00:00+08:00`);
-        const e = new Date(`${appliedCustom.endDate}T23:59:59.999+08:00`);
-        if (!Number.isNaN(s.getTime())) start = s.toISOString();
-        if (!Number.isNaN(e.getTime())) end = e.toISOString();
-      } else if (preset !== 'custom') {
-        const b = computePresetBounds(preset);
-        start = b.start.toISOString();
-        end = b.end.toISOString();
-      }
-      const res = await getUsageReport({
-        start,
-        end,
-        timezone_offset_minutes: USAGE_OFFSET_MINUTES,
-        granularity,
-        scope: isAdmin ? scope : 'self',
-        limit: 1000,
-        user_q: isAdmin && scope === 'all' ? userQuery.trim() || undefined : undefined,
-        api_key_q: apiKeyQuery.trim() || undefined,
-        model: modelFilter !== 'all' ? modelFilter : undefined,
-        group_id: groupFilter !== 'all' ? groupFilter : undefined,
-        account_q: isAdmin && scope === 'all' ? accountQuery.trim() || undefined : undefined,
-        status: statusFilter,
-        request_type: requestTypeFilter,
-        billing_type: billingTypeFilter,
-        protocol: protocolFilter !== 'all' ? protocolFilter : undefined,
-        execution_path: isAdmin && scope === 'all' ? execPathFilter : undefined,
-      }, signal);
-      if (signal.aborted) return;
-      setReport(res);
-    } catch (e) {
-      if (!signal.aborted) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (!signal.aborted) setLoading(false);
-    }
-  }, [
-    preset,
-    appliedCustom,
-    granularity,
-    scope,
-    isAdmin,
-    userQuery,
-    apiKeyQuery,
-    modelFilter,
-    groupFilter,
-    accountQuery,
-    statusFilter,
-    requestTypeFilter,
-    billingTypeFilter,
-    protocolFilter,
-    execPathFilter,
-    onNotify,
-  ]);
+  const requestedFilters = useMemo(() => ({
+    preset, appliedCustom, granularity, scope: isAdmin ? scope : 'self' as const,
+    user_q: isAdmin && scope === 'all' ? userQuery.trim() || undefined : undefined,
+    api_key_q: apiKeyQuery.trim() || undefined,
+    model: modelFilter,
+    group_id: groupFilter,
+    account_q: isAdmin && scope === 'all' ? accountQuery.trim() || undefined : undefined,
+    status: statusFilter,
+    request_type: requestTypeFilter,
+    billing_type: billingTypeFilter,
+    protocol: protocolFilter,
+    execution_path: isAdmin && scope === 'all' ? execPathFilter : undefined,
+  }), [preset, appliedCustom, granularity, scope, isAdmin, userQuery, apiKeyQuery, modelFilter,
+    groupFilter, accountQuery, statusFilter, requestTypeFilter, billingTypeFilter, protocolFilter, execPathFilter]);
 
+  const [readyQuery, setReadyQuery] = useState<{
+    filters: typeof requestedFilters;
+    params: Parameters<typeof getUsageReport>[0];
+  } | null>(null);
   useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
+    setPage(1);
     setReport(null);
     setSelectedError(null);
+    setLoading(true);
     const previous = textFilters.current;
     const typing = previous.userQuery !== userQuery
       || previous.apiKeyQuery !== apiKeyQuery || previous.accountQuery !== accountQuery;
     textFilters.current = { userQuery, apiKeyQuery, accountQuery };
-    const timer = typing
-      ? window.setTimeout(() => { void load(controller.signal); }, 180)
-      : undefined;
-    if (!typing) void load(controller.signal);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
+    const { preset, appliedCustom, ...filters } = requestedFilters;
+    const prepare = () => {
+      const bounds = preset === 'custom' && appliedCustom
+        ? {
+            start: new Date(`${appliedCustom.startDate}T00:00:00+08:00`),
+            end: new Date(`${appliedCustom.endDate}T23:59:59.999+08:00`),
+          }
+        : computePresetBounds(preset === 'custom' ? '24h' : preset);
+      setReadyQuery({ filters: requestedFilters, params: {
+        ...filters,
+        start: bounds.start.toISOString(),
+        end: bounds.end.toISOString(),
+        timezone_offset_minutes: USAGE_OFFSET_MINUTES,
+      } });
     };
-  }, [load, userQuery, apiKeyQuery, accountQuery]);
+    if (!typing) {
+      prepare();
+      return;
+    }
+    const timer = window.setTimeout(prepare, 180);
+    return () => window.clearTimeout(timer);
+  }, [requestedFilters, userQuery, apiKeyQuery, accountQuery]);
 
+  const currentQuery = readyQuery?.filters === requestedFilters ? readyQuery : null;
   useEffect(() => {
-    setPage(1);
-  }, [
-    preset,
-    appliedCustom,
-    granularity,
-    scope,
-    userQuery,
-    apiKeyQuery,
-    modelFilter,
-    groupFilter,
-    accountQuery,
-    statusFilter,
-    requestTypeFilter,
-    billingTypeFilter,
-    protocolFilter,
-    execPathFilter,
-    pageSize,
-    activeTab,
-  ]);
+    if (!currentQuery) return;
+    const controller = new AbortController();
+    void getUsageReport(currentQuery.params, controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setReport(result); })
+      .catch((error: Error) => { if (!controller.signal.aborted) onNotify(normalizeErrorMessage(error.message), 'error'); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [currentQuery, onNotify]);
+
+  const rowView = activeTab === 'ranking' ? null : activeTab;
+  const rowKey = currentQuery && rowView ? JSON.stringify([currentQuery.params, rowView, page, pageSize]) : null;
+  useEffect(() => {
+    if (!currentQuery || !rowView || !rowKey) return;
+    const controller = new AbortController();
+    setPageRows(null);
+    setSelectedError(null);
+    void getUsagePage(currentQuery.params, rowView, page, pageSize, controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setPageRows({ key: rowKey, items: result.items }); })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted) {
+          setPageRows({ key: rowKey, items: [] });
+          onNotify(normalizeErrorMessage(error.message), 'error');
+        }
+      });
+    return () => controller.abort();
+  }, [currentQuery, rowView, rowKey, page, pageSize, onNotify]);
 
   async function openUserBillingModal(tenantId: string, username: string, email?: string) {
     if (!isAdmin || !tenantId) return;
@@ -454,26 +437,23 @@ export function UsageRecordsPage({
 
   const summary = report?.summary;
   const showAdminScopeCols = isAdmin && scope === 'all';
-  const items = useMemo(() => {
-    const successful = (report?.items ?? []).filter((item) => item.status_code < 400 && !item.error_kind);
-    return [...new Map(successful.map((item) => [item.id, item])).values()];
-  }, [report]);
-  const errorItems = useMemo(() => {
-    const successfulIds = new Set(items.map((item) => item.id));
-    const errors = (report?.error_items ?? []).filter(
-      (item) => (showAdminScopeCols || (item.error_kind !== 'RouteFailover' && item.error_category !== 'route_failover'))
-        && (item.status_code >= 400 || item.error_kind)
-        && !successfulIds.has(item.id),
-    );
-    return [...new Map(errors.map((item) => [item.id, item])).values()];
-  }, [report, items, showAdminScopeCols]);
-  const activeRecords = activeTab === 'details' ? items : errorItems;
-  const totalPages = Math.max(1, Math.ceil(activeRecords.length / pageSize));
+  const totalRecords = activeTab === 'details' ? (summary?.detail_count ?? 0) : (summary?.error_count ?? 0);
+  const totalPages = Math.max(1, Math.ceil(totalRecords / pageSize));
   const safePage = Math.min(page, totalPages);
-  const pagedItems = useMemo(
-    () => activeRecords.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [activeRecords, safePage, pageSize],
-  );
+  const rowReady = rowKey !== null && pageRows?.key === rowKey;
+  const activeLoading = activeTab === 'ranking' ? loading : !rowReady;
+  const pagedItems = rowReady ? pageRows.items : [];
+
+  useEffect(() => {
+    if (summary && page > totalPages) setPage(totalPages);
+  }, [summary, page, totalPages]);
+
+  useEffect(() => {
+    if (!showAdminScopeCols && activeTab === 'ranking') {
+      setActiveTab('details');
+      setPage(1);
+    }
+  }, [activeTab, showAdminScopeCols]);
 
   const modelOptions = useMemo(() => {
     const models = report?.filter_options?.models ?? [];
@@ -835,7 +815,7 @@ export function UsageRecordsPage({
             <Activity className="h-4 w-4 text-emerald-500" />
           </div>
           <div className="font-mono-num mt-2 text-2xl font-bold text-neutral-900 dark:text-neutral-50">
-            {summary?.total_requests ?? 0}
+            {summary?.total_requests ?? '—'}
           </div>
           <div className="mt-1 text-[11px] text-neutral-400">当前筛选范围内</div>
         </div>
@@ -846,13 +826,13 @@ export function UsageRecordsPage({
             <Layers className="h-4 w-4 text-cyan-500" />
           </div>
           <div className="font-mono-num mt-2 text-lg font-bold text-neutral-900 sm:text-2xl dark:text-neutral-50">
-            {formatCompactTokens(summary?.total_tokens ?? 0)}
+            {summary ? formatCompactTokens(summary.total_tokens) : '—'}
           </div>
-          <div className="font-mono-num mt-1 truncate text-[11px] text-neutral-400">
-            输入 {formatCompactTokens(summary?.input_tokens ?? 0)} · 输出{' '}
-            {formatCompactTokens(summary?.output_tokens ?? 0)} · 缓存{' '}
-            {formatCompactTokens(summary?.cache_read_tokens ?? 0)}
-          </div>
+          {summary && <div className="font-mono-num mt-1 truncate text-[11px] text-neutral-400">
+            输入 {formatCompactTokens(summary.input_tokens)} · 输出{' '}
+            {formatCompactTokens(summary.output_tokens)} · 缓存{' '}
+            {formatCompactTokens(summary.cache_read_tokens)}
+          </div>}
         </div>
 
         <div className="surface-card rounded-2xl p-3.5 sm:p-5">
@@ -861,14 +841,14 @@ export function UsageRecordsPage({
             <Coins className="h-4 w-4 text-amber-500" />
           </div>
           <div className="font-mono-num mt-2 text-lg font-bold text-emerald-600 sm:text-2xl dark:text-emerald-400">
-            {formatCnyShort(summary?.actual_cost_nano_cny ?? 0)}
+            {summary ? formatCnyShort(summary.actual_cost_nano_cny) : '—'}
           </div>
-          <div className="font-mono-num mt-1 truncate text-[11px] text-neutral-400">
+          {summary && <div className="font-mono-num mt-1 truncate text-[11px] text-neutral-400">
             标准原价{' '}
             <span className="line-through">
-              {formatCnyShort(summary?.standard_cost_nano_cny ?? 0)}
+              {formatCnyShort(summary.standard_cost_nano_cny)}
             </span>
-          </div>
+          </div>}
         </div>
 
         <div className="surface-card rounded-2xl p-3.5 sm:p-5">
@@ -879,10 +859,10 @@ export function UsageRecordsPage({
           <div className="font-mono-num mt-2 text-2xl font-bold text-neutral-900 dark:text-neutral-50">
             {formatDuration(summary?.avg_duration_ms)}
           </div>
-          <div className="font-mono-num mt-1 text-[11px] text-neutral-400">
-            首字 {formatDuration(summary?.avg_ttft_ms)} · 缓存命中率{' '}
-            {formatPercent(summary?.avg_cache_hit_rate ?? 0)}
-          </div>
+          {summary && <div className="font-mono-num mt-1 text-[11px] text-neutral-400">
+            首字 {formatDuration(summary.avg_ttft_ms)} · 缓存命中率{' '}
+            {formatPercent(summary.avg_cache_hit_rate)}
+          </div>}
         </div>
       </div>
 
@@ -981,8 +961,8 @@ export function UsageRecordsPage({
             )}
           </div>
           <div className="py-2 text-[11px] text-neutral-400">
-            {loading
-              ? '正在同步明细...'
+            {activeLoading
+              ? (activeTab === 'ranking' ? '正在加载排行…' : '正在同步明细…')
               : activeTab === 'details'
                 ? '悬停「TOKEN」或「费用」即可查看完整拆解与计算方式'
                 : activeTab === 'errors'
@@ -991,7 +971,7 @@ export function UsageRecordsPage({
           </div>
         </div>
 
-        {loading ? (
+        {activeLoading ? (
           <LoadingSkeleton layout="table" label="正在加载使用记录" />
         ) : activeTab === 'details' ? (
           <>
@@ -1726,11 +1706,11 @@ export function UsageRecordsPage({
           </div>
         )}
 
-        {activeTab !== 'ranking' && activeRecords.length > 0 && (
+        {activeTab !== 'ranking' && totalRecords > 0 && (
           <Pagination
             page={safePage}
             totalPages={totalPages}
-            totalItems={activeRecords.length}
+            totalItems={totalRecords}
             unitLabel="条记录"
             pageSize={pageSize}
             onPageChange={setPage}
@@ -1744,7 +1724,7 @@ export function UsageRecordsPage({
 
       {/* Error Request Detail Dialog (LinkSyncx-style sanitized user view + admin upstream diagnostics) */}
       <Dialog
-        open={Boolean(selectedError && errorItems.some((item) => item.id === selectedError.id))}
+        open={Boolean(selectedError && activeTab === 'errors' && pagedItems.some((item) => item.id === selectedError.id))}
         onClose={() => setSelectedError(null)}
         title={
           selectedError?.error_category === 'route_failover'

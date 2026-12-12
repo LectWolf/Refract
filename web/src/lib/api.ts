@@ -47,6 +47,7 @@ import type {
   TenantRecord,
   UpstreamProbeRuntimeStatus,
   UpstreamRateProbeSettings,
+  UsageRecordItem,
   UsageReportData,
   UserAffData,
   UserAnalyticsData,
@@ -458,13 +459,12 @@ export async function getUserAnalytics(): Promise<UserAnalyticsData> {
   return apiFetch('/api/user/analytics', {}, 'user');
 }
 
-export async function getUsageReport(params: {
+export interface UsageReportParams {
   start?: string;
   end?: string;
   timezone_offset_minutes?: number;
   granularity?: 'hour' | 'day';
   scope?: 'self' | 'all';
-  limit?: number;
   user_q?: string;
   api_key_q?: string;
   model?: string;
@@ -475,14 +475,24 @@ export async function getUsageReport(params: {
   protocol?: string;
   billing_type?: 'all' | 'token' | 'image';
   execution_path?: 'all' | 'fast_path' | 'ir_path';
-}, signal?: AbortSignal): Promise<UsageReportData> {
+}
+
+type UsageQueryView =
+  | { view: 'summary' }
+  | { view: 'details' | 'errors'; page: number; page_size: number };
+
+function fetchUsage<T>(params: UsageReportParams, view: UsageQueryView, signal?: AbortSignal): Promise<T> {
   const sp = new URLSearchParams();
+  sp.set('view', view.view);
+  if ('page' in view) {
+    sp.set('page', String(view.page));
+    sp.set('page_size', String(view.page_size));
+  }
   if (params.start) sp.set('start', params.start);
   if (params.end) sp.set('end', params.end);
   if (params.granularity) sp.set('granularity', params.granularity);
   sp.set('timezone_offset_minutes', String(params.timezone_offset_minutes ?? -new Date(params.start ?? Date.now()).getTimezoneOffset()));
   if (params.scope) sp.set('scope', params.scope);
-  if (params.limit) sp.set('limit', String(params.limit));
   if (params.user_q) sp.set('user_q', params.user_q);
   if (params.api_key_q) sp.set('api_key_q', params.api_key_q);
   if (params.model && params.model !== 'all') sp.set('model', params.model);
@@ -503,6 +513,19 @@ export async function getUsageReport(params: {
   return apiFetch(`/api/user/usage${qs ? `?${qs}` : ''}`, { signal }, 'user');
 }
 
+export function getUsageReport(params: UsageReportParams, signal?: AbortSignal) {
+  return fetchUsage<UsageReportData>(params, { view: 'summary' }, signal);
+}
+
+export function getUsagePage(
+  params: UsageReportParams,
+  view: 'details' | 'errors',
+  page: number,
+  pageSize: number,
+  signal?: AbortSignal,
+) {
+  return fetchUsage<{ items: UsageRecordItem[] }>(params, { view, page, page_size: pageSize }, signal);
+}
 export async function getV1Models(apiKey?: string): Promise<{
   object: string;
   data: { id: string; object: string; created: number; owned_by: string }[];

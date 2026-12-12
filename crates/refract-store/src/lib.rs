@@ -4,6 +4,7 @@ pub mod ledger_worker;
 pub mod pg;
 pub mod pricing;
 pub mod redis_scripts;
+pub mod usage_report;
 
 pub use billing::{
     AlipayQrConfig, TopupResult, build_alipay_sign_content, generate_api_key_hex64,

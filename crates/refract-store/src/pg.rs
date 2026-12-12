@@ -85,6 +85,140 @@ pub struct OverviewTotals {
     pub errors: i64,
 }
 
+macro_rules! request_event_columns {
+    () => {
+        "id, tenant_id, api_key_id, api_key_name, group_id, account_id, model, \
+                    ingress_protocol, upstream_protocol, execution_path, status_code, \
+                    cost_nano_cny, upstream_cost_nano_cny, profit_nano_cny, \
+                    group_multiplier_bps, user_multiplier_bps, \
+                    uncached_input_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, \
+                    output_tokens, reasoning_tokens, image_count, ttft_ms, total_duration_ms, \
+                    error_kind, request_mode, reasoning_effort, upstream_status_code, \
+                    upstream_error_message, upstream_error_detail, web_search_calls, cost_breakdown, \
+                    web_search_nano_cny, service_tier, is_self_account, client_ip"
+    };
+}
+pub(super) use request_event_columns;
+
+#[derive(FromRow)]
+pub(crate) struct LogRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    api_key_id: Uuid,
+    api_key_name: String,
+    group_id: Uuid,
+    account_id: Option<Uuid>,
+    model: String,
+    ingress_protocol: String,
+    upstream_protocol: String,
+    execution_path: String,
+    status_code: i32,
+    cost_nano_cny: i64,
+    upstream_cost_nano_cny: i64,
+    profit_nano_cny: i64,
+    group_multiplier_bps: i32,
+    user_multiplier_bps: i32,
+    uncached_input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_5m_tokens: i64,
+    cache_write_1h_tokens: i64,
+    output_tokens: i64,
+    reasoning_tokens: i64,
+    image_count: i32,
+    ttft_ms: Option<i32>,
+    total_duration_ms: i32,
+    error_kind: Option<String>,
+    request_mode: Option<String>,
+    reasoning_effort: Option<String>,
+    upstream_status_code: Option<i32>,
+    upstream_error_message: Option<String>,
+    upstream_error_detail: Option<String>,
+    web_search_calls: i32,
+    web_search_nano_cny: i64,
+    cost_breakdown: Option<sqlx::types::Json<CostBreakdown>>,
+    service_tier: Option<String>,
+    is_self_account: bool,
+    client_ip: Option<String>,
+}
+pub(crate) async fn decode_request_events(
+    mut rows: impl futures_util::Stream<Item = Result<LogRow, sqlx::Error>> + Unpin,
+) -> Result<Vec<RequestChargeEvent>, CanonicalError> {
+    let parse_proto = |s: &str| match s {
+        "OpenAiResponses" => Protocol::OpenAiResponses,
+        "AnthropicMessages" => Protocol::AnthropicMessages,
+        "GeminiGenAi" => Protocol::GeminiGenAi,
+        "OpenAiImage" => Protocol::OpenAiImage,
+        "GeminiImage" => Protocol::GeminiImage,
+        _ => Protocol::OpenAiChat,
+    };
+    let mut out = Vec::new();
+    while let Some(r) = rows.try_next().await.map_err(pg_err)? {
+            let exec = if r.execution_path == "IrPath" {
+                ExecutionPath::IrPath
+            } else {
+                ExecutionPath::FastPath
+            };
+            let upstream_protocol = parse_proto(&r.upstream_protocol);
+            out.push(RequestChargeEvent {
+                request_id: r.id,
+                tenant_id: r.tenant_id,
+                api_key_id: r.api_key_id,
+                api_key_name: r.api_key_name,
+                group_id: r.group_id,
+                account_id: r.account_id,
+                model: r.model,
+                ingress_protocol: parse_proto(&r.ingress_protocol),
+                upstream_protocol,
+                execution_path: exec,
+                status_code: r.status_code as u16,
+                usage: NormalizedUsage {
+                    uncached_input_tokens: r.uncached_input_tokens.max(0) as u64,
+                    cache_read_tokens: r.cache_read_tokens.max(0) as u64,
+                    cache_write_tokens: r
+                        .cache_write_5m_tokens
+                        .saturating_add(r.cache_write_1h_tokens)
+                        .max(0) as u64,
+                    cache_write_5m_tokens: r.cache_write_5m_tokens.max(0) as u64,
+                    cache_write_1h_tokens: r.cache_write_1h_tokens.max(0) as u64,
+                    output_tokens: r.output_tokens.max(0) as u64,
+                    reasoning_tokens: r.reasoning_tokens.max(0) as u64,
+                    output_includes_reasoning: matches!(
+                        upstream_protocol,
+                        Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::AnthropicMessages
+                    ),
+                    image_count: r.image_count.max(0) as u32,
+                    image_billing: None,
+                    web_search_calls: r.web_search_calls.max(0) as u32,
+                    service_tier: r.service_tier,
+                },
+                metrics: RequestMetrics {
+                    ttft_ms: r.ttft_ms.map(|v| v.max(0) as u64),
+                    total_duration_ms: r.total_duration_ms.max(0) as u64,
+                },
+                cost: r.cost_breakdown.map(|cost| cost.0).unwrap_or_else(|| CostBreakdown {
+                    total_nano_cny: r.cost_nano_cny,
+                    group_multiplier_bps: r.group_multiplier_bps.max(0) as u32,
+                    user_multiplier_bps: r.user_multiplier_bps.max(0) as u32,
+                    web_search_calls: r.web_search_calls.max(0) as u32,
+                    web_search_nano_cny: r.web_search_nano_cny,
+                    ..CostBreakdown::default()
+                }),
+                upstream_cost_nano_cny: r.upstream_cost_nano_cny,
+                profit_nano_cny: r.profit_nano_cny,
+                error_kind: r.error_kind,
+                request_mode: r.request_mode,
+                reasoning_effort: r.reasoning_effort,
+                upstream_status_code: r.upstream_status_code.map(|s| s as u16),
+                upstream_error_message: r.upstream_error_message,
+                upstream_error_detail: r.upstream_error_detail,
+                is_self_account: r.is_self_account,
+                client_ip: r.client_ip,
+            });
+    }
+    out.reverse();
+    Ok(out)
+}
+
 impl PgStore {
     pub async fn overview_totals(
         &self,
@@ -271,63 +405,13 @@ impl PgStore {
         through: Option<DateTime<Utc>>,
         limit: Option<i64>,
     ) -> Result<Vec<RequestChargeEvent>, CanonicalError> {
-        #[derive(FromRow)]
-        struct LogRow {
-            id: Uuid,
-            tenant_id: Uuid,
-            api_key_id: Uuid,
-            api_key_name: String,
-            group_id: Uuid,
-            account_id: Option<Uuid>,
-            model: String,
-            ingress_protocol: String,
-            upstream_protocol: String,
-            execution_path: String,
-            status_code: i32,
-            cost_nano_cny: i64,
-            upstream_cost_nano_cny: i64,
-            profit_nano_cny: i64,
-            group_multiplier_bps: i32,
-            user_multiplier_bps: i32,
-            uncached_input_tokens: i64,
-            cache_read_tokens: i64,
-            cache_write_5m_tokens: i64,
-            cache_write_1h_tokens: i64,
-            output_tokens: i64,
-            reasoning_tokens: i64,
-            image_count: i32,
-            ttft_ms: Option<i32>,
-            total_duration_ms: i32,
-            error_kind: Option<String>,
-            request_mode: Option<String>,
-            reasoning_effort: Option<String>,
-            upstream_status_code: Option<i32>,
-            upstream_error_message: Option<String>,
-            upstream_error_detail: Option<String>,
-            web_search_calls: i32,
-            web_search_nano_cny: i64,
-            cost_breakdown: Option<sqlx::types::Json<CostBreakdown>>,
-            service_tier: Option<String>,
-            is_self_account: bool,
-            client_ip: Option<String>,
-        }
-
-        let mut rows = sqlx::query_as::<_, LogRow>(
-            "SELECT id, tenant_id, api_key_id, api_key_name, group_id, account_id, model, \
-                    ingress_protocol, upstream_protocol, execution_path, status_code, \
-                    cost_nano_cny, upstream_cost_nano_cny, profit_nano_cny, \
-                    group_multiplier_bps, user_multiplier_bps, \
-                    uncached_input_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, \
-                    output_tokens, reasoning_tokens, image_count, ttft_ms, total_duration_ms, \
-                    error_kind, request_mode, reasoning_effort, upstream_status_code, \
-                    upstream_error_message, upstream_error_detail, web_search_calls, cost_breakdown, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip \
-             FROM request_logs \
+        let rows = sqlx::query_as::<_, LogRow>(
+            concat!("SELECT ", request_event_columns!(), " FROM request_logs
              WHERE ($1::uuid IS NULL OR (tenant_id = $1 AND error_kind IS DISTINCT FROM 'RouteFailover')) \
                AND ($2::timestamptz IS NULL OR created_at >= $2) \
                AND ($3::timestamptz IS NULL OR created_at <= $3) \
              ORDER BY created_at DESC, id DESC \
-             LIMIT $4",
+             LIMIT $4"),
         )
         .bind(tenant_id)
         .bind(from)
@@ -335,80 +419,7 @@ impl PgStore {
         .bind(limit)
         .fetch(&self.pool);
 
-        let parse_proto = |s: &str| match s {
-            "OpenAiResponses" => Protocol::OpenAiResponses,
-            "AnthropicMessages" => Protocol::AnthropicMessages,
-            "GeminiGenAi" => Protocol::GeminiGenAi,
-            "OpenAiImage" => Protocol::OpenAiImage,
-            "GeminiImage" => Protocol::GeminiImage,
-            _ => Protocol::OpenAiChat,
-        };
-        let mut out = Vec::new();
-        while let Some(r) = rows.try_next().await.map_err(pg_err)? {
-                let exec = if r.execution_path == "IrPath" {
-                    ExecutionPath::IrPath
-                } else {
-                    ExecutionPath::FastPath
-                };
-                let upstream_protocol = parse_proto(&r.upstream_protocol);
-                out.push(RequestChargeEvent {
-                    request_id: r.id,
-                    tenant_id: r.tenant_id,
-                    api_key_id: r.api_key_id,
-                    api_key_name: r.api_key_name,
-                    group_id: r.group_id,
-                    account_id: r.account_id,
-                    model: r.model,
-                    ingress_protocol: parse_proto(&r.ingress_protocol),
-                    upstream_protocol,
-                    execution_path: exec,
-                    status_code: r.status_code as u16,
-                    usage: NormalizedUsage {
-                        uncached_input_tokens: r.uncached_input_tokens.max(0) as u64,
-                        cache_read_tokens: r.cache_read_tokens.max(0) as u64,
-                        cache_write_tokens: r
-                            .cache_write_5m_tokens
-                            .saturating_add(r.cache_write_1h_tokens)
-                            .max(0) as u64,
-                        cache_write_5m_tokens: r.cache_write_5m_tokens.max(0) as u64,
-                        cache_write_1h_tokens: r.cache_write_1h_tokens.max(0) as u64,
-                        output_tokens: r.output_tokens.max(0) as u64,
-                        reasoning_tokens: r.reasoning_tokens.max(0) as u64,
-                        output_includes_reasoning: matches!(
-                            upstream_protocol,
-                            Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::AnthropicMessages
-                        ),
-                        image_count: r.image_count.max(0) as u32,
-                        image_billing: None,
-                        web_search_calls: r.web_search_calls.max(0) as u32,
-                        service_tier: r.service_tier,
-                    },
-                    metrics: RequestMetrics {
-                        ttft_ms: r.ttft_ms.map(|v| v.max(0) as u64),
-                        total_duration_ms: r.total_duration_ms.max(0) as u64,
-                    },
-                    cost: r.cost_breakdown.map(|cost| cost.0).unwrap_or_else(|| CostBreakdown {
-                        total_nano_cny: r.cost_nano_cny,
-                        group_multiplier_bps: r.group_multiplier_bps.max(0) as u32,
-                        user_multiplier_bps: r.user_multiplier_bps.max(0) as u32,
-                        web_search_calls: r.web_search_calls.max(0) as u32,
-                        web_search_nano_cny: r.web_search_nano_cny,
-                        ..CostBreakdown::default()
-                    }),
-                    upstream_cost_nano_cny: r.upstream_cost_nano_cny,
-                    profit_nano_cny: r.profit_nano_cny,
-                    error_kind: r.error_kind,
-                    request_mode: r.request_mode,
-                    reasoning_effort: r.reasoning_effort,
-                    upstream_status_code: r.upstream_status_code.map(|s| s as u16),
-                    upstream_error_message: r.upstream_error_message,
-                    upstream_error_detail: r.upstream_error_detail,
-                    is_self_account: r.is_self_account,
-                    client_ip: r.client_ip,
-                });
-        }
-        out.reverse();
-        Ok(out)
+        decode_request_events(rows).await
     }
 
     pub async fn run_migrations(&self) -> Result<(), CanonicalError> {

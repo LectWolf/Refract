@@ -32,6 +32,7 @@ use refract_store::{
     ApiKeySnapshot, ModelPriceRule, NANO_PER_CNY, PricingMode, RequestChargeEvent,
     generate_api_key_hex64, generate_redeem_code, hash_secret, nano_to_cny_string,
 };
+use refract_store::usage_report::{UsageBucketBounds, UsageLogFilter};
 use refract_upstream::{
     AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult,
     CODEX_ORIGINATOR, CODEX_UPSTREAM_MIN_VERSION, OAuthProvider, ProfileKind,
@@ -5048,6 +5049,17 @@ struct UsageQuery {
     protocol: Option<String>,
     billing_type: Option<String>,
     execution_path: Option<String>,
+    view: Option<UsageView>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageView {
+    Summary,
+    Details,
+    Errors,
 }
 
 fn parse_query_datetime(raw: &str) -> Option<DateTime<Utc>> {
@@ -5118,18 +5130,28 @@ impl HeatmapRange {
         let start = start.timestamp_millis().min(end);
         let span = end - start;
         let (interval, first_boundary) = [
-            1, 5, 15, 30, 60, 120, 180, 240, 300, 600, 900, 1200, 1800, 3600, 7200,
-            14400, 21600, 43200, 86400,
-        ].into_iter().map(|seconds| seconds * 1000)
-            .chain(std::iter::once((1 + span / (86_400_000 * (MAX_HEATMAP_CELLS - 1))) * 86_400_000))
-            .find_map(|interval| {
-                let shift = timezone_seconds * 1000;
-                let first = (start + shift).div_euclid(interval) * interval - shift;
-                (end - first <= interval * MAX_HEATMAP_CELLS).then_some((interval, first))
-            })
-            .expect("heatmap interval covers the selected range");
+            1, 5, 15, 30, 60, 120, 180, 240, 300, 600, 900, 1200, 1800, 3600, 7200, 14400, 21600,
+            43200, 86400,
+        ]
+        .into_iter()
+        .map(|seconds| seconds * 1000)
+        .chain(std::iter::once(
+            (1 + span / (86_400_000 * (MAX_HEATMAP_CELLS - 1))) * 86_400_000,
+        ))
+        .find_map(|interval| {
+            let shift = timezone_seconds * 1000;
+            let first = (start + shift).div_euclid(interval) * interval - shift;
+            (end - first <= interval * MAX_HEATMAP_CELLS).then_some((interval, first))
+        })
+        .expect("heatmap interval covers the selected range");
         let count = ((end - first_boundary + interval - 1) / interval).max(1) as usize;
-        Self { start, end, first_boundary, interval, count }
+        Self {
+            start,
+            end,
+            first_boundary,
+            interval,
+            count,
+        }
     }
 
     fn index(&self, at: DateTime<Utc>) -> usize {
@@ -5145,6 +5167,771 @@ impl HeatmapRange {
 
 const SELF_ACCOUNT_USAGE_GROUP: &str = "self_account";
 
+struct UsageWindow {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    offset: i64,
+    trend_day: bool,
+    trend_interval: i64,
+    trend_start: i64,
+    trend_end: i64,
+    heatmap: HeatmapRange,
+    use_date_tick: bool,
+}
+
+impl UsageWindow {
+    fn new(
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        offset_minutes: Option<i32>,
+        use_day: bool,
+    ) -> Self {
+        let trend_start_at = start.min(
+            end.checked_sub_signed(chrono::Duration::hours(1))
+                .unwrap_or(end),
+        );
+        let span = (end - trend_start_at).num_seconds();
+        let trend_day = use_day || span > 744 * 3600;
+        let trend_interval = if trend_day {
+            86400 * (1 + span / (744 * 86400))
+        } else {
+            3600
+        };
+        let offset = i64::from(offset_minutes.unwrap_or(0).clamp(-840, 840)) * 60;
+        let bucket = |at: DateTime<Utc>| {
+            (at.timestamp() + offset).div_euclid(trend_interval) * trend_interval - offset
+        };
+        Self {
+            start,
+            end,
+            offset,
+            trend_day,
+            trend_interval,
+            trend_start: bucket(trend_start_at),
+            trend_end: bucket(end),
+            heatmap: HeatmapRange::new(start, end, offset),
+            use_date_tick: (end - start).num_hours() >= 48,
+        }
+    }
+
+    fn trend_bucket(&self, at: DateTime<Utc>) -> i64 {
+        (at.timestamp() + self.offset).div_euclid(self.trend_interval) * self.trend_interval
+            - self.offset
+    }
+
+    fn series_bins(&self, has_records: bool) -> BTreeMap<i64, SeriesAgg> {
+        if !has_records {
+            return BTreeMap::new();
+        }
+        (self.trend_start..=self.trend_end)
+            .step_by(self.trend_interval as usize)
+            .map(|timestamp| (timestamp, SeriesAgg::default()))
+            .collect()
+    }
+
+    fn sql_bounds(&self) -> UsageBucketBounds {
+        UsageBucketBounds {
+            trend_interval_ms: self.trend_interval * 1000,
+            trend_origin_ms: self.trend_start * 1000,
+            heatmap_interval_ms: self.heatmap.interval,
+            heatmap_origin_ms: self.heatmap.first_boundary,
+            heatmap_last_index: self.heatmap.count as i64 - 1,
+        }
+    }
+}
+
+fn usage_group(
+    group_id: &Uuid,
+    is_self_account: bool,
+    group_names: &HashMap<String, String>,
+) -> (String, String) {
+    if is_self_account {
+        return (SELF_ACCOUNT_USAGE_GROUP.to_string(), "自建账号".to_string());
+    }
+    let id = group_id.to_string();
+    let name = group_names.get(&id).cloned().unwrap_or_else(|| {
+        if group_id.is_nil() {
+            "未设置".to_string()
+        } else {
+            id.clone()
+        }
+    });
+    (id, name)
+}
+
+fn serialize_usage_row(
+    ev: &RequestChargeEvent,
+    group_names: &HashMap<String, String>,
+    tenant_meta: &HashMap<String, (String, String)>,
+    account_names: &HashMap<String, String>,
+    include_all: bool,
+) -> Value {
+    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, group_names);
+    let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
+    let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
+        "image"
+    } else {
+        "token"
+    };
+    let request_mode = ev.request_mode.clone().unwrap_or_else(|| {
+        if billing_type == "image" {
+            "image".to_string()
+        } else {
+            "stream".to_string()
+        }
+    });
+    let is_err = ev.status_code >= 400 || ev.error_kind.is_some();
+    let (err_cat, user_err_msg) = if is_err {
+        let (cat, msg) = crate::pipeline::sanitize_user_error(
+            ev.status_code,
+            ev.error_kind.as_deref(),
+            ev.upstream_error_message.as_deref(),
+        );
+        (Some(cat), Some(msg))
+    } else {
+        (None, None)
+    };
+    let cost = &ev.cost;
+    let token_and_image_cost = cost.input_nano_cny as f64
+        + cost.cache_read_nano_cny as f64
+        + cost.cache_write_nano_cny as f64
+        + cost.output_nano_cny as f64
+        + cost.image_nano_cny as f64;
+    let time_adjusted_search =
+        (cost.web_search_nano_cny as f64 * f64::from(cost.time_multiplier_bps) / 10_000.0).round();
+    // Reconstruct the per-token rates from this request's recorded prices and charges.
+    // Allocate the token and image subtotal proportionally after tier and time adjustments.
+    let unit_price = |component: i64, tokens: u64| {
+        if is_err || ev.is_self_account || tokens == 0 {
+            return None;
+        }
+        if cost.total_nano_cny == 0 {
+            return Some(0.0);
+        }
+        if token_and_image_cost <= 0.0 || cost.base_nano_cny <= 0 {
+            return None;
+        }
+        let base = cost.base_nano_cny as f64;
+        let token_and_image_share = (base - time_adjusted_search).max(0.0) / base;
+        Some(
+            cost.total_nano_cny as f64
+                * token_and_image_share
+                * (component as f64 / token_and_image_cost)
+                * 1_000_000.0
+                / tokens as f64,
+        )
+    };
+    let original_unit_price = |component: i64, tokens: u64| {
+        (!is_err && !ev.is_self_account && tokens > 0)
+            .then(|| component as f64 * 1_000_000.0 / tokens as f64)
+    };
+    let mut obj = json!({
+        "id": ev.request_id,
+        "created_at": event_timestamp(ev),
+        "model": ev.model,
+        "api_key_name": ev.api_key_name,
+        "group_id": gid,
+        "group_name": gname,
+        "endpoint": ep,
+        "request_type": req_type,
+        "request_mode": request_mode,
+        "reasoning_effort": ev.reasoning_effort,
+        "ingress_protocol": protocol_slug(ev.ingress_protocol),
+        "upstream_protocol": protocol_slug(ev.upstream_protocol),
+        "execution_path": execution_path_slug(ev.execution_path),
+        "billing_type": billing_type,
+        "status_code": ev.status_code,
+        "error_kind": ev.error_kind,
+        "error_category": err_cat,
+        "user_error_message": user_err_msg,
+        "uncached_input_tokens": ev.usage.uncached_input_tokens,
+        "cache_read_tokens": ev.usage.cache_read_tokens,
+        "cache_write_5m_tokens": ev.usage.cache_write_5m_tokens,
+        "cache_write_1h_tokens": ev.usage.cache_write_1h_tokens,
+        "output_tokens": ev.usage.output_tokens,
+        "reasoning_tokens": ev.usage.reasoning_tokens,
+        "image_count": ev.usage.image_count,
+        "cache_hit_rate": ev.usage.cache_hit_rate(),
+        "ttft_ms": ev.metrics.ttft_ms,
+        "total_duration_ms": ev.metrics.total_duration_ms,
+        "tps": ev.metrics.tps(&ev.usage),
+        "cost_nano_cny": ev.cost.total_nano_cny,
+        "base_cost_nano_cny": ev.cost.base_nano_cny,
+        "input_cost_nano_cny": ev.cost.input_nano_cny,
+        "cache_read_cost_nano_cny": ev.cost.cache_read_nano_cny,
+        "cache_write_cost_nano_cny": ev.cost.cache_write_nano_cny,
+        "output_cost_nano_cny": ev.cost.output_nano_cny,
+        "input_unit_price_per_m_nano_cny": unit_price(cost.input_nano_cny, ev.usage.uncached_input_tokens),
+        "output_unit_price_per_m_nano_cny": unit_price(cost.output_nano_cny, ev.usage.billable_output_tokens()),
+        "image_cost_nano_cny": ev.cost.image_nano_cny,
+        "group_multiplier_bps": ev.cost.group_multiplier_bps,
+        "user_multiplier_bps": ev.cost.user_multiplier_bps,
+    });
+    obj["input_original_unit_price_per_m_nano_cny"] = json!(original_unit_price(
+        cost.input_nano_cny,
+        ev.usage.uncached_input_tokens
+    ));
+    obj["output_original_unit_price_per_m_nano_cny"] = json!(original_unit_price(
+        cost.output_nano_cny,
+        ev.usage.billable_output_tokens()
+    ));
+    if include_all && let Some(map) = obj.as_object_mut() {
+        let tid = ev.tenant_id.to_string();
+        let (uname, email) = tenant_meta
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| (tid.clone(), String::new()));
+        let acc_id = ev.account_id.map(|id| id.to_string());
+        let acc_name = acc_id
+            .as_ref()
+            .and_then(|aid| account_names.get(aid))
+            .cloned();
+        map.insert("tenant_id".to_string(), json!(tid));
+        map.insert("username".to_string(), json!(uname));
+        map.insert("email".to_string(), json!(email));
+        map.insert("account_id".to_string(), json!(acc_id));
+        map.insert("account_name".to_string(), json!(acc_name));
+        map.insert(
+            "upstream_cost_nano_cny".to_string(),
+            json!(ev.upstream_cost_nano_cny),
+        );
+        map.insert("profit_nano_cny".to_string(), json!(ev.profit_nano_cny));
+        if is_err {
+            map.insert(
+                "upstream_status_code".to_string(),
+                if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
+                    Value::Null
+                } else {
+                    json!(ev.upstream_status_code.unwrap_or(ev.status_code))
+                },
+            );
+            map.insert(
+                "upstream_error_message".to_string(),
+                json!(
+                    ev.upstream_error_message
+                        .clone()
+                        .or_else(|| ev.error_kind.clone())
+                        .unwrap_or_else(|| format!("HTTP {}", ev.status_code))
+                ),
+            );
+            map.insert(
+                "upstream_error_detail".to_string(),
+                json!(ev.upstream_error_detail.clone()),
+            );
+        }
+    }
+    obj
+}
+
+#[derive(Default)]
+struct DimAgg {
+    requests: u64,
+    tokens: u64,
+    actual_nano: i64,
+    standard_nano: i64,
+}
+#[derive(Clone, Default)]
+struct SeriesAgg {
+    requests: u64,
+    cache_read_tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_write_tokens: u64,
+    total_tokens: u64,
+    actual_nano: i64,
+}
+#[derive(Default)]
+struct UserAgg {
+    requests: u64,
+    ok_requests: u64,
+    tokens: u64,
+    actual_nano: i64,
+    standard_nano: i64,
+}
+
+#[derive(Default)]
+struct UsageRollups {
+    by_model: HashMap<String, DimAgg>,
+    by_group: HashMap<(String, String), DimAgg>,
+    by_endpoint: HashMap<String, DimAgg>,
+    by_user: HashMap<String, UserAgg>,
+    series: BTreeMap<i64, SeriesAgg>,
+    heatmap: Vec<SeriesAgg>,
+}
+
+struct UsageLabels {
+    groups: HashMap<String, String>,
+    tenants: HashMap<String, (String, String)>,
+    accounts: HashMap<String, String>,
+}
+
+impl UsageLabels {
+    fn filter_options(
+        models: impl IntoIterator<Item = String>,
+        groups: HashSet<(String, String)>,
+    ) -> Value {
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_unstable_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+        json!({
+            "models": models.into_iter().collect::<Vec<_>>(),
+            "groups": groups.into_iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
+        })
+    }
+}
+
+impl UsageQuery {
+    fn pagination(&self) -> (usize, usize) {
+        (
+            self.page.unwrap_or(1).max(1),
+            self.page_size.unwrap_or(20).clamp(1, 100),
+        )
+    }
+}
+
+static USAGE_REPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn postgres_usage_report(
+    pg: &refract_store::PgStore,
+    q: &UsageQuery,
+    view: UsageView,
+    window: &UsageWindow,
+    tenant: Option<Uuid>,
+    labels: &UsageLabels,
+) -> Result<Value, CanonicalError> {
+    let text = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+    };
+    fn exact(value: &Option<String>) -> Option<&str> {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+    }
+    let include_all = tenant.is_none();
+    let user = text(&q.user_q).filter(|_| include_all);
+    let account = text(&q.account_q).filter(|_| include_all);
+    let key = text(&q.api_key_q);
+    let group = exact(&q.group_id);
+    let self_account = group == Some(SELF_ACCOUNT_USAGE_GROUP) || group == Some("自建账号");
+    let users = user.as_ref().map(|needle| {
+        labels
+            .tenants
+            .iter()
+            .filter(|(_, (name, email))| {
+                name.to_lowercase().contains(needle) || email.to_lowercase().contains(needle)
+            })
+            .filter_map(|(id, _)| Uuid::parse_str(id).ok())
+            .collect::<Vec<_>>()
+    });
+    let accounts = account.as_ref().map(|needle| {
+        labels
+            .accounts
+            .iter()
+            .filter(|(_, name)| name.to_lowercase().contains(needle))
+            .filter_map(|(id, _)| Uuid::parse_str(id).ok())
+            .collect::<Vec<_>>()
+    });
+    let groups = group.map(|needle| {
+        let mut groups: Vec<_> = labels
+            .groups
+            .iter()
+            .filter(|(id, name)| *id == needle || *name == needle)
+            .filter_map(|(id, _)| Uuid::parse_str(id).ok())
+            .collect();
+        groups.extend(
+            Uuid::parse_str(needle)
+                .ok()
+                .filter(|id| id.to_string() == needle),
+        );
+        if needle == "未设置" && !labels.groups.contains_key(&Uuid::nil().to_string()) {
+            groups.push(Uuid::nil());
+        }
+        groups
+    });
+    let protocol = exact(&q.protocol).map(|name| {
+        Protocol::ALL
+            .into_iter()
+            .find(|protocol| protocol.id() == name)
+            .map(|protocol| format!("{protocol:?}"))
+            .unwrap_or_default()
+    });
+    let filter = UsageLogFilter {
+        tenant,
+        start: window.start,
+        end: window.end,
+        users: users.as_deref(),
+        match_tenant_id: user.as_deref(),
+        accounts: accounts.as_deref(),
+        groups: groups.as_deref(),
+        self_account,
+        key_name: key.as_deref(),
+        model: exact(&q.model),
+        success: match exact(&q.status) {
+            Some("ok") => Some(true),
+            Some("err") => Some(false),
+            _ => None,
+        },
+        image_request: match exact(&q.request_type) {
+            Some("image") => Some(true),
+            Some("chat") => Some(false),
+            _ => None,
+        },
+        protocol: protocol.as_deref(),
+        image_billing: match exact(&q.billing_type) {
+            Some("image") => Some(true),
+            Some("token") => Some(false),
+            _ => None,
+        },
+        execution_path: exact(&q.execution_path)
+            .filter(|_| include_all)
+            .map(|path| match path {
+                "fast_path" => "FastPath",
+                "ir_path" => "IrPath",
+                _ => "",
+            }),
+    };
+
+    if !matches!(view, UsageView::Summary) {
+        let (page, size) = q.pagination();
+        let offset = i64::try_from((page - 1).saturating_mul(size)).unwrap_or(i64::MAX);
+        let events = pg
+            .usage_page(
+                &filter,
+                matches!(view, UsageView::Details),
+                size as i64,
+                offset,
+            )
+            .await?;
+        let items: Vec<_> = events
+            .iter()
+            .rev()
+            .map(|event| {
+                serialize_usage_row(
+                    event,
+                    &labels.groups,
+                    &labels.tenants,
+                    &labels.accounts,
+                    include_all,
+                )
+            })
+            .collect();
+        return Ok(json!({ "items": items }));
+    }
+
+    let _permit = USAGE_REPORT_READS.acquire().await.ok();
+    let (rows, options) = tokio::try_join!(
+        pg.usage_rollups(&filter, window.sql_bounds()),
+        pg.usage_filter_options(&filter),
+    )?;
+    let mut models = std::collections::BTreeSet::new();
+    let mut groups = HashSet::new();
+    for option in options {
+        if let Some(model) = option.model {
+            models.insert(model);
+        } else {
+            groups.insert(usage_group(
+                &option.group_id.unwrap_or(Uuid::nil()),
+                option.is_self_account == Some(true),
+                &labels.groups,
+            ));
+        }
+    }
+
+    let total = rows
+        .iter()
+        .find(|row| row.dimension == "total")
+        .ok_or_else(|| CanonicalError::new(ErrorKind::Internal, 500, "用量汇总暂时不可用"))?;
+    let total_tokens = |row: &refract_store::usage_report::UsageRollup| {
+        (row.input_tokens + row.cache_read_tokens + row.cache_write_tokens + row.output_tokens)
+            as u64
+    };
+    let summary = json!({
+        "total_requests": total.successes,
+        "error_requests": total.errors,
+        "detail_count": total.successes,
+        "error_count": total.errors + total.failovers,
+        "total_tokens": total_tokens(total),
+        "input_tokens": total.input_tokens,
+        "output_tokens": total.output_tokens,
+        "cache_read_tokens": total.cache_read_tokens,
+        "cache_write_tokens": total.cache_write_tokens,
+        "actual_cost_nano_cny": total.actual_cost,
+        "standard_cost_nano_cny": total.standard_cost,
+        "avg_duration_ms": total.duration_sum.checked_div(total.successes),
+        "avg_ttft_ms": total.first_token_sum.checked_div(total.first_token_count),
+        "avg_cache_hit_rate": if total.successes > 0 { total.hit_sum / total.successes as f64 } else { 0.0 },
+    });
+    let mut rollups = UsageRollups {
+        series: window.series_bins(total.matching > 0),
+        heatmap: vec![SeriesAgg::default(); window.heatmap.count],
+        ..UsageRollups::default()
+    };
+    for row in rows {
+        let tokens = total_tokens(&row);
+        let requests = row.successes as u64;
+        let dim = DimAgg {
+            requests,
+            tokens,
+            actual_nano: row.actual_cost,
+            standard_nano: row.standard_cost,
+        };
+        let chart = SeriesAgg {
+            requests: (row.successes + row.errors) as u64,
+            cache_read_tokens: row.cache_read_tokens as u64,
+            input_tokens: row.input_tokens as u64,
+            output_tokens: row.output_tokens as u64,
+            cache_write_tokens: row.cache_write_tokens as u64,
+            total_tokens: tokens,
+            actual_nano: row.actual_cost,
+        };
+        match row.dimension.as_str() {
+            "model" if requests > 0 => {
+                rollups.by_model.insert(row.model.unwrap_or_default(), dim);
+            }
+            "group" if requests > 0 => {
+                let group = usage_group(
+                    &row.group_id.unwrap_or(Uuid::nil()),
+                    row.is_self_account == Some(true),
+                    &labels.groups,
+                );
+                rollups.by_group.insert(group, dim);
+            }
+            "protocol" if requests > 0 => {
+                let protocol = match row.protocol.as_deref() {
+                    Some("OpenAiResponses") => Protocol::OpenAiResponses,
+                    Some("AnthropicMessages") => Protocol::AnthropicMessages,
+                    Some("GeminiGenAi") => Protocol::GeminiGenAi,
+                    Some("OpenAiImage" | "GeminiImage") => Protocol::OpenAiImage,
+                    _ => Protocol::OpenAiChat,
+                };
+                let (endpoint, _) = protocol_endpoint_and_type(protocol);
+                let agg = rollups.by_endpoint.entry(endpoint.to_owned()).or_default();
+                agg.requests += dim.requests;
+                agg.tokens += dim.tokens;
+                agg.actual_nano += dim.actual_nano;
+                agg.standard_nano += dim.standard_nano;
+            }
+            "tenant" if chart.requests > 0 => {
+                rollups.by_user.insert(
+                    row.tenant_id.unwrap_or_default().to_string(),
+                    UserAgg {
+                        requests: chart.requests,
+                        ok_requests: requests,
+                        tokens,
+                        actual_nano: row.actual_cost,
+                        standard_nano: row.standard_cost,
+                    },
+                );
+            }
+            "trend" if chart.requests > 0 => {
+                rollups
+                    .series
+                    .insert(row.trend_bucket.unwrap_or_default() / 1000, chart);
+            }
+            "heatmap" => {
+                if let Some(cell) = row
+                    .heatmap_bucket
+                    .and_then(|index| rollups.heatmap.get_mut(index as usize))
+                {
+                    *cell = chart;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(format_usage_report(
+        window,
+        rollups,
+        &labels.tenants,
+        UsageLabels::filter_options(models, groups),
+        summary,
+    ))
+}
+
+fn format_usage_report(
+    window: &UsageWindow,
+    rollups: UsageRollups,
+    tenant_meta: &HashMap<String, (String, String)>,
+    filter_options: Value,
+    summary: Value,
+) -> Value {
+    let mut by_model: Vec<(u64, Value)> = rollups
+        .by_model
+        .into_iter()
+        .map(|(model, agg)| {
+            (
+                agg.tokens.max(agg.requests),
+                json!({
+                    "model": model,
+                    "requests": agg.requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                }),
+            )
+        })
+        .collect();
+    by_model.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let mut by_group: Vec<(u64, Value)> = rollups
+        .by_group
+        .into_iter()
+        .map(|((group_id, group_name), agg)| {
+            (
+                agg.tokens.max(agg.requests),
+                json!({
+                    "group_id": group_id,
+                    "group_name": group_name,
+                    "requests": agg.requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                }),
+            )
+        })
+        .collect();
+    by_group.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let mut by_endpoint: Vec<(u64, Value)> = rollups
+        .by_endpoint
+        .into_iter()
+        .map(|(endpoint, agg)| {
+            (
+                agg.tokens.max(agg.requests),
+                json!({
+                    "endpoint": endpoint,
+                    "requests": agg.requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                }),
+            )
+        })
+        .collect();
+    by_endpoint.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let mut by_user_ranked: Vec<((i64, u64, u64), Value)> = rollups
+        .by_user
+        .into_iter()
+        .map(|(tid, agg)| {
+            let (username, email) = tenant_meta
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| (tid.clone(), String::new()));
+            let success_rate = if agg.requests > 0 {
+                agg.ok_requests as f64 / agg.requests as f64
+            } else {
+                0.0
+            };
+            (
+                (agg.actual_nano, agg.tokens, agg.requests),
+                json!({
+                    "tenant_id": tid,
+                    "username": username,
+                    "email": email,
+                    "requests": agg.requests,
+                    "ok_requests": agg.ok_requests,
+                    "tokens": agg.tokens,
+                    "actual_cost_nano_cny": agg.actual_nano,
+                    "standard_cost_nano_cny": agg.standard_nano,
+                    "success_rate": success_rate,
+                }),
+            )
+        })
+        .collect();
+    by_user_ranked.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+    let series: Vec<Value> = rollups.series
+        .into_iter()
+        .filter_map(|(timestamp, s)| {
+            let local = DateTime::from_timestamp(timestamp + window.offset, 0)?;
+            Some(json!({
+                "label": local.format(if window.trend_day { "%m-%d" } else { "%m-%d %H:%M" }).to_string(),
+                "start_at": DateTime::from_timestamp(timestamp, 0),
+                "requests": s.requests,
+                "cache_read_tokens": s.cache_read_tokens,
+                "input_tokens": s.input_tokens,
+                "output_tokens": s.output_tokens,
+                "cache_write_tokens": s.cache_write_tokens,
+                "total_tokens": s.total_tokens,
+                "actual_cost_cny": s.actual_nano as f64 / NANO_PER_CNY as f64,
+            }))
+        })
+        .collect();
+
+    let use_date_tick = window.use_date_tick;
+    let heatmap_offset =
+        chrono::FixedOffset::east_opt(window.offset as i32).expect("bounded timezone offset");
+    let mut heatmap: Vec<Value> = Vec::with_capacity(window.heatmap.count);
+    for (idx, cell) in rollups.heatmap.iter().enumerate() {
+        let b_start = window.heatmap.boundary(idx);
+        let b_end = window.heatmap.boundary(idx + 1);
+        let b_start_local = b_start.with_timezone(&heatmap_offset);
+        let b_end_local = b_end.with_timezone(&heatmap_offset);
+        let date = b_start_local.format("%Y-%m-%d").to_string();
+        let label = if use_date_tick {
+            format!(
+                "{} ~ {}",
+                b_start_local.format("%m-%d %H:%M"),
+                b_end_local.format("%m-%d %H:%M")
+            )
+        } else {
+            format!(
+                "{} ~ {}",
+                b_start_local.format("%H:%M"),
+                b_end_local.format("%H:%M")
+            )
+        };
+        heatmap.push(json!({
+            "key": format!("cell-{idx}"),
+            "date": date,
+            "start_at": b_start.to_rfc3339(),
+            "end_at": b_end.to_rfc3339(),
+            "label": label,
+            "requests": cell.requests,
+            "tokens": cell.total_tokens,
+            "actual_cost_nano_cny": cell.actual_nano,
+            "actual_cost_cny": (cell.actual_nano as f64 / NANO_PER_CNY as f64 * 10000.0).round() / 10000.0,
+        }));
+    }
+    let heatmap_tick_times: Vec<_> = (0..=4)
+        .map(|step| {
+            window
+                .heatmap
+                .boundary((window.heatmap.count * step + 2) / 4)
+        })
+        .collect();
+    let heatmap_ticks: Vec<String> = heatmap_tick_times
+        .iter()
+        .map(|instant| {
+            let local_t = instant.with_timezone(&heatmap_offset);
+            if use_date_tick {
+                local_t.format("%m-%d %H:%M").to_string()
+            } else {
+                local_t.format("%H:%M").to_string()
+            }
+        })
+        .collect();
+
+    json!({
+        "summary": summary,
+        "by_model": by_model.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "by_group": by_group.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "by_endpoint": by_endpoint.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "by_user": by_user_ranked.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "heatmap": heatmap,
+        "heatmap_ticks": heatmap_ticks,
+        "heatmap_tick_times": heatmap_tick_times,
+        "heatmap_granularity": if use_date_tick { "day" } else { "hour" },
+        "filter_options": filter_options,
+        "series": series,
+    })
+}
+
 async fn user_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5154,8 +5941,8 @@ async fn user_usage(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let start_dt = q.start.as_deref().and_then(parse_query_datetime);
-    let end_dt = q.end.as_deref().and_then(parse_query_datetime);
+    let mut start_dt = q.start.as_deref().and_then(parse_query_datetime);
+    let mut end_dt = q.end.as_deref().and_then(parse_query_datetime);
     let use_day = q.granularity.as_deref() == Some("day");
 
     let is_caller_admin = {
@@ -5167,16 +5954,17 @@ async fn user_usage(
     };
     let include_all = is_caller_admin && q.scope.as_deref() == Some("all");
 
-    let (group_names, tenant_meta, account_names) = {
+    let labels = {
         let guard = state.records.read().await;
         let g: HashMap<String, String> = guard
             .groups
             .iter()
             .map(|g| (g.id.clone(), g.name.clone()))
             .collect();
-        let t: HashMap<String, (String, String)> = guard
+        let t = guard
             .tenants
             .iter()
+            .filter(|_| include_all)
             .map(|(id, rec)| {
                 (
                     id.to_string(),
@@ -5184,30 +5972,74 @@ async fn user_usage(
                 )
             })
             .collect();
-        let a: HashMap<String, String> = guard
+        let a = guard
             .accounts
             .iter()
+            .filter(|_| include_all)
             .map(|(id, acc)| (id.clone(), acc.name.clone()))
             .collect();
-        (g, t, a)
-    };
-    let usage_group = |ev: &RequestChargeEvent| {
-        if ev.is_self_account {
-            return (SELF_ACCOUNT_USAGE_GROUP.to_string(), "自建账号".to_string());
+        UsageLabels {
+            groups: g,
+            tenants: t,
+            accounts: a,
         }
-        let id = ev.group_id.to_string();
-        let name = group_names.get(&id).cloned().unwrap_or_else(|| {
-            if ev.group_id.is_nil() { "未设置".to_string() } else { id.clone() }
-        });
-        (id, name)
     };
+    if let Some(view) = q.view {
+        let end = end_dt.unwrap_or_else(Utc::now);
+        let start = start_dt.unwrap_or_else(|| {
+            end.checked_sub_signed(chrono::Duration::hours(24))
+                .unwrap_or(end)
+        });
+        if start > end {
+            return error_to_http_response(
+                &CanonicalError::bad_request("开始日期不能晚于结束日期"),
+                Protocol::OpenAiChat,
+            );
+        }
+        start_dt = Some(start);
+        end_dt = Some(end);
+        if let Some(pg) = &state.pg {
+            let window = UsageWindow::new(start, end, q.timezone_offset_minutes, use_day);
+            return match postgres_usage_report(
+                pg,
+                &q,
+                view,
+                &window,
+                (!include_all).then_some(snap.tenant_id),
+                &labels,
+            )
+            .await
+            {
+                Ok(report) => Json(report).into_response(),
+                Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+            };
+        }
+    }
+    let UsageLabels {
+        groups: group_names,
+        tenants: tenant_meta,
+        accounts: account_names,
+    } = labels;
+    let usage_group =
+        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, &group_names);
 
-    static USAGE_REPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let _report_slot = if state.pg.is_some() { USAGE_REPORT_READS.acquire().await.ok() } else { None };
+    let _report_slot = if state.pg.is_some() {
+        USAGE_REPORT_READS.acquire().await.ok()
+    } else {
+        None
+    };
     let persisted;
     let batches;
     let events: Box<dyn Iterator<Item = &RequestChargeEvent> + Send> = if let Some(pg) = &state.pg {
-        persisted = match pg.load_request_events((!include_all).then_some(snap.tenant_id), start_dt, end_dt, None).await {
+        persisted = match pg
+            .load_request_events(
+                (!include_all).then_some(snap.tenant_id),
+                start_dt,
+                end_dt,
+                None,
+            )
+            .await
+        {
             Ok(events) => events,
             Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
         };
@@ -5244,16 +6076,6 @@ async fn user_usage(
         avail_models.insert(ev.model.clone());
         avail_group_entries.insert(usage_group(ev));
     }
-    let mut avail_groups: Vec<Value> = avail_group_entries
-        .into_iter()
-        .map(|(id, name)| json!({ "id": id, "name": name }))
-        .collect();
-    avail_groups.sort_by(|a, b| {
-        a.get("name")
-            .and_then(Value::as_str)
-            .cmp(&b.get("name").and_then(Value::as_str))
-    });
-
     let user_q = q
         .user_q
         .as_deref()
@@ -5392,30 +6214,27 @@ async fn user_usage(
         })
         .collect();
 
-    #[derive(Default)]
-    struct DimAgg {
-        requests: u64,
-        tokens: u64,
-        actual_nano: i64,
-        standard_nano: i64,
-    }
-    #[derive(Clone, Default)]
-    struct SeriesAgg {
-        requests: u64,
-        cache_read_tokens: u64,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_write_tokens: u64,
-        total_tokens: u64,
-        actual_nano: i64,
-    }
-    #[derive(Default)]
-    struct UserAgg {
-        requests: u64,
-        ok_requests: u64,
-        tokens: u64,
-        actual_nano: i64,
-        standard_nano: i64,
+    let serialize_row = |ev: &&RequestChargeEvent| {
+        serialize_usage_row(ev, &group_names, &tenant_meta, &account_names, include_all)
+    };
+    let successful = |ev: &&RequestChargeEvent| ev.status_code < 400 && ev.error_kind.is_none();
+    if let Some(view @ (UsageView::Details | UsageView::Errors)) = q.view {
+        let (page, size) = q.pagination();
+        let mut records = filtered
+            .iter()
+            .copied()
+            .filter(|event| successful(event) == matches!(view, UsageView::Details))
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|event| {
+            std::cmp::Reverse((event_timestamp(event), event.request_id))
+        });
+        let items: Vec<_> = records
+            .iter()
+            .skip((page - 1).saturating_mul(size))
+            .take(size)
+            .map(serialize_row)
+            .collect();
+        return Json(json!({ "items": items })).into_response();
     }
 
     let mut total_requests = 0u64;
@@ -5436,7 +6255,6 @@ async fn user_usage(
     let mut by_group_map: HashMap<(String, String), DimAgg> = HashMap::new();
     let mut by_endpoint_map: HashMap<String, DimAgg> = HashMap::new();
     let mut by_user_map: HashMap<String, UserAgg> = HashMap::new();
-    let mut series_map: BTreeMap<i64, SeriesAgg> = BTreeMap::new();
 
     let raw_end = end_dt.unwrap_or_else(Utc::now);
     let raw_start = start_dt.unwrap_or_else(|| {
@@ -5446,28 +6264,9 @@ async fn user_usage(
             .min()
             .unwrap_or_else(|| raw_end - chrono::Duration::hours(24))
     });
-    let eff_start = if raw_start >= raw_end || (raw_end - raw_start).num_minutes() < 60 {
-        raw_end - chrono::Duration::minutes(60)
-    } else {
-        raw_start
-    };
-    let eff_end = raw_end;
-    let trend_offset = i64::from(q.timezone_offset_minutes.unwrap_or(0).clamp(-840, 840)) * 60;
-    let trend_span = (eff_end - eff_start).num_seconds();
-    let trend_day = use_day || trend_span > 744 * 3600;
-    let trend_interval = if trend_day { 86400 * (1 + trend_span / (744 * 86400)) } else { 3600 };
-    let trend_bucket = |at: DateTime<Utc>| {
-        (at.timestamp() + trend_offset).div_euclid(trend_interval) * trend_interval - trend_offset
-    };
-    if !filtered.is_empty() {
-        let start = trend_bucket(eff_start);
-        let end = trend_bucket(eff_end);
-        for instant in (start..=end).step_by(trend_interval as usize) {
-            series_map.insert(instant, SeriesAgg::default());
-        }
-    }
-    let heatmap_range = HeatmapRange::new(raw_start, raw_end, trend_offset);
-    let mut heatmap_buckets = vec![SeriesAgg::default(); heatmap_range.count];
+    let window = UsageWindow::new(raw_start, raw_end, q.timezone_offset_minutes, use_day);
+    let mut series_map = window.series_bins(!filtered.is_empty());
+    let mut heatmap_buckets = vec![SeriesAgg::default(); window.heatmap.count];
 
     for &ev in &filtered {
         if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
@@ -5533,7 +6332,9 @@ async fn user_usage(
             u.standard_nano += ev.cost.base_nano_cny;
         }
 
-        let s = series_map.entry(trend_bucket(event_timestamp(ev))).or_default();
+        let s = series_map
+            .entry(window.trend_bucket(event_timestamp(ev)))
+            .or_default();
         s.requests += 1;
         s.cache_read_tokens += cr_t;
         s.input_tokens += in_t;
@@ -5542,329 +6343,29 @@ async fn user_usage(
         s.total_tokens += ev_tokens;
         s.actual_nano += ev.cost.total_nano_cny;
 
-        let idx = heatmap_range.index(event_timestamp(ev));
+        let idx = window.heatmap.index(event_timestamp(ev));
         let hb = &mut heatmap_buckets[idx];
         hb.requests += 1;
         hb.total_tokens += ev_tokens;
         hb.actual_nano += ev.cost.total_nano_cny;
     }
 
-    let mut by_model: Vec<(u64, Value)> = by_model_map
-        .into_iter()
-        .map(|(model, agg)| {
-            (
-                agg.tokens.max(agg.requests),
-                json!({
-                    "model": model,
-                    "requests": agg.requests,
-                    "tokens": agg.tokens,
-                    "actual_cost_nano_cny": agg.actual_nano,
-                    "standard_cost_nano_cny": agg.standard_nano,
-                }),
-            )
-        })
-        .collect();
-    by_model.sort_by_key(|x| std::cmp::Reverse(x.0));
-
-    let mut by_group: Vec<(u64, Value)> = by_group_map
-        .into_iter()
-        .map(|((group_id, group_name), agg)| {
-            (
-                agg.tokens.max(agg.requests),
-                json!({
-                    "group_id": group_id,
-                    "group_name": group_name,
-                    "requests": agg.requests,
-                    "tokens": agg.tokens,
-                    "actual_cost_nano_cny": agg.actual_nano,
-                    "standard_cost_nano_cny": agg.standard_nano,
-                }),
-            )
-        })
-        .collect();
-    by_group.sort_by_key(|x| std::cmp::Reverse(x.0));
-
-    let mut by_endpoint: Vec<(u64, Value)> = by_endpoint_map
-        .into_iter()
-        .map(|(endpoint, agg)| {
-            (
-                agg.tokens.max(agg.requests),
-                json!({
-                    "endpoint": endpoint,
-                    "requests": agg.requests,
-                    "tokens": agg.tokens,
-                    "actual_cost_nano_cny": agg.actual_nano,
-                    "standard_cost_nano_cny": agg.standard_nano,
-                }),
-            )
-        })
-        .collect();
-    by_endpoint.sort_by_key(|x| std::cmp::Reverse(x.0));
-
-    let mut by_user_ranked: Vec<((i64, u64, u64), Value)> = by_user_map
-        .into_iter()
-        .map(|(tid, agg)| {
-            let (username, email) = tenant_meta
-                .get(&tid)
-                .cloned()
-                .unwrap_or_else(|| (tid.clone(), String::new()));
-            let success_rate = if agg.requests > 0 {
-                agg.ok_requests as f64 / agg.requests as f64
-            } else {
-                0.0
-            };
-            (
-                (agg.actual_nano, agg.tokens, agg.requests),
-                json!({
-                    "tenant_id": tid,
-                    "username": username,
-                    "email": email,
-                    "requests": agg.requests,
-                    "ok_requests": agg.ok_requests,
-                    "tokens": agg.tokens,
-                    "actual_cost_nano_cny": agg.actual_nano,
-                    "standard_cost_nano_cny": agg.standard_nano,
-                    "success_rate": success_rate,
-                }),
-            )
-        })
-        .collect();
-    by_user_ranked.sort_by_key(|x| std::cmp::Reverse(x.0));
-
-    let series: Vec<Value> = series_map
-        .into_iter()
-        .filter_map(|(timestamp, s)| {
-            let local = DateTime::from_timestamp(timestamp + trend_offset, 0)?;
-            Some(json!({
-                "label": local.format(if trend_day { "%m-%d" } else { "%m-%d %H:%M" }).to_string(),
-                "start_at": DateTime::from_timestamp(timestamp, 0),
-                "requests": s.requests,
-                "cache_read_tokens": s.cache_read_tokens,
-                "input_tokens": s.input_tokens,
-                "output_tokens": s.output_tokens,
-                "cache_write_tokens": s.cache_write_tokens,
-                "total_tokens": s.total_tokens,
-                "actual_cost_cny": s.actual_nano as f64 / NANO_PER_CNY as f64,
-            }))
-        })
-        .collect();
-
-    let use_date_tick = (raw_end - raw_start).num_hours() >= 48;
-    let heatmap_offset = chrono::FixedOffset::east_opt(trend_offset as i32).expect("bounded timezone offset");
-    let mut heatmap: Vec<Value> = Vec::with_capacity(heatmap_range.count);
-    for (idx, cell) in heatmap_buckets.iter().enumerate() {
-        let b_start = heatmap_range.boundary(idx);
-        let b_end = heatmap_range.boundary(idx + 1);
-        let b_start_local = b_start.with_timezone(&heatmap_offset);
-        let b_end_local = b_end.with_timezone(&heatmap_offset);
-        let date = b_start_local.format("%Y-%m-%d").to_string();
-        let label = if use_date_tick {
-            format!(
-                "{} ~ {}",
-                b_start_local.format("%m-%d %H:%M"),
-                b_end_local.format("%m-%d %H:%M")
-            )
-        } else {
-            format!(
-                "{} ~ {}",
-                b_start_local.format("%H:%M"),
-                b_end_local.format("%H:%M")
-            )
-        };
-        heatmap.push(json!({
-            "key": format!("cell-{idx}"),
-            "date": date,
-            "start_at": b_start.to_rfc3339(),
-            "end_at": b_end.to_rfc3339(),
-            "label": label,
-            "requests": cell.requests,
-            "tokens": cell.total_tokens,
-            "actual_cost_nano_cny": cell.actual_nano,
-            "actual_cost_cny": (cell.actual_nano as f64 / NANO_PER_CNY as f64 * 10000.0).round() / 10000.0,
-        }));
-    }
-    let heatmap_tick_times: Vec<_> = (0..=4)
-        .map(|step| heatmap_range.boundary((heatmap_range.count * step + 2) / 4))
-        .collect();
-    let heatmap_ticks: Vec<String> = heatmap_tick_times.iter()
-        .map(|instant| {
-            let local_t = instant.with_timezone(&heatmap_offset);
-            if use_date_tick {
-                local_t.format("%m-%d %H:%M").to_string()
-            } else {
-                local_t.format("%H:%M").to_string()
-            }
-        })
-        .collect();
-
     let limit = q.limit.unwrap_or(500).min(2000);
-    let serialize_row = |ev: &RequestChargeEvent| -> Value {
-        let (gid, gname) = usage_group(ev);
-        let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
-        let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
-            "image"
-        } else {
-            "token"
-        };
-        let request_mode = ev.request_mode.clone().unwrap_or_else(|| {
-            if billing_type == "image" {
-                "image".to_string()
-            } else {
-                "stream".to_string()
-            }
-        });
-        let is_err = ev.status_code >= 400 || ev.error_kind.is_some();
-        let (err_cat, user_err_msg) = if is_err {
-            let (cat, msg) = crate::pipeline::sanitize_user_error(
-                ev.status_code,
-                ev.error_kind.as_deref(),
-                ev.upstream_error_message.as_deref(),
-            );
-            (Some(cat), Some(msg))
-        } else {
-            (None, None)
-        };
-        let cost = &ev.cost;
-        let token_and_image_cost = cost.input_nano_cny as f64
-            + cost.cache_read_nano_cny as f64
-            + cost.cache_write_nano_cny as f64
-            + cost.output_nano_cny as f64
-            + cost.image_nano_cny as f64;
-        let time_adjusted_search = (cost.web_search_nano_cny as f64
-            * f64::from(cost.time_multiplier_bps) / 10_000.0)
-            .round();
-        // Reconstruct the per-token rates from this request's recorded prices and charges.
-        // Allocate the token and image subtotal proportionally after tier and time adjustments.
-        let unit_price = |component: i64, tokens: u64| {
-            if is_err || ev.is_self_account || tokens == 0 {
-                return None;
-            }
-            if cost.total_nano_cny == 0 {
-                return Some(0.0);
-            }
-            if token_and_image_cost <= 0.0 || cost.base_nano_cny <= 0 {
-                return None;
-            }
-            let base = cost.base_nano_cny as f64;
-            let token_and_image_share = (base - time_adjusted_search).max(0.0) / base;
-            Some(cost.total_nano_cny as f64 * token_and_image_share
-                * (component as f64 / token_and_image_cost) * 1_000_000.0 / tokens as f64)
-        };
-        let original_unit_price = |component: i64, tokens: u64| {
-            (!is_err && !ev.is_self_account && tokens > 0)
-                .then(|| component as f64 * 1_000_000.0 / tokens as f64)
-        };
-        let mut obj = json!({
-            "id": ev.request_id,
-            "created_at": event_timestamp(ev),
-            "model": ev.model,
-            "api_key_name": ev.api_key_name,
-            "group_id": gid,
-            "group_name": gname,
-            "endpoint": ep,
-            "request_type": req_type,
-            "request_mode": request_mode,
-            "reasoning_effort": ev.reasoning_effort,
-            "ingress_protocol": protocol_slug(ev.ingress_protocol),
-            "upstream_protocol": protocol_slug(ev.upstream_protocol),
-            "execution_path": execution_path_slug(ev.execution_path),
-            "billing_type": billing_type,
-            "status_code": ev.status_code,
-            "error_kind": ev.error_kind,
-            "error_category": err_cat,
-            "user_error_message": user_err_msg,
-            "uncached_input_tokens": ev.usage.uncached_input_tokens,
-            "cache_read_tokens": ev.usage.cache_read_tokens,
-            "cache_write_5m_tokens": ev.usage.cache_write_5m_tokens,
-            "cache_write_1h_tokens": ev.usage.cache_write_1h_tokens,
-            "output_tokens": ev.usage.output_tokens,
-            "reasoning_tokens": ev.usage.reasoning_tokens,
-            "image_count": ev.usage.image_count,
-            "cache_hit_rate": ev.usage.cache_hit_rate(),
-            "ttft_ms": ev.metrics.ttft_ms,
-            "total_duration_ms": ev.metrics.total_duration_ms,
-            "tps": ev.metrics.tps(&ev.usage),
-            "cost_nano_cny": ev.cost.total_nano_cny,
-            "base_cost_nano_cny": ev.cost.base_nano_cny,
-            "input_cost_nano_cny": ev.cost.input_nano_cny,
-            "cache_read_cost_nano_cny": ev.cost.cache_read_nano_cny,
-            "cache_write_cost_nano_cny": ev.cost.cache_write_nano_cny,
-            "output_cost_nano_cny": ev.cost.output_nano_cny,
-            "input_unit_price_per_m_nano_cny": unit_price(cost.input_nano_cny, ev.usage.uncached_input_tokens),
-            "output_unit_price_per_m_nano_cny": unit_price(cost.output_nano_cny, ev.usage.billable_output_tokens()),
-            "image_cost_nano_cny": ev.cost.image_nano_cny,
-            "group_multiplier_bps": ev.cost.group_multiplier_bps,
-            "user_multiplier_bps": ev.cost.user_multiplier_bps,
-        });
-        obj["input_original_unit_price_per_m_nano_cny"] =
-            json!(original_unit_price(cost.input_nano_cny, ev.usage.uncached_input_tokens));
-        obj["output_original_unit_price_per_m_nano_cny"] =
-            json!(original_unit_price(cost.output_nano_cny, ev.usage.billable_output_tokens()));
-        if include_all && let Some(map) = obj.as_object_mut() {
-            let tid = ev.tenant_id.to_string();
-            let (uname, email) = tenant_meta
-                .get(&tid)
-                .cloned()
-                .unwrap_or_else(|| (tid.clone(), String::new()));
-            let acc_id = ev.account_id.map(|id| id.to_string());
-            let acc_name = acc_id
-                .as_ref()
-                .and_then(|aid| account_names.get(aid))
-                .cloned();
-            map.insert("tenant_id".to_string(), json!(tid));
-            map.insert("username".to_string(), json!(uname));
-            map.insert("email".to_string(), json!(email));
-            map.insert("account_id".to_string(), json!(acc_id));
-            map.insert("account_name".to_string(), json!(acc_name));
-            map.insert(
-                "upstream_cost_nano_cny".to_string(),
-                json!(ev.upstream_cost_nano_cny),
-            );
-            map.insert("profit_nano_cny".to_string(), json!(ev.profit_nano_cny));
-            if is_err {
-                map.insert(
-                    "upstream_status_code".to_string(),
-                    if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
-                        Value::Null
-                    } else {
-                        json!(ev.upstream_status_code.unwrap_or(ev.status_code))
-                    },
-                );
-                map.insert(
-                    "upstream_error_message".to_string(),
-                    json!(
-                        ev.upstream_error_message
-                            .clone()
-                            .or_else(|| ev.error_kind.clone())
-                            .unwrap_or_else(|| format!("HTTP {}", ev.status_code))
-                    ),
-                );
-                map.insert(
-                    "upstream_error_detail".to_string(),
-                    json!(ev.upstream_error_detail.clone()),
-                );
-            }
-        }
-        obj
+    let rollups = UsageRollups {
+        by_model: by_model_map,
+        by_group: by_group_map,
+        by_endpoint: by_endpoint_map,
+        by_user: by_user_map,
+        series: series_map,
+        heatmap: heatmap_buckets,
     };
-
-    let items: Vec<Value> = filtered
-        .iter()
-        .rev()
-        .filter(|ev| ev.status_code < 400 && ev.error_kind.is_none())
-        .take(limit)
-        .map(|ev| serialize_row(ev))
-        .collect();
-    let error_items: Vec<Value> = filtered
-        .iter()
-        .rev()
-        .filter(|ev| ev.status_code >= 400 || ev.error_kind.is_some())
-        .take(limit)
-        .map(|ev| serialize_row(ev))
-        .collect();
-
-    Json(json!({
-        "summary": {
+    let filter_options = UsageLabels::filter_options(avail_models, avail_group_entries);
+    let mut report = format_usage_report(
+        &window,
+        rollups,
+        &tenant_meta,
+        filter_options,
+        json!({
             "total_requests": total_requests,
             "error_requests": error_requests,
             "total_tokens": total_tokens,
@@ -5877,24 +6378,35 @@ async fn user_usage(
             "avg_duration_ms": dur_sum.checked_div(total_requests),
             "avg_ttft_ms": ttft_sum.checked_div(ttft_cnt),
             "avg_cache_hit_rate": if total_requests > 0 { hit_sum / total_requests as f64 } else { 0.0 },
-        },
-        "by_model": by_model.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "by_group": by_group.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "by_endpoint": by_endpoint.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "by_user": by_user_ranked.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "heatmap": heatmap,
-        "heatmap_ticks": heatmap_ticks,
-        "heatmap_tick_times": heatmap_tick_times,
-        "heatmap_granularity": if use_date_tick { "day" } else { "hour" },
-        "filter_options": {
-            "models": avail_models.into_iter().collect::<Vec<_>>(),
-            "groups": avail_groups,
-        },
-        "series": series,
-        "items": items,
-        "error_items": error_items,
-    }))
-    .into_response()
+        }),
+    );
+    if q.view.is_none() {
+        report["items"] = json!(
+            filtered
+                .iter()
+                .copied()
+                .rev()
+                .filter(successful)
+                .take(limit)
+                .map(|event| serialize_row(&event))
+                .collect::<Vec<_>>()
+        );
+        report["error_items"] = json!(
+            filtered
+                .iter()
+                .copied()
+                .rev()
+                .filter(|event| !successful(event))
+                .take(limit)
+                .map(|event| serialize_row(&event))
+                .collect::<Vec<_>>()
+        );
+    } else {
+        report["summary"]["detail_count"] = json!(total_requests);
+        report["summary"]["error_count"] =
+            json!(filtered.iter().filter(|ev| !successful(ev)).count());
+    }
+    Json(report).into_response()
 }
 
 async fn user_analytics(State(state): State<AppState>, headers: HeaderMap) -> Response {
