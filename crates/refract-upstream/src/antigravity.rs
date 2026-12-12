@@ -92,16 +92,26 @@ fn decode_error(message: impl Into<String>) -> CanonicalError {
 /// Default public OAuth client identifier for the desktop flow.
 pub const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 
+/// The shared desktop OAuth client ships with this value. Deployments may override it.
+const DEFAULT_CLIENT_SECRET: &str = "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";
+
 pub fn oauth_client_credentials() -> Result<(String, String), CanonicalError> {
     let configured = |name| {
-        std::env::var(name).ok()
+        std::env::var(name)
+            .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
-    let secret = configured(CLIENT_SECRET_ENV).ok_or_else(|| {
-        CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "服务端尚未配置反重力 OAuth 密钥")
-    })?;
     let client_id = configured(CLIENT_ID_ENV).unwrap_or_else(|| CLIENT_ID.to_owned());
+    let secret = match configured(CLIENT_SECRET_ENV) {
+        Some(secret) => secret,
+        None if client_id == CLIENT_ID => DEFAULT_CLIENT_SECRET.to_owned(),
+        None => return Err(CanonicalError::new(
+            ErrorKind::UpstreamUnavailable,
+            503,
+            "服务端尚未配置自定义反重力 OAuth 客户端的密钥",
+        )),
+    };
     Ok((client_id, secret))
 }
 

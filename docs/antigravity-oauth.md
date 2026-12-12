@@ -19,8 +19,9 @@ Google 登录 → 项目发现 → `v1internal` 中转 → 客户端指纹 → �
 
 ## 对齐的固定值
 
-- 服务端从 `ANTIGRAVITY_OAUTH_CLIENT_SECRET` 读取客户端密钥。
-  `ANTIGRAVITY_OAUTH_CLIENT_ID` 可覆盖桌面客户端的默认 ID。
+- 默认使用与 LinkSyncx 相同的内置桌面 OAuth 客户端，可直接授权。
+  服务端的 `ANTIGRAVITY_OAUTH_CLIENT_SECRET` 和 `ANTIGRAVITY_OAUTH_CLIENT_ID`
+  可以覆盖默认凭据。使用自定义 ID 时需同时配置该客户端的密钥。
 - 回调 `http://localhost:8085/callback`；scope 为 `cloud-platform`、`userinfo.email`、
   `userinfo.profile`、`cclog`、`experimentsandconfigs`；`access_type=offline`、
   `prompt=consent`、S256 PKCE。
