@@ -9357,6 +9357,8 @@ async fn build_channel_monitor_items(
                 .into_iter().flatten().max().is_some_and(|until| until <= now_utc);
             let last_error = stats.last_error.as_deref().filter(|message| {
                 !crate::pipeline::is_model_unsupported_error(0, message)
+                    && crate::pipeline::classify_channel_error(0, None, Some(message))
+                        != "content_policy"
                     && !(recovered_timed_pause && message.to_ascii_lowercase().contains("overloaded"))
             });
             let health = match state.router.get_account(&acc.id).map(|s| s.health) {

@@ -1144,6 +1144,9 @@ async fn record_stream_account_outcome(
             state.mark_model_unsupported(account_id, model);
             return;
         }
+        if upstream_request_rejected(error) {
+            return;
+        }
         apply_stream_account_rule(state, account_id, error).await;
     } else {
         clear_account_transient_strikes(state, account_id).await;
@@ -1158,7 +1161,7 @@ async fn record_stream_account_outcome(
 }
 
 async fn apply_stream_account_rule(state: &AppState, account_id: &str, error: &CanonicalError) {
-    if upstream_model_unsupported(error) {
+    if upstream_model_unsupported(error) || upstream_request_rejected(error) {
         return;
     }
     let message = error.message.to_ascii_lowercase();
@@ -1190,10 +1193,14 @@ async fn handle_upstream_account_failure(
     model: &str,
     err: &CanonicalError,
 ) -> (bool, Option<String>) {
-    if let Some(rl) = state.driver.take_rate_limits(account_id) {
+    let rate_limits = state.driver.take_rate_limits(account_id);
+    let raw_body = state.driver.take_raw_error_body(account_id);
+    if upstream_request_rejected(err) {
+        return (false, raw_body);
+    }
+    if let Some(rl) = rate_limits {
         state.apply_rate_limit_snapshot(account_id, &rl).await;
     }
-    let raw_body = state.driver.take_raw_error_body(account_id);
     if err.upstream_code.as_deref() == Some(refract_upstream::auth::OAUTH_REFRESH_REVOKED) {
         if state.apply_oauth_refresh_updates().await {
             state.persist_site_state().await;
@@ -1798,6 +1805,62 @@ pub fn redact_sensitive_text(input: &str) -> String {
 /// LinkSyncx-aligned channel error taxonomy for availability filtering & diagnostics.
 pub const ROUTE_FAILOVER_KIND: &str = "RouteFailover";
 
+fn is_content_policy_error(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "content policy",
+        "content_policy",
+        "content safety review",
+        "content_safety",
+        "content_filter",
+        "safety policy",
+        "safety_violation",
+        "image_safety",
+        "moderation",
+        "安全策略",
+        "内容审核",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn upstream_request_category(error: &CanonicalError) -> Option<&'static str> {
+    for detail in [
+        Some(error.message.as_str()),
+        error.upstream_code.as_deref(),
+        error.upstream_type.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let category = classify_channel_error(0, None, Some(detail));
+        if matches!(category, "content_policy" | "context_limit" | "group_access" | "client_cancelled") {
+            return Some(category);
+        }
+    }
+    if matches!(error.http_status, 400 | 413 | 422 | 499)
+        || (error.http_status == 403
+            && classify_channel_error(403, None, Some(&error.message)) == "invalid_request")
+    {
+        return Some("invalid_request");
+    }
+    None
+}
+
+fn upstream_request_rejected(error: &CanonicalError) -> bool {
+    upstream_request_category(error).is_some()
+}
+
+fn request_log_error_kind(error: &CanonicalError) -> String {
+    if upstream_request_category(error) == Some("content_policy") {
+        "content_policy".to_string()
+    } else if upstream_model_unsupported(error) {
+        format!("{:?}", ErrorKind::ModelNotFound)
+    } else {
+        format!("{:?}", error.kind)
+    }
+}
+
 pub fn classify_channel_error(
     status_code: u16,
     error_kind: Option<&str>,
@@ -1809,12 +1872,7 @@ pub fn classify_channel_error(
     let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
     let msg_l = msg.unwrap_or("").to_ascii_lowercase();
 
-    if msg_l.contains("content policy")
-        || msg_l.contains("content_policy")
-        || msg_l.contains("safety policy")
-        || msg_l.contains("moderation")
-        || msg_l.contains("安全策略")
-    {
+    if is_content_policy_error(&kind_l) || is_content_policy_error(&msg_l) {
         return "content_policy";
     }
     if status_code == 401
@@ -1863,8 +1921,7 @@ pub fn classify_channel_error(
     {
         return "quota_or_balance";
     }
-    if status_code == 400
-        || status_code == 422
+    if matches!(status_code, 400 | 413 | 422)
         || kind_l.contains("badrequest")
         || kind_l.contains("invalidrequest")
         || (status_code < 500 && msg_l.trim() == "the provider rejected this request.")
@@ -1926,6 +1983,9 @@ pub fn is_model_unsupported_error(status_code: u16, msg: &str) -> bool {
 }
 
 fn upstream_model_unsupported(error: &CanonicalError) -> bool {
+    if upstream_request_category(error).is_some_and(|category| category != "invalid_request") {
+        return false;
+    }
     error.kind == ErrorKind::ModelNotFound
         || is_model_unsupported_error(error.http_status, &error.message)
         || error.upstream_code.as_deref().is_some_and(|code| {
@@ -1967,6 +2027,12 @@ pub fn sanitize_user_error(
     let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
     let msg_l = upstream_msg.unwrap_or("").to_ascii_lowercase();
 
+    if is_content_policy_error(&kind_l) || is_content_policy_error(&msg_l) {
+        return (
+            "invalid_request",
+            "请求未通过内容安全审核，请调整提示词或参考图后重试".to_string(),
+        );
+    }
     if is_model_unsupported_error(status_code, &msg_l) {
         return (
             "invalid_request",
@@ -2091,7 +2157,7 @@ fn failed_charge_event(
             cost: CostBreakdown::default(),
             upstream_cost_nano_cny: 0,
             profit_nano_cny: 0,
-            error_kind: Some(format!("{:?}", err.kind)),
+            error_kind: Some(request_log_error_kind(err)),
             request_mode: Some(request_mode),
             reasoning_effort,
             upstream_status_code: Some(err.http_status),
@@ -2429,7 +2495,9 @@ async fn try_self_accounts_chat(
                                     })
                                     .to_string()
                                 });
-                                if let Some(ref rl) = report.rate_limits {
+                                if let Some(ref rl) = report.rate_limits
+                                    && !err_ref.is_some_and(upstream_request_rejected)
+                                {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
                                 record_stream_account_outcome(
@@ -2453,13 +2521,7 @@ async fn try_self_accounts_chat(
                                         cost: CostBreakdown::default(),
                                         upstream_cost_nano_cny: 0,
                                         profit_nano_cny: 0,
-                                        error_kind: err_ref
-                                            .map(|error| {
-                                                let kind = if upstream_model_unsupported(error) {
-                                                    ErrorKind::ModelNotFound
-                                                } else { error.kind };
-                                                format!("{kind:?}")
-                                            }),
+                                        error_kind: err_ref.map(request_log_error_kind),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: err_ref.map(|_| err_status),
@@ -2648,6 +2710,7 @@ async fn try_self_accounts_chat(
                     if acc.pool_mode
                         && acc.pool_mode_retry_status_codes.contains(&err.http_status)
                         && _self_pool_retries < acc.pool_mode_retry_count
+                        && !upstream_request_rejected(&err)
                     {
                         _self_pool_retries += 1;
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -2657,7 +2720,7 @@ async fn try_self_accounts_chat(
                         state.mark_model_unsupported(&acc.id, model);
                     } else {
                         let err_kind_str = format!("{:?}", err.kind);
-                        let ignored = is_client_availability_ignored_error(
+                        let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
                             err.http_status,
                             Some(&err_kind_str),
                             Some(&err.message),
@@ -2683,6 +2746,11 @@ async fn try_self_accounts_chat(
                         protocol: upstream_protocol,
                         path: execution_path,
                     });
+                    if last_err.as_ref().is_some_and(|failure| {
+                        upstream_request_category(&failure.error) == Some("content_policy")
+                    }) {
+                        return Err(last_err);
+                    }
                     break;
                 }
             }
@@ -3012,7 +3080,10 @@ async fn execute_chat_request_inner(
         .await
         {
             Ok(resp) => return resp,
-            Err(maybe_err) if key_snap.routing_mode == "self_only" || required_is_self => {
+            Err(maybe_err) if key_snap.routing_mode == "self_only" || required_is_self
+                || maybe_err.as_ref().is_some_and(|failure| {
+                    upstream_request_category(&failure.error) == Some("content_policy")
+                }) => {
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
@@ -3624,7 +3695,9 @@ async fn execute_chat_request_inner(
                                 };
                                 let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
-                                if let Some(ref rl) = report.rate_limits {
+                                if let Some(ref rl) = report.rate_limits
+                                    && !err_ref.is_some_and(upstream_request_rejected)
+                                {
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
                                 record_stream_account_outcome(
@@ -3649,13 +3722,7 @@ async fn execute_chat_request_inner(
                                         cost,
                                         upstream_cost_nano_cny: upstream_cost_nano,
                                         profit_nano_cny: profit_nano,
-                                        error_kind: err_ref
-                                            .map(|error| {
-                                                let kind = if upstream_model_unsupported(error) {
-                                                    ErrorKind::ModelNotFound
-                                                } else { error.kind };
-                                                format!("{kind:?}")
-                                            }),
+                                        error_kind: err_ref.map(request_log_error_kind),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: has_err.then_some(err_status),
@@ -3901,6 +3968,7 @@ async fn execute_chat_request_inner(
                     if acc_pool_mode
                         && acc_pool_retry_codes.contains(&err.http_status)
                         && pool_retries_done < acc_pool_retry_count
+                        && !upstream_request_rejected(&err)
                     {
                         pool_retries_done += 1;
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -3930,12 +3998,13 @@ async fn execute_chat_request_inner(
                     };
                     let err_kind_str = format!("{:?}", err.kind);
                     let raw_err_body: Option<String>;
-                    let ignored = is_client_availability_ignored_error(
+                    let request_rejected = upstream_request_rejected(&err);
+                    let ignored = request_rejected || is_client_availability_ignored_error(
                         err.http_status,
                         Some(&err_kind_str),
                         Some(&err.message),
                     );
-                    if !ignored || matches!(err.http_status, 401 | 403 | 429 | 529) {
+                    if !request_rejected && (!ignored || matches!(err.http_status, 401 | 403 | 429 | 529)) {
                         let (isolated, captured_raw) = handle_upstream_account_failure(
                             &state,
                             &decision.account_id,
@@ -3976,7 +4045,9 @@ async fn execute_chat_request_inner(
                             break;
                         }
                     } else {
-                        if let Some(rl) = state.driver.take_rate_limits(&decision.account_id) {
+                        if let Some(rl) = state.driver.take_rate_limits(&decision.account_id)
+                            && !request_rejected
+                        {
                             state
                                 .apply_rate_limit_snapshot(&decision.account_id, &rl)
                                 .await;
@@ -4353,7 +4424,7 @@ async fn try_self_accounts_image(
                     state.mark_model_unsupported(&acc.id, model);
                 } else {
                     let err_kind_str = format!("{:?}", err.kind);
-                    let ignored = is_client_availability_ignored_error(
+                    let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
                         err.http_status,
                         Some(&err_kind_str),
                         Some(&err.message),
@@ -4379,6 +4450,11 @@ async fn try_self_accounts_image(
                     protocol: upstream_protocol,
                     path: execution_path,
                 });
+                if last_err.as_ref().is_some_and(|failure| {
+                    upstream_request_category(&failure.error) == Some("content_policy")
+                }) {
+                    return Err(last_err);
+                }
             }
         }
     }
@@ -4423,7 +4499,10 @@ pub(crate) async fn execute_prepared_image_with_ip(
         .await
         {
             Ok(ok) => return Ok(ok),
-            Err(maybe_err) if key_snap.routing_mode == "self_only" => {
+            Err(maybe_err) if key_snap.routing_mode == "self_only"
+                || maybe_err.as_ref().is_some_and(|failure| {
+                    upstream_request_category(&failure.error) == Some("content_policy")
+                }) => {
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
@@ -4689,14 +4768,17 @@ pub(crate) async fn execute_prepared_image_with_ip(
                     excluded.push(decision.account_id);
                     continue;
                 }
-                if matches!(err.http_status, 401 | 403 | 429 | 529)
-                    && handle_upstream_account_failure(&state, &decision.account_id, &model, &err).await.0
-                {
-                    excluded.push(decision.account_id);
-                    continue;
+                let request_rejected = upstream_request_rejected(&err);
+                if request_rejected || matches!(err.http_status, 401 | 403 | 429 | 529) {
+                    let (isolated, _) =
+                        handle_upstream_account_failure(&state, &decision.account_id, &model, &err).await;
+                    if isolated {
+                        excluded.push(decision.account_id);
+                        continue;
+                    }
                 }
                 let err_kind_str = format!("{:?}", err.kind);
-                if !is_client_availability_ignored_error(
+                if !request_rejected && !is_client_availability_ignored_error(
                     err.http_status,
                     Some(&err_kind_str),
                     Some(&err.message),

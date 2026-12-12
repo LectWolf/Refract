@@ -405,6 +405,13 @@ impl ImageCodec for GeminiImageCodec {
             }
         }
 
+        if images.is_empty() && gemini_image_safety_blocked(&root) {
+            return Err(CanonicalError::bad_request(
+                "Your request did not pass content safety review. Please adjust your prompt or input files and try again.",
+            )
+            .with_upstream_meta(Some("content_policy_violation".to_string()), None, None));
+        }
+
         let mut usage = root
             .get("usageMetadata")
             .map(decode_gemini_usage)
@@ -449,6 +456,43 @@ impl ImageCodec for GeminiImageCodec {
             }]
         });
         to_json_bytes(&payload)
+    }
+}
+
+fn gemini_image_safety_blocked(root: &Value) -> bool {
+    let is_safety_block = |reason: &str| {
+        matches!(
+            reason,
+            "SAFETY" | "IMAGE_SAFETY" | "PROHIBITED_CONTENT" | "IMAGE_PROHIBITED_CONTENT"
+        )
+    };
+    root.pointer("/promptFeedback/blockReason")
+        .or_else(|| root.pointer("/prompt_feedback/block_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(is_safety_block)
+        || root.get("candidates").and_then(Value::as_array).is_some_and(|candidates| {
+            candidates.iter().any(|candidate| {
+                candidate.get("finishReason").or_else(|| candidate.get("finish_reason"))
+                    .and_then(Value::as_str)
+                    .is_some_and(is_safety_block)
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_image_safety_blocks_are_request_errors() {
+        for body in [
+            br#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#.as_slice(),
+            br#"{"candidates":[{"finishReason":"IMAGE_SAFETY"}]}"#,
+        ] {
+            let error = GeminiImageCodec.decode_image_response(body).unwrap_err();
+            assert_eq!(error.http_status, 400);
+            assert_eq!(error.upstream_code.as_deref(), Some("content_policy_violation"));
+        }
     }
 }
 

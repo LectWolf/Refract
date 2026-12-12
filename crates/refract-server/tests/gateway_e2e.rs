@@ -311,6 +311,83 @@ async fn image_timeout_survives_an_incompatible_backup() {
 }
 
 #[tokio::test]
+async fn image_content_safety_rejection_keeps_channel_available() {
+    use axum::{Json, Router, routing::post};
+
+    const MODEL: &str = "image-safety-fixture";
+    const ACCOUNT: &str = "01930000-0000-7000-8000-000000000403";
+    const REJECTION: &str =
+        "Your request did not pass content safety review. Please adjust your prompt or input files and try again.";
+
+    let mock = Router::new().route("/v1/images/generations", post(|Json(body): Json<serde_json::Value>| async move {
+        if body["prompt"] == "rejected fixture" {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": {"message": REJECTION}})));
+        }
+        if body["prompt"] == "coded rejection fixture" {
+            return (StatusCode::FORBIDDEN, Json(json!({
+                "error": {"message": "The provider rejected this request.", "code": "content_policy_violation"}
+            })));
+        }
+        (StatusCode::OK, Json(json!({"data": [{"b64_json": "aW1hZ2U="}]})))
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    for (path, payload) in [
+        ("/admin/prices", json!({
+            "model_id": MODEL, "enabled": true,
+            "mode": {"mode": "per_image", "default_per_image_nano": 250_000}
+        })),
+        ("/admin/accounts", json!({
+            "id": ACCOUNT, "name": "Image safety fixture",
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "role": "primary", "priority": 0,
+            "base_url": format!("http://{addr}"),
+            "enabled_protocols": ["open_ai_image"], "upstream_models": [MODEL],
+            "credential": {"kind": "api_key", "key": "fixture"},
+            "temp_unschedulable_enabled": true,
+            "temp_unschedulable_rules": [{
+                "error_code": 403, "keywords": [], "duration_minutes": 5,
+                "description": "Generic 403 cooldown"
+            }]
+        })),
+    ] {
+        let response = app.clone().oneshot(
+            Request::post(path).header("Authorization", "Bearer admin-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(payload.to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
+    }
+
+    for (prompt, status) in [
+        ("rejected fixture", StatusCode::FORBIDDEN),
+        ("coded rejection fixture", StatusCode::FORBIDDEN),
+        ("A blue circle", StatusCode::OK),
+    ] {
+        let response = app.clone().oneshot(
+            Request::post("/v1/images/generations")
+                .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"model": MODEL, "prompt": prompt}).to_string()))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), status, "{}", read_body_string(response).await);
+        let guard = state.records.read().await;
+        let account = &guard.accounts[ACCOUNT];
+        assert!(account.temp_unschedulable_until.is_none());
+        assert!(account.openai_403_strikes.is_empty());
+        assert!(matches!(state.router.get_account(ACCOUNT).unwrap().health, AccountHealth::Healthy));
+        if status == StatusCode::FORBIDDEN {
+            assert!(!guard.channel_stats.contains_key(ACCOUNT));
+        }
+    }
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn responses_continuation_stays_with_the_original_account() {
     use axum::{Json, Router, extract::Path, http::HeaderMap, response::IntoResponse, routing::post};
     use bytes::Bytes;
