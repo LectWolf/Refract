@@ -924,7 +924,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                               <Pencil className="h-3.5 w-3.5" />
                               编辑
                             </button>
-                            {p.mode.mode !== 'per_image' && p.usage_scope !== 'upstream' && (
+                            {p.usage_scope !== 'upstream' && (
                               <button type="button" onClick={() => openOriginalPriceDisplay(p)} className="btn-secondary h-8 px-2.5 text-xs">
                                 原价币种
                               </button>
@@ -1046,7 +1046,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                           <Pencil className="h-3 w-3" />
                           编辑
                         </button>
-                        {p.mode.mode !== 'per_image' && p.usage_scope !== 'upstream' && (
+                        {p.usage_scope !== 'upstream' && (
                           <button type="button" onClick={() => openOriginalPriceDisplay(p)} className="btn-secondary h-7 px-2 text-[11px]">
                             原价币种
                           </button>

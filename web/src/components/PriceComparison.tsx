@@ -16,7 +16,7 @@ export function PriceComparison({ original, current, originalDisplay, unit, tone
     : originalCny;
   return (
     <span className="font-mono-num flex flex-wrap items-baseline justify-end gap-x-2 text-right">
-      {originalCny !== null && originalCny !== currentText && (
+      {originalText !== null && originalText !== currentText && (original !== 0 || current !== 0) && (
         <s aria-label={`原价 ${originalText}`} className="text-neutral-500 dark:text-neutral-400">
           {originalText}{unit && ` ${unit}`}
         </s>

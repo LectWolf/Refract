@@ -60,8 +60,8 @@ export function ModelPriceSummary({
   multiplierRatio?: number;
 }) {
   const scale = (nano: number) => Math.round(nano * multiplierRatio);
-  const compare = (nano: number, unit?: string, originalDisplay = rule.original_price_display) => (
-    <PriceComparison original={nano} current={scale(nano)} unit={unit} originalDisplay={originalDisplay} />
+  const compare = (nano: number, unit?: string) => (
+    <PriceComparison original={nano} current={scale(nano)} unit={unit} originalDisplay={rule.original_price_display} />
   );
   if (rule.mode.mode === 'per_token') {
     const t = rule.mode;
@@ -222,14 +222,14 @@ export function ModelPriceSummary({
           <div className="space-y-1 text-[11px]">
             <div className="flex justify-between">
               <span className="text-neutral-500 dark:text-neutral-400">保底默认单价</span>
-              {compare(img.default_per_image_nano, '/ 张', null)}
+              {compare(img.default_per_image_nano, '/ 张')}
             </div>
             {sortedTiers.map((tier) => (
               <div key={tier.key} className="flex justify-between">
                 <span className="font-mono-num text-neutral-500 dark:text-neutral-400">
                   {tier.label} {tier.rangeHint ? `(${tier.rangeHint})` : ''}
                 </span>
-                {compare(tier.nano, '/ 张', null)}
+                {compare(tier.nano, '/ 张')}
               </div>
             ))}
           </div>
@@ -239,13 +239,13 @@ export function ModelPriceSummary({
               {refEntries.map((r) => (
                 <div key={`tip-ref-${r.count}`} className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">传入 {r.count} 张参考图</span>
-                  {compare(r.nano, '/ 张', null)}
+                  {compare(r.nano, '/ 张')}
                 </div>
               ))}
               {extraRefNano > 0 && (
                 <div className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">每张参考图加价</span>
-                  {compare(extraRefNano, '/ 张', null)}
+                  {compare(extraRefNano, '/ 张')}
                 </div>
               )}
             </div>
@@ -284,7 +284,7 @@ export function ModelPriceSummary({
       <div className="space-y-1.5 text-[11px]">
         <div className="flex justify-between gap-2"><span>标准输入</span>{compare(hy.token.input_per_m_nano, '/M')}</div>
         <div className="flex justify-between gap-2"><span>输出生成</span>{compare(hy.token.output_per_m_nano, '/M')}</div>
-        <div className="flex justify-between gap-2"><span>默认生图</span>{compare(hy.image.default_per_image_nano, '/ 张', null)}</div>
+        <div className="flex justify-between gap-2"><span>默认生图</span>{compare(hy.image.default_per_image_nano, '/ 张')}</div>
       </div>
     </HoverCard>
   );
