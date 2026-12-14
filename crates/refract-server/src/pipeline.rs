@@ -19,7 +19,7 @@ use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
     pricing::classify_image_resolution_tier,
 };
-use refract_upstream::{UpstreamCall, command_code_model_protocols};
+use refract_upstream::UpstreamCall;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -2365,7 +2365,10 @@ async fn try_self_accounts_chat(
                     && crate::state::account_supports_model(a, model)
             })
             .filter_map(|a| {
-                let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
+                let target = refract_router::resolve_wildcard_map(&a.model_mapping, model);
+                let (protocol, path) = a.select_model_protocol(
+                    ingress, &fallback_protocols, target.map(String::as_str).unwrap_or(model),
+                )?;
                 if required_account_id.is_some() && path != ExecutionPath::FastPath { return None; }
                 Some((a.clone(), protocol, path))
             })
@@ -3299,7 +3302,10 @@ async fn execute_chat_request_inner(
     for attempt in 0..8 {
         let now = Instant::now();
         let previous_binding = session_key.and_then(|key| state.router.session_account(key, now));
-        let mut decision = match state.router.select_account_with_sticky(&route_req, &failover.excluded, now, redis_sticky_account.as_deref()) {
+        let decision = match state.select_route_account(
+            &route_req, &failover.excluded, now, redis_sticky_account.as_deref(),
+            path_suffix.as_deref() == Some("/compact"),
+        ).await {
             Ok(d) => d,
             Err(e) => {
                 let final_err = if saw_model_unsupported {
@@ -3366,13 +3372,13 @@ async fn execute_chat_request_inner(
                 None
             };
             let group_target = grp_rec.and_then(|group| group.mapped_model(&model));
-            let acc_mapped = acc_compact_mapped.or_else(|| {
-                acc_rec
-                    .and_then(|account| resolve_group_channel_mapping(account, &model, group_target))
-                    .map(str::to_owned)
+            let acc_has_mapping = acc_compact_mapped.is_some() || acc_rec.is_some_and(|account| {
+                resolve_group_channel_mapping(account, &model, group_target).is_some()
             });
-            let acc_has_mapping = acc_mapped.is_some();
-            let mapped = acc_mapped.or_else(|| group_target.map(str::to_owned));
+            let upstream = acc_rec.map_or(group_target.unwrap_or(&model), |account| {
+                account.upstream_model_for_group(grp_rec, &model, is_compact_req)
+            });
+            let mapped = (upstream != model).then(|| upstream.to_owned());
             let acc_supports = acc_has_mapping || acc_rec.is_none_or(|account| {
                 account_supports_group_model(account, &model, group_target)
             });
@@ -3481,24 +3487,6 @@ async fn execute_chat_request_inner(
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
-        if acc_platform == "command_code" {
-            let model_protocols = command_code_model_protocols(&upstream_model);
-            let enabled = &runtime.endpoint.enabled_protocols;
-            let native_ingress = model_protocols.contains(&ingress) && enabled.contains(&ingress);
-            let Some(protocol) = native_ingress.then_some(ingress).or_else(|| {
-                model_protocols.iter().copied().find(|protocol| enabled.contains(protocol))
-            })
-            else {
-                failover.skip(&decision, "没有兼容请求模型的协议");
-                continue;
-            };
-            decision.upstream_protocol = protocol;
-            decision.execution_path = if protocol == ingress {
-                ExecutionPath::FastPath
-            } else {
-                ExecutionPath::IrPath
-            };
-        }
         let mut effective_body = if upstream_model != model {
             rewrite_body_model(&raw_body, &upstream_model)
         } else {
@@ -4315,7 +4303,10 @@ async fn try_self_accounts_image(
                     && crate::state::account_supports_model(a, model)
             })
             .filter_map(|a| {
-                let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
+                let target = refract_router::resolve_wildcard_map(&a.model_mapping, model);
+                let (protocol, path) = a.select_model_protocol(
+                    ingress, &fallback_protocols, target.map(String::as_str).unwrap_or(model),
+                )?;
                 Some((a.clone(), protocol, path))
             })
             .collect()
@@ -4546,10 +4537,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
     };
 
     for _ in 0..8 {
-        let decision = match state
-            .router
-            .select_account(&route_req, &excluded, Instant::now())
-        {
+        let decision = match state.select_route_account(
+            &route_req, &excluded, Instant::now(), None, false,
+        ).await {
             Ok(d) => d,
             Err(e) if last_upstream_failure.is_none()
                 && (!saw_model_unsupported || e.kind != ErrorKind::UpstreamUnavailable) =>
@@ -4578,7 +4568,10 @@ pub(crate) async fn execute_prepared_image_with_ip(
             let channel_target = acc_rec
                 .and_then(|account| resolve_group_channel_mapping(account, &model, group_target));
             let channel_mapped = channel_target.is_some();
-            let mapped = channel_target.or(group_target).map(str::to_owned);
+            let upstream = acc_rec.map_or(group_target.unwrap_or(&model), |account| {
+                account.upstream_model_for_group(grp_rec, &model, false)
+            });
+            let mapped = (upstream != model).then(|| upstream.to_owned());
             let supports = acc_rec.is_none_or(|account| account_supports_group_model(account, &model, group_target));
             let effective_cost_bps = acc_rec
                 .and_then(|a| a.model_cost_multipliers_bps.get(&model).copied())

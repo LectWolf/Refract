@@ -848,6 +848,89 @@ async fn e2e_fast_billing_uses_the_request_tier() {
 }
 
 #[tokio::test]
+async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
+    use axum::{Json, Router, routing::post};
+    use refract_ir::ProtocolProbeStatus;
+
+    let model = "deepseek-v4.1-flash";
+    let upstream_model = "deepseek/deepseek-v4.1-flash";
+    let mock = Router::new().route("/v1/responses", post(move |Json(request): Json<Value>| async move {
+        assert_eq!(request["model"], upstream_model);
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["store"], false);
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"direct-responses\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        )
+    })).route("/v1/chat/completions", post(move |Json(request): Json<Value>| async move {
+        assert_eq!(request["model"], upstream_model);
+        assert_eq!(request["stream"], true);
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"id\":\"chat-fixture\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"converted-chat\"}}]}\n\n\
+             data: {\"id\":\"chat-fixture\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    let request = |path: &str, key: &str, payload: Value| Request::post(path)
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(payload.to_string())).unwrap();
+    for (path, payload) in [
+        ("/admin/accounts", json!({
+            "id": "command-code-fixture", "name": "Command Code fixture", "platform": "command_code",
+            "group_id": "01930000-0000-7000-8000-000000000001", "role": "primary", "priority": 0,
+            "base_url": format!("http://{address}"), "enabled_protocols": ["open_ai_chat", "open_ai_responses"],
+            "model_mapping": {(model): upstream_model},
+            "credential": {"kind": "api_key", "key": "fixture"}
+        })),
+        ("/admin/prices", json!({
+            "model_id": model, "enabled": true,
+            "mode": {"mode": "per_token", "input_per_m_nano": 0, "output_per_m_nano": 0}
+        })),
+    ] {
+        let response = app.clone().oneshot(request(path, "admin-secret", payload)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    for (check, path, text) in [
+        (None, "fast_path", "direct-responses"),
+        (Some("HTTP 503: upstream overloaded"), "fast_path", "direct-responses"),
+        (Some("HTTP 405: method not allowed"), "ir_path", "converted-chat"),
+    ] {
+        if let Some(reason) = check {
+            let mut records = state.records.write().await;
+            let account = records.accounts.get_mut("command-code-fixture").unwrap();
+            account.model_protocol_checks.entry(upstream_model.into()).or_default().extend([
+                (Protocol::OpenAiChat.id().into(), ProtocolProbeStatus::Supported),
+                (Protocol::OpenAiResponses.id().into(), ProtocolProbeStatus::Unsupported { reason: reason.into() }),
+            ]);
+        }
+        let response = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
+            "model": model, "input": "fixture", "stream": true
+        }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-refract-path"], path);
+        assert!(read_body_string(response).await.contains(text));
+    }
+    let group_id = "01930000-0000-7000-8000-000000000001";
+    let result = app.oneshot(Request::get("/api/public/catalog").body(Body::empty()).unwrap()).await.unwrap();
+    let catalog: Value = serde_json::from_str(&read_body_string(result).await).unwrap();
+    let group = catalog["groups"].as_array().unwrap().iter().find(|group| group["id"] == group_id).unwrap();
+    assert!(group["model_protocols"][model].as_array().unwrap().iter().any(|protocol| {
+        protocol["protocol"] == "open_ai_responses" && protocol["upstream_protocol"] == "open_ai_chat"
+            && protocol["probe"] == "supported"
+    }));
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
     use axum::{Json, Router, routing::post};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -1233,6 +1316,77 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
 
     // Quick compile-time sanity check on Protocol::OpenAiChat export usage.
     assert!(Protocol::OpenAiChat.supports_streaming());
+}
+
+#[tokio::test]
+async fn redeem_batches_copy_pending_codes_and_destroy_without_touching_credits() {
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    let (session, user, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
+    let request = |method: &str, path: &str, token: &str, body: Value| {
+        app.clone().oneshot(Request::builder()
+            .method(method).uri(path)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string())).unwrap())
+    };
+    let admin = |method: &str, path: &str, body: Value| request(method, path, "admin-secret", body);
+    let legacy_code = "RFR-legacy-code";
+    let legacy_hash = refract_store::hash_secret(legacy_code);
+    let legacy_record = serde_json::from_value(json!({
+        "code_prefix": "RFR-legacy",
+        "code_hash": legacy_hash,
+        "amount_nano_cny": NANO_PER_CNY,
+        "used_by_tenant_id": null,
+        "used_at": null,
+        "note": null,
+    })).unwrap();
+    state.records.write().await.redeem_codes.insert(legacy_hash.clone(), legacy_record);
+    let created = admin("POST", "/admin/redeem-codes", json!({
+        "count": 2, "amount_nano_cny": NANO_PER_CNY
+    })).await.unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    assert_eq!(created.headers()["cache-control"], "private, no-store");
+    let generated: Value = serde_json::from_str(&read_body_string(created).await).unwrap();
+    let first = &generated["codes"][0];
+    let second = &generated["codes"][1];
+    let selection = json!({"code_hashes":[first["code_hash"], second["code_hash"], first["code_hash"], legacy_hash]});
+
+    let copy = admin("POST", "/admin/redeem-codes/copy", selection.clone()).await.unwrap();
+    assert_eq!(copy.headers()["cache-control"], "private, no-store");
+    let copied: Value = serde_json::from_str(&read_body_string(copy).await).unwrap();
+    assert_eq!(copied["codes"], json!([first["code"], second["code"]]));
+    let unprivileged = request("POST", "/admin/redeem-codes/copy", "invalid", selection.clone()).await.unwrap();
+    assert!(!unprivileged.status().is_success());
+
+    let redeem = |record: &Value| {
+        request("POST", "/api/user/redeem", &session, json!({"code":record["code"]}))
+    };
+    assert_eq!(redeem(first).await.unwrap().status(), StatusCode::OK);
+    let ledger_before = state.records.read().await.balance_ledger.len();
+    let destroyed = admin("POST", "/admin/redeem-codes/destroy", selection.clone()).await.unwrap();
+    let destroyed: Value = serde_json::from_str(&read_body_string(destroyed).await).unwrap();
+    assert_eq!(destroyed["destroyed"], json!([second["code_hash"], legacy_hash]));
+    assert_eq!(redeem(second).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(redeem(&json!({"code": legacy_code})).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.records.read().await.balance_ledger.len(), ledger_before);
+
+    let copy = admin("POST", "/admin/redeem-codes/copy", selection.clone()).await.unwrap();
+    let copied: Value = serde_json::from_str(&read_body_string(copy).await).unwrap();
+    assert_eq!(copied["codes"], json!([]));
+    let repeat = admin("POST", "/admin/redeem-codes/destroy", selection).await.unwrap();
+    let repeat: Value = serde_json::from_str(&read_body_string(repeat).await).unwrap();
+    assert_eq!(repeat["destroyed"], json!([]));
+    let list = admin("GET", "/admin/redeem-codes", Value::Null).await.unwrap();
+    let listed: Value = serde_json::from_str(&read_body_string(list).await).unwrap();
+    let rows = listed["items"].as_array().unwrap();
+    let used = rows.iter().find(|row| row["code_hash"] == first["code_hash"]).unwrap();
+    let voided = rows.iter().find(|row| row["code_hash"] == second["code_hash"]).unwrap();
+    assert!(used["used_by_tenant_id"].is_string());
+    assert_eq!(used["used_by_user"], json!({"name": user.username, "email": user.email}));
+    assert!(voided["used_by_user"].is_null());
+    assert!(voided["destroyed_at"].is_string());
+    assert!(rows.iter().all(|row| row["can_copy"] == false && row.get("sealed_code").is_none()));
 }
 
 #[tokio::test]

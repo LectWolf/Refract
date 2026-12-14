@@ -1845,6 +1845,7 @@ dependencies = [
  "refract-store",
  "refract-upstream",
  "reqwest",
+ "ring",
  "rsa 0.10.0",
  "rustls",
  "serde",

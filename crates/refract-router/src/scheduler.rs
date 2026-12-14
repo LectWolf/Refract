@@ -335,6 +335,23 @@ impl RouterEngine {
         now: Instant,
         persisted_sticky: Option<&str>,
     ) -> Result<RouteDecision, CanonicalError> {
+        self.select_account_with_protocols(req, excluded, now, persisted_sticky, |slot, group| {
+            slot.endpoint.select_model_upstream_protocol(
+                req.ingress_protocol,
+                &group.fallback_protocols,
+                group.mapped_model(&req.requested_model).unwrap_or(&req.requested_model),
+            )
+        })
+    }
+
+    pub fn select_account_with_protocols(
+        &self,
+        req: &RouteRequest,
+        excluded: &[String],
+        now: Instant,
+        persisted_sticky: Option<&str>,
+        select_protocol: impl Fn(&AccountSlot, &crate::group::GroupConfig) -> Option<(Protocol, ExecutionPath)>,
+    ) -> Result<RouteDecision, CanonicalError> {
         let now_epoch = current_epoch_secs();
         let guard = self
             .state
@@ -376,11 +393,7 @@ impl RouterEngine {
         };
         let sequence = self.next_routing_sequence();
         let candidate = |slot: &AccountSlot| {
-            let (protocol, path) = slot.endpoint
-                .select_model_upstream_protocol(
-                    req.ingress_protocol, &group.fallback_protocols,
-                    group.mapped_model(&req.requested_model).unwrap_or(&req.requested_model),
-                )?;
+            let (protocol, path) = select_protocol(slot, group)?;
             let (inflight, limit) = guard.constraints.get(&slot.id)
                 .map_or((0, 0), |c| (c.active_inflight, c.concurrency_limit));
             let weight = load_adjusted_weight(slot.weight, inflight, limit);

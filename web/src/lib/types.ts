@@ -298,6 +298,8 @@ export interface AccountAdminRecord {
   balance_probe: BalanceProbeConfig | null;
   last_balance: BalanceProbeResult | null;
   probe_results: Partial<Record<Protocol, ProtocolProbeStatus>>;
+  protocol_probe_models?: Partial<Record<Protocol, string>>;
+  model_protocol_checks?: Record<string, Partial<Record<Protocol, ProtocolProbeStatus>>>;
   cost_multiplier_bps?: number;
   declared_multiplier_bps?: number | null;
   model_cost_multipliers_bps?: Record<string, number>;
@@ -574,8 +576,12 @@ export interface RedeemCodeRecord {
   code_hash: string;
   amount_nano_cny: number;
   used_by_tenant_id: string | null;
+  used_by_user?: { name: string; email: string | null } | null;
   used_at: string | null;
   note: string | null;
+  created_at?: string | null;
+  destroyed_at?: string | null;
+  can_copy?: boolean;
 }
 
 export interface ChargeLogItem {

@@ -1232,10 +1232,24 @@ export async function generateRedeemCodes(payload: {
   count: number;
   amount_nano_cny: number;
   note?: string;
-}): Promise<{ codes: { code: string; amount_nano_cny: number }[] }> {
+}): Promise<{ codes: { code: string; code_hash: string; amount_nano_cny: number }[] }> {
   return apiFetch('/admin/redeem-codes', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function copyRedeemCodes(codeHashes: string[]): Promise<{ codes: string[] }> {
+  return apiFetch('/admin/redeem-codes/copy', {
+    method: 'POST',
+    body: JSON.stringify({ code_hashes: codeHashes }),
+  });
+}
+
+export function destroyRedeemCodes(codeHashes: string[]): Promise<{ destroyed: string[] }> {
+  return apiFetch('/admin/redeem-codes/destroy', {
+    method: 'POST',
+    body: JSON.stringify({ code_hashes: codeHashes }),
   });
 }
 

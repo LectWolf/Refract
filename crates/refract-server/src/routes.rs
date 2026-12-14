@@ -36,7 +36,7 @@ use refract_store::usage_report::{UsageBucketBounds, UsageLogFilter};
 use refract_upstream::{
     AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult,
     CODEX_ORIGINATOR, CODEX_UPSTREAM_MIN_VERSION, OAuthProvider, ProfileKind,
-    UpstreamAccountRuntime, balance_probe_preset, command_code_model_protocols, compare_codex_versions,
+    UpstreamAccountRuntime, balance_probe_preset, compare_codex_versions,
     current_codex_client_version, current_codex_user_agent, execute_balance_probe,
     extract_openai_jwt_claims, extract_openai_jwt_org_id, is_codex_backend_url,
     normalize_codex_client_version, probe_single_protocol,
@@ -337,6 +337,8 @@ pub fn build_app(state: AppState) -> Router {
             "/admin/redeem-codes",
             get(admin_list_redeem_codes).post(admin_generate_redeem_codes),
         )
+        .route("/admin/redeem-codes/copy", post(admin_copy_redeem_codes))
+        .route("/admin/redeem-codes/destroy", post(admin_destroy_redeem_codes))
         .route("/admin/logs", get(admin_list_logs))
         .route(
             "/admin/announcements",
@@ -1132,14 +1134,7 @@ impl ModelProtocolRoute<'_> {
     }
 
     fn status(&self) -> &'static str {
-        let saved = self.account.model_protocol_checks.get(self.upstream_model)
-            .and_then(|checks| checks.get(self.upstream_id()));
-        let channel_probe = self.upstream.and_then(|upstream| {
-            self.account.protocol_probe_models.get(&upstream)
-                .filter(|tested| tested.as_str() == self.upstream_model)
-                .and_then(|_| self.account.probe_results.get(&upstream))
-        });
-        match saved.or(channel_probe) {
+        match self.account.model_protocol_status(self.upstream_model, self.upstream_id()) {
             Some(ProtocolProbeStatus::Supported) => "supported",
             Some(ProtocolProbeStatus::Unsupported { .. }) => "failed",
             _ => "untested",
@@ -1171,6 +1166,7 @@ fn model_protocol_routes<'a>(
     accounts: &[&'a AccountAdminRecord],
     catalog: &refract_store::PricingCatalog,
     model: &'a str,
+    for_verification: bool,
 ) -> Vec<ModelProtocolRoute<'a>> {
     use refract_ir::EndpointKind;
     let group_target = group.mapped_model(model);
@@ -1179,11 +1175,7 @@ fn model_protocol_routes<'a>(
     let image_only = matches!(mode, Some(PricingMode::PerImage(_)));
     let serving: Vec<_> = accounts.iter().copied()
         .filter(|account| crate::state::account_supports_group_model(account, model, group_target))
-        .map(|account| {
-            let upstream_model = resolve_group_channel_mapping(account, model, group_target)
-                .or(group_target).unwrap_or(model);
-            (account, upstream_model)
-        })
+        .map(|account| (account, account.upstream_model_for_group(Some(group), model, false)))
         .collect();
     let mut routes = Vec::new();
     for ingress in Protocol::ALL {
@@ -1201,14 +1193,11 @@ fn model_protocol_routes<'a>(
             {
                 return None;
             }
-            let (mut upstream, _) = endpoint.select_model_upstream_protocol(
-                ingress, &group.fallback_protocols, upstream_model,
-            )?;
-            if account.platform == "command_code" {
-                let protocols = command_code_model_protocols(upstream_model);
-                upstream = std::iter::once(ingress).chain(protocols.iter().copied())
-                    .find(|candidate| protocols.contains(candidate) && endpoint.enabled_protocols.contains(candidate))?;
-            }
+            let (upstream, _) = if for_verification {
+                endpoint.select_upstream_protocol(ingress, &group.fallback_protocols)
+            } else {
+                account.select_model_protocol(ingress, &group.fallback_protocols, upstream_model)
+            }?;
             (ingress.is_image() == upstream.is_image()
                 && (ingress != Protocol::GeminiImage || upstream == Protocol::GeminiImage))
                 .then_some(ModelProtocolRoute {
@@ -1232,7 +1221,7 @@ fn model_protocol_support(
     catalog: &refract_store::PricingCatalog,
     model: &str,
 ) -> Vec<ModelProtocolSupport> {
-    let mut routes = model_protocol_routes(group, accounts, catalog, model);
+    let mut routes = model_protocol_routes(group, accounts, catalog, model, false);
     routes.sort_by_key(|route| {
         (route.ingress, route.ingress != route.upstream, route.status() != "supported",
             route.status() == "failed", route.upstream)
@@ -6515,9 +6504,16 @@ async fn user_redeem(
             Protocol::OpenAiChat,
         );
     }
+    if code_rec.destroyed_at.is_some() {
+        return error_to_http_response(
+            &CanonicalError::bad_request("该兑换码已销毁"),
+            Protocol::OpenAiChat,
+        );
+    }
     let amount = code_rec.amount_nano_cny;
     code_rec.used_by_tenant_id = Some(snap.tenant_id);
     code_rec.used_at = Some(chrono::Utc::now());
+    code_rec.sealed_code = None;
 
     let new_bal = if let Some(t) = guard.tenants.get_mut(&snap.tenant_id) {
         t.adjust_balance(amount);
@@ -7897,12 +7893,21 @@ async fn verify_group_model(
         account.auth_error.is_none()
             && state.router.get_account(&account.id).is_some_and(|slot| slot.is_routable(now))
     }).collect();
-    let mut routes = model_protocol_routes(&group, &active_accounts, &catalog, model);
-    routes.sort_by_key(|route| {
+    let rank = |route: &ModelProtocolRoute<'_>| {
         (route.ingress, route.account.role == AccountRole::Backup, route.account.priority,
-            route.ingress != route.upstream, state.active_account_conc(&route.account.id), &route.account.id)
-    });
+            route.ingress != route.upstream, state.active_account_conc(&route.account.id))
+    };
+    let mut routes = model_protocol_routes(&group, &active_accounts, &catalog, model, true);
+    routes.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.account.id.cmp(&b.account.id)));
     routes.dedup_by_key(|route| route.ingress);
+    let mut fallback_routes = model_protocol_routes(&group, &active_accounts, &catalog, model, false);
+    fallback_routes.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.account.id.cmp(&b.account.id)));
+    fallback_routes.dedup_by_key(|route| route.ingress);
+    fallback_routes.retain(|candidate| !routes.iter().any(|route| {
+        route.ingress == candidate.ingress && route.upstream == candidate.upstream
+            && route.upstream_model == candidate.upstream_model && route.account.id == candidate.account.id
+    }));
+    routes.extend(fallback_routes);
     if routes.is_empty() {
         return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "当前没有可验证该模型的可用渠道"));
     }
@@ -7928,10 +7933,22 @@ async fn verify_group_model(
                         Ok(Ok(())) => (ProtocolProbeStatus::Supported, None),
                         Ok(Err(error)) => {
                             let reason = crate::pipeline::redact_sensitive_text(&error.message)
-                                .chars().take(240).collect();
-                            (ProtocolProbeStatus::Unsupported { reason: "本次验证未通过".into() }, Some(reason))
+                                .chars().take(240).collect::<String>();
+                            let status = if crate::state::is_confirmed_protocol_rejection(&reason)
+                                || crate::state::is_confirmed_protocol_rejection(&format!("HTTP {}: {reason}", error.http_status))
+                            {
+                                let reason = if reason.starts_with("HTTP ") {
+                                    reason.clone()
+                                } else {
+                                    format!("HTTP {}: {reason}", error.http_status)
+                                };
+                                ProtocolProbeStatus::Unsupported { reason }
+                            } else {
+                                ProtocolProbeStatus::Untested
+                            };
+                            (status, Some(reason))
                         }
-                        Err(_) => (ProtocolProbeStatus::Unsupported { reason: "验证超时".into() }, Some("验证超时".into())),
+                        Err(_) => (ProtocolProbeStatus::Untested, Some("验证超时".into())),
                     }
                 }
                 None => (ProtocolProbeStatus::Untested, Some("渠道并发已满，请稍后验证".into())),
@@ -7972,6 +7989,7 @@ async fn verify_group_model(
     let item = group_model_protocol_item(group, &accounts, &catalog, model.to_owned());
     Ok(json!({ "item": item, "checks": checks }))
 }
+
 
 async fn verify_group_model_upstream(
     state: &AppState,
@@ -9951,18 +9969,6 @@ pub(crate) fn pick_probe_model_for_account(
         }
     }
 
-    if acc.platform == "command_code" {
-        if let Some(matching) = candidates
-            .iter()
-            .find(|model| command_code_model_protocols(model).contains(&proto))
-        {
-            return matching.clone();
-        }
-        if proto == Protocol::OpenAiChat {
-            return "deepseek/deepseek-v4-flash".to_string();
-        }
-    }
-
     if matches!(proto, Protocol::OpenAiImage | Protocol::GeminiImage) {
         if let Some(found) = candidates.iter().find(|m| is_likely_image_only_model(m)) {
             return found.clone();
@@ -10080,10 +10086,9 @@ fn pick_probe_model_for_bound_groups(
     }
     let bound_candidates = group_probe_models_for_account(acc, groups);
     let is_image = matches!(proto, Protocol::OpenAiImage | Protocol::GeminiImage);
-    let candidates = bound_candidates.into_iter().filter(|model| {
-        is_likely_image_only_model(model) == is_image
-            && (acc.platform != "command_code" || command_code_model_protocols(model).contains(&proto))
-    }).collect::<Vec<_>>();
+    let candidates = bound_candidates.into_iter()
+        .filter(|model| is_likely_image_only_model(model) == is_image)
+        .collect::<Vec<_>>();
     if candidates.is_empty() {
         return None;
     }
@@ -10223,14 +10228,8 @@ async fn probe_account_protocols_internal(
                 continue;
             }
         };
-        if acc.platform == "command_code"
-            && per_proto.is_none()
-            && override_model.is_none()
-            && !command_code_model_protocols(&model).contains(&proto)
-        {
-            results.insert(proto, ProtocolProbeStatus::Untested);
-            continue;
-        }
+        let model = refract_router::resolve_wildcard_map(&acc.model_mapping, &model)
+            .cloned().unwrap_or(model);
         used_models.insert(proto, model.clone());
         let auth_headers = state
             .creds
@@ -10250,6 +10249,16 @@ async fn probe_account_protocols_internal(
         {
             rec.probe_results = results.clone();
             rec.protocol_probe_models = used_models.clone();
+            for (&protocol, model) in &used_models {
+                let Some(status) = results.get(&protocol) else { continue; };
+                if matches!(status, ProtocolProbeStatus::Supported)
+                    || matches!(status, ProtocolProbeStatus::Unsupported { reason }
+                        if crate::state::is_confirmed_protocol_rejection(reason))
+                {
+                    rec.model_protocol_checks.entry(model.clone()).or_default()
+                        .insert(protocol.id().to_string(), status.clone());
+                }
+            }
             if auto_enable_supported {
                 for (proto, st) in &results {
                     if matches!(st, ProtocolProbeStatus::Supported) {
@@ -10536,9 +10545,8 @@ async fn test_account_connection_inner(
         pre_fallback_note = Some("ChatGPT Codex OAuth 账号已自动通过 Responses API 验证连通".to_string());
     }
     let requested_model = pick_probe_model_for_account(&acc, proto, req.model.as_deref(), None);
-    let effective_model = acc
-        .model_mapping
-        .get(&requested_model)
+    let tested_credential = state.creds.get(&id).await;
+    let effective_model = refract_router::resolve_wildcard_map(&acc.model_mapping, &requested_model)
         .cloned()
         .unwrap_or(requested_model);
     let auth_headers = match state.creds.resolve_auth_headers(&id, proto, false).await {
@@ -10671,6 +10679,24 @@ async fn test_account_connection_inner(
     };
 
     let latency_ms = started.elapsed().as_millis() as u64;
+    if !req.model_sample && ok && output_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+        && tested_credential.as_ref().is_some_and(|credential| matches!(credential, AccountCredential::ApiKey { .. }))
+        && state.creds.get(&id).await == tested_credential
+    {
+        let mut guard = state.records.write().await;
+        if let Some(record) = guard.accounts.get_mut(&id).filter(|record| {
+            record.runtime.endpoint == acc.runtime.endpoint
+                && record.runtime.proxy == acc.runtime.proxy
+                && record.runtime.profile == acc.runtime.profile
+        }) {
+            let previous = record.model_protocol_checks.entry(effective_model.clone()).or_default()
+                .insert(used_proto.id().to_string(), ProtocolProbeStatus::Supported);
+            drop(guard);
+            if previous != Some(ProtocolProbeStatus::Supported) {
+                state.persist_site_state().await;
+            }
+        }
+    }
     Json(json!({
         "ok": ok,
         "mode": mode,
@@ -13142,8 +13168,81 @@ async fn admin_list_redeem_codes(State(state): State<AppState>, headers: HeaderM
         return r;
     }
     let guard = state.records.read().await;
-    let items: Vec<&RedeemCodeRecord> = guard.redeem_codes.values().collect();
-    Json(json!({ "items": items })).into_response()
+    let mut items: Vec<_> = guard.redeem_codes.values().collect();
+    items.sort_unstable_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.code_hash.cmp(&b.code_hash)));
+    let items: Vec<_> = items.into_iter().map(|record| {
+        let user = record.used_by_tenant_id.and_then(|id| {
+            guard.tenants.get(&id).or_else(|| guard.deleted_tenants.get(&id))
+        });
+        json!({
+            "code_hash": record.code_hash,
+            "code_prefix": record.code_prefix,
+            "amount_nano_cny": record.amount_nano_cny,
+            "created_at": record.created_at,
+            "used_by_tenant_id": record.used_by_tenant_id,
+            "used_by_user": user.map(|user| json!({ "name": &user.username, "email": &user.email })),
+            "used_at": record.used_at,
+            "destroyed_at": record.destroyed_at,
+            "note": record.note,
+            "can_copy": record.used_by_tenant_id.is_none()
+                && record.destroyed_at.is_none() && record.sealed_code.is_some(),
+        })
+    }).collect();
+    ([(CACHE_CONTROL, "no-store")], Json(json!({ "items": items }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct RedeemCodeSelection {
+    code_hashes: Vec<String>,
+}
+
+async fn admin_copy_redeem_codes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemCodeSelection>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let guard = state.records.read().await;
+    let mut seen = HashSet::new();
+    let codes: Vec<_> = req.code_hashes.iter().filter(|hash| seen.insert(*hash))
+        .filter_map(|hash| {
+            let record = guard.redeem_codes.get(hash)?;
+            if record.used_by_tenant_id.is_some() || record.destroyed_at.is_some() {
+                return None;
+            }
+            crate::redeem_secret::open(record.sealed_code.as_deref()?, hash, &state.admin_token)
+        }).collect();
+    ([(CACHE_CONTROL, "no-store")], Json(json!({ "codes": codes }))).into_response()
+}
+
+async fn admin_destroy_redeem_codes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemCodeSelection>,
+) -> Response {
+    if let Err(r) = check_admin(&state, &headers).await {
+        return r;
+    }
+    let now = Utc::now();
+    let mut guard = state.records.write().await;
+    let mut destroyed = Vec::new();
+    for hash in req.code_hashes {
+        if let Some(record) = guard.redeem_codes.get_mut(&hash)
+            && record.used_by_tenant_id.is_none()
+            && record.destroyed_at.is_none()
+        {
+            record.destroyed_at = Some(now);
+            record.sealed_code = None;
+            destroyed.push(hash);
+        }
+    }
+    drop(guard);
+    if !destroyed.is_empty() {
+        state.persist_site_state().await;
+    }
+    Json(json!({ "destroyed": destroyed })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -13157,6 +13256,7 @@ struct GenerateRedeemReq {
 #[derive(Serialize)]
 struct GeneratedCodeDto {
     code: String,
+    code_hash: String,
     amount_nano_cny: i64,
 }
 
@@ -13180,32 +13280,45 @@ async fn admin_generate_redeem_codes(
         return error_to_http_response(&CanonicalError::bad_request("卡密面额必须大于零"), Protocol::OpenAiChat);
     }
     let mut generated = Vec::with_capacity(count);
+    let mut records = HashMap::with_capacity(count);
+    let created_at = Utc::now();
     let mut guard = state.records.write().await;
     while generated.len() < count {
         let (code, code_hash) = generate_redeem_code(prefix);
-        if guard.redeem_codes.contains_key(&code_hash) {
+        if guard.redeem_codes.contains_key(&code_hash) || records.contains_key(&code_hash) {
             continue;
         }
-        let code_prefix = format!("{prefix}-{}", code.split('-').nth_back(4).unwrap_or_default());
-        guard.redeem_codes.insert(
+        let Some(sealed) = crate::redeem_secret::seal(&code, &code_hash, &state.admin_token) else {
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::Internal, 500, "无法保存卡密，请稍后重试"),
+                Protocol::OpenAiChat,
+            );
+        };
+        let code_prefix = format!("{}-{}", prefix.to_ascii_uppercase(), code.split('-').nth_back(4).unwrap_or_default());
+        records.insert(
             code_hash.clone(),
             RedeemCodeRecord {
                 code_prefix,
-                code_hash,
+                code_hash: code_hash.clone(),
                 amount_nano_cny: req.amount_nano_cny,
                 used_by_tenant_id: None,
                 used_at: None,
                 note: req.note.clone(),
+                created_at: Some(created_at),
+                destroyed_at: None,
+                sealed_code: Some(sealed),
             },
         );
         generated.push(GeneratedCodeDto {
             code,
+            code_hash,
             amount_nano_cny: req.amount_nano_cny,
         });
     }
+    guard.redeem_codes.extend(records);
     drop(guard);
     state.persist_site_state().await;
-    Json(json!({ "codes": generated })).into_response()
+    ([(CACHE_CONTROL, "no-store")], Json(json!({ "codes": generated }))).into_response()
 }
 
 async fn admin_list_logs(

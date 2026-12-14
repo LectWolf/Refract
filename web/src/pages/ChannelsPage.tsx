@@ -585,8 +585,10 @@ export function ChannelsPage({
         ...(detailItem.account.upstream_models ?? []),
         ...(detailItem.account.allowed_models ?? []),
         ...Object.values(detailItem.account.model_mapping ?? {}),
+        ...Object.keys(detailItem.account.model_protocol_checks ?? {}),
+        ...Object.values(detailItem.account.protocol_probe_models ?? {}),
       ]),
-    ).filter((m) => m && m !== '*');
+    ).filter((m) => m && !m.includes('*'));
     const nonImage = candidates.find(
       (m) => !/gpt-image|dall-e|flux|midjourney|imagen|sdxl|recraft|seedream|ideogram/i.test(m),
     );
@@ -4239,11 +4241,13 @@ export function ChannelsPage({
                             ...(acc.upstream_models ?? []),
                             ...(acc.allowed_models ?? []),
                             ...Object.values(acc.model_mapping ?? {}),
+                            ...Object.keys(acc.model_protocol_checks ?? {}),
+                            ...Object.values(acc.protocol_probe_models ?? {}),
                             detailProbeModel,
                           ]),
                         )
                           .map((m) => m.trim())
-                          .filter((m) => m && m !== '*');
+                          .filter((m) => m && !m.includes('*'));
                         return probeCandidates.length > 0 ? (
                           <div className="w-52">
                             <Select
@@ -4285,9 +4289,18 @@ export function ChannelsPage({
                       </button>
                     </div>
                   </div>
+                  {detailProbeModel && (
+                    <div className="wrap-anywhere text-[11px] text-neutral-500 dark:text-neutral-400">
+                      当前模型 <span className="font-mono-num">{detailProbeModel}</span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {protocolList.map((proto) => {
-                      const st = acc.probe_results?.[proto];
+                      const st = detailProbeModel
+                        ? acc.model_protocol_checks?.[detailProbeModel]?.[proto]
+                          ?? (acc.protocol_probe_models?.[proto] === detailProbeModel ? acc.probe_results?.[proto] : undefined)
+                        : undefined;
+                      const enabled = acc.runtime.endpoint.enabled_protocols.includes(proto);
                       const ok = st?.status === 'supported';
                       const fail = st?.status === 'unsupported';
                       return (
@@ -4295,9 +4308,14 @@ export function ChannelsPage({
                           key={proto}
                           className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200/70 bg-neutral-50/70 px-3 py-2 dark:border-white/8 dark:bg-white/[0.02]"
                         >
-                          <span className="font-medium text-neutral-800 dark:text-neutral-200">
-                            {PROTOCOL_SHORT_LABELS[proto] ?? proto}
-                          </span>
+                          <div className="min-w-0">
+                            <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                              {PROTOCOL_SHORT_LABELS[proto] ?? proto}
+                            </span>
+                            <span className="block text-[10px] text-neutral-500 dark:text-neutral-400">
+                              {enabled ? '渠道已启用' : '渠道未启用'}
+                            </span>
+                          </div>
                           {ok ? (
                             <span className="rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                               支持直通
@@ -4311,14 +4329,14 @@ export function ChannelsPage({
                                 </span>
                               ) : (
                                 <span className="inline-flex cursor-help items-center gap-1 rounded bg-rose-500/12 px-2 py-0.5 text-[10px] font-medium text-rose-500 dark:text-rose-300">
-                                  <span>不支持</span>
+                                  <span>检测未通过</span>
                                   <Info className="h-3 w-3 opacity-80" />
                                 </span>
                               )}
                             </Tooltip>
                           ) : (
                             <span className="rounded bg-neutral-200/70 px-2 py-0.5 text-[10px] text-neutral-500 dark:bg-white/8 dark:text-neutral-400">
-                              待检测
+                              未验证
                             </span>
                           )}
                         </div>

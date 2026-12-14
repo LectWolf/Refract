@@ -6,9 +6,9 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use refract_ir::{CanonicalError, ErrorKind, Protocol, ProtocolProbeStatus};
+use refract_ir::{CanonicalError, ErrorKind, ExecutionPath, Protocol, ProtocolProbeStatus};
 use refract_router::{
-    FailbackPolicy, GroupCategory, GroupConfig, GroupVisibility, RouterEngine,
+    FailbackPolicy, GroupCategory, GroupConfig, GroupVisibility, RouteDecision, RouteRequest, RouterEngine,
 };
 use refract_store::{
     ApiKeySnapshot, DualLedgerSink, HotCache, InMemoryLedgerSink, LedgerSink, LedgerWorkerHandle,
@@ -418,6 +418,63 @@ pub struct AccountAdminRecord {
 }
 
 impl AccountAdminRecord {
+    pub(crate) fn model_protocol_status(&self, model: &str, protocol: &str) -> Option<&ProtocolProbeStatus> {
+        self.model_protocol_checks.get(model).and_then(|checks| checks.get(protocol))
+            .or_else(|| {
+                self.protocol_probe_models.iter().find(|(candidate, tested)| {
+                    candidate.id() == protocol && tested.as_str() == model
+                }).and_then(|(candidate, _)| self.probe_results.get(candidate))
+            })
+    }
+
+    pub(crate) fn select_model_protocol(
+        &self,
+        ingress: Protocol,
+        fallback: &[Protocol],
+        upstream_model: &str,
+    ) -> Option<(Protocol, ExecutionPath)> {
+        let endpoint = &self.runtime.endpoint;
+        let status = |protocol: Protocol| self.model_protocol_status(upstream_model, protocol.id());
+        let rejected = |protocol| matches!(
+            status(protocol),
+            Some(ProtocolProbeStatus::Unsupported { reason }) if is_confirmed_protocol_rejection(reason)
+        );
+        let convertible = |protocol: Protocol| {
+            protocol.is_image() == ingress.is_image()
+                && (ingress != Protocol::GeminiImage || protocol == Protocol::GeminiImage)
+                && endpoint.enabled_protocols.contains(&protocol)
+                && !rejected(protocol)
+        };
+        if let Some((preferred, path)) = endpoint.select_model_upstream_protocol(ingress, fallback, upstream_model)
+            && (path == ExecutionPath::FastPath || (preferred == Protocol::GeminiImage && ingress == Protocol::OpenAiImage))
+            && convertible(preferred)
+        {
+            return Some((preferred, path));
+        }
+        if convertible(ingress) {
+            return Some((ingress, ExecutionPath::FastPath));
+        }
+        fallback.iter().copied()
+            .find(|&protocol| convertible(protocol) && matches!(status(protocol), Some(ProtocolProbeStatus::Supported)))
+            .or_else(|| fallback.iter().copied().find(|&protocol| convertible(protocol)))
+            .map(|protocol| (protocol, ExecutionPath::IrPath))
+    }
+
+    pub(crate) fn upstream_model_for_group<'a>(
+        &'a self,
+        group: Option<&'a GroupConfig>,
+        requested: &'a str,
+        compact: bool,
+    ) -> &'a str {
+        let group_target = group.and_then(|group| group.mapped_model(requested));
+        let compact_target = compact.then(|| {
+            refract_router::resolve_wildcard_map(&self.compact_model_mapping, requested)
+                .map(String::as_str)
+        }).flatten();
+        compact_target.or_else(|| resolve_group_channel_mapping(self, requested, group_target))
+            .or(group_target).unwrap_or(requested)
+    }
+
     pub fn upstream_runtime(&self) -> UpstreamAccountRuntime {
         UpstreamAccountRuntime {
             account_id: self.id.clone(),
@@ -447,6 +504,22 @@ impl AccountAdminRecord {
         }
         Some(config)
     }
+}
+
+pub(crate) fn is_confirmed_protocol_rejection(reason: &str) -> bool {
+    let status = reason.strip_prefix("HTTP ")
+        .and_then(|rest| rest.get(..3)).and_then(|code| code.parse::<u16>().ok());
+    let lower = reason.to_ascii_lowercase();
+    if refract_codec::is_context_limit_error(&lower, None) {
+        return false;
+    }
+    let model_rejected = crate::pipeline::is_model_unsupported_error(status.unwrap_or(0), reason);
+    let protocol_rejected = lower.contains("unsupported protocol")
+        || lower.contains("protocol not supported")
+        || lower.contains("unsupported endpoint")
+        || lower.contains("endpoint not supported");
+    matches!(status, Some(404 | 405 | 415 | 501))
+        || (matches!(status, Some(400 | 403 | 422)) && (model_rejected || protocol_rejected))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1582,6 +1655,12 @@ pub struct RedeemCodeRecord {
     pub used_by_tenant_id: Option<Uuid>,
     pub used_at: Option<DateTime<Utc>>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destroyed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sealed_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1751,6 +1830,22 @@ impl OAuthRefresher for AccountOAuthRefresher {
 }
 
 impl AppState {
+    pub(crate) async fn select_route_account(
+        &self,
+        request: &RouteRequest,
+        excluded: &[String],
+        now: Instant,
+        sticky: Option<&str>,
+        compact: bool,
+    ) -> Result<RouteDecision, CanonicalError> {
+        let records = self.records.read().await;
+        self.router.select_account_with_protocols(request, excluded, now, sticky, |slot, group| {
+            let account = records.accounts.get(&slot.id)?;
+            let upstream_model = account.upstream_model_for_group(Some(group), &request.requested_model, compact);
+            account.select_model_protocol(request.ingress_protocol, &group.fallback_protocols, upstream_model)
+        })
+    }
+
     /// Creates a self-contained local state (zero DB/Redis dependency) preloaded with
     /// default vendor groups (`openai`, `claude`, `gemini`, `deepseek`) and a local dev tenant/key.
     pub fn new_local(admin_token: impl Into<String>) -> Self {
@@ -2970,15 +3065,9 @@ impl AppState {
                 if !cap_ok {
                     continue;
                 }
-                if acc
-                    .runtime
-                    .endpoint
-                    .select_model_upstream_protocol(
-                        ingress, &g.fallback_protocols,
-                        resolve_group_channel_mapping(acc, model, mapped_model).unwrap_or(model),
-                    )
-                    .is_some()
-                {
+                if acc.select_model_protocol(
+                    ingress, &g.fallback_protocols, acc.upstream_model_for_group(Some(g), model, false),
+                ).is_some() {
                     has_proto_healthy = true;
                 }
             }

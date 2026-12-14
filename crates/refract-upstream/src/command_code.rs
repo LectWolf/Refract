@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use refract_ir::{CanonicalError, ErrorKind, Protocol};
+use refract_ir::{CanonicalError, ErrorKind};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
@@ -10,19 +10,6 @@ use crate::probe::{
 };
 
 const API_ROOT: &str = "https://api.commandcode.ai";
-
-pub fn command_code_model_protocols(model: &str) -> &'static [Protocol] {
-    let model = model.trim().to_ascii_lowercase();
-    let model = model.rsplit('/').next().unwrap_or(&model);
-    let model = model.strip_suffix(":free").unwrap_or(model);
-    if model.starts_with("claude-") {
-        &[Protocol::AnthropicMessages]
-    } else if model.starts_with("gpt-") || matches!(model, "muse-ember" | "muse-ember-1.1") {
-        &[Protocol::OpenAiResponses, Protocol::OpenAiChat]
-    } else {
-        &[Protocol::OpenAiChat]
-    }
-}
 
 pub fn is_command_code_endpoint(base_url: &str) -> bool {
     Url::parse(base_url).is_ok_and(|url| {

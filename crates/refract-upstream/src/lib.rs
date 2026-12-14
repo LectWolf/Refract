@@ -19,7 +19,7 @@ pub use driver::{
     ByteChunkStream, NonStreamOutcome, StreamAuditReport, UpstreamAccountRuntime, UpstreamCall,
     UpstreamDriver, UpstreamRateLimitSnapshot, UpstreamStreamOutcome, map_http_error,
 };
-pub use command_code::{command_code_model_protocols, is_command_code_endpoint};
+pub use command_code::is_command_code_endpoint;
 pub use antigravity::{AntigravityContext, DeviceIdentity};
 pub use codex_instructions::apply_codex_instructions;
 
