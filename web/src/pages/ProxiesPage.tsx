@@ -1,3 +1,4 @@
+import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useState } from 'react';
 import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import type { ToastAction } from '../components/ui/Toast';
@@ -278,12 +279,7 @@ export function ProxiesPage({ proxiesState, accounts, onRefresh, onNotify }: Pro
     quickExcludeKw,
   ]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedItems = useMemo(
-    () => filteredItems.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filteredItems, safePage, pageSize],
-  );
+  const { totalPages, safePage, items: pagedItems } = paginate(filteredItems, page, pageSize);
 
   useEffect(() => {
     setPage(1);

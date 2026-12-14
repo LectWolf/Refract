@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { motion } from 'framer-motion';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import {
@@ -54,8 +55,8 @@ export function LandingPage({
       .catch(() => setCatalog(null));
   }, []);
 
-  const copyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
+  const copyText = async (id: string, text: string) => {
+    if (!await copyTextToClipboard(text)) return;
     setCopiedId(id);
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
   };

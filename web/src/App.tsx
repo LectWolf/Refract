@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from './lib/clipboard';
 import { AnimatePresence, motion } from 'framer-motion';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
@@ -30,7 +31,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { MarkdownView } from './components/MarkdownView';
+import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
 import { PrismLogo } from './components/PrismLogo';
 import { VersionDialog } from './components/VersionDialog';
@@ -1197,11 +1198,8 @@ export function App() {
                 </dl>
                 {siteContactText && (
                   <button type="button" onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(siteContactText);
+                    if (await copyTextToClipboard(siteContactText, () => notify('复制联系方式失败', 'error'))) {
                       notify('已复制联系方式', 'success');
-                    } catch {
-                      notify('复制联系方式失败', 'error');
                     }
                   }} className="surface-subtle mb-1.5 block w-full rounded-lg px-2.5 py-1.5 text-left text-[11px]">
                     <span className="text-neutral-500 dark:text-neutral-400">复制联系方式</span>
@@ -1433,7 +1431,7 @@ export function App() {
                     {new Date(ann.updated_at || ann.created_at).toLocaleString('zh-CN')}
                   </div>
                 </div>
-                <MarkdownView content={ann.content_markdown} />
+                <MarkdownRenderer content={ann.content_markdown} />
               </div>
             ))}
           </div>
@@ -1450,7 +1448,7 @@ export function App() {
         {popupAnnouncement && (
           <div className="space-y-4">
             <div className="max-h-[55dvh] overflow-y-auto rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]">
-              <MarkdownView content={popupAnnouncement.content_markdown} />
+              <MarkdownRenderer content={popupAnnouncement.content_markdown} />
             </div>
             <div className="flex justify-end">
               <button

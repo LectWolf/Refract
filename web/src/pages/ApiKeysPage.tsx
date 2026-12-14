@@ -1,3 +1,5 @@
+import { copyTextToClipboard } from '../lib/clipboard';
+import { paginate } from '../lib/pagination';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownToLine,
@@ -125,12 +127,7 @@ export function ApiKeysPage({ onNotify }: Props) {
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const totalPages = Math.max(1, Math.ceil(keys.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedKeys = useMemo(
-    () => keys.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [keys, safePage, pageSize],
-  );
+  const { totalPages, safePage, items: pagedKeys } = paginate(keys, page, pageSize);
 
   const groupBySlug = useMemo(() => new Map(groups.map((g) => [g.slug, g])), [groups]);
 
@@ -188,8 +185,8 @@ export function ApiKeysPage({ onNotify }: Props) {
     return () => window.clearTimeout(t);
   }, [pendingDeleteId]);
 
-  function copyText(id: string, val: string, label = '完整 API 密钥') {
-    navigator.clipboard.writeText(val);
+  async function copyText(id: string, val: string, label = '完整 API 密钥') {
+    if (!await copyTextToClipboard(val, () => onNotify(`复制${label}失败`, 'error'))) return;
     setCopiedId(id);
     onNotify(`已复制${label}到剪贴板`, 'success');
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
@@ -350,6 +347,22 @@ export function ApiKeysPage({ onNotify }: Props) {
     return [...bestMap.values(), ...fallbackMap.values()]
       .filter((row) => !hasKeyRestriction || keyAllow.includes(row.modelId))
       .sort((a, b) => Number(Boolean(b.isSelfFree)) - Number(Boolean(a.isSelfFree)) || a.modelId.localeCompare(b.modelId));
+  }
+
+  function firstModelForKey(keyItem: UserApiKeyItem) {
+    const group = groupBySlug.get(keyItem.group_slug) ?? groups.find((item) => item.id === keyItem.group_id);
+    const candidates = getModelsForKey(keyItem).filter(({ rule, modelId }) =>
+      rule?.mode.mode !== 'per_image' && !modelId.includes('*'));
+    const candidateIds = new Set(candidates.map(({ modelId }) => modelId));
+    const allowed = new Set((keyItem.allowed_models ?? []).map((model) => model.trim()).filter(Boolean));
+    const accepts = (model: string) => model && !model.includes('*')
+      && (allowed.size === 0 || allowed.has('*') || allowed.has(model));
+    if (keyItem.routing_mode !== 'self_only' && keyItem.routing_mode !== 'auto_best_value') {
+      const model = group?.available_models?.find((modelId) => candidateIds.has(modelId));
+      if (model) return model;
+    }
+    return candidates[0]?.modelId ?? [...allowed].find((model) => accepts(model)
+      && !(group?.available_models ?? []).includes(model));
   }
 
   function renderKeyRoutingBadges(k: UserApiKeyItem, compact = false) {
@@ -1166,6 +1179,8 @@ export function ApiKeysPage({ onNotify }: Props) {
 
       <UseKeyModal
         keyItem={useKeyTarget}
+        codexModel={useKeyTarget ? firstModelForKey(useKeyTarget) : undefined}
+        codexBaseUrl={formatEndpointUrl(resolvedEndpoints[0].url, true)}
         open={Boolean(useKeyTarget)}
         onClose={() => setUseKeyTarget(null)}
       />

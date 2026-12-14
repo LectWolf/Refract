@@ -1,3 +1,5 @@
+import { copyTextToClipboard } from '../lib/clipboard';
+import { PriceComparison } from './PriceComparison';
 import { motion } from 'framer-motion';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -8,7 +10,7 @@ import {
   Layers,
   Search,
 } from 'lucide-react';
-import { getPublicCatalog } from '../lib/api';
+import { getModelTokenEstimates, getPublicCatalog, type ModelTokenEstimate } from '../lib/api';
 import { formatCnyShort } from '../lib/format';
 import {
   formatContextThreshold,
@@ -16,13 +18,12 @@ import {
   formatMultiplierBadge,
   sortResolutionTiers,
 } from '../lib/pricing';
-import type { ModelPriceRule, ModelProtocolSupport, PublicCatalog } from '../lib/types';
+import type { ModelPriceRule, PublicCatalog } from '../lib/types';
 import { HoverCard } from './HoverCard';
 import { ModelIcon } from './ModelIcon';
 import { ModelProtocolBadges } from './ModelProtocolBadges';
 import { Tooltip } from './ui/Tooltip';
 import { PlatformIcon } from './PlatformIcon';
-import { Dialog } from './ui/Dialog';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { LoadingSkeleton } from './ui/LoadingSkeleton';
 import { FormInput } from './ui/FormField';
@@ -51,21 +52,6 @@ function VendorBadge({ vendor }: { vendor: string }) {
   );
 }
 
-function PriceComparison({ original, current, unit }: { original: number; current: number; unit?: string }) {
-  return (
-    <span className="font-mono-num flex flex-wrap items-baseline justify-end gap-x-2 text-right">
-      {original !== current && (
-        <s aria-label={`原价 ${formatCnyShort(original)}`} className="text-neutral-500 dark:text-neutral-400">
-          {formatCnyShort(original)}
-        </s>
-      )}
-      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-        {formatCnyShort(current)}{unit && <span className="ml-1 text-neutral-500 dark:text-neutral-400">{unit}</span>}
-      </span>
-    </span>
-  );
-}
-
 export function ModelPriceSummary({
   rule,
   multiplierRatio = 1,
@@ -74,8 +60,8 @@ export function ModelPriceSummary({
   multiplierRatio?: number;
 }) {
   const scale = (nano: number) => Math.round(nano * multiplierRatio);
-  const compare = (nano: number, unit?: string) => (
-    <PriceComparison original={nano} current={scale(nano)} unit={unit} />
+  const compare = (nano: number, unit?: string, originalDisplay = rule.original_price_display) => (
+    <PriceComparison original={nano} current={scale(nano)} unit={unit} originalDisplay={originalDisplay} />
   );
   if (rule.mode.mode === 'per_token') {
     const t = rule.mode;
@@ -236,14 +222,14 @@ export function ModelPriceSummary({
           <div className="space-y-1 text-[11px]">
             <div className="flex justify-between">
               <span className="text-neutral-500 dark:text-neutral-400">保底默认单价</span>
-              {compare(img.default_per_image_nano, '/ 张')}
+              {compare(img.default_per_image_nano, '/ 张', null)}
             </div>
             {sortedTiers.map((tier) => (
               <div key={tier.key} className="flex justify-between">
                 <span className="font-mono-num text-neutral-500 dark:text-neutral-400">
                   {tier.label} {tier.rangeHint ? `(${tier.rangeHint})` : ''}
                 </span>
-                {compare(tier.nano, '/ 张')}
+                {compare(tier.nano, '/ 张', null)}
               </div>
             ))}
           </div>
@@ -253,13 +239,13 @@ export function ModelPriceSummary({
               {refEntries.map((r) => (
                 <div key={`tip-ref-${r.count}`} className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">传入 {r.count} 张参考图</span>
-                  {compare(r.nano, '/ 张')}
+                  {compare(r.nano, '/ 张', null)}
                 </div>
               ))}
               {extraRefNano > 0 && (
                 <div className="flex justify-between">
                   <span className="text-neutral-500 dark:text-neutral-400">每张参考图加价</span>
-                  {compare(extraRefNano, '/ 张')}
+                  {compare(extraRefNano, '/ 张', null)}
                 </div>
               )}
             </div>
@@ -298,7 +284,7 @@ export function ModelPriceSummary({
       <div className="space-y-1.5 text-[11px]">
         <div className="flex justify-between gap-2"><span>标准输入</span>{compare(hy.token.input_per_m_nano, '/M')}</div>
         <div className="flex justify-between gap-2"><span>输出生成</span>{compare(hy.token.output_per_m_nano, '/M')}</div>
-        <div className="flex justify-between gap-2"><span>默认生图</span>{compare(hy.image.default_per_image_nano, '/ 张')}</div>
+        <div className="flex justify-between gap-2"><span>默认生图</span>{compare(hy.image.default_per_image_nano, '/ 张', null)}</div>
       </div>
     </HoverCard>
   );
@@ -309,12 +295,15 @@ interface ModelMarketplaceViewProps {
   onNotify?: (msg: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
+const tokenEstimateFormat = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 3 });
+
 export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketplaceViewProps) {
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'chat' | 'image' | 'embedding'>('all');
   const [selectedGroupSlug, setSelectedGroupSlug] = useState<string>('');
+  const [tokenEstimates, setTokenEstimates] = useState<Record<string, ModelTokenEstimate>>({});
 
   useEffect(() => {
     getPublicCatalog()
@@ -330,8 +319,18 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
       .finally(() => setLoadingCatalog(false));
   }, []);
 
+  useEffect(() => {
+    if (!catalog) return;
+    const controller = new AbortController();
+    void getModelTokenEstimates(controller.signal)
+      .then(({ items }) => {
+        if (!controller.signal.aborted) setTokenEstimates(items);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [catalog]);
+
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [protocolDetails, setProtocolDetails] = useState<{ id: string; protocols: ModelProtocolSupport[] } | null>(null);
 
   const activeGroup = useMemo(
     () => (catalog?.groups ?? []).find((g) => g.slug === selectedGroupSlug) ?? null,
@@ -366,12 +365,11 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
     });
   }, [catalog, search, categoryFilter, activeGroup]);
 
-  const copyText = (id: string, text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopiedId(id);
-      onNotify?.(`已复制模型 ID：${text}`, 'success');
-      window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
-    }).catch(() => onNotify?.('复制失败，请重试', 'error'));
+  const copyText = async (id: string, text: string) => {
+    if (!await copyTextToClipboard(text, () => onNotify?.('复制失败，请重试', 'error'))) return;
+    setCopiedId(id);
+    onNotify?.(`已复制模型 ID：${text}`, 'success');
+    window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
   };
 
   if (loadingCatalog) return <LoadingSkeleton layout="cards" label="正在加载模型广场" />;
@@ -500,12 +498,23 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   {item.entries.map(({ id, protocols }) => {
                     const copyId = `${item.rule?.id ?? item.model_id}-${id}`;
+                    const estimate = Object.hasOwn(tokenEstimates, id) ? tokenEstimates[id] : undefined;
                     return (
                       <div key={id} className="inline-flex max-w-full items-stretch overflow-hidden rounded-md border border-neutral-200/80 bg-neutral-50 dark:border-white/10 dark:bg-white/5">
                         <Tooltip
                           className="min-w-0"
-                          disabled={protocols.length === 0}
-                          content={<ModelProtocolBadges items={protocols} />}
+                          disabled={protocols.length === 0 && !estimate}
+                          content={
+                            <div className="space-y-1.5">
+                              {protocols.length > 0 && <ModelProtocolBadges items={protocols} />}
+                              {estimate && (
+                                <div>
+                                  <div className="font-semibold">¥1 ≈ {tokenEstimateFormat.format(estimate.million_tokens_per_yuan)} M Token</div>
+                                  <div className="text-neutral-500 dark:text-neutral-400">近 7 天 · {estimate.requests.toLocaleString('zh-CN')} 次付费请求</div>
+                                </div>
+                              )}
+                            </div>
+                          }
                         >
                           <button
                             type="button"
@@ -517,15 +526,6 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                             {copiedId === copyId && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
                           </button>
                         </Tooltip>
-                        <button
-                          type="button"
-                          aria-label={`查看 ${id} 支持的协议`}
-                          aria-haspopup="dialog"
-                          onClick={() => setProtocolDetails({ id, protocols })}
-                          className="shrink-0 border-l border-neutral-200/80 px-2 py-1 text-[11px] text-emerald-700 transition hover:bg-emerald-500/10 dark:border-white/10 dark:text-emerald-300"
-                        >
-                          协议
-                        </button>
                       </div>
                     );
                   })}
@@ -540,17 +540,6 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
           ))}
         </div>
       )}
-      <Dialog
-        open={protocolDetails !== null}
-        onClose={() => setProtocolDetails(null)}
-        title="支持的协议"
-        description={protocolDetails?.id}
-        maxWidthClass="max-w-sm"
-      >
-        {protocolDetails && (protocolDetails.protocols.length > 0
-          ? <ModelProtocolBadges items={protocolDetails.protocols} showVerification />
-          : <p className="text-xs text-neutral-500 dark:text-neutral-400">此分组暂无该模型的协议数据。</p>)}
-      </Dialog>
     </div>
   );
 }

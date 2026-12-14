@@ -19,7 +19,7 @@ use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
     pricing::classify_image_resolution_tier,
 };
-use refract_upstream::{UpstreamAccountRuntime, UpstreamCall, command_code_model_protocols};
+use refract_upstream::{UpstreamCall, command_code_model_protocols};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1141,7 +1141,7 @@ async fn record_stream_account_outcome(
 ) {
     if let Some(error) = error {
         if upstream_model_unsupported(error) {
-            state.mark_model_unsupported(account_id, model);
+            state.mark_model_unsupported(account_id, model, error);
             return;
         }
         if upstream_request_rejected(error) {
@@ -1211,7 +1211,7 @@ async fn handle_upstream_account_failure(
         return (true, raw_body);
     }
     if upstream_model_unsupported(err) {
-        state.mark_model_unsupported(account_id, model);
+        state.mark_model_unsupported(account_id, model, err);
         return (false, raw_body);
     }
     let body_lower = raw_body
@@ -1640,15 +1640,23 @@ pub fn apply_error_passthrough_rules(
     Some(error_to_http_response(&modified, ingress))
 }
 
-fn calc_upstream_cost_and_profit(
+fn platform_request_upstream_cost(
+    catalog: &refract_store::PricingCatalog,
+    models: (&str, &str),
+    account_id: &str,
+    group_id: &str,
+    usage: &NormalizedUsage,
     cost: &CostBreakdown,
-    account_cost_mult_bps: u32,
-) -> (i64, i64) {
-    let upstream_cost =
-        (i128::from(cost.base_nano_cny) * i128::from(account_cost_mult_bps) + 5_000) / 10_000;
-    let upstream_cost_i64 = upstream_cost as i64;
-    let profit = cost.total_nano_cny - upstream_cost_i64;
-    (upstream_cost_i64, profit)
+    multiplier_bps: u32,
+) -> i64 {
+    let calculate = |model: &str| {
+        catalog.calculate_upstream_cost(model, usage, Some(account_id), Some(group_id), multiplier_bps)
+    };
+    calculate(models.0)
+        .or_else(|| calculate(models.1))
+        .unwrap_or_else(|| {
+            ((i128::from(cost.base_nano_cny) * i128::from(multiplier_bps) + 5_000) / 10_000) as i64
+        })
 }
 
 fn usage_for_customer_billing(
@@ -1884,16 +1892,7 @@ pub fn classify_channel_error(
     {
         return "authentication";
     }
-    if msg_l.contains("context window")
-        || msg_l.contains("context length")
-        || msg_l.contains("context_length")
-        || msg_l.contains("input is too long")
-        || msg_l.contains("token context limit")
-        || msg_l.contains("exceeds the model's")
-        || msg_l.contains("maximum context")
-        || msg_l.contains("maximum prompt length")
-        || msg_l.contains("prompt is too long")
-        || msg_l.contains("too many tokens")
+    if refract_codec::is_context_limit_error(&msg_l, Some(&kind_l))
         || msg_l.contains("上下文限制")
     {
         return "context_limit";
@@ -2353,9 +2352,6 @@ async fn try_self_accounts_chat(
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
                     && crate::state::account_supports_model(a, model)
                     && !state.is_model_marked_unsupported(&a.id, model)
-                    && (a.model_mapping.contains_key(model)
-                        || a.allowed_models.is_empty()
-                        || a.allowed_models.iter().any(|m| m == "*" || m == model))
             })
             .filter_map(|a| {
                 let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
@@ -2371,7 +2367,7 @@ async fn try_self_accounts_chat(
 
     let mut last_err = None;
     for (acc, upstream_protocol, execution_path) in candidates {
-        let mapped = acc.model_mapping.get(model).cloned();
+        let mapped = refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned();
         let sticky_hit = bound_account == Some(acc.id.as_str());
         let conc_guard = if sticky_hit {
             AccountConcGuard::acquire_sticky(state, &acc.id, acc.concurrency_limit).await
@@ -2393,15 +2389,7 @@ async fn try_self_accounts_chat(
         }
         let mut acc_conc_guard = Some(conc_guard);
 
-        let runtime = UpstreamAccountRuntime {
-            public_only: acc.owner_tenant_id.is_some(),
-            account_id: acc.id.clone(),
-            endpoint: acc.runtime.endpoint.clone(),
-            capabilities: acc.runtime.capabilities.clone(),
-            proxy: acc.runtime.proxy.clone(),
-            profile: acc.runtime.profile,
-            device: acc.runtime.device_for(&acc.id),
-        };
+        let runtime = acc.upstream_runtime();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
         let mut effective_body = if upstream_model != model {
             rewrite_body_model(raw_body, &upstream_model)
@@ -2717,7 +2705,7 @@ async fn try_self_accounts_chat(
                         continue;
                     }
                     if upstream_model_unsupported(&err) {
-                        state.mark_model_unsupported(&acc.id, model);
+                        state.mark_model_unsupported(&acc.id, model, &err);
                     } else {
                         let err_kind_str = format!("{:?}", err.kind);
                         let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
@@ -3430,11 +3418,16 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "渠道已禁用");
             continue;
         }
-        if !acc_supports_model_flag
-            || state.is_model_marked_unsupported(&decision.account_id, &model)
-        {
+        let unsupported_reason = if !acc_supports_model_flag {
+            Some("请求模型不在渠道配置或已同步模型范围内")
+        } else if state.is_model_marked_unsupported(&decision.account_id, &model) {
+            Some("上游此前返回模型不可用，当前请求暂时跳过此渠道")
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported_reason {
             saw_model_unsupported = true;
-            failover.skip(&decision, "渠道不支持请求模型");
+            failover.skip(&decision, reason);
             continue;
         }
         if !acc_has_explicit_mapping
@@ -3468,14 +3461,14 @@ async fn execute_chat_request_inner(
             AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
         };
         let Some(conc_guard) = conc_guard_opt else {
-            failover.excluded.push(decision.account_id.clone());
+            failover.skip(&decision, "渠道并发已满或排队等待超时");
             continue;
         };
         if decision.sticky_hit
             && (!state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())
                 || state.is_model_marked_unsupported(&decision.account_id, &model))
         {
-            failover.excluded.push(decision.account_id.clone());
+            failover.skip(&decision, "会话绑定的渠道已无法处理本次请求");
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
@@ -3543,10 +3536,18 @@ async fn execute_chat_request_inner(
             let blockers = state.router.primary_blockers(
                 &route_req, &failover.primary_failures, &decision.account_id, now,
             );
-            if let Some((primary_id, primary_name, reason)) = blockers.first() {
+            let main_reason = blockers.iter().find(|(id, _, _)| {
+                failover.primary_failures.get(id).is_some_and(|reason| reason.starts_with("HTTP "))
+            }).or_else(|| blockers.first());
+            if let Some((primary_id, primary_name, reason)) = main_reason {
                 let backup = state.router.get_account(&decision.account_id)
                     .map(|slot| slot.name).unwrap_or_else(|| decision.account_id.clone());
-                let message = format!("主用「{primary_name}」跳过，改用备用「{backup}」：{reason}");
+                let action = if failover.primary_failures.get(primary_id).is_some_and(|reason| reason.starts_with("HTTP ")) {
+                    "调用失败"
+                } else {
+                    "本次未发送"
+                };
+                let message = format!("主用「{primary_name}」{action}，改用备用「{backup}」：{reason}");
                 let err = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
                 let mut event = failed_charge_event(
                     Uuid::now_v7(), &key_snap, eff_group_id, Uuid::parse_str(primary_id).ok(),
@@ -3559,9 +3560,10 @@ async fn execute_chat_request_inner(
                 event.upstream_error_detail = Some(json!({
                     "request_id": request_id,
                     "backup": backup,
-                    "primary_channels": blockers.iter().map(|(_, channel, cause)| json!({
+                    "primary_channels": blockers.iter().map(|(id, channel, cause)| json!({
                         "channel": channel,
                         "reason": redact_sensitive_text(cause),
+                        "attempted": failover.primary_failures.get(id).is_some_and(|reason| reason.starts_with("HTTP ")),
                     })).collect::<Vec<_>>(),
                 }).to_string());
                 state.enqueue_charge(event).await;
@@ -3672,26 +3674,15 @@ async fn execute_chat_request_inner(
                                 let upstream_cost_nano = if has_err || monthly_cost {
                                     0
                                 } else {
-                                    catalog_c
-                                        .calculate_upstream_cost(
-                                            &upstream_model_c,
-                                            &report.usage,
-                                            Some(&acc_id_str),
-                                            Some(&eff_group_str),
-                                            cost_mult_bps,
-                                        )
-                                        .or_else(|| {
-                                            catalog_c.calculate_upstream_cost(
-                                                &model_c,
-                                                &report.usage,
-                                                Some(&acc_id_str),
-                                                Some(&eff_group_str),
-                                                cost_mult_bps,
-                                            )
-                                        })
-                                        .unwrap_or_else(|| {
-                                            calc_upstream_cost_and_profit(&cost, cost_mult_bps).0
-                                        })
+                                    platform_request_upstream_cost(
+                                        &catalog_c,
+                                        (&upstream_model_c, &model_c),
+                                        &acc_id_str,
+                                        &eff_group_str,
+                                        &report.usage,
+                                        &cost,
+                                        cost_mult_bps,
+                                    )
                                 };
                                 let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
@@ -3795,26 +3786,15 @@ async fn execute_chat_request_inner(
                         let upstream_cost_nano = if monthly_cost {
                             0
                         } else {
-                            catalog
-                                .calculate_upstream_cost(
-                                    &upstream_model,
-                                    &outcome.usage,
-                                    Some(&decision.account_id),
-                                    Some(&eff_group_str),
-                                    cost_mult_bps,
-                                )
-                                .or_else(|| {
-                                    catalog.calculate_upstream_cost(
-                                        &model,
-                                        &outcome.usage,
-                                        Some(&decision.account_id),
-                                        Some(&eff_group_str),
-                                        cost_mult_bps,
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    calc_upstream_cost_and_profit(&cost, cost_mult_bps).0
-                                })
+                            platform_request_upstream_cost(
+                                &catalog,
+                                (&upstream_model, &model),
+                                &decision.account_id,
+                                &eff_group_str,
+                                &outcome.usage,
+                                &cost,
+                                cost_mult_bps,
+                            )
                         };
                         let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
@@ -3986,7 +3966,7 @@ async fn execute_chat_request_inner(
                         }
                         let _ = state.driver.take_raw_error_body(&decision.account_id);
                         if path_suffix.as_deref() != Some("/compact") {
-                            state.mark_model_unsupported(&decision.account_id, &model);
+                            state.mark_model_unsupported(&decision.account_id, &model, &err);
                             saw_model_unsupported = true;
                         }
                         failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
@@ -4339,8 +4319,6 @@ async fn try_self_accounts_image(
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
                     && crate::state::account_supports_model(a, model)
                     && !state.is_model_marked_unsupported(&a.id, model)
-                    && (a.allowed_models.is_empty()
-                        || a.allowed_models.iter().any(|m| m == "*" || m == model))
             })
             .filter_map(|a| {
                 let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
@@ -4357,16 +4335,8 @@ async fn try_self_accounts_image(
         else {
             continue;
         };
-        let runtime = UpstreamAccountRuntime {
-            public_only: acc.owner_tenant_id.is_some(),
-            account_id: acc.id.clone(),
-            endpoint: acc.runtime.endpoint.clone(),
-            capabilities: acc.runtime.capabilities.clone(),
-            proxy: acc.runtime.proxy.clone(),
-            profile: acc.runtime.profile,
-            device: acc.runtime.device_for(&acc.id),
-        };
-        let mapped = acc.model_mapping.get(model).cloned();
+        let runtime = acc.upstream_runtime();
+        let mapped = refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
         let call_started = Instant::now();
         let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model, false, None).await {
@@ -4421,7 +4391,7 @@ async fn try_self_accounts_image(
             }
             Err(err) => {
                 if upstream_model_unsupported(&err) {
-                    state.mark_model_unsupported(&acc.id, model);
+                    state.mark_model_unsupported(&acc.id, model, &err);
                 } else {
                     let err_kind_str = format!("{:?}", err.kind);
                     let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
@@ -4698,24 +4668,15 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 let upstream_cost_nano = if monthly_cost {
                     0
                 } else {
-                    catalog
-                        .calculate_upstream_cost(
-                            &upstream_model_c,
-                            &outcome.usage,
-                            Some(&decision.account_id),
-                            Some(&eff_group_str),
-                            cost_mult_bps,
-                        )
-                        .or_else(|| {
-                            catalog.calculate_upstream_cost(
-                                &model,
-                                &outcome.usage,
-                                Some(&decision.account_id),
-                                Some(&eff_group_str),
-                                cost_mult_bps,
-                            )
-                        })
-                        .unwrap_or_else(|| calc_upstream_cost_and_profit(&cost, cost_mult_bps).0)
+                    platform_request_upstream_cost(
+                        &catalog,
+                        (&upstream_model_c, &model),
+                        &decision.account_id,
+                        &eff_group_str,
+                        &outcome.usage,
+                        &cost,
+                        cost_mult_bps,
+                    )
                 };
                 let profit_nano = cost.total_nano_cny - upstream_cost_nano;
                 let path_label = match outcome.execution_path {
@@ -4763,7 +4724,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
             }
             Err(err) => {
                 if upstream_model_unsupported(&err) {
-                    state.mark_model_unsupported(&decision.account_id, &model);
+                    state.mark_model_unsupported(&decision.account_id, &model, &err);
                     saw_model_unsupported = true;
                     excluded.push(decision.account_id);
                     continue;

@@ -39,15 +39,17 @@ pub fn generate_api_key_hex64() -> String {
     format!("sk-{}", hex::encode(buf))
 }
 
-/// Generates a user-readable redeem code (`prefix-XXXX-XXXX-XXXX`) and its SHA-256 hash.
+/// Generates a user-readable random redeem code and its SHA-256 hash.
 pub fn generate_redeem_code(prefix: &str) -> (String, String) {
-    let raw_id = Uuid::now_v7().simple().to_string().to_uppercase();
+    let raw_id = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
     let code = format!(
-        "{}-{}-{}-{}",
+        "{}-{}-{}-{}-{}-{}",
         prefix.trim().to_uppercase(),
         &raw_id[0..4],
         &raw_id[4..8],
-        &raw_id[8..12]
+        &raw_id[8..12],
+        &raw_id[20..24],
+        &raw_id[24..28],
     );
     let hash = hash_secret(&code);
     (code, hash)
@@ -281,7 +283,12 @@ mod tests {
     fn redeem_code_hash_and_alipay_canonical_sign_string_work() {
         let (code, hash) = generate_redeem_code("RFR");
         assert!(code.starts_with("RFR-"));
+        assert_eq!(code.len(), 28);
         assert_eq!(hash, hash_secret(&code));
+        let batch: std::collections::HashSet<_> = (0..100)
+            .map(|_| generate_redeem_code("RFR").1)
+            .collect();
+        assert_eq!(batch.len(), 100);
 
         let mut params = BTreeMap::new();
         params.insert("app_id".into(), "20260001".into());

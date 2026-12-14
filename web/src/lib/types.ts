@@ -483,12 +483,17 @@ export interface ContextLengthTier {
   token_price: TokenPriceCny;
 }
 
+export interface OriginalPriceDisplay {
+  currency: 'cny' | 'usd';
+}
+
 export interface ModelPriceRule {
   id?: string;
   model_id: string;
   name?: string;
   enabled: boolean;
   mode: PricingMode;
+  original_price_display?: OriginalPriceDisplay | null;
   model_aliases?: string[];
   group_ids?: string[];
   usage_scope?: 'both' | 'user' | 'upstream' | string;
@@ -747,6 +752,7 @@ export interface PaymentSettings {
   enabled_provider_types: string[];
   help_image_data_url: string;
   help_text: string;
+  redeem_purchase_url?: string;
   providers: PaymentProviderInstance[];
 }
 
@@ -1050,6 +1056,7 @@ export interface UsageHeatmapCell {
 }
 
 export interface UsageRecordItem {
+  original_price_display?: OriginalPriceDisplay | null;
   id: string;
   created_at: string;
   model: string;
@@ -1309,6 +1316,7 @@ export interface UserPaymentInfo {
   alipay_force_qr?: boolean;
   help_text?: string;
   help_image_data_url?: string;
+  redeem_purchase_url?: string;
   active_providers?: {
     id: string;
     name: string;
@@ -1333,6 +1341,11 @@ export interface UserProfileData {
   payment_orders?: PaymentOrderRecord[];
   allow_self_accounts?: boolean;
   payment_info?: UserPaymentInfo;
+  balance_alert?: {
+    enabled: boolean;
+    threshold_nano_cny: number;
+    available: boolean;
+  };
 }
 
 export interface SandboxResult {

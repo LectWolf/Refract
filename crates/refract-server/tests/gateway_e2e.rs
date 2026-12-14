@@ -1072,6 +1072,7 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     assert_eq!(detail["backup"], "Backup Chat");
     assert_eq!(detail["primary_channels"][0]["channel"], "Primary Anthropic");
     assert!(detail["primary_channels"][0]["reason"].as_str().unwrap().contains("HTTP 503"));
+    assert_eq!(detail["primary_channels"][0]["attempted"], true);
     let personal = app.clone().oneshot(report_request("self")).await.unwrap();
     let personal: Value = serde_json::from_str(&read_body_string(personal).await).unwrap();
     let personal_errors = personal["error_items"].as_array().unwrap();

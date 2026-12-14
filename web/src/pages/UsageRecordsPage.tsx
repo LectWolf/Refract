@@ -1,3 +1,5 @@
+import { PriceComparison } from '../components/PriceComparison';
+import { pageBounds } from '../lib/pagination';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, XAxis, YAxis } from 'recharts';
@@ -159,6 +161,24 @@ function formatReasoningEffortLabel(effort: string | null | undefined): string {
   return effort;
 }
 
+function readFailoverDetail(item: UsageRecordItem | null) {
+  if (item?.error_category !== 'route_failover' || !item.upstream_error_detail) return null;
+  try {
+    const detail = JSON.parse(item.upstream_error_detail);
+    if (typeof detail?.backup !== 'string' || !Array.isArray(detail.primary_channels)) return null;
+    const rawChannels: unknown[] = detail.primary_channels;
+    const channels = rawChannels.filter(
+      (entry: unknown): entry is { channel: string; reason: string; attempted?: boolean } =>
+        typeof entry === 'object' && entry !== null &&
+        'channel' in entry && typeof entry.channel === 'string' &&
+        'reason' in entry && typeof entry.reason === 'string',
+    );
+    return { backup: detail.backup, channels };
+  } catch {
+    return null;
+  }
+}
+
 const ERROR_CATEGORY_LABELS: Record<string, string> = {
   rate_limit: '限流拦截',
   quota: '余额与额度',
@@ -221,6 +241,7 @@ export function UsageRecordsPage({
   const [pageRows, setPageRows] = useState<{ key: string; items: UsageRecordItem[] } | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'errors' | 'ranking'>('details');
   const [selectedError, setSelectedError] = useState<UsageRecordItem | null>(null);
+  const failoverDetail = readFailoverDetail(selectedError);
   const [userBillingModal, setUserBillingModal] = useState<{
     tenantId: string;
     username: string;
@@ -438,8 +459,7 @@ export function UsageRecordsPage({
   const summary = report?.summary;
   const showAdminScopeCols = isAdmin && scope === 'all';
   const totalRecords = activeTab === 'details' ? (summary?.detail_count ?? 0) : (summary?.error_count ?? 0);
-  const totalPages = Math.max(1, Math.ceil(totalRecords / pageSize));
-  const safePage = Math.min(page, totalPages);
+  const { totalPages, safePage } = pageBounds(totalRecords, page, pageSize);
   const rowReady = rowKey !== null && pageRows?.key === rowKey;
   const activeLoading = activeTab === 'ranking' ? loading : !rowReady;
   const pagedItems = rowReady ? pageRows.items : [];
@@ -488,12 +508,6 @@ export function UsageRecordsPage({
     });
     return rows;
   }, [report?.by_user, userRankMetric]);
-
-  useEffect(() => {
-    if (!showAdminScopeCols && activeTab === 'ranking') {
-      setActiveTab('details');
-    }
-  }, [showAdminScopeCols, activeTab]);
 
   return (
     <div className="space-y-5">
@@ -1259,12 +1273,7 @@ export function UsageRecordsPage({
                                     ].map(({ label, original, actual }) => (
                                       <div key={label} className="flex justify-between gap-3">
                                         <span className="shrink-0">{label}</span>
-                                        <span className="flex flex-wrap justify-end gap-x-2 font-mono-num">
-                                          {original != null && actual != null && formatCnyShort(original) !== formatCnyShort(actual) && (
-                                            <s className="text-neutral-500 dark:text-neutral-400">{formatCnyShort(original)} /M</s>
-                                          )}
-                                          <span className="font-semibold">{actual == null ? '—' : `${formatCnyShort(actual)} /M`}</span>
-                                        </span>
+                                        <PriceComparison original={original} current={actual} originalDisplay={item.original_price_display} unit="/M" tone="neutral" />
                                       </div>
                                     ))}
                                   </div>
@@ -1779,28 +1788,50 @@ export function UsageRecordsPage({
               </div>
             </div>
 
-            <div className="space-y-1.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.06] p-3.5">
+            {failoverDetail ? (
+              <div className="space-y-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] p-3.5">
+                <div className="break-words font-semibold text-neutral-800 dark:text-neutral-100">
+                  已尝试备用渠道「{failoverDetail.backup}」
+                </div>
+                <ul className="divide-y divide-neutral-200/80 dark:divide-white/10">
+                  {failoverDetail.channels.map(({ channel, reason, attempted }, index) => (
+                    <li key={`${channel}-${index}`} className="space-y-1 py-2.5 last:pb-0">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <span className="break-words font-medium text-amber-700 dark:text-amber-300">{channel}</span>
+                        {typeof attempted === 'boolean' && (
+                          <span className="text-neutral-500 dark:text-neutral-400">{attempted ? '调用失败' : '本次未发送'}</span>
+                        )}
+                      </div>
+                      <p className="leading-relaxed [overflow-wrap:anywhere] text-neutral-700 dark:text-neutral-200">
+                        {reason.replace(/\s*(?:<!doctype html|<html)[\s\S]*/i, ' 上游返回了 HTML 错误页')}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : <div className="space-y-1.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.06] p-3.5">
               <div className="font-semibold text-rose-700 dark:text-rose-300">
                 原因说明
               </div>
               <p className="leading-relaxed text-neutral-700 dark:text-neutral-200">
-                {selectedError.user_error_message || '当前请求处理失败，未产生扣费，请稍后重试。'}
+                {(selectedError.error_category === 'route_failover' && selectedError.upstream_error_message)
+                  || selectedError.user_error_message || '当前请求处理失败，未产生扣费，请稍后重试。'}
               </p>
-            </div>
+            </div>}
 
-            {isAdmin && (
+            {isAdmin && selectedError.error_category !== 'route_failover' && (
               <div className="space-y-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-amber-700 dark:text-amber-300">
-                    {selectedError.error_category === 'route_failover' ? '选路原因' : '管理员上游诊断信息'}
+                    管理员上游诊断信息
                   </span>
                   <div className="font-mono-num flex items-center gap-2 text-[11px] text-neutral-500">
                     {selectedError.account_name && (
                       <span>渠道：{selectedError.account_name}</span>
                     )}
-                    {selectedError.error_category !== 'route_failover' && <span>
+                    <span>
                       上游状态：HTTP {selectedError.upstream_status_code ?? selectedError.status_code}
-                    </span>}
+                    </span>
                   </div>
                 </div>
                 {selectedError.upstream_error_message && (
@@ -2241,9 +2272,7 @@ function UserLeaderboardCard({
 }) {
   const [page, setPage] = useState(1);
   const pageSize = 8;
-  const totalPages = Math.max(1, Math.ceil(users.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const offset = (safePage - 1) * pageSize;
+  const { totalPages, safePage, offset } = pageBounds(users.length, page, pageSize);
   const maxVal = users.reduce((mx, u) => {
     const v =
       metric === 'tokens'

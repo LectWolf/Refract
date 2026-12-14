@@ -44,6 +44,7 @@ import {
   refundAdminPaymentOrder,
   setLogRetention,
   syncCodexClientVersion,
+  previewEmail,
   testSmtpEmail,
   triggerUpstreamRateProbe,
   unblockRiskControlSession,
@@ -68,7 +69,7 @@ import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import type { ToastAction } from '../components/ui/Toast';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 
-type EmailTemplateKey = 'register_verify' | 'password_reset' | 'recharge_success' | 'login_alert';
+type EmailTemplateKey = 'register_verify' | 'password_reset' | 'recharge_success' | 'low_balance' | 'login_alert';
 
 const EMAIL_TEMPLATE_META: {
   key: EmailTemplateKey;
@@ -106,6 +107,13 @@ const EMAIL_TEMPLATE_META: {
       '{{contact_text}}',
     ],
     defaultSubject: '{{site_name}} 充值到账通知 (+¥{{amount}})',
+  },
+  {
+    key: 'low_balance',
+    label: '余额提醒',
+    desc: '账户余额低于用户设定的金额时发送',
+    vars: ['{{site_name}}', '{{username}}', '{{balance}}', '{{threshold}}', '{{contact_text}}'],
+    defaultSubject: '{{site_name}} 余额不足提醒',
   },
   {
     key: 'login_alert',
@@ -301,6 +309,7 @@ export function SettingsPage({
   const [paymentMaxCny, setPaymentMaxCny] = useState('5000');
   const [paymentHelpImage, setPaymentHelpImage] = useState('');
   const [paymentHelpText, setPaymentHelpText] = useState('');
+  const [redeemPurchaseUrl, setRedeemPurchaseUrl] = useState('');
   const [paymentProviders, setPaymentProviders] = useState<PaymentProviderInstance[]>([]);
   const helpImgInputRef = useRef<HTMLInputElement | null>(null);
   const [providerModalOpen, setProviderModalOpen] = useState(false);
@@ -455,6 +464,7 @@ export function SettingsPage({
       setPaymentMaxCny(String(s.payment.alipay_max_amount_cny ?? 5000));
       setPaymentHelpImage(s.payment.help_image_data_url || '');
       setPaymentHelpText(s.payment.help_text || '');
+      setRedeemPurchaseUrl(s.payment.redeem_purchase_url || '');
       let providers = s.payment.providers ?? [];
       if (providers.length === 0 && (s.payment.alipay_app_id || s.payment.alipay_enabled)) {
         providers = [
@@ -811,6 +821,7 @@ export function SettingsPage({
       enabled_provider_types: enabledProviderTypes,
       help_image_data_url: paymentHelpImage,
       help_text: paymentHelpText.trim(),
+      redeem_purchase_url: redeemPurchaseUrl.trim(),
       providers,
     };
   }
@@ -827,6 +838,8 @@ export function SettingsPage({
       const res = await testSmtpEmail({
         to_email: testEmailTo.trim(),
         template_key: key,
+        site_name: siteName,
+        contact_text: contactText,
         subject_override: activeTpl?.subject,
         html_override: activeTpl?.html,
         smtp: {
@@ -915,32 +928,35 @@ export function SettingsPage({
     html: '',
   };
 
-  const renderedEmailPreviewHtml = useMemo(() => {
-    const contactDisplay = contactText.trim()
-      ? `如需协助，请联系：${contactText.trim()}`
-      : '';
-    const nowStr = new Date().toLocaleString('zh-CN');
-    const raw = (currentTemplateConfig.html || smtpHtmlTemplate || '')
-      .replaceAll('{{site_name}}', siteName || 'Refract')
-      .replaceAll('{{code}}', '884210')
-      .replaceAll('{{expires_minutes}}', '15')
-      .replaceAll('{{username}}', '示例用户')
-      .replaceAll('{{amount}}', '100.00')
-      .replaceAll('{{balance}}', '188.50')
-      .replaceAll('{{method}}', '支付宝扫码')
-      .replaceAll('{{order_no}}', 'PAY202612080001')
-      .replaceAll('{{ip}}', '203.0.113.88')
-      .replaceAll('{{time}}', nowStr)
-      .replaceAll('{{contact_text}}', contactDisplay);
-    // Inject overflow:hidden so preview pane never displays any vertical scrollbar.
-    if (raw.includes('</head>')) {
-      return raw.replace(
-        '</head>',
-        '<style>html,body{margin:0!important;padding:0!important;overflow:hidden!important;}</style></head>',
-      );
-    }
-    return `<style>html,body{margin:0!important;padding:0!important;overflow:hidden!important;}</style>${raw}`;
-  }, [currentTemplateConfig.html, smtpHtmlTemplate, siteName, contactText]);
+  const [emailPreview, setEmailPreview] = useState<{ key: string; html: string } | null>(null);
+  const [emailPreviewError, setEmailPreviewError] = useState('');
+  const previewDraft = useMemo(() => ({
+    template_key: activeTemplateKey,
+    subject_override: currentTemplateConfig.subject,
+    html_override: emailTemplates[activeTemplateKey]?.html,
+    site_name: siteName,
+    contact_text: contactText,
+  }), [activeTemplateKey, currentTemplateConfig.subject, emailTemplates, siteName, contactText]);
+
+  useEffect(() => {
+    if (!templateModalOpen || templateViewMode !== 'preview') return;
+    const controller = new AbortController();
+    setEmailPreviewError('');
+    const timer = window.setTimeout(() => {
+      void previewEmail(previewDraft, controller.signal).then(({ html }) => {
+        if (controller.signal.aborted) return;
+        const style = '<style>html,body{margin:0!important;padding:0!important;}</style>';
+        setEmailPreview({ key: previewDraft.template_key, html: /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${style}</head>`) : `${style}${html}` });
+        setPreviewFrameHeight(390);
+      }).catch((error: Error) => {
+        if (!controller.signal.aborted) setEmailPreviewError(normalizeErrorMessage(error.message));
+      });
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [previewDraft, templateModalOpen, templateViewMode]);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:5173';
   const effectivePrimaryOrigin = primaryApiUrl.trim().replace(/\/+$/, '') || origin;
@@ -1454,7 +1470,7 @@ export function SettingsPage({
                       SMTP 发信服务器与多场景邮件模板
                     </h3>
                     <p className="mt-0.5 text-xs text-neutral-400">
-                      支持 SSL (465) / STARTTLS (587) / 无加密；统一在弹窗内管理注册验证、忘记密码、充值到账与安全提醒邮件模板
+                      配置发信服务，并在邮件模板工具中编辑、预览和试发各类通知
                     </p>
                   </div>
                 </div>
@@ -1556,7 +1572,7 @@ export function SettingsPage({
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-4 py-3 dark:border-white/8 dark:bg-[#141417]">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
-                    已内置 4 类邮件场景模板：
+                    邮件模板
                   </span>
                   {EMAIL_TEMPLATE_META.map((m) => (
                     <button
@@ -1804,6 +1820,23 @@ export function SettingsPage({
               </div>
 
               {/* Help Image & Help Text */}
+              <div>
+                <label htmlFor="redeem-purchase-url" className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                  卡密购买链接
+                </label>
+                <FormInput
+                  id="redeem-purchase-url"
+                  type="url"
+                  value={redeemPurchaseUrl}
+                  onChange={(event) => setRedeemPurchaseUrl(event.target.value)}
+                  placeholder="https://"
+                  className="input-field h-9.5 text-xs"
+                />
+                <p className="mt-1.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                  填写后，充值页会显示「购买卡密」，点击在新标签页打开
+                </p>
+              </div>
+
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div>
                   <div className="mb-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300">
@@ -3527,27 +3560,31 @@ export function SettingsPage({
               />
             ) : (
               <div className="overflow-hidden rounded-xl border border-neutral-200/80 bg-[#09090b] dark:border-white/10">
-                <iframe
-                  key={`${activeTemplateKey}-${renderedEmailPreviewHtml.length}`}
-                  title="HTML Email Preview"
-                  sandbox="allow-same-origin"
-                  scrolling="no"
-                  srcDoc={renderedEmailPreviewHtml}
-                  style={{ height: `${previewFrameHeight}px` }}
-                  onLoad={(e) => {
-                    const doc = e.currentTarget.contentDocument;
-                    if (doc) {
-                      const measured = Math.max(
-                        doc.documentElement.scrollHeight || 0,
-                        doc.body?.scrollHeight || 0,
-                      );
-                      if (measured > 120) {
-                        setPreviewFrameHeight(measured);
+                {emailPreviewError ? (
+                  <p role="alert" className="p-5 text-sm text-red-400">{emailPreviewError}</p>
+                ) : emailPreview?.key === activeTemplateKey ? (
+                  <iframe
+                    key={activeTemplateKey}
+                    title="HTML Email Preview"
+                    sandbox="allow-same-origin"
+                    scrolling="no"
+                    srcDoc={emailPreview.html}
+                    style={{ height: `${previewFrameHeight}px` }}
+                    onLoad={(e) => {
+                      const doc = e.currentTarget.contentDocument;
+                      if (doc) {
+                        const measured = Math.max(
+                          doc.documentElement.scrollHeight || 0,
+                          doc.body?.scrollHeight || 0,
+                        );
+                        if (measured > 120) {
+                          setPreviewFrameHeight(measured);
+                        }
                       }
-                    }
-                  }}
-                  className="block w-full overflow-hidden border-0 bg-[#09090b]"
-                />
+                    }}
+                    className="block w-full overflow-hidden border-0 bg-[#09090b]"
+                  />
+                ) : <p className="p-5 text-sm text-neutral-300">正在生成预览…</p>}
               </div>
             )}
 

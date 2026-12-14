@@ -1,3 +1,4 @@
+import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import { createPortal } from 'react-dom';
@@ -196,12 +197,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || a.id.localeCompare(b.id));
   }, [users, query, statusFilter, roleFilter, pending]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedUsers = useMemo(
-    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filtered, safePage, pageSize],
-  );
+  const { totalPages, safePage, items: pagedUsers } = paginate(filtered, page, pageSize);
 
   useEffect(() => {
     setPage(1);

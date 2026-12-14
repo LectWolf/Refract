@@ -79,11 +79,13 @@ pub fn build_app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         // Public Catalog & Landing APIs (unauthenticated)
         .route("/api/public/catalog", get(public_catalog))
+        .route("/api/public/model-token-estimates", get(public_model_token_estimates))
         .route("/api/public/version", get(public_version))
         .route("/api/announcements", get(public_list_announcements))
         .route("/api/aff/validate", get(public_validate_aff))
         // Data-plane LLM, Models & Image endpoints
         .route("/v1/models", get(handle_v1_models))
+        .route("/v1/codex/models", get(handle_codex_model_catalog))
         .route("/models", get(handle_models_entry))
         .route("/v1/models/{model_id}", get(handle_v1_model_detail))
         .route("/models/{model_id}", get(handle_v1_model_detail))
@@ -178,6 +180,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/user/profile", get(user_profile))
+        .route("/api/user/balance-alert", put(user_update_balance_alert))
         .route("/api/user/wallet-summary", get(user_wallet_summary))
         .route("/api/user/keys", get(user_list_keys).post(user_create_key))
         .route("/api/user/keys/activity", get(user_key_activity))
@@ -317,6 +320,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/prices", get(admin_list_prices).post(admin_upsert_price))
         .route("/admin/prices/restore", post(admin_restore_price))
         .route("/admin/prices/{model_id}", delete(admin_delete_price))
+        .route("/admin/prices/{model_id}/original-price-display", put(admin_update_original_price_display))
         .route("/admin/tenants", get(admin_list_tenants).post(admin_create_tenant))
         .route(
             "/admin/tenants/{id}",
@@ -354,6 +358,7 @@ pub fn build_app(state: AppState) -> Router {
             post(admin_sync_codex_version),
         )
         .route("/admin/settings/test-email", post(admin_test_smtp_email))
+        .route("/admin/settings/preview-email", post(admin_preview_smtp_email))
         .route(
             "/admin/settings/upstream-probe-status",
             get(admin_get_upstream_probe_status),
@@ -981,6 +986,77 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
+pub(crate) struct ModelTokenEstimateSnapshot {
+    updated_at: std::time::Instant,
+    min_hit_pct: u8,
+    groups: Vec<Uuid>,
+    estimates: HashMap<String, refract_store::usage_report::ModelTokenEstimate>,
+}
+
+async fn public_model_token_estimates(State(state): State<AppState>) -> Response {
+    use refract_store::usage_report::ModelTokenSamples;
+
+    let mut cached = state.model_token_estimates.lock().await;
+    let catalog = state.cache.pricing_snapshot().await;
+    let (min_hit_pct, mut groups, public_models) = {
+        let records = state.records.read().await;
+        let mut groups = Vec::new();
+        let mut public_models = HashSet::new();
+        for group in records.groups.iter().filter(|group| group.enabled && group.visibility == GroupVisibility::Public) {
+            if let Ok(id) = Uuid::parse_str(&group.id) {
+                groups.push(id);
+                public_models.extend(compute_group_available_models(group, &records.accounts, &catalog));
+            }
+        }
+        (records.site_settings.channel_cache_min_hit_pct, groups, public_models)
+    };
+    groups.sort_unstable();
+    if groups.is_empty() || public_models.is_empty() {
+        return Json(json!({ "items": {} })).into_response();
+    }
+
+    if !cached.as_ref().is_some_and(|snapshot| {
+        snapshot.min_hit_pct == min_hit_pct
+            && snapshot.groups == groups
+            && snapshot.updated_at.elapsed() < std::time::Duration::from_secs(60)
+    }) {
+        let end = Utc::now();
+        let start = end - chrono::Duration::days(7);
+        let min_hit_rate = f64::from(min_hit_pct) / 100.0;
+        let samples = if let Some(pg) = &state.pg {
+            match pg.model_token_samples(start, end, &groups, min_hit_rate).await {
+                Ok(samples) => samples,
+                Err(error) => {
+                    tracing::warn!(%error, "model token estimate query failed");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+        } else {
+            let mut samples = ModelTokenSamples::default();
+            let batches = state.mem_logs.batches.lock().await;
+            for event in batches.iter().flatten() {
+                if groups.binary_search(&event.group_id).is_ok()
+                    && (start..=end).contains(&event_timestamp(event))
+                {
+                    samples.record_event(event, min_hit_rate);
+                }
+            }
+            samples
+        };
+        *cached = Some(ModelTokenEstimateSnapshot {
+            updated_at: std::time::Instant::now(),
+            min_hit_pct,
+            groups,
+            estimates: samples.into_estimates(),
+        });
+    }
+
+    let items: HashMap<_, _> = cached.as_ref().into_iter().flat_map(|snapshot| &snapshot.estimates)
+        .filter(|(id, _)| public_models.contains(*id))
+        .collect();
+    Json(json!({ "items": items })).into_response()
+}
+
 fn account_advertised_models(account: &AccountAdminRecord) -> impl Iterator<Item = &str> {
     let models = if account.allowed_models.is_empty() {
         &account.upstream_models
@@ -1322,6 +1398,31 @@ async fn handle_v1_models(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok(models) => Json(json!({ "object": "list", "data": models.into_iter().map(|(id, entry)| openai_model(id, entry.category, &entry.protocols)).collect::<Vec<_>>() })).into_response(),
         Err(response) => response,
     }
+}
+
+async fn handle_codex_model_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let models = match discover_models(&state, &headers, None, Protocol::OpenAiChat, None).await {
+        Ok(models) => models,
+        Err(response) => return response,
+    };
+    let items: Vec<_> = models.into_iter()
+        .filter(|(_, entry)| !matches!(entry.category, Some("image" | "embedding"))
+            && (entry.protocols.is_empty() || entry.protocols.iter().any(|protocol| protocol.protocol == "open_ai_responses")))
+        .enumerate()
+        .map(|(priority, (id, _))| json!({
+            "slug": id,
+            "display_name": id,
+            "supported_reasoning_levels": [],
+            "shell_type": "shell_command",
+            "visibility": "list",
+            "supported_in_api": true,
+            "priority": priority,
+            "support_verbosity": false,
+            "truncation_policy": { "mode": "bytes", "limit": 10_000 },
+            "experimental_supported_tools": [],
+        }))
+        .collect();
+    Json(json!({ "models": items })).into_response()
 }
 
 fn model_not_visible(model: &str, ingress: Protocol) -> Response {
@@ -1903,36 +2004,28 @@ async fn run_openai_responses_ws_loop(
                 let is_ok = status.is_success();
                 let mut stream = resp.into_body().into_data_stream();
                 let mut buf = BytesMut::new();
+                let mut parser = refract_codec::sse::SseParser::new();
+                let mut interrupted = false;
                 while let Some(chunk) = stream.next().await {
                     let bytes = match chunk {
                         Ok(bytes) => bytes,
                         Err(_) => {
                             let event = json!({"type":"error","error":{"code":"stream_interrupted","message":"上游响应在完成前断开"}});
                             if socket.send(WsMessage::Text(event.to_string().into())).await.is_err() { return; }
+                            interrupted = true;
                             break;
                         }
                     };
-                    buf.extend_from_slice(&bytes);
                     if !is_ok {
+                        buf.extend_from_slice(&bytes);
                         continue;
                     }
-                    while let Some(pos) = buf.iter().position(|byte| *byte == b'\n') {
-                        let bytes = buf.split_to(pos + 1);
-                        let line = String::from_utf8_lossy(&bytes[..pos]);
-                        if let Some(data) = line.strip_prefix("data:") {
-                            let trimmed = data.trim();
-                            if trimmed.is_empty() || trimmed == "[DONE]" {
-                                continue;
-                            }
-                            if socket
-                                .send(WsMessage::Text(trimmed.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                    if send_responses_ws_frames(&mut socket, parser.feed(&bytes)).await.is_err() {
+                        return;
                     }
+                }
+                if is_ok && !interrupted && send_responses_ws_frames(&mut socket, parser.finish()).await.is_err() {
+                    return;
                 }
                 if !is_ok {
                     let payload = serde_json::from_slice::<Value>(&buf).unwrap_or_default();
@@ -3354,33 +3447,13 @@ async fn auth_send_verify_code(
     }
 
     let code = generate_six_digit_code();
-    let reg_tpl = site.smtp.email_templates.get("register_verify");
-    let raw_subject = reg_tpl
-        .map(|t| t.subject.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            (!site.smtp.verify_email_subject.trim().is_empty())
-                .then_some(site.smtp.verify_email_subject.as_str())
-        })
-        .unwrap_or("您的 {{site_name}} 注册验证码");
-    let raw_html = reg_tpl
-        .map(|t| t.html.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&site.smtp.verify_email_html_template);
-    let subject = crate::smtp::render_email_template(
-        raw_subject,
-        &site.site_name,
-        &code,
-        15,
-        &site.contact_text,
-    );
-    let html_body = crate::smtp::render_email_template(
-        raw_html,
-        &site.site_name,
-        &code,
-        15,
-        &site.contact_text,
-    );
+    let vars = [
+        ("site_name", site.site_name.as_str()),
+        ("code", code.as_str()),
+        ("expires_minutes", "15"),
+        ("contact_text", site.contact_text.as_str()),
+    ];
+    let (subject, html_body) = crate::smtp::render_configured_email(&site.smtp, "register_verify", None, &vars);
 
     if let Err(err) = crate::smtp::send_smtp_html_email(&site.smtp, &email, &subject, &html_body).await {
         return error_to_http_response(
@@ -3470,15 +3543,6 @@ async fn auth_forgot_password_send_code(
     }
 
     let code = generate_six_digit_code();
-    let tpl = site
-        .smtp
-        .email_templates
-        .get("password_reset")
-        .cloned()
-        .unwrap_or_else(|| EmailTemplateConfig {
-            subject: "{{site_name}} 密码重置验证码".to_string(),
-            html: crate::smtp::default_password_reset_html_template(),
-        });
     let vars = [
         ("site_name", site.site_name.as_str()),
         ("username", matched_username.as_str()),
@@ -3486,16 +3550,7 @@ async fn auth_forgot_password_send_code(
         ("expires_minutes", "15"),
         ("contact_text", site.contact_text.as_str()),
     ];
-    let subject = crate::smtp::render_template_vars(
-        &tpl.subject,
-        &vars,
-        Some("{{site_name}} 密码重置验证码"),
-    );
-    let html_body = crate::smtp::render_template_vars(
-        &tpl.html,
-        &vars,
-        Some(&crate::smtp::default_password_reset_html_template()),
-    );
+    let (subject, html_body) = crate::smtp::render_configured_email(&site.smtp, "password_reset", None, &vars);
 
     if let Err(err) =
         crate::smtp::send_smtp_html_email(&site.smtp, &matched_email, &subject, &html_body).await
@@ -4143,6 +4198,12 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
         "rpm_limit": rpm_limit,
         "billing_records": billing_records,
         "payment_orders": payment_orders_json,
+        "balance_alert": {
+            "enabled": tenant.is_none_or(|t| t.balance_alert.enabled),
+            "threshold_nano_cny": tenant.map_or(5 * NANO_PER_CNY, |t| t.balance_alert.threshold_nano_cny),
+            "available": tenant.and_then(|t| t.email.as_deref()).is_some_and(|email| email.contains('@'))
+                && !guard.site_settings.smtp.host.trim().is_empty(),
+        },
         "payment_info": {
             "enabled": payment_enabled,
             "enabled_provider_types": pay.enabled_provider_types,
@@ -4151,10 +4212,50 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
             "alipay_force_qr": pay.alipay_force_qr,
             "help_text": pay.help_text,
             "help_image_data_url": pay.help_image_data_url,
+            "redeem_purchase_url": pay.redeem_purchase_url,
             "active_providers": active_providers,
         },
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct BalanceAlertUpdate {
+    enabled: bool,
+    threshold_nano_cny: i64,
+}
+
+async fn user_update_balance_alert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BalanceAlertUpdate>,
+) -> Response {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
+        Ok(snap) => snap,
+        Err(response) => return response,
+    };
+    if !(NANO_PER_CNY / 100..=100_000 * NANO_PER_CNY).contains(&req.threshold_nano_cny) {
+        return error_to_http_response(
+            &CanonicalError::bad_request("余额提醒金额须在 ¥0.01 至 ¥100,000 之间"),
+            Protocol::OpenAiChat,
+        );
+    }
+    {
+        let mut guard = state.records.write().await;
+        let Some(tenant) = guard.tenants.get_mut(&snap.tenant_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let was_enabled = tenant.balance_alert.enabled;
+        let old_threshold = tenant.balance_alert.threshold_nano_cny;
+        tenant.balance_alert.enabled = req.enabled;
+        tenant.balance_alert.threshold_nano_cny = req.threshold_nano_cny;
+        if old_threshold != req.threshold_nano_cny && tenant.balance_alert.pending_since.is_some() {
+            tenant.balance_alert.pending_since = None;
+        }
+        tenant.update_balance_alert(!was_enabled || old_threshold != req.threshold_nano_cny);
+    }
+    state.persist_site_state().await;
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -5261,12 +5362,10 @@ fn usage_group(
 
 fn serialize_usage_row(
     ev: &RequestChargeEvent,
-    group_names: &HashMap<String, String>,
-    tenant_meta: &HashMap<String, (String, String)>,
-    account_names: &HashMap<String, String>,
+    labels: &UsageLabels,
     include_all: bool,
 ) -> Value {
-    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, group_names);
+    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, &labels.groups);
     let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
     let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
         "image"
@@ -5292,34 +5391,12 @@ fn serialize_usage_row(
         (None, None)
     };
     let cost = &ev.cost;
-    let token_and_image_cost = cost.input_nano_cny as f64
-        + cost.cache_read_nano_cny as f64
-        + cost.cache_write_nano_cny as f64
-        + cost.output_nano_cny as f64
-        + cost.image_nano_cny as f64;
-    let time_adjusted_search =
-        (cost.web_search_nano_cny as f64 * f64::from(cost.time_multiplier_bps) / 10_000.0).round();
-    // Reconstruct the per-token rates from this request's recorded prices and charges.
-    // Allocate the token and image subtotal proportionally after tier and time adjustments.
     let unit_price = |component: i64, tokens: u64| {
         if is_err || ev.is_self_account || tokens == 0 {
             return None;
         }
-        if cost.total_nano_cny == 0 {
-            return Some(0.0);
-        }
-        if token_and_image_cost <= 0.0 || cost.base_nano_cny <= 0 {
-            return None;
-        }
-        let base = cost.base_nano_cny as f64;
-        let token_and_image_share = (base - time_adjusted_search).max(0.0) / base;
-        Some(
-            cost.total_nano_cny as f64
-                * token_and_image_share
-                * (component as f64 / token_and_image_cost)
-                * 1_000_000.0
-                / tokens as f64,
-        )
+        cost.settled_component_nano(component as f64)
+            .map(|charge| charge * 1_000_000.0 / tokens as f64)
     };
     let original_unit_price = |component: i64, tokens: u64| {
         (!is_err && !ev.is_self_account && tokens > 0)
@@ -5375,16 +5452,26 @@ fn serialize_usage_row(
         cost.output_nano_cny,
         ev.usage.billable_output_tokens()
     ));
+    if !is_err && !ev.is_self_account && let Some(pricing) = &labels.original_price_catalog {
+        let group_id = ev.group_id.to_string();
+        let group = labels.price_groups.iter().find(|group| group.id == group_id);
+        if let Ok(model) = crate::state::group_billing_model(pricing, group, &group_id, &ev.model)
+            && let Ok(rule) = pricing.resolve_user_rule(model, Some(&group_id))
+            && let Some(display) = rule.original_price_display
+        {
+            obj["original_price_display"] = json!(display);
+        }
+    }
     if include_all && let Some(map) = obj.as_object_mut() {
         let tid = ev.tenant_id.to_string();
-        let (uname, email) = tenant_meta
+        let (uname, email) = labels.tenants
             .get(&tid)
             .cloned()
             .unwrap_or_else(|| (tid.clone(), String::new()));
         let acc_id = ev.account_id.map(|id| id.to_string());
         let acc_name = acc_id
             .as_ref()
-            .and_then(|aid| account_names.get(aid))
+            .and_then(|aid| labels.accounts.get(aid))
             .cloned();
         map.insert("tenant_id".to_string(), json!(tid));
         map.insert("username".to_string(), json!(uname));
@@ -5463,6 +5550,8 @@ struct UsageLabels {
     groups: HashMap<String, String>,
     tenants: HashMap<String, (String, String)>,
     accounts: HashMap<String, String>,
+    original_price_catalog: Option<refract_store::PricingCatalog>,
+    price_groups: Vec<GroupConfig>,
 }
 
 impl UsageLabels {
@@ -5488,6 +5577,22 @@ impl UsageQuery {
     }
 }
 
+fn usage_search(value: &Option<String>) -> Option<String> {
+    value.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_lowercase)
+}
+
+fn usage_filter(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|value| !value.is_empty() && *value != "all")
+}
+
+fn usage_filter_kind(value: &Option<String>, positive: &str, negative: &str) -> Option<bool> {
+    match usage_filter(value) {
+        Some(value) if value == positive => Some(true),
+        Some(value) if value == negative => Some(false),
+        _ => None,
+    }
+}
+
 static USAGE_REPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 async fn postgres_usage_report(
@@ -5498,24 +5603,11 @@ async fn postgres_usage_report(
     tenant: Option<Uuid>,
     labels: &UsageLabels,
 ) -> Result<Value, CanonicalError> {
-    let text = |value: &Option<String>| {
-        value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-    };
-    fn exact(value: &Option<String>) -> Option<&str> {
-        value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all")
-    }
     let include_all = tenant.is_none();
-    let user = text(&q.user_q).filter(|_| include_all);
-    let account = text(&q.account_q).filter(|_| include_all);
-    let key = text(&q.api_key_q);
-    let group = exact(&q.group_id);
+    let user = usage_search(&q.user_q).filter(|_| include_all);
+    let account = usage_search(&q.account_q).filter(|_| include_all);
+    let key = usage_search(&q.api_key_q);
+    let group = usage_filter(&q.group_id);
     let self_account = group == Some(SELF_ACCOUNT_USAGE_GROUP) || group == Some("自建账号");
     let users = user.as_ref().map(|needle| {
         labels
@@ -5552,7 +5644,7 @@ async fn postgres_usage_report(
         }
         groups
     });
-    let protocol = exact(&q.protocol).map(|name| {
+    let protocol = usage_filter(&q.protocol).map(|name| {
         Protocol::ALL
             .into_iter()
             .find(|protocol| protocol.id() == name)
@@ -5569,24 +5661,12 @@ async fn postgres_usage_report(
         groups: groups.as_deref(),
         self_account,
         key_name: key.as_deref(),
-        model: exact(&q.model),
-        success: match exact(&q.status) {
-            Some("ok") => Some(true),
-            Some("err") => Some(false),
-            _ => None,
-        },
-        image_request: match exact(&q.request_type) {
-            Some("image") => Some(true),
-            Some("chat") => Some(false),
-            _ => None,
-        },
+        model: usage_filter(&q.model),
+        success: usage_filter_kind(&q.status, "ok", "err"),
+        image_request: usage_filter_kind(&q.request_type, "image", "chat"),
         protocol: protocol.as_deref(),
-        image_billing: match exact(&q.billing_type) {
-            Some("image") => Some(true),
-            Some("token") => Some(false),
-            _ => None,
-        },
-        execution_path: exact(&q.execution_path)
+        image_billing: usage_filter_kind(&q.billing_type, "image", "token"),
+        execution_path: usage_filter(&q.execution_path)
             .filter(|_| include_all)
             .map(|path| match path {
                 "fast_path" => "FastPath",
@@ -5610,13 +5690,7 @@ async fn postgres_usage_report(
             .iter()
             .rev()
             .map(|event| {
-                serialize_usage_row(
-                    event,
-                    &labels.groups,
-                    &labels.tenants,
-                    &labels.accounts,
-                    include_all,
-                )
+                serialize_usage_row(event, labels, include_all)
             })
             .collect();
         return Ok(json!({ "items": items }));
@@ -5954,6 +6028,12 @@ async fn user_usage(
     };
     let include_all = is_caller_admin && q.scope.as_deref() == Some("all");
 
+    let original_price_catalog = if matches!(q.view, Some(UsageView::Summary)) {
+        None
+    } else {
+        let pricing = state.cache.pricing_snapshot().await;
+        pricing.has_usd_original_price().then_some(pricing)
+    };
     let labels = {
         let guard = state.records.read().await;
         let g: HashMap<String, String> = guard
@@ -5982,6 +6062,8 @@ async fn user_usage(
             groups: g,
             tenants: t,
             accounts: a,
+            price_groups: if original_price_catalog.is_some() { guard.groups.clone() } else { Vec::new() },
+            original_price_catalog,
         }
     };
     if let Some(view) = q.view {
@@ -6019,9 +6101,10 @@ async fn user_usage(
         groups: group_names,
         tenants: tenant_meta,
         accounts: account_names,
-    } = labels;
+        ..
+    } = &labels;
     let usage_group =
-        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, &group_names);
+        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, group_names);
 
     let _report_slot = if state.pg.is_some() {
         USAGE_REPORT_READS.acquire().await.ok()
@@ -6076,59 +6159,16 @@ async fn user_usage(
         avail_models.insert(ev.model.clone());
         avail_group_entries.insert(usage_group(ev));
     }
-    let user_q = q
-        .user_q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-    let api_key_q = q
-        .api_key_q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-    let model_filter = q
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let group_filter = q
-        .group_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let account_q = q
-        .account_q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-    let status_filter = q
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let request_type_filter = q
-        .request_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let protocol_filter = q
-        .protocol
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let billing_filter = q
-        .billing_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let exec_path_filter = q
-        .execution_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
+    let user_q = usage_search(&q.user_q).filter(|_| include_all);
+    let api_key_q = usage_search(&q.api_key_q);
+    let model_filter = usage_filter(&q.model);
+    let group_filter = usage_filter(&q.group_id);
+    let account_q = usage_search(&q.account_q).filter(|_| include_all);
+    let status_filter = usage_filter_kind(&q.status, "ok", "err");
+    let request_type_filter = usage_filter_kind(&q.request_type, "image", "chat");
+    let protocol_filter = usage_filter(&q.protocol);
+    let billing_filter = usage_filter_kind(&q.billing_type, "image", "token");
+    let exec_path_filter = usage_filter(&q.execution_path).filter(|_| include_all);
 
     let filtered: Vec<&RequestChargeEvent> = range_scoped
         .into_iter()
@@ -6171,10 +6211,7 @@ async fn user_usage(
             }
             if let Some(sf) = status_filter {
                 let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
-                if sf == "ok" && !is_ok {
-                    return false;
-                }
-                if sf == "err" && is_ok {
+                if sf != is_ok {
                     return false;
                 }
             }
@@ -6183,10 +6220,7 @@ async fn user_usage(
                     ev.ingress_protocol,
                     Protocol::OpenAiImage | Protocol::GeminiImage
                 ) || ev.usage.image_count > 0;
-                if rf == "image" && !is_img {
-                    return false;
-                }
-                if rf == "chat" && is_img {
+                if rf != is_img {
                     return false;
                 }
             }
@@ -6197,10 +6231,7 @@ async fn user_usage(
             }
             if let Some(bf) = billing_filter {
                 let is_img_bill = ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0;
-                if bf == "image" && !is_img_bill {
-                    return false;
-                }
-                if bf == "token" && is_img_bill {
+                if bf != is_img_bill {
                     return false;
                 }
             }
@@ -6215,7 +6246,7 @@ async fn user_usage(
         .collect();
 
     let serialize_row = |ev: &&RequestChargeEvent| {
-        serialize_usage_row(ev, &group_names, &tenant_meta, &account_names, include_all)
+        serialize_usage_row(ev, &labels, include_all)
     };
     let successful = |ev: &&RequestChargeEvent| ev.status_code < 400 && ev.error_kind.is_none();
     if let Some(view @ (UsageView::Details | UsageView::Errors)) = q.view {
@@ -6363,7 +6394,7 @@ async fn user_usage(
     let mut report = format_usage_report(
         &window,
         rollups,
-        &tenant_meta,
+        tenant_meta,
         filter_options,
         json!({
             "total_requests": total_requests,
@@ -6481,7 +6512,7 @@ async fn user_redeem(
     code_rec.used_at = Some(chrono::Utc::now());
 
     let new_bal = if let Some(t) = guard.tenants.get_mut(&snap.tenant_id) {
-        t.balance_nano_cny += amount;
+        t.adjust_balance(amount);
         t.balance_nano_cny
     } else {
         amount
@@ -6639,7 +6670,7 @@ async fn settle_payment_order_paid(
         let order_snapshot = guard.payment_orders[idx].clone();
 
         if let Some(t) = guard.tenants.get_mut(&tenant_id) {
-            t.balance_nano_cny += amount_nano;
+            t.adjust_balance(amount_nano);
             let bal_after = t.balance_nano_cny;
             let t_email = t.email.clone();
             let t_name = t.username.clone();
@@ -7447,6 +7478,11 @@ async fn admin_refund_payment_order(
                 guard.payment_orders[idx].status = "refunded".to_string();
                 guard.payment_orders[idx].refunded_at = Some(Utc::now());
                 guard.payment_orders[idx].refund_error = None;
+                if actual_deducted > 0
+                    && let Some(tenant) = guard.tenants.get_mut(&order_snapshot.tenant_id)
+                {
+                    tenant.update_balance_alert(true);
+                }
                 guard.payment_orders[idx].clone()
             };
             state.cache.invalidate_all().await;
@@ -7464,7 +7500,7 @@ async fn admin_refund_payment_order(
                 if actual_deducted > 0
                     && let Some(t) = guard.tenants.get_mut(&order_snapshot.tenant_id)
                 {
-                    t.balance_nano_cny += actual_deducted;
+                    t.adjust_balance(actual_deducted);
                     let bal_after = t.balance_nano_cny;
                     guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
                         id: Uuid::now_v7(),
@@ -8589,6 +8625,19 @@ struct UpsertAccountReq {
 
 const DEFAULT_ACCOUNT_CONCURRENCY: u32 = 5;
 
+fn saved_account_concurrency(requested: Option<Option<u32>>, existing: Option<&AccountAdminRecord>) -> Option<u32> {
+    requested.unwrap_or_else(|| existing.map_or(Some(DEFAULT_ACCOUNT_CONCURRENCY), |account| account.concurrency_limit))
+}
+
+fn saved_account_models(requested: Vec<String>, existing: Option<&AccountAdminRecord>) -> Vec<String> {
+    if requested.is_empty() {
+        existing.map(|account| account.upstream_models.clone()).unwrap_or_default()
+    } else {
+        requested
+    }
+}
+
+
 fn deserialize_account_concurrency<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -8720,18 +8769,6 @@ async fn admin_upsert_account(
         state.router.upsert_account(slot);
     }
 
-    let runtime = UpstreamAccountRuntime {
-        public_only: false,
-        account_id: id.clone(),
-        endpoint: endpoint.clone(),
-        capabilities: req.capabilities.clone(),
-        proxy: resolved_proxy.clone(),
-        profile: req.profile,
-        device: req
-            .device
-            .clone()
-            .unwrap_or_else(|| refract_upstream::transport::DeviceProfile::for_account(&id, req.profile)),
-    };
     let balance_probe = req
         .balance_probe
         .or_else(|| existing.as_ref().and_then(|e| e.balance_probe.clone()))
@@ -8745,14 +8782,7 @@ async fn admin_upsert_account(
     let oauth_quota = req
         .oauth_quota
         .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone()));
-    let upstream_models = if !req.upstream_models.is_empty() {
-        req.upstream_models
-    } else {
-        existing
-            .as_ref()
-            .map(|e| e.upstream_models.clone())
-            .unwrap_or_default()
-    };
+    let upstream_models = saved_account_models(req.upstream_models, existing.as_ref());
     let rec = AccountAdminRecord {
         id: id.clone(),
         group_id: primary_group_id,
@@ -8765,9 +8795,7 @@ async fn admin_upsert_account(
         role: req.role,
         priority: req.priority,
         weight: req.weight,
-        concurrency_limit: req.concurrency_limit.unwrap_or_else(|| {
-            existing.as_ref().map_or(Some(DEFAULT_ACCOUNT_CONCURRENCY), |account| account.concurrency_limit)
-        }),
+        concurrency_limit: saved_account_concurrency(req.concurrency_limit, existing.as_ref()),
         responses_websocket: req
             .responses_websocket
             .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.responses_websocket)),
@@ -8834,7 +8862,7 @@ async fn admin_upsert_account(
             capabilities: req.capabilities,
             proxy: resolved_proxy,
             profile: req.profile,
-            device: None,
+            device: req.device,
         },
     };
 
@@ -8843,7 +8871,7 @@ async fn admin_upsert_account(
     let need_fetch_models = rec.upstream_models.is_empty();
 
     let mut guard = state.records.write().await;
-    guard.runtimes.insert(id.clone(), runtime);
+    guard.runtimes.insert(id.clone(), rec.upstream_runtime());
     guard.accounts.insert(id.clone(), rec.clone());
     drop(guard);
     if owner_tenant_id.is_none() {
@@ -8903,15 +8931,7 @@ async fn admin_restore_account(
             Protocol::OpenAiChat,
         );
     };
-    let runtime = UpstreamAccountRuntime {
-        public_only: acc.owner_tenant_id.is_some(),
-        account_id: acc.id.clone(),
-        endpoint: acc.runtime.endpoint.clone(),
-        capabilities: acc.runtime.capabilities.clone(),
-        proxy: acc.runtime.proxy.clone(),
-        profile: acc.runtime.profile,
-        device: acc.runtime.device_for(&acc.id),
-    };
+    let runtime = acc.upstream_runtime();
     let (_, normalized_groups) = normalize_account_groups(Some(acc.group_id.clone()), acc.group_ids.clone());
     let slot = AccountSlot {
         id: acc.id.clone(),
@@ -8969,15 +8989,7 @@ async fn admin_duplicate_account(
     copy.last_balance_error = None;
     copy.openai_403_strikes.clear();
     copy.pool_failure_timestamps.clear();
-    let runtime = UpstreamAccountRuntime {
-        public_only: copy.owner_tenant_id.is_some(),
-        account_id: new_id.clone(),
-        endpoint: copy.runtime.endpoint.clone(),
-        capabilities: copy.runtime.capabilities.clone(),
-        proxy: copy.runtime.proxy.clone(),
-        profile: copy.runtime.profile,
-        device: copy.runtime.device_for(&copy.id),
-    };
+    let runtime = copy.upstream_runtime();
     let (_, normalized_copy_groups) =
         normalize_account_groups(Some(copy.group_id.clone()), copy.group_ids.clone());
     copy.group_ids = normalized_copy_groups.clone();
@@ -9180,18 +9192,6 @@ async fn admin_import_accounts(
             },
         };
         state.router.upsert_account(slot);
-        let runtime = UpstreamAccountRuntime {
-            public_only: false,
-            account_id: id.clone(),
-            endpoint: endpoint.clone(),
-            capabilities: capabilities.clone(),
-            proxy: item.proxy.clone(),
-            profile: item.profile,
-            device: item
-                .device
-                .clone()
-                .unwrap_or_else(|| refract_upstream::transport::DeviceProfile::for_account(&id, item.profile)),
-        };
         let refresh_metadata = item.enabled && base_url_non_empty;
         let need_fetch_models = item.upstream_models.is_empty();
         let rec = AccountAdminRecord {
@@ -9253,11 +9253,11 @@ async fn admin_import_accounts(
                 capabilities,
                 proxy: item.proxy,
                 profile: item.profile,
-            device: None,
+            device: item.device,
         },
         };
         let mut guard = state.records.write().await;
-        guard.runtimes.insert(id.clone(), runtime);
+        guard.runtimes.insert(id.clone(), rec.upstream_runtime());
         guard.accounts.insert(id.clone(), rec);
         if refresh_metadata {
             to_refresh.push((id, need_fetch_models));
@@ -10031,17 +10031,19 @@ fn group_probe_models_for_account(
         .iter()
         .filter(|group| group_ids.contains(&group.id.as_str()))
     {
-        let mut configured = group.supported_models.clone();
-        if group.allows_all_models() {
-            configured.extend(acc.upstream_models.iter().cloned());
-        }
+        let configured = group.supported_models.iter()
+            .chain(group.model_mapping.keys())
+            .chain(acc.upstream_models.iter().filter(|model| group.supports_model(model)));
         for model in configured {
             let model = model.trim();
-            if model.is_empty() || model == "*" {
+            if model.is_empty() || model.contains('*') {
                 continue;
             }
-            let target = group.mapped_model(model).unwrap_or(model);
-            if crate::state::account_supports_group_model(acc, model, Some(target))
+            let group_target = group.mapped_model(model);
+            let target = resolve_group_channel_mapping(acc, model, group_target)
+                .or(group_target)
+                .unwrap_or(model);
+            if crate::state::account_supports_group_model(acc, model, group_target)
                 && !models.iter().any(|candidate| candidate == target)
             {
                 models.push(target.to_string());
@@ -10069,7 +10071,12 @@ fn pick_probe_model_for_bound_groups(
     if let Some(explicit) = override_model.map(str::trim).filter(|model| !model.is_empty()) {
         return Some(explicit.to_string());
     }
-    let candidates = group_probe_models_for_account(acc, groups);
+    let bound_candidates = group_probe_models_for_account(acc, groups);
+    let is_image = matches!(proto, Protocol::OpenAiImage | Protocol::GeminiImage);
+    let candidates = bound_candidates.into_iter().filter(|model| {
+        is_likely_image_only_model(model) == is_image
+            && (acc.platform != "command_code" || command_code_model_protocols(model).contains(&proto))
+    }).collect::<Vec<_>>();
     if candidates.is_empty() {
         return None;
     }
@@ -10077,7 +10084,8 @@ fn pick_probe_model_for_bound_groups(
     scoped.upstream_models = candidates;
     scoped.allowed_models.clear();
     scoped.model_mapping.clear();
-    Some(pick_probe_model_for_account(&scoped, proto, None, None))
+    let selected = pick_probe_model_for_account(&scoped, proto, None, None);
+    scoped.upstream_models.contains(&selected).then_some(selected)
 }
 
 fn is_pure_image_account(
@@ -10738,22 +10746,29 @@ async fn probe_responses_websocket(
     Err("WebSocket 握手成功，但未收到 response.completed".to_string())
 }
 
+async fn send_responses_ws_frames(
+    socket: &mut axum::extract::ws::WebSocket,
+    events: Vec<refract_codec::sse::SseEvent>,
+) -> Result<(), axum::Error> {
+    for event in events {
+        let refract_codec::sse::SseEvent::Frame(frame) = event else { continue };
+        let data = frame.data.trim();
+        if !data.is_empty() && data != "[DONE]" {
+            socket.send(WsMessage::Text(data.to_owned().into())).await?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_responses_sse_text(raw: &str) -> Option<String> {
     let mut delta_buf = String::new();
     let mut completed_text: Option<String> = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        let Some(data_str) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let data_trimmed = data_str.trim();
-        if data_trimmed.is_empty() || data_trimmed == "[DONE]" {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(data_trimmed) else {
-            continue;
-        };
-        let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    use refract_codec::sse::{SseEvent, SseParser};
+    let mut parser = SseParser::new();
+    for event in parser.feed(raw.as_bytes()).into_iter().chain(parser.finish()) {
+        let SseEvent::Frame(frame) = event else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&frame.data) else { continue };
+        let ev_type = v.get("type").and_then(Value::as_str).or(frame.event.as_deref()).unwrap_or("");
         if ev_type == "response.output_text.delta"
             && let Some(d) = v.get("delta").and_then(Value::as_str)
         {
@@ -12475,12 +12490,40 @@ async fn admin_upsert_price(
         }
     }
     rule.model_aliases = dedup_aliases;
+    let catalog = state.cache.pricing_snapshot().await;
+    if rule.original_price_display.is_none() {
+        rule.original_price_display = catalog.rule_by_id(&rule.id).and_then(|rule| rule.original_price_display);
+    }
+    save_model_price(&state, catalog, rule).await
+}
+
+async fn admin_update_original_price_display(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(display): Json<refract_store::pricing::OriginalPriceDisplay>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    let catalog = state.cache.pricing_snapshot().await;
+    let Some(mut rule) = catalog.rule_by_id(&id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    rule.original_price_display = Some(display);
+    save_model_price(&state, catalog, rule).await
+}
+
+async fn save_model_price(
+    state: &AppState,
+    mut catalog: refract_store::PricingCatalog,
+    rule: ModelPriceRule,
+) -> Response {
     if let Some(pg) = &state.pg
         && let Err(e) = pg.upsert_model_price(&rule).await
     {
         return error_to_http_response(&e, Protocol::OpenAiChat);
     }
-    let mut catalog = state.cache.pricing_snapshot().await;
     catalog.upsert(rule.clone());
     state.cache.replace_pricing(catalog).await;
     if let Some(redis) = &state.redis {
@@ -12687,6 +12730,7 @@ async fn admin_create_tenant(
         session_revision: 0,
         role,
         balance_nano_cny: req.balance_nano_cny.unwrap_or(0),
+        balance_alert: Default::default(),
         rate_multiplier_bps: req.rate_multiplier_bps.unwrap_or(10000),
         active: true,
         created_at: req.created_at.unwrap_or_else(Utc::now),
@@ -12965,7 +13009,7 @@ async fn admin_adjust_tenant_balance(
                 Protocol::OpenAiChat,
             );
         };
-        t.balance_nano_cny += req.delta_nano_cny;
+        t.adjust_balance(req.delta_nano_cny);
         let bal = t.balance_nano_cny;
         let tenant_email = t.email.clone();
         let tenant_username = t.username.clone();
@@ -13118,12 +13162,24 @@ async fn admin_generate_redeem_codes(
         return r;
     }
     let count = req.count.unwrap_or(1).clamp(1, 100);
-    let prefix = req.prefix.as_deref().unwrap_or("RFR");
+    let prefix = req.prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("RFR");
+    if prefix.len() > 16 || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return error_to_http_response(
+            &CanonicalError::bad_request("卡密前缀最多 16 个字符，仅支持英文字母、数字和连字符"),
+            Protocol::OpenAiChat,
+        );
+    }
+    if req.amount_nano_cny <= 0 {
+        return error_to_http_response(&CanonicalError::bad_request("卡密面额必须大于零"), Protocol::OpenAiChat);
+    }
     let mut generated = Vec::with_capacity(count);
     let mut guard = state.records.write().await;
-    for _ in 0..count {
+    while generated.len() < count {
         let (code, code_hash) = generate_redeem_code(prefix);
-        let code_prefix = code.chars().take(12).collect();
+        if guard.redeem_codes.contains_key(&code_hash) {
+            continue;
+        }
+        let code_prefix = format!("{prefix}-{}", code.split('-').nth_back(4).unwrap_or_default());
         guard.redeem_codes.insert(
             code_hash.clone(),
             RedeemCodeRecord {
@@ -13140,6 +13196,8 @@ async fn admin_generate_redeem_codes(
             amount_nano_cny: req.amount_nano_cny,
         });
     }
+    drop(guard);
+    state.persist_site_state().await;
     Json(json!({ "codes": generated })).into_response()
 }
 
@@ -13215,15 +13273,6 @@ fn spawn_recharge_email_notification(
     let amount = nano_to_cny_string(delta_nano_cny);
     let balance = nano_to_cny_string(balance_after_nano_cny);
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let tpl = site
-        .smtp
-        .email_templates
-        .get("recharge_success")
-        .cloned()
-        .unwrap_or_else(|| EmailTemplateConfig {
-            subject: "{{site_name}} 充值到账通知 (+¥{{amount}})".to_string(),
-            html: crate::smtp::default_recharge_success_html_template(),
-        });
     let vars = [
         ("site_name", site.site_name.as_str()),
         ("username", username.as_str()),
@@ -13234,12 +13283,7 @@ fn spawn_recharge_email_notification(
         ("time", now_str.as_str()),
         ("contact_text", site.contact_text.as_str()),
     ];
-    let subject = crate::smtp::render_template_vars(&tpl.subject, &vars, Some("{{site_name}} 充值到账通知"));
-    let html_body = crate::smtp::render_template_vars(
-        &tpl.html,
-        &vars,
-        Some(&crate::smtp::default_recharge_success_html_template()),
-    );
+    let (subject, html_body) = crate::smtp::render_configured_email(&site.smtp, "recharge_success", None, &vars);
     tokio::spawn(async move {
         let _ = crate::smtp::send_smtp_html_email(&site.smtp, &to_email, &subject, &html_body).await;
     });
@@ -13281,6 +13325,7 @@ struct PaymentUpdateReq {
     enabled_provider_types: Option<Vec<String>>,
     help_image_data_url: Option<String>,
     help_text: Option<String>,
+    redeem_purchase_url: Option<String>,
     providers: Option<Vec<PaymentProviderInstance>>,
 }
 
@@ -13364,6 +13409,15 @@ async fn admin_set_general_settings(
     }
     if req.channel_cache_min_hit_pct.is_some_and(|pct| pct > 100) {
         return error_to_http_response(&CanonicalError::bad_request("缓存率门槛需在 0% 到 100% 之间"), Protocol::OpenAiChat);
+    }
+    if let Some(link) = req.payment.as_ref().and_then(|payment| payment.redeem_purchase_url.as_deref()) {
+        let link = link.trim();
+        if !link.is_empty() && (link.len() > 2048 || !reqwest::Url::parse(link).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https") && url.host().is_some()
+                && url.username().is_empty() && url.password().is_none()
+        })) {
+            return error_to_http_response(&CanonicalError::bad_request("请输入有效的 HTTP 或 HTTPS 卡密购买链接"), Protocol::OpenAiChat);
+        }
     }
     let updated = {
         let mut guard = state.records.write().await;
@@ -13508,6 +13562,9 @@ async fn admin_set_general_settings(
             }
         }
         if let Some(pay) = req.payment {
+            if let Some(link) = pay.redeem_purchase_url {
+                s.payment.redeem_purchase_url = link.trim().to_string();
+            }
             if let Some(v) = pay.enabled {
                 s.payment.enabled = v;
             }
@@ -13706,12 +13763,33 @@ async fn admin_sync_codex_version(
 }
 
 #[derive(Deserialize)]
-struct TestEmailReq {
-    to_email: String,
-    smtp: Option<SmtpUpdateReq>,
+struct EmailPreviewReq {
     template_key: Option<String>,
     subject_override: Option<String>,
     html_override: Option<String>,
+    site_name: Option<String>,
+    contact_text: Option<String>,
+}
+
+async fn admin_preview_smtp_email(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EmailPreviewReq>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    let settings = &state.records.read().await.site_settings;
+    let (subject, html) = render_sample_email(&settings.smtp, &settings.site_name, &settings.contact_text, &req);
+    Json(json!({"subject": subject, "html": html})).into_response()
+}
+
+#[derive(Deserialize)]
+struct TestEmailReq {
+    to_email: String,
+    smtp: Option<SmtpUpdateReq>,
+    #[serde(flatten)]
+    preview: EmailPreviewReq,
 }
 
 async fn admin_test_smtp_email(
@@ -13769,58 +13847,47 @@ async fn admin_test_smtp_email(
         }
     }
 
-    let tpl_key = req
-        .template_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("register_verify");
-    let defaults = crate::smtp::default_email_templates();
-    let tpl = smtp_cfg
-        .email_templates
-        .get(tpl_key)
-        .or_else(|| defaults.get(tpl_key))
-        .cloned()
-        .unwrap_or_else(|| EmailTemplateConfig {
-            subject: smtp_cfg.verify_email_subject.clone(),
-            html: smtp_cfg.verify_email_html_template.clone(),
-        });
-    let raw_subject = req
-        .subject_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&tpl.subject);
-    let raw_html = req
-        .html_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&tpl.html);
-    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let vars = [
-        ("site_name", site_name.as_str()),
-        ("code", "884210"),
-        ("expires_minutes", "15"),
-        ("username", "示例用户"),
-        ("amount", "100.00"),
-        ("balance", "188.50"),
-        ("method", "支付宝扫码"),
-        ("order_no", "PAY202612080001"),
-        ("ip", "203.0.113.88"),
-        ("time", now_str.as_str()),
-        ("contact_text", contact_text.as_str()),
-    ];
-    let subject = crate::smtp::render_template_vars(&format!("[测试邮件] {raw_subject}"), &vars, None);
-    let html_body = crate::smtp::render_template_vars(
-        raw_html,
-        &vars,
-        defaults.get(tpl_key).map(|d| d.html.as_str()),
-    );
+    let (subject, html_body) = render_sample_email(&smtp_cfg, &site_name, &contact_text, &req.preview);
+    let subject = format!("[测试邮件] {subject}");
 
     match crate::smtp::send_smtp_html_email(&smtp_cfg, &req.to_email, &subject, &html_body).await {
         Ok(()) => Json(json!({ "ok": true, "message": "测试邮件已成功发送" })).into_response(),
         Err(e) => error_to_http_response(&CanonicalError::bad_request(e), Protocol::OpenAiChat),
     }
 }
+
+fn render_sample_email(
+    smtp_cfg: &crate::state::SmtpSettings,
+    site_name: &str,
+    contact_text: &str,
+    req: &EmailPreviewReq,
+) -> (String, String) {
+    let tpl_key = req
+        .template_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("register_verify");
+    let site_name = req.site_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(site_name);
+    let contact_text = req.contact_text.as_deref().unwrap_or(contact_text);
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let vars = [
+        ("site_name", site_name),
+        ("code", "884210"),
+        ("expires_minutes", "15"),
+        ("username", "示例用户"),
+        ("amount", "100.00"),
+        ("balance", if tpl_key == crate::smtp::LOW_BALANCE_TEMPLATE { "4.37" } else { "188.50" }),
+        ("threshold", "5.00"),
+        ("method", "支付宝扫码"),
+        ("order_no", "PAY202612080001"),
+        ("ip", "203.0.113.88"),
+        ("time", now_str.as_str()),
+        ("contact_text", contact_text),
+    ];
+    crate::smtp::render_configured_email(smtp_cfg, tpl_key, Some((req.subject_override.as_deref(), req.html_override.as_deref())), &vars)
+}
+
 
 async fn admin_list_risk_blocks(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin(&state, &headers).await {
@@ -14277,7 +14344,7 @@ async fn user_transfer_aff(State(state): State<AppState>, headers: HeaderMap) ->
         }
         let amount = t.aff_balance_nano_cny;
         t.aff_balance_nano_cny = 0;
-        t.balance_nano_cny += amount;
+        t.adjust_balance(amount);
         let new_bal = t.balance_nano_cny;
         let ref_id = format!("aff:{}", Uuid::now_v7());
         guard.balance_ledger.push(crate::state::BalanceLedgerEntry {
@@ -17763,26 +17830,7 @@ async fn user_upsert_account(
         );
     };
 
-    let runtime = UpstreamAccountRuntime {
-        public_only: true,
-        account_id: id.clone(),
-        endpoint: endpoint.clone(),
-        capabilities: req.capabilities.clone(),
-        proxy: resolved_proxy.clone(),
-        profile: req.profile,
-        device: req
-            .device
-            .clone()
-            .unwrap_or_else(|| refract_upstream::transport::DeviceProfile::for_account(&id, req.profile)),
-    };
-    let upstream_models = if !req.upstream_models.is_empty() {
-        req.upstream_models
-    } else {
-        existing
-            .as_ref()
-            .map(|e| e.upstream_models.clone())
-            .unwrap_or_default()
-    };
+    let upstream_models = saved_account_models(req.upstream_models, existing.as_ref());
     let rec = AccountAdminRecord {
         id: id.clone(),
         group_id: String::new(),
@@ -17799,9 +17847,7 @@ async fn user_upsert_account(
         role: req.role,
         priority: req.priority,
         weight: req.weight,
-        concurrency_limit: req.concurrency_limit.unwrap_or_else(|| {
-            existing.as_ref().map_or(Some(DEFAULT_ACCOUNT_CONCURRENCY), |account| account.concurrency_limit)
-        }),
+        concurrency_limit: saved_account_concurrency(req.concurrency_limit, existing.as_ref()),
         responses_websocket: req
             .responses_websocket
             .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.responses_websocket)),
@@ -17870,7 +17916,7 @@ async fn user_upsert_account(
             capabilities: req.capabilities,
             proxy: resolved_proxy,
             profile: req.profile,
-            device: None,
+            device: req.device,
         },
     };
 
@@ -17894,7 +17940,7 @@ async fn user_upsert_account(
         if let Some(credential) = credential {
             state.creds.upsert(id.clone(), credential).await;
         }
-        guard.runtimes.insert(id.clone(), runtime);
+        guard.runtimes.insert(id.clone(), rec.upstream_runtime());
         guard.accounts.insert(id.clone(), rec.clone());
     }
     state.persist_site_state().await;
@@ -19026,6 +19072,8 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
+
+
     #[tokio::test]
     async fn non_ws_get_responses_returns_clear_405_and_self_account_defaults_ws_true() {
         use axum::{body::Body, http::Request};
@@ -19195,6 +19243,125 @@ mod tests {
         .unwrap();
         assert_eq!(bal_val["code"], serde_json::json!(0));
         assert!(bal_val["data"]["remaining"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn group_probe_resolves_mapped_alias_and_does_not_guess_image_model() {
+        use super::*;
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let state = AppState::new_local("probe-test-admin");
+        let mut group: GroupConfig = serde_json::from_value(json!({
+            "id": Uuid::now_v7(), "slug": "probe-alias", "name": "Probe alias",
+            "category": "open_ai", "rate_multiplier_bps": 10000, "restrict_models": true,
+            "supported_models": [], "fallback_protocols": [], "model_mapping": {"client-model": "group-model"}
+        })).unwrap();
+        let id = group.id.clone();
+        state.records.write().await.groups.push(group.clone());
+        let app = build_app(state.clone());
+        let req = Request::builder().method("POST").uri("/admin/accounts")
+            .header("Authorization", "Bearer probe-test-admin")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "group_id": id, "name": "Probe fixture", "role": "primary", "priority": 10,
+                "base_url": "https://example.com", "enabled": false,
+                "credential": {"kind": "api_key", "key": "probe-fixture"},
+                "model_mapping": {"group-model": "provider-model"},
+                "upstream_models": ["provider-model", "gpt-image-1"]
+            }).to_string())).unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let records = state.records.read().await;
+        let account = records.accounts.values().find(|account| account.name == "Probe fixture").unwrap();
+        assert_eq!(group_probe_models_for_account(account, &[group.clone()]), ["provider-model"]);
+        assert_eq!(pick_probe_model_for_bound_groups(account, &[group.clone()], Protocol::OpenAiImage, None, None), None);
+        assert_eq!(pick_probe_model_for_bound_groups(account, &[group.clone()], Protocol::OpenAiChat, None, None).as_deref(), Some("provider-model"));
+        group.model_mapping.clear();
+        assert!(group_probe_models_for_account(account, &[group]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn smtp_preview_uses_escaped_variables_and_balance_defaults() {
+        use super::*;
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+
+        let state = AppState::new_local("preview-test-admin");
+        let app = build_app(state);
+        let request = |authorized: bool| {
+            let mut builder = Request::builder().method("POST").uri("/admin/settings/preview-email")
+                .header("Content-Type", "application/json");
+            if authorized {
+                builder = builder.header("Authorization", "Bearer preview-test-admin");
+            }
+            builder.body(Body::from(json!({
+                "template_key": "low_balance", "site_name": "A < B & C", "html_override": ""
+            }).to_string())).unwrap()
+        };
+        assert!(app.clone().oneshot(request(false)).await.unwrap().status().is_client_error());
+        let response = app.oneshot(request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let preview: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+        let html = preview["html"].as_str().unwrap();
+        assert!(html.contains("A &lt; B &amp; C"));
+        assert!(html.contains("4.37") && html.contains("5.00"));
+    }
+
+    #[tokio::test]
+    async fn balance_alert_settings_and_card_purchase_link_follow_wallet_state() {
+        use super::{AppState, Method, NANO_PER_CNY, Request, StatusCode, Value, build_app, json};
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let state = AppState::new_local("adm-secret");
+        let (session, user, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
+        let app = build_app(state.clone());
+        let request = |method: Method, path: &str, token: &str, body: Value| {
+            Request::builder().method(method).uri(path)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string())).unwrap()
+        };
+        let profile = app.clone().oneshot(request(Method::GET, "/api/user/profile", &session, Value::Null)).await.unwrap();
+        let profile: Value = serde_json::from_slice(&axum::body::to_bytes(profile.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(profile["balance_alert"]["threshold_nano_cny"], 5 * NANO_PER_CNY);
+        assert_eq!(profile["balance_alert"]["enabled"], true);
+
+        for (url, status) in [("javascript:alert(1)", StatusCode::BAD_REQUEST), ("https://cards.example.com/shop", StatusCode::OK)] {
+            let response = app.clone().oneshot(request(Method::PUT, "/admin/settings/general", "adm-secret",
+                json!({"payment": {"redeem_purchase_url": url}}))).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+        let profile = app.clone().oneshot(request(Method::GET, "/api/user/profile", &session, Value::Null)).await.unwrap();
+        let profile: Value = serde_json::from_slice(&axum::body::to_bytes(profile.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(profile["payment_info"]["redeem_purchase_url"], "https://cards.example.com/shop");
+        assert_eq!(profile["payment_info"]["enabled"], false);
+
+        let threshold = 6 * NANO_PER_CNY;
+        for enabled in [false, true] {
+            let response = app.clone().oneshot(request(Method::PUT, "/api/user/balance-alert", &session,
+                json!({"enabled": enabled, "threshold_nano_cny": threshold}))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut guard = state.records.write().await;
+            let tenant = guard.tenants.get_mut(&user.id).unwrap();
+            let desired_balance = threshold - NANO_PER_CNY;
+            tenant.adjust_balance(-NANO_PER_CNY);
+            tenant.adjust_balance(desired_balance - tenant.balance_nano_cny);
+            assert_eq!(tenant.balance_alert.pending_since.is_some(), enabled);
+            if enabled {
+                tenant.balance_alert.notified = true;
+                tenant.balance_alert.pending_since = None;
+                tenant.adjust_balance(-NANO_PER_CNY);
+                assert!(tenant.balance_alert.pending_since.is_none());
+                tenant.adjust_balance(2 * NANO_PER_CNY);
+                assert!(!tenant.balance_alert.notified);
+                tenant.adjust_balance(-NANO_PER_CNY);
+                assert!(tenant.balance_alert.pending_since.is_some());
+            }
+        }
     }
 
     #[tokio::test]

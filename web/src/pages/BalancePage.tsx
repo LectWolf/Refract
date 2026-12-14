@@ -1,6 +1,9 @@
+import { copyTextToClipboard } from '../lib/clipboard';
+import { cnyToNano, nanoToCnyNumber } from '../lib/format';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Bell,
   Check,
   CheckCircle2,
   Clock,
@@ -37,6 +40,7 @@ import {
   getUserAnalytics,
   getUserProfile,
   redeemUserCode,
+  updateUserBalanceAlert,
 } from '../lib/api';
 import { formatCnyShort, formatPercent } from '../lib/format';
 import type {
@@ -46,6 +50,7 @@ import type {
   UserProfileData,
 } from '../lib/types';
 import { FormInput } from '../components/ui/FormField';
+import { Switch } from '../components/ui/Switch';
 
 interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info') => void;
@@ -179,6 +184,9 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   const [loadingBalance, setLoadingBalance] = useState(true);
   const [redeemCode, setRedeemCode] = useState('');
   const [redeeming, setRedeeming] = useState(false);
+  const [alertEnabled, setAlertEnabled] = useState(true);
+  const [alertThreshold, setAlertThreshold] = useState('5');
+  const [savingAlert, setSavingAlert] = useState(false);
 
   const [topupAmount, setTopupAmount] = useState('50');
   const [selectedProvider, setSelectedProvider] = useState('alipay');
@@ -210,6 +218,39 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const balanceAlert = profile?.balance_alert;
+  useEffect(() => {
+    setAlertEnabled(balanceAlert?.enabled ?? true);
+    setAlertThreshold(String(nanoToCnyNumber(balanceAlert?.threshold_nano_cny ?? cnyToNano(5))));
+  }, [balanceAlert?.enabled, balanceAlert?.threshold_nano_cny]);
+
+  async function saveBalanceAlert() {
+    const amount = alertEnabled ? alertThreshold.trim() : String(nanoToCnyNumber(balanceAlert?.threshold_nano_cny ?? cnyToNano(5)));
+    const threshold = Number(amount);
+    if (!/^\d+(\.\d{1,2})?$/.test(amount) || threshold < 0.01 || threshold > 100_000) {
+      onNotify('请输入 ¥0.01 至 ¥100,000 的提醒金额，最多两位小数', 'error');
+      return;
+    }
+    setSavingAlert(true);
+    try {
+      const thresholdNanoCny = cnyToNano(threshold);
+      await updateUserBalanceAlert(alertEnabled, thresholdNanoCny);
+      setProfile((current) => current ? {
+        ...current,
+        balance_alert: {
+          enabled: alertEnabled,
+          threshold_nano_cny: thresholdNanoCny,
+          available: current.balance_alert?.available ?? false,
+        },
+      } : current);
+      onNotify('余额提醒设置已保存', 'success');
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : '保存余额提醒失败', 'error');
+    } finally {
+      setSavingAlert(false);
+    }
+  }
 
   // Render crisp local QR code data URL whenever activeOrder.qr_code updates
   useEffect(() => {
@@ -424,19 +465,27 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
         {/* Card 1: Redeem Code */}
         <div className="surface-card flex flex-col justify-between rounded-2xl p-6 lg:col-span-5">
           <div>
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
                 <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
                   <Gift className="h-4 w-4" />
                 </span>
                 卡密兑换充值
               </div>
-              <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
-                即时核销
-              </span>
+              {payInfo?.redeem_purchase_url && (
+                <a
+                  href={payInfo.redeem_purchase_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-secondary inline-flex h-8 items-center gap-1.5 whitespace-nowrap px-3 text-xs"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  购买卡密
+                </a>
+              )}
             </div>
             <p className="mt-3 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-              输入管理员发放的一次性充值卡密，验证通过后实时充入账号人民币余额并自动记录流水。
+              粘贴卡密，兑换金额会充入账户余额。
             </p>
           </div>
 
@@ -444,11 +493,13 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
             <div className="flex items-center gap-2.5">
               <FormInput
                 value={redeemCode}
+                autoComplete="off"
+                spellCheck={false}
                 onChange={(e) => setRedeemCode(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleRedeem();
                 }}
-                placeholder="RFR-XXXX-XXXX-XXXX"
+                placeholder="粘贴完整卡密"
                 className="input-field font-mono-num h-10.5 min-w-0 flex-1 px-3.5 text-xs tracking-wide"
               />
               <button
@@ -606,6 +657,36 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
           </div>
         </div>
       </div>
+
+      <section className="surface-card space-y-3 rounded-2xl p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+            <Bell className="h-4 w-4 text-emerald-500" />
+            余额邮件提醒
+          </h3>
+          <Switch size="sm" label="余额邮件提醒" checked={alertEnabled} onChange={setAlertEnabled} disabled={!profile || savingAlert} />
+        </div>
+        <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); void saveBalanceAlert(); }}>
+          <label className="min-w-0 text-xs text-neutral-600 dark:text-neutral-300">
+            低于此金额时提醒（元）
+            <FormInput
+              className="input-field mt-1.5 h-9 w-full max-w-48 text-xs"
+              value={alertThreshold}
+              inputMode="decimal"
+              onChange={(event) => setAlertThreshold(event.target.value)}
+              disabled={!alertEnabled || !profile || savingAlert}
+            />
+          </label>
+          <button type="submit" disabled={!profile || savingAlert} className="btn-secondary h-9 px-3 text-xs">
+            {savingAlert ? '保存中…' : '保存提醒'}
+          </button>
+        </form>
+        <p className="text-xs text-neutral-500 dark:text-neutral-400">
+          {balanceAlert && !balanceAlert.available
+            ? '添加账户邮箱且站点配置邮件服务后，即可接收提醒'
+            : '邮件发送到账户邮箱。余额恢复到提醒金额后，下次低于该金额会再次提醒'}
+        </p>
+      </section>
 
       {/* Recharge & Redeem Ledger Table */}
       <div className="surface-card overflow-hidden rounded-2xl">
@@ -833,8 +914,8 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                   <span className="text-neutral-500">商户订单号</span>
                   <button
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(activeOrder.out_trade_no);
+                    onClick={async () => {
+                      if (!await copyTextToClipboard(activeOrder.out_trade_no, () => onNotify('复制订单号失败', 'error'))) return;
                       onNotify('已复制订单号', 'success');
                     }}
                     className="font-mono-num inline-flex items-center gap-1 font-medium text-neutral-700 hover:text-emerald-600 dark:text-neutral-200 dark:hover:text-emerald-400"
@@ -848,8 +929,8 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(activeOrder.qr_code || '');
+                      onClick={async () => {
+                        if (!await copyTextToClipboard(activeOrder.qr_code || '', () => onNotify('复制付款链接失败', 'error'))) return;
                         onNotify('已复制收银付款链接', 'success');
                       }}
                       className="btn-secondary h-8.5 px-3 text-[11px]"

@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, Check, Coins, Copy, Gift, Users } from 'lucide-react';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
@@ -40,9 +41,9 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:5173';
   const inviteUrl = data?.aff_code ? `${origin}/register?aff=${data.aff_code}` : '';
 
-  function copyInviteLink() {
+  async function copyInviteLink() {
     if (!inviteUrl) return;
-    navigator.clipboard.writeText(inviteUrl);
+    if (!await copyTextToClipboard(inviteUrl, () => onNotify('复制邀请链接失败', 'error'))) return;
     setCopied(true);
     onNotify('已复制专属邀请链接', 'success');
     window.setTimeout(() => setCopied(false), 1600);

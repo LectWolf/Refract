@@ -41,80 +41,73 @@ pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Bytes, CanonicalE
         .map_err(|e| CanonicalError::codec(format!("JSON serialization failed: {e}")))
 }
 
+#[derive(Debug)]
+pub struct UpstreamErrorFields {
+    pub message: Option<String>,
+    pub code: Option<String>,
+    pub error_type: Option<String>,
+}
+
+pub fn upstream_error_fields(value: &Value) -> Option<UpstreamErrorFields> {
+    let error = value.get("error")?;
+    if let Some(message) = error.as_str().map(str::trim).filter(|message| !message.is_empty()) {
+        return Some(UpstreamErrorFields { message: Some(message.to_owned()), code: None, error_type: None });
+    }
+    let fields = error.as_object()?;
+    Some(UpstreamErrorFields {
+        message: fields.get("message").or_else(|| fields.get("msg")).and_then(Value::as_str).map(str::to_owned),
+        code: fields.get("code").and_then(|value| {
+            value.as_str().map(str::to_owned).or_else(|| value.as_number().map(ToString::to_string))
+        }),
+        error_type: fields.get("type").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+pub fn is_context_limit_error(message: &str, code: Option<&str>) -> bool {
+    let message = message.to_ascii_lowercase();
+    code.is_some_and(|code| code.eq_ignore_ascii_case("context_length_exceeded"))
+        || [
+            "input is too long", "token context limit", "exceeds the model's", "context length",
+            "context_length", "context window", "maximum context", "maximum prompt length",
+            "prompt is too long", "too many tokens",
+        ].iter().any(|phrase| message.contains(phrase))
+}
+
 /// Parses an upstream JSON `{"error": {...}}` or non-standard gateway error payload if present.
 pub(crate) fn parse_json_error_payload(val: &Value) -> Option<CanonicalError> {
-    if let Some(err_val) = val.get("error") {
-        if let Some(err_str) = err_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(CanonicalError::new(
-                ErrorKind::UpstreamUnavailable,
-                502,
-                err_str.to_string(),
-            ));
-        }
-        if let Some(err_obj) = err_val.as_object() {
-            let message = err_obj
-                .get("message")
-                .or_else(|| err_obj.get("msg"))
-                .and_then(Value::as_str)
-                .unwrap_or("upstream error")
-                .to_string();
-            let err_type = err_obj
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    err_obj
-                        .get("code")
-                        .and_then(Value::as_i64)
-                        .map(|n| n.to_string())
-                });
+    if let Some(UpstreamErrorFields { message, code, error_type: err_type }) = upstream_error_fields(val) {
+        let message = message.unwrap_or_else(|| "upstream error".to_string());
+        let msg_l = message.to_ascii_lowercase();
+        let code_l = code.as_deref().unwrap_or("").to_ascii_lowercase();
+        let kind = match (err_type.as_deref(), code_l.as_str(), msg_l.as_str()) {
+            (Some("rate_limit_error"), _, _) | (_, "rate_limit_exceeded", _) => {
+                ErrorKind::RateLimited
+            }
+            (Some("authentication_error"), _, _) | (_, "invalid_api_key", _) => {
+                ErrorKind::UpstreamAuthExpired
+            }
+            (Some("overloaded_error"), _, _) => ErrorKind::UpstreamUnavailable,
+            (Some("api_error"), _, m) if m.contains("unavailable") => {
+                ErrorKind::UpstreamUnavailable
+            }
+            (Some("invalid_request_error"), _, _)
+            | (_, "context_length_exceeded" | "string_above_max_length" | "content_policy_violation" | "model_not_found" | "invalid_request_error", _) => {
+                ErrorKind::BadRequest
+            }
+            _ if is_context_limit_error(&message, code.as_deref()) => ErrorKind::BadRequest,
+            _ => ErrorKind::UpstreamUnavailable,
+        };
 
-            let msg_l = message.to_ascii_lowercase();
-            let code_l = code.as_deref().unwrap_or("").to_ascii_lowercase();
-            let is_context_or_client_msg = msg_l.contains("input is too long")
-                || msg_l.contains("token context limit")
-                || msg_l.contains("exceeds the model's")
-                || msg_l.contains("context length")
-                || msg_l.contains("context_length")
-                || msg_l.contains("context window")
-                || msg_l.contains("maximum context")
-                || msg_l.contains("maximum prompt length")
-                || msg_l.contains("prompt is too long")
-                || msg_l.contains("too many tokens");
-            let kind = match (err_type.as_deref(), code_l.as_str(), msg_l.as_str()) {
-                (Some("rate_limit_error"), _, _) | (_, "rate_limit_exceeded", _) => {
-                    ErrorKind::RateLimited
-                }
-                (Some("authentication_error"), _, _) | (_, "invalid_api_key", _) => {
-                    ErrorKind::UpstreamAuthExpired
-                }
-                (Some("overloaded_error"), _, _) => ErrorKind::UpstreamUnavailable,
-                (Some("api_error"), _, m) if m.contains("unavailable") => {
-                    ErrorKind::UpstreamUnavailable
-                }
-                (Some("invalid_request_error"), _, _)
-                | (_, "context_length_exceeded" | "string_above_max_length" | "content_policy_violation" | "model_not_found" | "invalid_request_error", _) => {
-                    ErrorKind::BadRequest
-                }
-                _ if is_context_or_client_msg => ErrorKind::BadRequest,
-                _ => ErrorKind::UpstreamUnavailable,
-            };
+        let status = match kind {
+            ErrorKind::BadRequest => 400,
+            ErrorKind::UpstreamAuthExpired => 401,
+            ErrorKind::RateLimited => 429,
+            _ => 502,
+        };
 
-            let status = match kind {
-                ErrorKind::BadRequest => 400,
-                ErrorKind::UpstreamAuthExpired => 401,
-                ErrorKind::RateLimited => 429,
-                _ => 502,
-            };
-
-            return Some(
-                CanonicalError::new(kind, status, message).with_upstream_meta(code, err_type, None),
-            );
-        }
+        return Some(
+            CanonicalError::new(kind, status, message).with_upstream_meta(code, err_type, None),
+        );
     }
 
     let has_standard_payload = val.get("choices").is_some()

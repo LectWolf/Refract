@@ -1,6 +1,7 @@
+import { useAnchoredMenu } from './useAnchoredMenu';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, ChevronDown, Search } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { FormInput } from './FormField';
 
@@ -51,15 +52,7 @@ export function Select({
   const [query, setQuery] = useState('');
   const [filterGroup, setFilterGroup] = useState('');
   const [filterOpen, setFilterOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
-  const [pos, setPos] = useState<{ top: number; left: number; width: number }>({
-    top: -9999,
-    left: -9999,
-    width: 200,
-  });
 
   const selected = options.find((o) => o.value === value);
   const selectedGroup = filterGroups?.find((group) => group.value === filterGroup);
@@ -82,63 +75,14 @@ export function Select({
 
   const visibleOptions = filterOpen ? filterGroups ?? [] : filteredOptions;
 
-  const updatePos = useCallback(() => {
-    const tr = triggerRef.current;
-    if (!tr) return;
-    const rect = tr.getBoundingClientRect();
-    const estHeight = Math.min(visibleOptions.length * 40 + (searchable ? 58 : 16), 310);
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const openUp = spaceBelow < estHeight && rect.top > estHeight;
-    const top = openUp ? Math.max(8, rect.top - estHeight - 6) : rect.bottom + 6;
-    const minW = menuMinWidth ?? (fitWidth ? 160 : 200);
-    const width = Math.min(Math.max(rect.width, minW), window.innerWidth - 16);
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    setPos({ top, left, width });
-  }, [visibleOptions.length, fitWidth, menuMinWidth, searchable]);
-
+  const close = useCallback(() => setOpen(false), []);
+  const { triggerRef, menuRef, searchRef, pos } = useAnchoredMenu(open, close, Math.min(visibleOptions.length * 40 + (searchable ? 58 : 16), 310), menuMinWidth ?? (fitWidth ? 160 : 200), searchable);
   useEffect(() => {
     if (!open) {
       setQuery('');
       setFilterGroup('');
       setFilterOpen(false);
-      return;
     }
-    if (searchable) {
-      const id = window.setTimeout(() => searchInputRef.current?.focus(), 30);
-      return () => window.clearTimeout(id);
-    }
-  }, [open, searchable]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    updatePos();
-    const onResizeOrScroll = () => updatePos();
-    window.addEventListener('scroll', onResizeOrScroll, true);
-    window.addEventListener('resize', onResizeOrScroll);
-    return () => {
-      window.removeEventListener('scroll', onResizeOrScroll, true);
-      window.removeEventListener('resize', onResizeOrScroll);
-    };
-  }, [open, updatePos]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
-        return;
-      }
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
   }, [open]);
 
   const heightCls =
@@ -197,16 +141,17 @@ export function Select({
                   top: pos.top,
                   left: pos.left,
                   width: pos.width,
+                  maxHeight: Math.min(pos.maxHeight, 320),
                   zIndex: 100,
                 }}
-                className="flex max-h-80 flex-col overflow-hidden rounded-xl border border-neutral-200/90 bg-white/98 shadow-xl shadow-black/10 backdrop-blur-xl dark:border-white/10 dark:bg-[#16161A]/98 dark:shadow-black/60"
+                className="flex flex-col overflow-hidden rounded-xl border border-neutral-200/90 bg-white/98 shadow-xl shadow-black/10 backdrop-blur-xl dark:border-white/10 dark:bg-[#16161A]/98 dark:shadow-black/60"
               >
                 {searchable && (
                   <div className="flex shrink-0 items-center gap-2 border-b border-neutral-200/80 bg-white/98 p-2 dark:border-white/10 dark:bg-[#16161A]/98">
                     <div className="relative min-w-0 flex-1">
                       <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
                       <FormInput
-                        ref={searchInputRef}
+                        ref={searchRef}
                         type="text"
                         value={query}
                         onChange={(e) => {

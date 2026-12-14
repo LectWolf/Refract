@@ -1,3 +1,6 @@
+import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
+import type { OAuthTokenExchangeResult } from '../lib/api';
+import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import { accountBlockTimes, useAccountStatusClock } from '../lib/accountStatus';
@@ -466,10 +469,10 @@ export function ChannelsPage({
   // Step 2 OAuth PKCE state
   const [oauthGenerating, setOauthGenerating] = useState(false);
   const [oauthExchanging, setOauthExchanging] = useState(false);
-  const [oauthSessionId, setOauthSessionId] = useState('');
-  const [oauthAuthUrl, setOauthAuthUrl] = useState('');
-  const oauthDraftGeneration = useRef(0);
-  const [oauthCallbackInput, setOauthCallbackInput] = useState('');
+  const {
+    oauthSessionId, oauthAuthUrl, oauthCallbackInput, setOauthCallbackInput,
+    invalidateOAuthLink, applyOAuthLink, runOAuthRequest,
+  } = useOAuthDraft((message) => onNotify(message, 'error'));
 
   const [aProxyId, setAProxyId] = useState('');
   const [aResponsesWs, setAResponsesWs] = useState(false);
@@ -769,12 +772,7 @@ export function ChannelsPage({
     );
   }, [accounts, query, ownerFilter, platformFilter, groupFilter, statusFilter, pending, statusNow]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedAccounts = useMemo(
-    () => filteredAccounts.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filteredAccounts, safePage, pageSize],
-  );
+  const { totalPages, safePage, items: pagedAccounts } = paginate(filteredAccounts, page, pageSize);
 
   useEffect(() => {
     setPage(1);
@@ -822,10 +820,7 @@ export function ChannelsPage({
   }, [parsedImportItems]);
 
   function clearOAuthLink() {
-    oauthDraftGeneration.current += 1;
-    setOauthSessionId('');
-    setOauthAuthUrl('');
-    setOauthCallbackInput('');
+    invalidateOAuthLink();
     setOauthGenerating(false);
     setOauthExchanging(false);
   }
@@ -1313,29 +1308,34 @@ export function ChannelsPage({
     }
   }
 
+  function applyOAuthToken(token: OAuthTokenExchangeResult, keepAccountId = false) {
+    const fields = oauthTokenFields(token);
+    setAOauthAccess(fields.access);
+    setAOauthRefresh(fields.refresh);
+    setAOauthExpiresAt(fields.expiresAt);
+    if (!keepAccountId) setAOauthAccountId(fields.accountId);
+    setAOauthTokenUrl(fields.tokenUrl);
+    setAOauthClientId(fields.clientId);
+    setAOauthEmail(fields.email);
+    setAOauthPlanType(fields.planType);
+    setAOauthSubExpiresAt(fields.subscriptionExpiresAt);
+    setAOauthProjectId(fields.projectId);
+  }
+
   async function handleGenerateOAuthLink() {
     clearOAuthLink();
-    const generation = oauthDraftGeneration.current;
-    setOauthGenerating(true);
-    try {
-      const res = await generateOAuthUrl({
+    await runOAuthRequest(setOauthGenerating, () => generateOAuthUrl({
         platform: aPlatform,
         mode: 'oauth',
         proxy_id: aProxyId || null,
-      });
-      if (generation !== oauthDraftGeneration.current) return;
-      setOauthSessionId(res.session_id);
-      setOauthAuthUrl(res.auth_url);
+      }), (res) => {
+      applyOAuthLink(res);
       setAOauthTokenUrl(res.token_url);
       setAOauthClientId(res.client_id);
       if (res.default_base_url && !editingAccId) {
         setABaseUrl(res.default_base_url);
       }
-    } catch (e) {
-      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (generation === oauthDraftGeneration.current) setOauthGenerating(false);
-    }
+    });
   }
 
   async function handleExchangeRefreshTokenDraft() {
@@ -1343,34 +1343,17 @@ export function ChannelsPage({
       onNotify('请先输入 Refresh Token', 'error');
       return;
     }
-    const generation = oauthDraftGeneration.current;
-    setOauthExchanging(true);
-    try {
-      const tok = await refreshOAuthToken({
+    await runOAuthRequest(setOauthExchanging, () => refreshOAuthToken({
         platform: aPlatform,
         refresh_token: aOauthRefresh.trim(),
         proxy_id: aProxyId || null,
-      });
-      if (generation !== oauthDraftGeneration.current) return;
-      setAOauthAccess(tok.access_token);
-      setAOauthRefresh(tok.refresh_token);
-      setAOauthExpiresAt(tok.expires_at_epoch_secs);
-      setAOauthTokenUrl(tok.token_url);
-      setAOauthClientId(tok.client_id);
-      setAOauthAccountId(tok.account_id || '');
-      setAOauthEmail(tok.email || '');
-      setAOauthPlanType(tok.plan_type || '');
-      setAOauthSubExpiresAt(tok.subscription_expires_at ?? null);
-      setAOauthProjectId(tok.project_id || '');
+      }), (tok) => {
+      applyOAuthToken(tok);
       if (tok.default_base_url && !editingAccId) {
         setABaseUrl(tok.default_base_url);
       }
       onNotify('Refresh Token 兑换成功，点击保存渠道即可完成入库', 'success');
-    } catch (e) {
-      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (generation === oauthDraftGeneration.current) setOauthExchanging(false);
-    }
+    });
   }
 
   async function handleExchangeAndSave() {
@@ -1378,30 +1361,19 @@ export function ChannelsPage({
       onNotify('请完成网页授权后粘贴回调 URL 或 Code', 'error');
       return;
     }
-    const generation = oauthDraftGeneration.current;
-    setOauthExchanging(true);
-    try {
-      const tok = await exchangeOAuthCode({
+    await runOAuthRequest(setOauthExchanging, () => exchangeOAuthCode({
         session_id: oauthSessionId,
         callback_input: oauthCallbackInput.trim(),
-      });
-      if (generation !== oauthDraftGeneration.current) return;
+      }), async (tok, isCurrent) => {
       if (reauthorizing && editingAccId) {
         await replaceAccountOAuth(editingAccId, selectedTypeSpec.oauthProvider ?? 'chat_gpt_codex', tok);
+        if (!isCurrent()) return;
         setModalOpen(false);
         onNotify('渠道已重新授权', 'success');
         onRefresh();
         return;
       }
-      setAOauthAccess(tok.access_token);
-      setAOauthRefresh(tok.refresh_token);
-      setAOauthExpiresAt(tok.expires_at_epoch_secs);
-      setAOauthTokenUrl(tok.token_url);
-      setAOauthClientId(tok.client_id);
-      setAOauthEmail(tok.email || '');
-      setAOauthPlanType(tok.plan_type || '');
-      setAOauthSubExpiresAt(tok.subscription_expires_at ?? null);
-      setAOauthProjectId(tok.project_id || '');
+      applyOAuthToken(tok, true);
       if (tok.default_base_url && !editingAccId) {
         setABaseUrl(tok.default_base_url);
       }
@@ -1423,11 +1395,7 @@ export function ChannelsPage({
           device_arch: tok.device_arch ?? null,
         },
       });
-    } catch (e) {
-      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (generation === oauthDraftGeneration.current) setOauthExchanging(false);
-    }
+    });
   }
 
   async function runOAuthAction(item: AccountWithHealth, refreshToken: boolean) {

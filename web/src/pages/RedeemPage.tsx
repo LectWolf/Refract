@@ -1,3 +1,5 @@
+import { copyTextToClipboard } from '../lib/clipboard';
+import { paginate } from '../lib/pagination';
 import { useState } from 'react';
 import { Copy, Plus, QrCode, Ticket } from 'lucide-react';
 import { Dialog } from '../components/ui/Dialog';
@@ -21,9 +23,7 @@ export function RedeemPage({ redeemCodes, onRefresh, onNotify }: Props) {
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const totalPages = Math.max(1, Math.ceil(redeemCodes.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedCodes = redeemCodes.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const { totalPages, safePage, items: pagedCodes } = paginate(redeemCodes, page, pageSize);
 
   async function handleGenerateCodes() {
     try {
@@ -73,8 +73,8 @@ export function RedeemPage({ redeemCodes, onRefresh, onNotify }: Props) {
             </span>
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(generatedCodes.join('\n'));
+              onClick={async () => {
+                if (!await copyTextToClipboard(generatedCodes.join('\n'), () => onNotify('复制卡密失败', 'error'))) return;
                 onNotify('已复制全部生成卡密', 'success');
               }}
               className="btn-secondary h-8 px-3 text-xs"
@@ -204,6 +204,7 @@ export function RedeemPage({ redeemCodes, onRefresh, onNotify }: Props) {
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">前缀</label>
               <FormInput
                 value={prefix}
+                maxLength={16}
                 onChange={(e) => setPrefix(e.target.value)}
                 className="input-field font-mono-num h-10 px-3 text-sm"
               />

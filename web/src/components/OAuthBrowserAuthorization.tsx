@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { useId } from 'react';
 import { Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import { FormTextarea } from './ui/FormField';
@@ -24,11 +25,8 @@ export function OAuthBrowserAuthorization({
   const callbackId = useId();
 
   async function copyAuthorizationUrl() {
-    try {
-      await navigator.clipboard.writeText(authorizationUrl);
+    if (await copyTextToClipboard(authorizationUrl, () => onNotify('复制失败，可右键点击授权页链接并复制地址', 'error'))) {
       onNotify('授权链接已复制', 'success');
-    } catch {
-      onNotify('复制失败，可右键点击授权页链接并复制地址', 'error');
     }
   }
 

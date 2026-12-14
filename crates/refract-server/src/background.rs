@@ -20,6 +20,94 @@ pub fn spawn_group_picker_cache_loop(state: AppState) {
     crate::group_cache::spawn_refresh(state);
 }
 
+pub fn spawn_low_balance_email_loop(state: AppState) {
+    use futures_util::StreamExt;
+    use crate::smtp::{LOW_BALANCE_TEMPLATE, balance_email_amount};
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let (smtp, site_name, contact_text, mut pending) = {
+                let guard = state.records.read().await;
+                if guard.site_settings.smtp.host.trim().is_empty() {
+                    continue;
+                }
+                let pending = guard.tenants.values().filter_map(|tenant| {
+                    let alert = &tenant.balance_alert;
+                    let since = alert.pending_since?;
+                    let email = tenant.email.as_ref().filter(|email| email.contains('@'))?;
+                    (since <= Utc::now() && tenant.active && alert.enabled && !alert.notified
+                        && tenant.balance_nano_cny < alert.threshold_nano_cny)
+                        .then(|| (since, tenant.id, email.clone(), tenant.username.clone(),
+                            alert.threshold_nano_cny))
+                }).collect::<Vec<_>>();
+                if pending.is_empty() {
+                    continue;
+                }
+                (guard.site_settings.smtp.clone(), guard.site_settings.site_name.clone(),
+                    guard.site_settings.contact_text.clone(), pending)
+            };
+            pending.sort_unstable_by_key(|(since, id, ..)| (*since, *id));
+            let results = futures_util::stream::iter(pending.into_iter().take(24))
+                .map(|(since, id, email, username, threshold)| {
+                    let state = &state;
+                    let smtp = &smtp;
+                    let site_name = &site_name;
+                    let contact_text = &contact_text;
+                    async move {
+                        let balance = {
+                            let guard = state.records.read().await;
+                            let Some(tenant) = guard.tenants.get(&id).filter(|tenant| {
+                                tenant.active && tenant.email.as_ref() == Some(&email)
+                                    && tenant.balance_alert.enabled
+                                    && tenant.balance_alert.pending_since == Some(since)
+                                    && tenant.balance_alert.threshold_nano_cny == threshold
+                                    && tenant.balance_nano_cny < threshold
+                            }) else {
+                                return false;
+                            };
+                            tenant.balance_nano_cny
+                        };
+                        let balance = balance_email_amount(balance);
+                        let threshold_cny = balance_email_amount(threshold);
+                        let vars = [
+                            ("site_name", site_name.as_str()),
+                            ("username", username.as_str()),
+                            ("balance", balance.as_str()),
+                            ("threshold", threshold_cny.as_str()),
+                            ("contact_text", contact_text.as_str()),
+                        ];
+                        let (subject, html) = crate::smtp::render_configured_email(smtp, LOW_BALANCE_TEMPLATE, None, &vars);
+                        let sent = crate::smtp::send_smtp_html_email(smtp, &email, &subject, &html).await.is_ok();
+                        if !sent {
+                            warn!(tenant_id = %id, "Failed to send low balance reminder");
+                        }
+                        let mut guard = state.records.write().await;
+                        if let Some(tenant) = guard.tenants.get_mut(&id)
+                            && tenant.balance_alert.pending_since == Some(since)
+                            && tenant.balance_alert.threshold_nano_cny == threshold
+                            && tenant.email.as_ref() == Some(&email)
+                        {
+                            tenant.balance_alert.notified = sent;
+                            tenant.balance_alert.pending_since =
+                                (!sent).then(|| Utc::now() + chrono::Duration::minutes(5));
+                            return true;
+                        }
+                        false
+                    }
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+            if results.into_iter().any(|changed| changed) {
+                state.persist_site_state().await;
+            }
+        }
+    });
+}
+
 /// Refreshes OAuth tokens ahead of expiry so a request never starts inside the
 /// last five minutes of a token's life. Matches LinkSyncx's background
 /// `token_refresh_service` structure, but keeps the shared 5-minute window:
@@ -502,6 +590,75 @@ pub fn spawn_managed_clash_loop(state: AppState) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn low_balance_reminder_sends_to_account_email() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use refract_store::NANO_PER_CNY;
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mail = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut smtp = BufReader::new(socket);
+            smtp.get_mut().write_all(b"220 local SMTP\r\n").await.unwrap();
+            for (prefix, response) in [
+                ("EHLO ", "250 local SMTP\r\n"),
+                ("MAIL FROM:<sender@example.com>", "250 OK\r\n"),
+                ("RCPT TO:<recipient@example.com>", "250 OK\r\n"),
+                ("DATA", "354 Send data\r\n"),
+            ] {
+                let mut line = String::new();
+                smtp.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(prefix), "{line}");
+                smtp.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+            let mut message = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(smtp.read_line(&mut line).await.unwrap(), 0);
+                if line == ".\r\n" {
+                    break;
+                }
+                message.push_str(&line);
+            }
+            smtp.get_mut().write_all(b"250 Message queued\r\n").await.unwrap();
+            let mut quit = String::new();
+            smtp.read_line(&mut quit).await.unwrap();
+            smtp.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+            let (_, body) = message.split_once("\r\n\r\n").unwrap();
+            let decoded = STANDARD.decode(body.lines().collect::<String>()).unwrap();
+            String::from_utf8(decoded).unwrap()
+        });
+
+        let state = AppState::new_local("adm");
+        let tenant_id = {
+            let mut guard = state.records.write().await;
+            let smtp = &mut guard.site_settings.smtp;
+            smtp.host = "127.0.0.1".into();
+            smtp.port = port;
+            smtp.from_email = "sender@example.com".into();
+            smtp.tls_mode = "none".into();
+            let tenant = guard.tenants.values_mut().next().unwrap();
+            tenant.email = Some("recipient@example.com".into());
+            tenant.balance_nano_cny = 6 * NANO_PER_CNY;
+            tenant.adjust_balance(-2 * NANO_PER_CNY);
+            tenant.id
+        };
+        spawn_low_balance_email_loop(state.clone());
+        let body = tokio::time::timeout(Duration::from_secs(3), mail).await.unwrap().unwrap();
+        assert!(body.contains("当前可用余额") && body.contains("¥4.00</td>"), "{body}");
+        assert!(body.contains("提醒金额") && body.contains("¥5.00</td>"), "{body}");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state.records.read().await.tenants[&tenant_id].balance_alert.notified {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    }
 
     #[test]
     fn picks_highest_stable_rust_v_release_ignoring_prerelease_draft_and_other_tags() {

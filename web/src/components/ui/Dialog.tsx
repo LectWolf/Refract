@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useId, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 interface DialogProps {
@@ -24,13 +24,14 @@ export function Dialog({
   noPadding = false,
   children,
 }: DialogProps) {
+  const titleId = useId();
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented) onClose();
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
   if (typeof document === 'undefined') return null;
@@ -48,6 +49,10 @@ export function Dialog({
             className="fixed inset-0 bg-black/50 backdrop-blur-xs dark:bg-black/70"
           />
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={hideHeader ? undefined : titleId}
+            aria-label={hideHeader ? title || undefined : undefined}
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -59,7 +64,7 @@ export function Dialog({
             {!hideHeader && (
               <div className="mb-4 flex shrink-0 items-start justify-between gap-4">
                 <div className="min-w-0 wrap-anywhere">
-                  <h4 className="text-base font-semibold text-neutral-900 dark:text-neutral-50">
+                  <h4 id={titleId} className="text-base font-semibold text-neutral-900 dark:text-neutral-50">
                     {title}
                   </h4>
                   {description && (

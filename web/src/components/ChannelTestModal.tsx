@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { CheckCircle2, Copy, Info, Loader2, Play, RefreshCw, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ModelIcon } from './ModelIcon';
@@ -112,11 +113,8 @@ export function ChannelTestModal({
       : tab === 'chat' || tab === 'model' ? chatProto : tab;
 
   const handleCopyOutput = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextToClipboard(text, () => onNotify?.('复制失败，请选中文本后手动复制', 'error'))) {
       onNotify?.('已复制回复', 'success');
-    } catch {
-      onNotify?.('复制失败，请选中文本后手动复制', 'error');
     }
   };
 

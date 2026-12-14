@@ -25,6 +25,7 @@ import type {
   LoginResponse,
   ManagedProxyRecord,
   ModelPriceRule,
+  OriginalPriceDisplay,
   OverviewData,
   PanelRateLimitSettings,
   PaymentOrderRecord,
@@ -373,6 +374,15 @@ export function getPublicCatalog(force = false): Promise<PublicCatalog> {
     });
   catalogRequest = request;
   return request;
+}
+
+export interface ModelTokenEstimate {
+  million_tokens_per_yuan: number;
+  requests: number;
+}
+
+export function getModelTokenEstimates(signal: AbortSignal) {
+  return apiFetch<{ items: Record<string, ModelTokenEstimate> }>('/api/public/model-token-estimates', { signal }, 'none');
 }
 
 export async function listUserKeys(): Promise<{
@@ -1086,6 +1096,16 @@ export async function upsertPrice(rule: ModelPriceRule): Promise<ModelPriceRule>
   });
 }
 
+export async function updateOriginalPriceDisplay(id: string, display: OriginalPriceDisplay): Promise<ModelPriceRule> {
+  const rule = await apiFetch<ModelPriceRule>(`/admin/prices/${encodeURIComponent(id)}/original-price-display`, {
+    method: 'PUT',
+    body: JSON.stringify(display),
+  });
+  catalogRequest = undefined;
+  catalogSnapshot = undefined;
+  return rule;
+}
+
 export async function deletePrice(modelId: string): Promise<void> {
   await apiFetch(`/admin/prices/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
 }
@@ -1269,12 +1289,23 @@ export async function syncCodexClientVersion(): Promise<{
   });
 }
 
-export async function testSmtpEmail(payload: {
-  to_email: string;
-  smtp?: Partial<SmtpSettings>;
+export interface EmailPreviewInput {
   template_key?: string;
   subject_override?: string;
   html_override?: string;
+  site_name?: string;
+  contact_text?: string;
+}
+
+export function previewEmail(payload: EmailPreviewInput, signal: AbortSignal) {
+  return apiFetch<{ subject: string; html: string }>('/admin/settings/preview-email', {
+    method: 'POST', body: JSON.stringify(payload), signal,
+  });
+}
+
+export async function testSmtpEmail(payload: EmailPreviewInput & {
+  to_email: string;
+  smtp?: Partial<SmtpSettings>;
 }): Promise<{ ok: boolean; message: string }> {
   return apiFetch('/admin/settings/test-email', {
     method: 'POST',
@@ -1451,6 +1482,13 @@ export async function refreshClashSubscription(id: string): Promise<ClashSubscri
 
 export async function getUserProfile(): Promise<UserProfileData> {
   return apiFetch('/api/user/profile', {}, 'user');
+}
+
+export function updateUserBalanceAlert(enabled: boolean, thresholdNanoCny: number): Promise<{ ok: boolean }> {
+  return apiFetch('/api/user/balance-alert', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled, threshold_nano_cny: thresholdNanoCny }),
+  }, 'user');
 }
 
 export function getWalletSummary(): Promise<{ balance_nano_cny: number; today_nano_cny: number }> {

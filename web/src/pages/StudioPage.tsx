@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   AlertCircle,
   ArrowRight,
@@ -3070,8 +3071,8 @@ export function StudioPage({ notify }: Props) {
                     <Tooltip content="复制提示词">
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(lightboxWork.prompt);
+                        onClick={async () => {
+                          if (!await copyTextToClipboard(lightboxWork.prompt)) return;
                           setCopiedPrompt(true);
                           window.setTimeout(() => setCopiedPrompt(false), 1800);
                         }}

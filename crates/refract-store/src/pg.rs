@@ -300,10 +300,10 @@ impl PgStore {
         mut visit: impl FnMut(GroupMonitorLog),
     ) -> Result<(), CanonicalError> {
         let mut rows = sqlx::query_as::<_, GroupMonitorLog>(
-            "SELECT group_id, account_id, is_self_account, created_at, status_code, error_kind, \
-                    COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message, \
-                    COALESCE(cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens \
-                        + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0) AS cache_hit_rate, ttft_ms \
+            "SELECT group_id, account_id, is_self_account, created_at, status_code, error_kind,
+                    COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message,
+                    COALESCE(cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens
+                        + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0) AS cache_hit_rate, ttft_ms
              FROM request_logs WHERE created_at >= $1 AND created_at < $2",
         ).bind(start).bind(end).fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(pg_err)? {
@@ -318,17 +318,19 @@ impl PgStore {
         end: DateTime<Utc>,
         min_hit_rate: f64,
     ) -> Result<Vec<GroupCacheMinute>, CanonicalError> {
-        sqlx::query_as(
-            "SELECT group_id, floor(extract(epoch FROM created_at) / 60)::bigint AS minute,
+        use crate::usage_report::EVENT_TIME;
+        let query = format!(
+            "SELECT group_id, floor(extract(epoch FROM {EVENT_TIME}) / 60)::bigint AS minute,
                     COUNT(*) AS requests, SUM(cache_hit_rate * 100) AS hit_sum
              FROM request_logs
-             WHERE created_at >= $1 AND created_at < $2 AND NOT is_self_account
+             WHERE created_at >= $1 AND {EVENT_TIME} >= $1 AND {EVENT_TIME} < $2 AND NOT is_self_account
                AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
                AND cache_hit_rate >= $3
                AND (uncached_input_tokens > 0 OR cache_read_tokens > 0
                     OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0)
              GROUP BY group_id, minute",
-        )
+        );
+        sqlx::query_as(&query)
         .bind(start)
         .bind(end)
         .bind(min_hit_rate)
@@ -575,6 +577,10 @@ impl PgStore {
                 .get("flex_tier_multiplier_bps")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok());
+            let original_price_display = price_config
+                .as_object_mut()
+                .and_then(|obj| obj.remove("original_price_display"))
+                .and_then(|value| serde_json::from_value(value).ok());
             if let Ok(mode) = serde_json::from_value::<PricingMode>(price_config) {
                 catalog.upsert(ModelPriceRule {
                     id,
@@ -582,6 +588,7 @@ impl PgStore {
                     name,
                     enabled,
                     mode,
+                    original_price_display,
                     model_aliases,
                     group_ids,
                     usage_scope,
@@ -616,6 +623,13 @@ impl PgStore {
             }
             if let Some(multiplier) = rule.flex_tier_multiplier_bps {
                 obj.insert("flex_tier_multiplier_bps".into(), multiplier.into());
+            }
+            if let Some(display) = rule.original_price_display {
+                obj.insert(
+                    "original_price_display".into(),
+                    serde_json::to_value(display)
+                        .map_err(|e| CanonicalError::codec(format!("failed serializing original price display: {e}")))?,
+                );
             }
             obj.insert(
                 "model_id".into(),

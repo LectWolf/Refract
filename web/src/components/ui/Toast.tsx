@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../../lib/clipboard';
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, Check, CheckCircle2, Copy, Eye, Info, RotateCcw, X } from 'lucide-react';
@@ -200,8 +201,8 @@ export function ToastViewport({ items, onDismiss }: ToastViewportProps) {
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(detailState.detail);
+                onClick={async () => {
+                  if (!await copyTextToClipboard(detailState.detail)) return;
                   setCopiedDetail(true);
                   setTimeout(() => setCopiedDetail(false), 1800);
                 }}

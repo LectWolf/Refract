@@ -1,3 +1,4 @@
+import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import {
@@ -19,7 +20,7 @@ import { Dialog } from '../components/ui/Dialog';
 import { Checkbox } from '../components/ui/Checkbox';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
-import { deletePrice, normalizeErrorMessage, upsertPrice } from '../lib/api';
+import { deletePrice, normalizeErrorMessage, updateOriginalPriceDisplay, upsertPrice } from '../lib/api';
 import { cnyToNano, formatCnyShort, formatCnySmartNumber, nanoToCnyNumber } from '../lib/format';
 import {
   formatContextThreshold,
@@ -32,6 +33,7 @@ import type {
   ContextLengthTier,
   GroupConfig,
   ModelPriceRule,
+  OriginalPriceDisplay,
   TimeWindowMultiplier,
 } from '../lib/types';
 import { FormInput } from '../components/ui/FormField';
@@ -80,6 +82,31 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingPrimaryModelId, setEditingPrimaryModelId] = useState<string | null>(null);
+  const [displayRule, setDisplayRule] = useState<ModelPriceRule | null>(null);
+  const [displayCurrency, setDisplayCurrency] = useState<OriginalPriceDisplay['currency']>('cny');
+  const [savingDisplay, setSavingDisplay] = useState(false);
+
+  function openOriginalPriceDisplay(rule: ModelPriceRule) {
+    setDisplayRule(rule);
+    setDisplayCurrency(rule.original_price_display?.currency ?? 'cny');
+  }
+
+  async function saveOriginalPriceDisplay() {
+    if (!displayRule || savingDisplay) return;
+    setSavingDisplay(true);
+    try {
+      await updateOriginalPriceDisplay(displayRule.id || displayRule.model_id, {
+        currency: displayCurrency,
+      });
+      setDisplayRule(null);
+      onNotify('原价币种已保存', 'success');
+      onRefresh();
+    } catch (error) {
+      onNotify(normalizeErrorMessage((error as Error).message), 'error');
+    } finally {
+      setSavingDisplay(false);
+    }
+  }
 
   const [ruleName, setRuleName] = useState('');
   const [usageScope, setUsageScope] = useState<'both' | 'user' | 'upstream'>('both');
@@ -123,12 +150,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
   }, [pendingDeleteRuleId]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const totalPages = Math.max(1, Math.ceil(prices.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedPrices = useMemo(
-    () => prices.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [prices, safePage, pageSize],
-  );
+  const { totalPages, safePage, items: pagedPrices } = paginate(prices, page, pageSize);
 
   const discoveredModels = useMemo(() => {
     const set = new Set<string>();
@@ -902,6 +924,11 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                               <Pencil className="h-3.5 w-3.5" />
                               编辑
                             </button>
+                            {p.mode.mode !== 'per_image' && p.usage_scope !== 'upstream' && (
+                              <button type="button" onClick={() => openOriginalPriceDisplay(p)} className="btn-secondary h-8 px-2.5 text-xs">
+                                原价币种
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -1019,6 +1046,11 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                           <Pencil className="h-3 w-3" />
                           编辑
                         </button>
+                        {p.mode.mode !== 'per_image' && p.usage_scope !== 'upstream' && (
+                          <button type="button" onClick={() => openOriginalPriceDisplay(p)} className="btn-secondary h-7 px-2 text-[11px]">
+                            原价币种
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1676,6 +1708,27 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
             <button type="button" onClick={handleSave} className="btn-primary h-9 px-4 text-xs">
               保存定价规则
             </button>
+          </div>
+        </div>
+      </Dialog>
+      <Dialog
+        open={displayRule !== null}
+        onClose={() => { if (!savingDisplay) setDisplayRule(null); }}
+        title="原价币种"
+        description={displayRule?.name?.trim() || displayRule?.model_id}
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-4 text-xs">
+          <SegmentedControl
+            layoutId="original-price-display-currency"
+            value={displayCurrency}
+            onChange={(currency) => setDisplayCurrency(currency as OriginalPriceDisplay['currency'])}
+            options={[{ value: 'cny', label: '人民币 ¥' }, { value: 'usd', label: '美元 $' }]}
+          />
+          <p className="text-neutral-500 dark:text-neutral-400">划线原价沿用定价数字，只切换货币符号。实际扣费按人民币及所设倍率计算。</p>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn-secondary h-9 px-3" disabled={savingDisplay} onClick={() => setDisplayRule(null)}>取消</button>
+            <button type="button" className="btn-primary h-9 px-3" disabled={savingDisplay} onClick={() => void saveOriginalPriceDisplay()}>{savingDisplay ? '保存中…' : '保存'}</button>
           </div>
         </div>
       </Dialog>

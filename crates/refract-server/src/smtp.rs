@@ -10,6 +10,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 use crate::state::{EmailTemplateConfig, SmtpSettings};
+use refract_store::NANO_PER_CNY;
 
 /// Default responsive HTML verification email template supporting `{{site_name}}`,
 /// `{{code}}`, `{{expires_minutes}}`, and `{{contact_text}}` placeholders.
@@ -120,12 +121,47 @@ pub fn default_password_reset_html_template() -> String {
 }
 
 pub fn default_recharge_success_html_template() -> String {
+    billing_email_html(
+        "充值到账通知",
+        "BILLING RECEIPT",
+        "充值已成功到账",
+        r#"你好 <strong style="color:#e4e4e7;">{{username}}</strong>，您的账号已完成入账，明细如下："#,
+        &[
+            ("充值金额", "+¥{{amount}}"),
+            ("当前可用余额", "¥{{balance}}"),
+            ("充值方式", "{{method}}"),
+            ("流水凭证", "{{order_no}}"),
+            ("到账时间", "{{time}}"),
+        ],
+        "感谢使用 {{site_name}}，如有疑问请随时联系管理员。",
+    )
+}
+
+fn billing_email_html(
+    title: &str,
+    badge: &str,
+    heading: &str,
+    intro: &str,
+    rows: &[(&str, &str)],
+    footer: &str,
+) -> String {
+    let rows = rows.iter().enumerate().map(|(index, (label, value))| {
+        let (border, font, color) = if index == 0 {
+            ("", "font-size:17px;font-weight:700;", "#34d399")
+        } else {
+            ("border-top:1px solid #27272a;", "font-size:13px;", "#e4e4e7")
+        };
+        format!(r##"<tr>
+          <td style="padding:10px 14px;{border}font-size:12px;color:#a1a1aa;">{label}</td>
+          <td align="right" style="padding:10px 14px;{border}{font}font-family:ui-monospace,Menlo,monospace;color:{color};">{value}</td>
+        </tr>"##)
+    }).collect::<String>();
     r##"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{{site_name}} 充值到账通知</title>
+  <title>{{site_name}} {{billing_title}}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#09090b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;color:#e4e4e7;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:radial-gradient(circle at top,#065f46 0%,#09090b 62%);padding:20px 14px;">
@@ -135,45 +171,26 @@ pub fn default_recharge_success_html_template() -> String {
           <tr>
             <td style="padding:20px 24px 16px;border-bottom:1px solid #27272a;">
               <div style="display:inline-block;padding:3px 10px;border-radius:999px;background-color:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);color:#34d399;font-size:11px;font-weight:600;letter-spacing:0.06em;">
-                BILLING RECEIPT
+                {{billing_badge}}
               </div>
               <h1 style="margin:10px 0 4px;font-size:18px;font-weight:700;color:#ffffff;">
-                {{site_name}} 充值已成功到账
+                {{site_name}} {{billing_heading}}
               </h1>
               <p style="margin:0;font-size:13px;line-height:1.55;color:#a1a1aa;">
-                你好 <strong style="color:#e4e4e7;">{{username}}</strong>，您的账号已完成入账，明细如下：
+                {{billing_intro}}
               </p>
             </td>
           </tr>
           <tr>
             <td style="padding:18px 24px;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#18181b;border:1px solid #27272a;border-radius:12px;">
-                <tr>
-                  <td style="padding:10px 14px;font-size:12px;color:#a1a1aa;">充值金额</td>
-                  <td align="right" style="padding:10px 14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;font-weight:700;color:#34d399;">+¥{{amount}}</td>
-                </tr>
-                <tr>
-                  <td style="padding:8px 14px;border-top:1px solid #27272a;font-size:12px;color:#a1a1aa;">当前可用余额</td>
-                  <td align="right" style="padding:8px 14px;border-top:1px solid #27272a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;font-weight:600;color:#ffffff;">¥{{balance}}</td>
-                </tr>
-                <tr>
-                  <td style="padding:8px 14px;border-top:1px solid #27272a;font-size:12px;color:#a1a1aa;">充值方式</td>
-                  <td align="right" style="padding:8px 14px;border-top:1px solid #27272a;font-size:12px;color:#e4e4e7;">{{method}}</td>
-                </tr>
-                <tr>
-                  <td style="padding:8px 14px;border-top:1px solid #27272a;font-size:12px;color:#a1a1aa;">流水凭证</td>
-                  <td align="right" style="padding:8px 14px;border-top:1px solid #27272a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#a1a1aa;">{{order_no}}</td>
-                </tr>
-                <tr>
-                  <td style="padding:8px 14px;border-top:1px solid #27272a;font-size:12px;color:#a1a1aa;">到账时间</td>
-                  <td align="right" style="padding:8px 14px;border-top:1px solid #27272a;font-size:12px;color:#a1a1aa;">{{time}}</td>
-                </tr>
+                {{billing_rows}}
               </table>
             </td>
           </tr>
           <tr>
             <td style="padding:14px 24px 18px;background-color:#0d0d10;border-top:1px solid #27272a;font-size:11px;line-height:1.55;color:#71717a;">
-              <p style="margin:0;">感谢使用 {{site_name}}，如有疑问请随时联系管理员。</p>
+              <p style="margin:0;">{{billing_footer}}</p>
               <p style="margin:4px 0 0;color:#a1a1aa;">{{contact_text}}</p>
             </td>
           </tr>
@@ -183,7 +200,12 @@ pub fn default_recharge_success_html_template() -> String {
   </table>
 </body>
 </html>"##
-        .to_string()
+        .replace("{{billing_title}}", title)
+        .replace("{{billing_badge}}", badge)
+        .replace("{{billing_heading}}", heading)
+        .replace("{{billing_intro}}", intro)
+        .replace("{{billing_rows}}", &rows)
+        .replace("{{billing_footer}}", footer)
 }
 
 pub fn default_login_alert_html_template() -> String {
@@ -241,6 +263,27 @@ pub fn default_login_alert_html_template() -> String {
         .to_string()
 }
 
+pub(crate) const LOW_BALANCE_SUBJECT: &str = "{{site_name}} 余额不足提醒";
+pub(crate) const LOW_BALANCE_TEMPLATE: &str = "low_balance";
+
+pub(crate) fn balance_email_amount(nano: i64) -> String {
+    let cents = nano / (NANO_PER_CNY / 100);
+    let sign = if nano < 0 { "-" } else { "" };
+    let cents = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", cents / 100, cents % 100)
+}
+
+pub(crate) fn default_low_balance_html_template() -> String {
+    billing_email_html(
+        "余额不足提醒",
+        "余额提醒",
+        "余额不足提醒",
+        r#"你好 <strong style="color:#e4e4e7;">{{username}}</strong>，你的账户余额已低于提醒金额。"#,
+        &[("当前可用余额", "¥{{balance}}"), ("提醒金额", "¥{{threshold}}")],
+        "你可以在控制台的「余额与充值」补充余额、修改提醒金额或关闭提醒。",
+    )
+}
+
 pub fn default_email_templates() -> BTreeMap<String, EmailTemplateConfig> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -271,7 +314,40 @@ pub fn default_email_templates() -> BTreeMap<String, EmailTemplateConfig> {
             html: default_login_alert_html_template(),
         },
     );
+    map.insert(
+        LOW_BALANCE_TEMPLATE.to_string(),
+        EmailTemplateConfig {
+            subject: LOW_BALANCE_SUBJECT.to_string(),
+            html: default_low_balance_html_template(),
+        },
+    );
     map
+}
+
+pub(crate) fn render_configured_email(
+    settings: &SmtpSettings,
+    key: &str,
+    overrides: Option<(Option<&str>, Option<&str>)>,
+    vars: &[(&str, &str)],
+) -> (String, String) {
+    let defaults = default_email_templates();
+    let default = defaults.get(key);
+    let configured = settings.email_templates.get(key);
+    let (subject_override, html_override) = overrides.unwrap_or_default();
+    let nonempty = |value: &str| !value.trim().is_empty();
+    let legacy = key == "register_verify" || default.is_none();
+    let subject = subject_override.filter(|value| nonempty(value))
+        .or_else(|| configured.map(|template| template.subject.as_str()).filter(|value| nonempty(value)))
+        .or_else(|| legacy.then_some(settings.verify_email_subject.as_str()))
+        .unwrap_or_default();
+    let html = html_override.filter(|value| nonempty(value))
+        .or_else(|| configured.map(|template| template.html.as_str()).filter(|value| nonempty(value)))
+        .or_else(|| legacy.then_some(settings.verify_email_html_template.as_str()))
+        .unwrap_or_default();
+    (
+        render_template_vars(subject, vars, default.map(|template| template.subject.as_str())),
+        render_template_vars(html, vars, default.map(|template| template.html.as_str())),
+    )
 }
 
 pub fn render_template_vars(template: &str, vars: &[(&str, &str)], fallback: Option<&str>) -> String {
@@ -294,27 +370,6 @@ pub fn render_template_vars(template: &str, vars: &[(&str, &str)], fallback: Opt
         out = out.replace(&placeholder, &rendered);
     }
     out
-}
-
-pub fn render_email_template(
-    template: &str,
-    site_name: &str,
-    code: &str,
-    expires_minutes: u32,
-    contact_text: &str,
-) -> String {
-    let exp = expires_minutes.to_string();
-    let fallback = default_verify_email_html_template();
-    render_template_vars(
-        template,
-        &[
-            ("site_name", site_name),
-            ("code", code),
-            ("expires_minutes", &exp),
-            ("contact_text", contact_text),
-        ],
-        Some(&fallback),
-    )
 }
 
 fn escape_html(s: &str) -> String {

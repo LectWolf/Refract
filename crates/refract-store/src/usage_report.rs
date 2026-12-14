@@ -1,10 +1,13 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use refract_ir::CanonicalError;
+use futures_util::TryStreamExt;
+use refract_ir::{CanonicalError, Protocol};
 use sqlx::{FromRow, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::{
-    RequestChargeEvent,
+    CostBreakdown, NANO_PER_CNY, RequestChargeEvent,
     pg::{PgStore, decode_request_events, pg_err, request_event_columns},
 };
 
@@ -12,7 +15,129 @@ const SUCCESS: &str = "(status_code < 400 AND error_kind IS NULL)";
 const FAILOVER: &str = "(error_kind IS NOT DISTINCT FROM 'RouteFailover')";
 const IMAGE_BILLING: &str =
     "(image_count > 0 OR coalesce((cost_breakdown->>'image_nano_cny')::bigint, 0) > 0)";
-const EVENT_TIME: &str = "coalesce(CASE WHEN uuid_extract_version(id) = 7 THEN uuid_extract_timestamp(id) END, created_at)";
+pub(crate) const EVENT_TIME: &str = "coalesce(CASE WHEN uuid_extract_version(id) = 7 THEN uuid_extract_timestamp(id) END, created_at)";
+
+const MIN_MODEL_TOKEN_SAMPLES: u64 = 100;
+
+#[derive(Clone, serde::Serialize)]
+pub struct ModelTokenEstimate {
+    pub million_tokens_per_yuan: f64,
+    pub requests: u64,
+}
+
+#[derive(Default)]
+struct ModelTokenSample {
+    requests: u64,
+    tokens: u64,
+    cost_nano: f64,
+}
+
+#[derive(Default)]
+pub struct ModelTokenSamples(HashMap<String, ModelTokenSample>);
+
+impl ModelTokenSamples {
+    pub fn record_event(&mut self, event: &RequestChargeEvent, min_hit_rate: f64) {
+        if !(200..300).contains(&event.status_code)
+            || event.error_kind.is_some()
+            || event.is_self_account
+            || event.usage.cache_hit_rate() < min_hit_rate
+        {
+            return;
+        }
+        let tokens = event.usage.total_input_tokens().saturating_add(event.usage.billable_output_tokens());
+        let has_images = event.usage.image_count > 0
+            || matches!(event.ingress_protocol, Protocol::OpenAiImage | Protocol::GeminiImage);
+        let has_search = event.usage.web_search_calls > 0 || event.cost.web_search_calls > 0;
+        if let Some(charge) = event.cost.settled_token_nano(has_images, has_search) {
+            self.add(&event.model, 1, tokens, charge);
+        }
+    }
+
+    fn add(&mut self, model: &str, requests: u64, tokens: u64, charge: f64) {
+        if tokens == 0 || !charge.is_finite() || charge <= 0.0 {
+            return;
+        }
+        let sample = self.0.entry(model.to_owned()).or_default();
+        sample.requests += requests;
+        sample.tokens = sample.tokens.saturating_add(tokens);
+        sample.cost_nano += charge;
+    }
+
+    pub fn into_estimates(self) -> HashMap<String, ModelTokenEstimate> {
+        self.0.into_iter().filter_map(|(model, sample)| {
+            (sample.requests >= MIN_MODEL_TOKEN_SAMPLES).then(|| (
+                model,
+                ModelTokenEstimate {
+                    million_tokens_per_yuan: sample.tokens as f64 / sample.cost_nano
+                        * (NANO_PER_CNY as f64 / 1_000_000.0),
+                    requests: sample.requests,
+                },
+            ))
+        }).collect()
+    }
+}
+
+#[derive(FromRow)]
+struct ModelTokenRow {
+    model: String,
+    requests: i64,
+    tokens: i64,
+    cost_nano_cny: f64,
+    has_images: bool,
+    has_search: bool,
+    cost_breakdown: Option<sqlx::types::Json<serde_json::Value>>,
+}
+
+impl PgStore {
+    pub async fn model_token_samples(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        group_ids: &[Uuid],
+        min_hit_rate: f64,
+    ) -> Result<ModelTokenSamples, CanonicalError> {
+        let query = format!(
+            "WITH eligible AS (
+                 SELECT model, cost_nano_cny, cost_breakdown,
+                        uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens
+                        + output_tokens + CASE WHEN upstream_protocol IN ('GeminiGenAi', 'GeminiImage')
+                                               THEN reasoning_tokens ELSE 0 END AS tokens,
+                        (image_count > 0 OR ingress_protocol IN ('OpenAiImage', 'GeminiImage') OR
+                         COALESCE((cost_breakdown->'image_nano_cny') > '0'::jsonb, false)) AS has_images,
+                        (web_search_calls > 0 OR web_search_nano_cny > 0) AS has_search
+                 FROM request_logs
+                 WHERE created_at BETWEEN $1 AND $2 AND {EVENT_TIME} BETWEEN $1 AND $2
+                   AND group_id = ANY($3) AND NOT is_self_account
+                   AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
+                   AND cost_nano_cny > 0 AND cache_hit_rate >= $4
+             )
+             SELECT model, count(*) AS requests, sum(tokens)::bigint AS tokens,
+                    sum(cost_nano_cny)::float8 AS cost_nano_cny,
+                    false AS has_images, false AS has_search, NULL::jsonb AS cost_breakdown
+             FROM eligible WHERE tokens > 0 AND NOT (has_images OR has_search)
+             GROUP BY model
+             UNION ALL
+             SELECT model, 1::bigint, tokens, cost_nano_cny::float8, has_images, has_search, cost_breakdown
+             FROM eligible WHERE tokens > 0 AND (has_images OR has_search) AND cost_breakdown IS NOT NULL"
+        );
+        let mut rows = sqlx::query_as::<_, ModelTokenRow>(&query)
+            .bind(start).bind(end).bind(group_ids).bind(min_hit_rate).fetch(self.pool());
+        let mut samples = ModelTokenSamples::default();
+        while let Some(row) = rows.try_next().await.map_err(pg_err)? {
+            let charge = if row.has_images || row.has_search {
+                row.cost_breakdown
+                    .and_then(|value| serde_json::from_value::<CostBreakdown>(value.0).ok())
+                    .and_then(|cost| cost.settled_token_nano(row.has_images, row.has_search))
+            } else {
+                Some(row.cost_nano_cny)
+            };
+            if let Some(charge) = charge {
+                samples.add(&row.model, row.requests as u64, row.tokens as u64, charge);
+            }
+        }
+        Ok(samples)
+    }
+}
 
 pub struct UsageLogFilter<'a> {
     pub tenant: Option<Uuid>,
@@ -357,6 +482,52 @@ fn usage_rollup_query(
 mod tests {
     use super::*;
     use sqlx::Connection;
+
+    #[test]
+    fn model_estimates_require_one_hundred_paid_requests_above_the_cache_threshold() {
+        let mut event = RequestChargeEvent {
+            request_id: Uuid::now_v7(),
+            tenant_id: Uuid::nil(),
+            api_key_id: Uuid::nil(),
+            api_key_name: String::new(),
+            group_id: Uuid::nil(),
+            account_id: None,
+            model: "model-main".into(),
+            ingress_protocol: Protocol::OpenAiChat,
+            upstream_protocol: Protocol::OpenAiChat,
+            execution_path: refract_ir::ExecutionPath::FastPath,
+            status_code: 200,
+            usage: refract_ir::NormalizedUsage { uncached_input_tokens: 500_000, cache_read_tokens: 500_000, ..Default::default() },
+            metrics: Default::default(),
+            cost: CostBreakdown { total_nano_cny: 500_000_000, ..Default::default() },
+            upstream_cost_nano_cny: 0,
+            profit_nano_cny: 0,
+            error_kind: None,
+            request_mode: None,
+            reasoning_effort: None,
+            upstream_status_code: None,
+            upstream_error_message: None,
+            upstream_error_detail: None,
+            is_self_account: false,
+            client_ip: None,
+        };
+        let mut samples = ModelTokenSamples::default();
+        for _ in 0..100 {
+            samples.record_event(&event, 0.5);
+        }
+        samples.record_event(&event, 0.51);
+        event.model = "model-alias".into();
+        for _ in 0..99 {
+            samples.record_event(&event, 0.5);
+        }
+        samples.record_event(&event, 0.51);
+        event.cost.total_nano_cny = 0;
+        samples.record_event(&event, 0.5);
+        let estimates = samples.into_estimates();
+        assert!(!estimates.contains_key("model-alias"));
+        assert_eq!(estimates["model-main"].requests, 100);
+        assert_eq!(estimates["model-main"].million_tokens_per_yuan, 2.0);
+    }
 
     #[tokio::test]
     #[ignore = "requires a PostgreSQL 18 database via REFRACT_TEST_DATABASE_URL"]

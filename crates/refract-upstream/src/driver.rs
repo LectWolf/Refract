@@ -1316,35 +1316,15 @@ fn upstream_timeout(timeout: Duration) -> CanonicalError {
 }
 
 pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> CanonicalError {
-    let parsed: Option<Value> = serde_json::from_str(body).ok();
-    let err_obj = parsed.as_ref().and_then(|v| v.get("error"));
-    let msg = err_obj
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or(if body.is_empty() {
-            "upstream HTTP error"
-        } else {
-            body
-        })
-        .to_string();
-    let upstream_code = err_obj
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let upstream_type = err_obj
-        .and_then(|e| e.get("type"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let msg_l = msg.to_ascii_lowercase();
-    let code_l = upstream_code.as_deref().unwrap_or("").to_ascii_lowercase();
-    let is_context_limit = code_l == "context_length_exceeded"
-        || msg_l.contains("input is too long")
-        || msg_l.contains("token context limit")
-        || msg_l.contains("exceeds the model's")
-        || msg_l.contains("context length")
-        || msg_l.contains("context window")
-        || msg_l.contains("maximum context");
+    let fields = serde_json::from_str::<Value>(body).ok()
+        .and_then(|value| refract_codec::upstream_error_fields(&value));
+    let (message, upstream_code, upstream_type) = fields
+        .map(|fields| (fields.message, fields.code, fields.error_type))
+        .unwrap_or_default();
+    let msg = message.unwrap_or_else(|| {
+        if body.is_empty() { "upstream HTTP error".to_owned() } else { body.to_owned() }
+    });
+    let is_context_limit = refract_codec::is_context_limit_error(&msg, upstream_code.as_deref());
 
     let kind = match status {
         400 => ErrorKind::BadRequest,
@@ -1367,34 +1347,13 @@ pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> C
 /// Extracts the final OpenAI Responses JSON object from a terminal Codex/Responses SSE stream
 /// (`response.completed` / `response.done` / `response.incomplete` / `response.failed`).
 pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
-    let text = std::str::from_utf8(raw).ok()?;
+    use refract_codec::sse::{SseEvent, SseParser};
+    let mut parser = SseParser::new();
     let mut best: Option<Value> = None;
-    let mut current_event: Option<&str> = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            current_event = None;
-            continue;
-        }
-        if let Some(ev) = line.strip_prefix("event:") {
-            current_event = Some(ev.trim());
-            continue;
-        }
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        let ev_type = val
-            .get("type")
-            .and_then(Value::as_str)
-            .or(current_event)
-            .unwrap_or("");
+    for event in parser.feed(raw).into_iter().chain(parser.finish()) {
+        let SseEvent::Frame(frame) = event else { continue };
+        let Ok(val) = serde_json::from_str::<Value>(&frame.data) else { continue };
+        let ev_type = val.get("type").and_then(Value::as_str).or(frame.event.as_deref()).unwrap_or("");
         match ev_type {
             "response.completed" | "response.done" | "response.incomplete" => {
                 best = Some(val.get("response").cloned().unwrap_or(val));
@@ -1505,6 +1464,20 @@ mod tests {
         assert_eq!(val["id"], "resp_1");
         assert_eq!(val["model"], "gpt-6.2-sol");
         assert_eq!(val["output"][0]["content"][0]["text"], "OK");
+    }
+
+    #[test]
+    fn responses_terminal_event_accepts_multiline_data() {
+        let raw = b"event: response.completed\r\ndata: {\r\ndata: \"response\": {\"id\": \"resp_multi\"}}\r\n\r\n";
+        let response = extract_completed_response_from_sse(raw).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&response).unwrap()["id"], "resp_multi");
+    }
+
+    #[test]
+    fn http_error_reuses_numeric_code_and_context_classification() {
+        let error = map_http_error(502, r#"{"error":{"msg":"maximum prompt length exceeded","code":42}}"#, None);
+        assert_eq!(error.kind, ErrorKind::BadRequest);
+        assert_eq!(error.upstream_code.as_deref(), Some("42"));
     }
 
     #[test]

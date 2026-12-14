@@ -1,3 +1,4 @@
+import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import {
@@ -146,12 +147,7 @@ export function GroupsPage({
       ),
     [groups, pending],
   );
-  const totalPages = Math.max(1, Math.ceil(sortedGroups.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedGroups = useMemo(
-    () => sortedGroups.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [sortedGroups, safePage, pageSize],
-  );
+  const { totalPages, safePage, items: pagedGroups } = paginate(sortedGroups, page, pageSize);
 
   function collectAccountAvailableModels(acc: AccountWithHealth): {
     models: string[];

@@ -255,6 +255,19 @@ fn default_price_usage_scope() -> String {
     "both".to_string()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OriginalPriceCurrency {
+    #[default]
+    Cny,
+    Usd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalPriceDisplay {
+    pub currency: OriginalPriceCurrency,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelPriceRule {
     #[serde(default)]
@@ -264,6 +277,8 @@ pub struct ModelPriceRule {
     pub name: String,
     pub enabled: bool,
     pub mode: PricingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_price_display: Option<OriginalPriceDisplay>,
     #[serde(default)]
     pub model_aliases: Vec<String>,
     #[serde(default)]
@@ -354,6 +369,44 @@ pub struct CostBreakdown {
     pub web_search_nano_cny: i64,
 }
 
+impl CostBreakdown {
+    /// Estimates the settled charge for a raw pricing component after service tier,
+    /// time, group and user multipliers. Search is independent of the service tier.
+    pub fn settled_component_nano(&self, component: f64) -> Option<f64> {
+        if self.total_nano_cny == 0 {
+            return Some(0.0);
+        }
+        let subtotal = self.token_subtotal_nano() + self.image_nano_cny as f64;
+        if subtotal <= 0.0 || self.base_nano_cny <= 0 {
+            return None;
+        }
+        let base = self.base_nano_cny as f64;
+        let search = (self.web_search_nano_cny as f64 * f64::from(self.time_multiplier_bps)
+            / BPS_DENOMINATOR as f64)
+            .round();
+        Some(self.total_nano_cny as f64 * ((base - search).max(0.0) / base) * (component / subtotal))
+    }
+
+    fn token_subtotal_nano(&self) -> f64 {
+        self.input_nano_cny as f64
+            + self.cache_read_nano_cny as f64
+            + self.cache_write_nano_cny as f64
+            + self.output_nano_cny as f64
+    }
+
+    /// Legacy logs can contribute when their entire charge is attributable to text tokens.
+    pub fn settled_token_nano(&self, has_images: bool, has_search: bool) -> Option<f64> {
+        if self.total_nano_cny <= 0 {
+            return None;
+        }
+        if !has_images && !has_search && self.image_nano_cny == 0 && self.web_search_nano_cny == 0 {
+            return Some(self.total_nano_cny as f64);
+        }
+        self.settled_component_nano(self.token_subtotal_nano())
+            .filter(|charge| *charge > 0.0)
+    }
+}
+
 fn default_time_multiplier_bps() -> u32 {
     10_000
 }
@@ -366,6 +419,15 @@ pub struct PricingCatalog {
 }
 
 impl PricingCatalog {
+    pub fn rule_by_id(&self, id: &str) -> Option<&ModelPriceRule> {
+        self.rules.get(id)
+    }
+
+    pub fn has_usd_original_price(&self) -> bool {
+        self.rules.values().any(|rule| rule.enabled && rule.applies_to_user()
+            && rule.original_price_display.is_some_and(|display| display.currency == OriginalPriceCurrency::Usd))
+    }
+
     pub fn upsert(&mut self, mut rule: ModelPriceRule) {
         rule.usage_scope = match rule.usage_scope.trim() {
             "user" => "user".to_string(),
@@ -810,6 +872,30 @@ fn calc_image_component(ip: &ImagePriceCny, usage: &NormalizedUsage) -> i128 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settled_token_charge_excludes_search_and_images() {
+        let cost = super::CostBreakdown {
+            input_nano_cny: 300,
+            output_nano_cny: 300,
+            image_nano_cny: 200,
+            web_search_nano_cny: 200,
+            time_multiplier_bps: 20_000,
+            base_nano_cny: 2_000,
+            total_nano_cny: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(cost.settled_token_nano(true, true), Some(600.0));
+
+        let legacy = super::CostBreakdown {
+            total_nano_cny: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(legacy.settled_token_nano(false, false), Some(1_000.0));
+        assert_eq!(legacy.settled_token_nano(true, false), None);
+        assert_eq!(legacy.settled_token_nano(false, true), None);
+        assert_eq!(super::CostBreakdown::default().settled_token_nano(false, false), None);
+    }
+
     use refract_ir::ErrorKind;
 
     use super::*;
@@ -827,6 +913,7 @@ mod tests {
 
         catalog.upsert(ModelPriceRule {
             id: String::new(),
+            original_price_display: None,
             model_id: "free-test".into(),
             name: String::new(),
             enabled: true,
@@ -853,6 +940,7 @@ mod tests {
         // 10 CNY/M uncached, 1 CNY/M cache read, 12.5 CNY/M 5m write, 20 CNY/M 1h write, 40 CNY/M output
         catalog.upsert(ModelPriceRule {
             id: String::new(),
+            original_price_display: None,
             model_id: "claude-sonnet-4-5".into(),
             name: String::new(),
             enabled: true,
@@ -883,6 +971,7 @@ mod tests {
         // Gemini separate reasoning billing
         catalog.upsert(ModelPriceRule {
             id: String::new(),
+            original_price_display: None,
             model_id: "gemini-2.5-pro".into(),
             name: String::new(),
             enabled: true,
@@ -914,6 +1003,7 @@ mod tests {
         // Image per-call billing with size:quality override
         catalog.upsert(ModelPriceRule {
             id: String::new(),
+            original_price_display: None,
             model_id: "gpt-image-1".into(),
             name: String::new(),
             enabled: true,
@@ -942,6 +1032,7 @@ mod tests {
         // Resolution-tier billing (1k / 1.5k / 2k / 4k)
         catalog.upsert(ModelPriceRule {
             id: String::new(),
+            original_price_display: None,
             model_id: "gpt-image-tiered".into(),
             name: String::new(),
             enabled: true,
@@ -996,6 +1087,7 @@ mod tests {
         let mut catalog = PricingCatalog::default();
         catalog.upsert(ModelPriceRule {
             id: String::new(),
+            original_price_display: None,
             model_id: "deepseek-v4.1-flash".into(),
             name: "DeepSeek V4.1 Flash".into(),
             enabled: true,
@@ -1098,6 +1190,7 @@ mod tests {
         // Global user/both rule: 10 CNY/M input, 20 CNY/M output
         catalog.upsert(ModelPriceRule {
             id: "deepseek-v4.1-flash".into(),
+            original_price_display: None,
             model_id: "deepseek-v4.1-flash".into(),
             name: "Global User Rule".into(),
             enabled: true,
@@ -1117,6 +1210,7 @@ mod tests {
         // Group-specific user rule for grp-vip: 2 CNY/M input, 4 CNY/M output
         catalog.upsert(ModelPriceRule {
             id: "deepseek-v4.1-flash#vip".into(),
+            original_price_display: None,
             model_id: "deepseek-v4.1-flash".into(),
             name: "VIP Group Rule".into(),
             enabled: true,
@@ -1136,6 +1230,7 @@ mod tests {
         // Channel-specific upstream rule for acc-od: 1 CNY/M input, 4 CNY/M output
         catalog.upsert(ModelPriceRule {
             id: "deepseek-v4.1-flash#upstream-od".into(),
+            original_price_display: None,
             model_id: "deepseek-v4.1-flash".into(),
             name: "OpenDesign Upstream Cost".into(),
             enabled: true,
@@ -1176,6 +1271,7 @@ mod tests {
         let mut catalog = PricingCatalog::default();
         catalog.upsert(ModelPriceRule {
             id: "gpt-5.2".into(),
+            original_price_display: None,
             model_id: "gpt-5.2".into(),
             name: "GPT 5.2".into(),
             enabled: true,
@@ -1208,6 +1304,7 @@ mod tests {
     fn supports_prefix_wildcard_model_matching() {
         let rule = ModelPriceRule {
             id: "gpt5-wildcard".into(),
+            original_price_display: None,
             model_id: "gpt-5*".into(),
             name: "GPT 5 Wildcard".into(),
             enabled: true,
@@ -1235,6 +1332,7 @@ mod tests {
         // Pure surcharge mode: base 0.25 + 0.10 per ref image
         catalog.upsert(ModelPriceRule {
             id: "img-surcharge".into(),
+            original_price_display: None,
             model_id: "img-surcharge".into(),
             name: "Img Surcharge".into(),
             enabled: true,

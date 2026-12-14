@@ -1527,33 +1527,29 @@ pub fn unwrap_response(body: &[u8]) -> Bytes {
 }
 
 fn unwrap_sse_event(event: &str) -> String {
-    let mut out = String::with_capacity(event.len());
-    for line in event.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let Some(payload) = trimmed.strip_prefix("data:") else {
-            out.push_str(line);
-            continue;
-        };
-        let payload = payload.trim_start();
-        if payload == "[DONE]" || payload.is_empty() {
-            out.push_str(line);
-            continue;
+    use refract_codec::sse::{SseEvent, SseParser};
+    let mut parser = SseParser::new();
+    let frame = parser.feed(event.as_bytes()).into_iter().chain(parser.finish()).find_map(|event| {
+        match event {
+            SseEvent::Frame(frame) => Some(frame),
+            SseEvent::Comment(_) => None,
         }
-        match serde_json::from_str::<Value>(payload) {
-            Ok(Value::Object(mut map)) => match map.remove("response") {
-                Some(inner) if inner.is_object() => {
-                    let serialized =
-                        serde_json::to_string(&inner).unwrap_or_else(|_| payload.to_string());
-                    out.push_str("data: ");
-                    out.push_str(&serialized);
-                    out.push('\n');
-                }
-                _ => out.push_str(line),
-            },
-            _ => out.push_str(line),
-        }
+    });
+    let Some(inner) = frame.and_then(|frame| {
+        let Value::Object(mut envelope) = serde_json::from_str(&frame.data).ok()? else { return None };
+        envelope.remove("response").filter(Value::is_object)
+    }) else {
+        return event.to_owned();
+    };
+    let mut output = event.split_inclusive('\n')
+        .filter(|line| !line.starts_with("data:") && line.trim_end_matches(['\r', '\n']) != "data")
+        .collect::<String>();
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
     }
-    out
+    output.push_str("data: ");
+    output.push_str(&inner.to_string());
+    output
 }
 
 /// Streaming `v1internal` SSE → plain Gemini SSE transformer.

@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { BookOpen, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { UserApiKeyItem } from '../lib/types';
@@ -6,13 +7,15 @@ import { FormInput } from './ui/FormField';
 
 interface UseKeyModalProps {
   keyItem: UserApiKeyItem | null;
+  codexModel?: string;
+  codexBaseUrl: string;
   open: boolean;
   onClose: () => void;
 }
 
 type ClientTab = 'claude' | 'codex' | 'gemini' | 'openai' | 'import';
 
-export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
+export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }: UseKeyModalProps) {
   const [tab, setTab] = useState<ClientTab>('claude');
   const [manualKey, setManualKey] = useState('');
   const [copiedId, setCopiedId] = useState('');
@@ -33,13 +36,9 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
     manualKey.trim() || keyItem?.raw_key || `${keyItem?.key_prefix || 'sk-refract'}...<替换为完整密钥>`;
 
   const copyText = async (id: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedId(id);
-      window.setTimeout(() => setCopiedId(''), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
+    if (!await copyTextToClipboard(value)) return;
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId(''), 1800);
   };
 
   const buildCcSwitchUrl = (app: 'claude' | 'codex' | 'gemini') => {
@@ -79,8 +78,22 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
     2,
   );
 
-  const codexConfigToml = `model_provider = "refract"\nmodel = "gpt-5.3-codex"\n\n[model_providers.refract]\nname = "Refract"\nbase_url = "${origin}/v1"\nwire_api = "responses"`;
-  const codexAuthJson = JSON.stringify({ OPENAI_API_KEY: effectiveKey }, null, 2);
+  const codexModelLine = codexModel
+    ? `model = ${JSON.stringify(codexModel)}\nreview_model = ${JSON.stringify(codexModel)}\n`
+    : '# 模型发现后，可用 /model 选择模型\n';
+  const codexConfigToml = `model_provider = "refract"
+${codexModelLine}
+[model_providers.refract]
+name = "Refract"
+base_url = ${JSON.stringify(codexBaseUrl)}
+model_catalog_url = ${JSON.stringify(`${codexBaseUrl}/codex/models`)}
+experimental_bearer_token = ${JSON.stringify(effectiveKey)}
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+
+[features]
+api_key_model_discovery = true`;
 
   const geminiEnvSnippet = `# macOS / Linux\nexport GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\nexport GEMINI_API_KEY="${effectiveKey}"\n\n# Windows PowerShell\n$env:GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\n$env:GEMINI_API_KEY="${effectiveKey}"`;
 
@@ -239,12 +252,10 @@ export function UseKeyModal({ keyItem, open, onClose }: UseKeyModalProps) {
           {tab === 'codex' && (
             <div className="space-y-3">
               {renderGuideBox('Codex CLI 接入说明', [
-                '步骤 1：将第一段 TOML 配置写入 ~/.codex/config.toml（Windows 为 %USERPROFILE%\\.codex\\config.toml）。',
-                '步骤 2：将第二段密钥 JSON 写入 ~/.codex/auth.json（Windows 为 %USERPROFILE%\\.codex\\auth.json）。',
-                `注意 base_url 需包含 /v1（即「${origin}/v1」），wire_api 设为 "responses"，保存后运行 codex 即可。`,
+                '将配置合并到 ~/.codex/config.toml（Windows 为 %USERPROFILE%\\.codex\\config.toml）。已有同名设置时，请更新对应条目。',
+                '密钥直接写在此配置的 Refract 提供方中。保存后运行 codex，可通过 /model 切换发现的模型。',
               ])}
               {renderCopyBlock('codex-toml', '~/.codex/config.toml', codexConfigToml)}
-              {renderCopyBlock('codex-auth', '~/.codex/auth.json', codexAuthJson)}
             </div>
           )}
 

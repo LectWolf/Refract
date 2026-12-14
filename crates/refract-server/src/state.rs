@@ -722,6 +722,8 @@ pub struct PaymentSettings {
     #[serde(default)]
     pub help_text: String,
     #[serde(default)]
+    pub redeem_purchase_url: String,
+    #[serde(default)]
     pub providers: Vec<PaymentProviderInstance>,
 }
 
@@ -748,6 +750,7 @@ impl Default for PaymentSettings {
             enabled_provider_types: default_enabled_provider_types(),
             help_image_data_url: String::new(),
             help_text: String::new(),
+            redeem_purchase_url: String::new(),
             providers: Vec::new(),
         }
     }
@@ -1389,6 +1392,8 @@ pub struct TenantRecord {
     pub session_revision: u64,
     pub role: String,
     pub balance_nano_cny: i64,
+    #[serde(default)]
+    pub balance_alert: BalanceAlertSettings,
     pub rate_multiplier_bps: u32,
     pub active: bool,
     pub created_at: DateTime<Utc>,
@@ -1414,6 +1419,44 @@ pub struct TenantRecord {
     pub aff_total_earned_nano_cny: i64,
     #[serde(default)]
     pub allow_self_accounts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalanceAlertSettings {
+    pub enabled: bool,
+    pub threshold_nano_cny: i64,
+    #[serde(default)]
+    pub(crate) pending_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) notified: bool,
+}
+
+impl Default for BalanceAlertSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_nano_cny: 5 * NANO_PER_CNY,
+            pending_since: None,
+            notified: false,
+        }
+    }
+}
+
+impl TenantRecord {
+    pub(crate) fn adjust_balance(&mut self, delta: i64) {
+        self.balance_nano_cny += delta;
+        self.update_balance_alert(delta < 0);
+    }
+
+    pub(crate) fn update_balance_alert(&mut self, queue_if_low: bool) {
+        let alert = &mut self.balance_alert;
+        if !alert.enabled || self.balance_nano_cny >= alert.threshold_nano_cny {
+            alert.pending_since = None;
+            alert.notified = false;
+        } else if queue_if_low && !alert.notified && alert.pending_since.is_none() {
+            alert.pending_since = Some(Utc::now());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1648,6 +1691,7 @@ pub struct AppState {
     pub ledger: Arc<RwLock<Option<LedgerWorkerHandle>>>,
     pub mem_logs: Arc<InMemoryLedgerSink>,
     pub(crate) group_status_samples: Arc<tokio::sync::Mutex<HashMap<&'static str, Arc<crate::routes::GroupStatusSample>>>>,
+    pub(crate) model_token_estimates: Arc<tokio::sync::Mutex<Option<crate::routes::ModelTokenEstimateSnapshot>>>,
     pub(crate) group_picker_cache: Arc<RwLock<HashMap<Uuid, crate::group_cache::CacheSnapshot>>>,
     pub records: Arc<RwLock<LocalRuntimeRecords>>,
     pub pg: Option<PgStore>,
@@ -1740,6 +1784,7 @@ impl AppState {
             ledger: Arc::new(RwLock::new(Some(ledger_handle))),
             mem_logs,
             group_status_samples: Default::default(),
+            model_token_estimates: Default::default(),
             group_picker_cache: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg: None,
@@ -2041,6 +2086,7 @@ impl AppState {
             ledger: Arc::new(RwLock::new(Some(ledger_handle))),
             mem_logs,
             group_status_samples: Default::default(),
+            model_token_estimates: Default::default(),
             group_picker_cache: Default::default(),
             records: runtime_records,
             pg,
@@ -2171,11 +2217,18 @@ impl AppState {
         false
     }
 
-    pub fn mark_model_unsupported(&self, account_id: &str, model: &str) {
+    pub fn mark_model_unsupported(&self, account_id: &str, model: &str, error: &CanonicalError) {
         let mut map = self.unsupported_models.lock().expect("unsupported_models lock");
         map.insert(
             (account_id.to_string(), model.to_string()),
             Instant::now() + Duration::from_secs(600),
+        );
+        tracing::warn!(
+            account_id,
+            model,
+            upstream_status = error.http_status,
+            error_kind = ?error.kind,
+            "Temporarily skipping model on channel after model-unavailable response"
         );
     }
 
@@ -2354,7 +2407,7 @@ impl AppState {
         if !event.is_self_account && event.cost.total_nano_cny != 0 {
             let mut guard = self.records.write().await;
             if let Some(t) = guard.tenants.get_mut(&event.tenant_id) {
-                t.balance_nano_cny -= event.cost.total_nano_cny;
+                t.adjust_balance(-event.cost.total_nano_cny);
             }
             for k in guard.api_keys.values_mut() {
                 if k.id == event.api_key_id {
@@ -2787,6 +2840,7 @@ impl AppState {
             session_revision: 0,
             role: "user".to_string(),
             balance_nano_cny: def_balance,
+            balance_alert: BalanceAlertSettings::default(),
             rate_multiplier_bps: 10000,
             active: true,
             created_at: Utc::now(),
@@ -3463,6 +3517,7 @@ fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords, dev_fixture: bool) {
             session_revision: 0,
             role: "admin".to_string(),
             balance_nano_cny: if dev_fixture { 100 * NANO_PER_CNY } else { 0 },
+            balance_alert: BalanceAlertSettings::default(),
             rate_multiplier_bps: 10000,
             active: true,
             created_at: Utc::now(),
@@ -3903,6 +3958,7 @@ mod tests {
             session_revision: 0,
             role: "user".to_string(),
             balance_nano_cny: 0,
+            balance_alert: BalanceAlertSettings::default(),
             rate_multiplier_bps: 10_000,
             active: true,
             created_at: Utc::now(),
@@ -3953,6 +4009,7 @@ mod tests {
                 session_revision: 0,
                 role: "user".into(),
                 balance_nano_cny: 0,
+                balance_alert: BalanceAlertSettings::default(),
                 rate_multiplier_bps: 10_000,
                 active: true,
                 created_at: Utc::now(),
@@ -3979,6 +4036,7 @@ mod tests {
                 session_revision: 0,
                 role: "user".into(),
                 balance_nano_cny: 0,
+                balance_alert: BalanceAlertSettings::default(),
                 rate_multiplier_bps: 10_000,
                 active: true,
                 created_at: Utc::now(),

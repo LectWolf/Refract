@@ -1,3 +1,5 @@
+import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
+import type { OAuthTokenExchangeResult } from '../lib/api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import { useAccountStatusClock } from '../lib/accountStatus';
@@ -130,10 +132,10 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com');
   const [apiKey, setApiKey] = useState('');
   const [oauthMode, setOauthMode] = useState<'browser' | 'refresh_token' | 'manual'>('browser');
-  const [oauthSessionId, setOauthSessionId] = useState('');
-  const [oauthAuthUrl, setOauthAuthUrl] = useState('');
-  const oauthDraftGeneration = useRef(0);
-  const [oauthCallbackInput, setOauthCallbackInput] = useState('');
+  const {
+    oauthSessionId, oauthAuthUrl, oauthCallbackInput, setOauthCallbackInput,
+    invalidateOAuthLink, applyOAuthLink, runOAuthRequest,
+  } = useOAuthDraft((message) => onNotify(message, 'error'));
   const [oauthAccess, setOauthAccess] = useState('');
   const [oauthRefresh, setOauthRefresh] = useState('');
   const [oauthExpiresAt, setOauthExpiresAt] = useState<number | null>(null);
@@ -213,10 +215,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   }, [pendingDeleteId]);
 
   function clearOAuthLink() {
-    oauthDraftGeneration.current += 1;
-    setOauthSessionId('');
-    setOauthAuthUrl('');
-    setOauthCallbackInput('');
+    invalidateOAuthLink();
   }
 
   function resetOAuthDraft() {
@@ -327,26 +326,31 @@ export function MyAccountsPage({ onNotify }: Props) {
     }
   }
 
+  function applyOAuthToken(token: OAuthTokenExchangeResult) {
+    const fields = oauthTokenFields(token);
+    setOauthAccess(fields.access);
+    setOauthRefresh(fields.refresh);
+    setOauthExpiresAt(fields.expiresAt);
+    setOauthAccountId(fields.accountId);
+    setOauthTokenUrl(fields.tokenUrl);
+    setOauthClientId(fields.clientId);
+    setOauthEmail(fields.email);
+    setOauthPlanType(fields.planType);
+    setOauthSubExpiresAt(fields.subscriptionExpiresAt);
+    setOauthProjectId(fields.projectId);
+  }
+
   async function handleGenOAuth() {
     clearOAuthLink();
-    const generation = oauthDraftGeneration.current;
-    setOauthBusy(true);
-    try {
-      const res = await generateUserOAuthUrl({ platform });
-      if (generation !== oauthDraftGeneration.current) return;
-      setOauthSessionId(res.session_id);
-      setOauthAuthUrl(res.auth_url);
+    await runOAuthRequest(setOauthBusy, () => generateUserOAuthUrl({ platform }), (res) => {
+      applyOAuthLink(res);
       setOauthTokenUrl(res.token_url);
       setOauthClientId(res.client_id);
       if (res.default_base_url && (!editingId || baseUrl === 'https://api.openai.com' || baseUrl === 'https://api.anthropic.com')) {
         setBaseUrl(res.default_base_url);
       }
       onNotify('授权链接已生成，请在浏览器中完成授权后粘贴回调链接或 Code', 'info');
-    } catch (e) {
-      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (generation === oauthDraftGeneration.current) setOauthBusy(false);
-    }
+    });
   }
 
   async function handleExchangeOAuth() {
@@ -354,33 +358,16 @@ export function MyAccountsPage({ onNotify }: Props) {
       onNotify('请先生成授权链接并粘贴回调 URL / Code', 'error');
       return;
     }
-    const generation = oauthDraftGeneration.current;
-    setOauthBusy(true);
-    try {
-      const tok = await exchangeUserOAuthCode({
+    await runOAuthRequest(setOauthBusy, () => exchangeUserOAuthCode({
         session_id: oauthSessionId,
         callback_input: oauthCallbackInput.trim(),
-      });
-      if (generation !== oauthDraftGeneration.current) return;
-      setOauthAccess(tok.access_token);
-      setOauthRefresh(tok.refresh_token);
-      setOauthExpiresAt(tok.expires_at_epoch_secs);
-      setOauthAccountId(tok.account_id || '');
-      setOauthTokenUrl(tok.token_url);
-      setOauthClientId(tok.client_id);
-      setOauthEmail(tok.email || '');
-      setOauthPlanType(tok.plan_type || '');
-      setOauthSubExpiresAt(tok.subscription_expires_at ?? null);
-      setOauthProjectId(tok.project_id || '');
+      }), (tok) => {
+      applyOAuthToken(tok);
       if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
       onNotify('OAuth 授权交换成功', 'success');
-    } catch (e) {
-      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (generation === oauthDraftGeneration.current) setOauthBusy(false);
-    }
+    });
   }
 
   async function handleExchangeRefreshToken() {
@@ -388,33 +375,16 @@ export function MyAccountsPage({ onNotify }: Props) {
       onNotify('请先填写 Refresh Token', 'error');
       return;
     }
-    const generation = oauthDraftGeneration.current;
-    setOauthBusy(true);
-    try {
-      const tok = await refreshUserOAuthToken({
+    await runOAuthRequest(setOauthBusy, () => refreshUserOAuthToken({
         platform,
         refresh_token: oauthRefresh.trim(),
-      });
-      if (generation !== oauthDraftGeneration.current) return;
-      setOauthAccess(tok.access_token);
-      setOauthRefresh(tok.refresh_token);
-      setOauthExpiresAt(tok.expires_at_epoch_secs);
-      setOauthAccountId(tok.account_id || '');
-      setOauthTokenUrl(tok.token_url);
-      setOauthClientId(tok.client_id);
-      setOauthEmail(tok.email || '');
-      setOauthPlanType(tok.plan_type || '');
-      setOauthSubExpiresAt(tok.subscription_expires_at ?? null);
-      setOauthProjectId(tok.project_id || '');
+      }), (tok) => {
+      applyOAuthToken(tok);
       if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
       onNotify('Refresh Token 兑换登录成功', 'success');
-    } catch (e) {
-      if (generation === oauthDraftGeneration.current) onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      if (generation === oauthDraftGeneration.current) setOauthBusy(false);
-    }
+    });
   }
 
   async function handleSave() {

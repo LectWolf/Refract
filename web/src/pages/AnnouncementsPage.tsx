@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import type { ToastAction } from '../components/ui/Toast';
 import { BellRing, Calendar, Eye, Megaphone, Pencil, Plus, Trash2 } from 'lucide-react';
-import { MarkdownView } from '../components/MarkdownView';
+import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { DatePicker } from '../components/ui/DatePicker';
 import { Dialog } from '../components/ui/Dialog';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
@@ -262,7 +262,7 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
                 </div>
 
                 <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 p-3.5 dark:border-white/8 dark:bg-white/[0.02]">
-                  <MarkdownView content={a.content_markdown} />
+                  <MarkdownRenderer content={a.content_markdown} />
                 </div>
               </div>
             );
@@ -364,7 +364,7 @@ export function AnnouncementsPage({ onRefreshPublic, onNotify }: Props) {
                     <Eye className="h-3 w-3" />
                     Markdown 实时预览
                   </div>
-                  <MarkdownView content={contentMarkdown || '*暂无内容*'} />
+                  <MarkdownRenderer content={contentMarkdown || '*暂无内容*'} />
                 </div>
               )}
             </div>
