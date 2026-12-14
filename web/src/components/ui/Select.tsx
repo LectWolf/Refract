@@ -1,7 +1,7 @@
 import { useAnchoredMenu } from './useAnchoredMenu';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, ChevronDown, Search } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { FormInput } from './FormField';
 
@@ -13,10 +13,9 @@ export interface SelectOption {
   filterGroup?: string;
 }
 
-interface SelectProps {
-  value: string;
-  onChange: (value: string) => void;
+interface SelectBaseProps {
   options: SelectOption[];
+  ariaLabel?: string;
   placeholder?: string;
   disabled?: boolean;
   size?: 'xs' | 'sm' | 'md';
@@ -31,34 +30,46 @@ interface SelectProps {
   filterGroups?: SelectOption[];
 }
 
-export function Select({
-  value,
-  onChange,
-  options,
-  placeholder = '请选择',
-  disabled = false,
-  size = 'md',
-  prefix,
-  fitWidth = false,
-  searchable = false,
-  allowCustom = false,
-  searchPlaceholder = '搜索选项...',
-  menuMinWidth,
-  emptyText = '没有匹配选项',
-  className = '',
-  filterGroups,
-}: SelectProps) {
+type SelectProps = SelectBaseProps & (
+  | { multiple?: false; value: string; onChange: (value: string) => void }
+  | { multiple: true; value: string[]; onChange: (value: string[]) => void }
+);
+
+export function Select(props: SelectProps) {
+  const {
+    options,
+    ariaLabel,
+    placeholder = '请选择',
+    disabled = false,
+    size = 'md',
+    prefix,
+    fitWidth = false,
+    searchable = false,
+    allowCustom = false,
+    searchPlaceholder = '搜索选项...',
+    menuMinWidth,
+    emptyText = '没有匹配选项',
+    className = '',
+    filterGroups,
+  } = props;
+  const menuId = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [filterGroup, setFilterGroup] = useState('');
   const [filterOpen, setFilterOpen] = useState(false);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
 
-  const selected = options.find((o) => o.value === value);
+  const selected = props.multiple
+    ? options.find((option) => option.value === props.value[0])
+    : options.find((option) => option.value === props.value);
+  const selectedCount = props.multiple ? props.value.length : 0;
+  const selectedLabel = selected?.label ?? (props.multiple
+    ? (selectedCount ? '选项不可用' : '')
+    : props.value);
   const selectedGroup = filterGroups?.find((group) => group.value === filterGroup);
   const trimmedQuery = query.trim();
   const canUseCustom =
-    Boolean(searchable && allowCustom && trimmedQuery) &&
+    !props.multiple && Boolean(searchable && allowCustom && trimmedQuery) &&
     !options.some((o) => o.value === trimmedQuery || o.label === trimmedQuery);
 
   const filteredOptions = useMemo(() => {
@@ -76,7 +87,8 @@ export function Select({
   const visibleOptions = filterOpen ? filterGroups ?? [] : filteredOptions;
 
   const close = useCallback(() => setOpen(false), []);
-  const { triggerRef, menuRef, searchRef, pos } = useAnchoredMenu(open, close, Math.min(visibleOptions.length * 40 + (searchable ? 58 : 16), 310), menuMinWidth ?? (fitWidth ? 160 : 200), searchable);
+  const estimatedHeight = Math.min(visibleOptions.length * 40 + (searchable ? 58 : 16) + (props.multiple ? 38 : 0), 320);
+  const { triggerRef, menuRef, searchRef, pos } = useAnchoredMenu(open, close, estimatedHeight, menuMinWidth ?? (fitWidth ? 160 : 200), searchable);
   useEffect(() => {
     if (!open) {
       setQuery('');
@@ -92,12 +104,21 @@ export function Select({
         ? 'h-9 px-3 text-xs rounded-[10px] gap-2'
         : 'h-10 px-3.5 text-sm rounded-[10px] gap-2';
 
+  function chooseCustom() {
+    if (props.multiple) return;
+    props.onChange(trimmedQuery);
+    close();
+  }
+
   return (
     <>
       <button
         ref={triggerRef}
         type="button"
         disabled={disabled}
+        aria-label={ariaLabel ? [ariaLabel, selectedLabel, selectedCount > 1 ? `共 ${selectedCount} 项` : ''].filter(Boolean).join('，') : undefined}
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
         onClick={() => !disabled && setOpen((v) => !v)}
         className={`flex ${fitWidth ? 'w-auto whitespace-nowrap' : 'w-full'} items-center justify-between border border-neutral-200/90 bg-[#F1F2F4] text-left text-neutral-900 transition hover:border-neutral-300 hover:bg-[#EAECEF] focus:border-emerald-500/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/10 dark:bg-[#18181B] dark:text-neutral-100 dark:hover:border-white/20 dark:hover:bg-[#222226] ${heightCls} ${className}`}
       >
@@ -109,8 +130,9 @@ export function Select({
           )}
           {selected?.icon && <span aria-hidden="true" className="inline-flex shrink-0">{selected.icon}</span>}
           <span className="truncate">
-            {selected ? selected.label : value ? value : <span className="text-neutral-400">{placeholder}</span>}
+            {selectedLabel || <span className="text-neutral-400">{placeholder}</span>}
           </span>
+          {selectedCount > 1 && <span className="shrink-0 text-neutral-500 dark:text-neutral-400">+{selectedCount - 1}</span>}
         </span>
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 text-neutral-400 transition-transform duration-150 ${
@@ -124,6 +146,7 @@ export function Select({
           <AnimatePresence>
             {open && (
               <motion.div
+                id={menuId}
                 ref={menuRef}
                 onKeyDown={(event) => {
                   if (event.key === 'Escape' && filterOpen) {
@@ -161,8 +184,7 @@ export function Select({
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && canUseCustom && !filterOpen) {
                             e.preventDefault();
-                            onChange(trimmedQuery);
-                            setOpen(false);
+                            chooseCustom();
                           }
                         }}
                         placeholder={searchPlaceholder}
@@ -189,10 +211,7 @@ export function Select({
                 {!filterOpen && canUseCustom && (
                   <button
                     type="button"
-                    onClick={() => {
-                      onChange(trimmedQuery);
-                      setOpen(false);
-                    }}
+                    onClick={chooseCustom}
                     className="flex w-full items-center justify-between gap-2 rounded-lg border border-dashed border-emerald-500/45 bg-emerald-500/8 px-3 py-2 text-left text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/14 dark:text-emerald-300"
                   >
                     <span className="truncate font-mono">使用输入值：{trimmedQuery}</span>
@@ -204,20 +223,25 @@ export function Select({
                     {emptyText}
                   </div>
                 ) : visibleOptions.map((opt) => {
-                  const active = opt.value === (filterOpen ? filterGroup : value);
+                  const active = filterOpen ? opt.value === filterGroup
+                    : props.multiple ? props.value.includes(opt.value) : opt.value === props.value;
                   return (
                     <button
                       key={opt.value}
                       type="button"
-                      aria-pressed={filterOpen ? active : undefined}
+                      aria-pressed={filterOpen || props.multiple ? active : undefined}
                       onClick={() => {
                         if (filterOpen) {
                           setFilterGroup(opt.value);
                           setFilterOpen(false);
                           filterTriggerRef.current?.focus();
+                        } else if (props.multiple) {
+                          props.onChange(active
+                            ? props.value.filter((value) => value !== opt.value)
+                            : [...props.value, opt.value]);
                         } else {
-                          onChange(opt.value);
-                          setOpen(false);
+                          props.onChange(opt.value);
+                          close();
                         }
                       }}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs transition ${
@@ -250,6 +274,13 @@ export function Select({
                   );
                 })}
                 </div>
+                {props.multiple && (
+                  <div className="flex shrink-0 justify-end border-t border-neutral-200/80 px-2 py-1.5 dark:border-white/10">
+                    <button type="button" onClick={() => { close(); triggerRef.current?.focus(); }} className="btn-secondary h-7 px-3 text-xs">
+                      完成
+                    </button>
+                  </div>
+                )}
               </motion.div>
             )}
           </AnimatePresence>,

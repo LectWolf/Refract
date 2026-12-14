@@ -78,6 +78,12 @@ interface EndpointRow {
   endpoints: EndpointKind[];
 }
 
+interface ModelRoutingRow {
+  id: string;
+  model: string;
+  accountIds: string[];
+}
+
 export function GroupsPage({
   groups,
   accounts,
@@ -131,7 +137,7 @@ export function GroupsPage({
   const [manualTestModel, setManualTestModel] = useState('');
   const [batchConfirmation, setBatchConfirmation] = useState<{ groupId: string; models: string[] } | null>(null);
   const [gFallbackGroupId, setGFallbackGroupId] = useState('');
-  const [gModelRoutingRows, setGModelRoutingRows] = useState<{ model: string; accounts: string }[]>([]);
+  const [gModelRoutingRows, setGModelRoutingRows] = useState<ModelRoutingRow[]>([]);
   const [reordering, setReordering] = useState(false);
   const [dragGroupId, setDragGroupId] = useState<string | null>(null);
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
@@ -139,6 +145,27 @@ export function GroupsPage({
   const [groupModelSearch, setGroupModelSearch] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+
+  const routingAccountOptions = useMemo(() => {
+    if (!editingGroupId) return [];
+    return accounts
+      .map(({ account }) => account)
+      .filter((account) => !account.owner_tenant_id && (
+        account.group_id === editingGroupId || account.group_ids?.includes(editingGroupId)
+      ))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((account) => ({
+        value: account.id,
+        label: account.name,
+        desc: [account.role === 'backup' ? '备用' : '主用', account.enabled === false ? '已停用' : '', account.note]
+          .filter(Boolean).join(' · '),
+        icon: <PlatformIcon platform={account.platform ?? 'custom'} size={16} />,
+      }));
+  }, [accounts, editingGroupId]);
+  const routingAccountIds = useMemo(
+    () => new Set(routingAccountOptions.map((option) => option.value)),
+    [routingAccountOptions],
+  );
 
   const sortedGroups = useMemo(
     () =>
@@ -396,8 +423,9 @@ export function GroupsPage({
     setGFallbackGroupId(grp.fallback_group_id ?? '');
     setGModelRoutingRows(
       Object.entries(grp.model_routing ?? {}).map(([model, ids]) => ({
+        id: model,
         model,
-        accounts: (ids ?? []).join(', '),
+        accountIds: [...new Set(ids ?? [])],
       })),
     );
     setModalOpen(true);
@@ -487,7 +515,7 @@ export function GroupsPage({
         rate_multiplier_bps: Math.round(mulNum * 10000),
         supported_models: supportedModels,
         restrict_models: !gAllModels,
-        fallback_protocols: [
+        fallback_protocols: existingGrp?.fallback_protocols ?? [
           'open_ai_chat',
           'open_ai_responses',
           'anthropic_messages',
@@ -495,6 +523,7 @@ export function GroupsPage({
           'open_ai_image',
           'gemini_image',
         ],
+        failback_intervals_secs: existingGrp?.failback_policy.intervals_secs,
         visibility: gVisibility,
         min_profit_margin_bps: Math.max(0, Math.round((Number(gMinMarginPct) || 0) * 100)),
         web_search_price_per_call_nano: gSearchPriceCny.trim()
@@ -512,14 +541,8 @@ export function GroupsPage({
         fallback_group_id: gFallbackGroupId || null,
         model_routing: Object.fromEntries(
           gModelRoutingRows
-            .map((r) => [
-              r.model.trim(),
-              r.accounts
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean),
-            ])
-            .filter(([m, arr]) => m && (arr as string[]).length > 0),
+            .map(({ model, accountIds }) => [model.trim(), accountIds] as const)
+            .filter(([model, accountIds]) => model && accountIds.length > 0),
         ),
       });
       setModalOpen(false);
@@ -1086,14 +1109,14 @@ export function GroupsPage({
             )}
           </div>
 
-          {/* Group Fallback & Per-Model Layer 1 Routing */}
+          {/* Group fallback and model routing */}
           <div className="surface-subtle space-y-3 rounded-xl p-3.5">
             <div>
               <div className="font-semibold text-neutral-800 dark:text-neutral-100">
-                分组回退与指定模型路由 (Fallback & Model Routing)
+                分组回退与模型路由
               </div>
               <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                当分组主池全部不可用时可回退至备用分组，或通过通配符（如 gpt-5*）优先锁死特定渠道 ID 列表
+                按模型 ID 或通配符（如 gpt-5*）指定优先渠道
               </div>
             </div>
             <div>
@@ -1112,48 +1135,81 @@ export function GroupsPage({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-neutral-500">
-                  Layer 1 模型钉选路由 (模型模式 → 逗号分隔渠道 ID)
+                  模型路由规则
                 </span>
                 <button
                   type="button"
-                  onClick={() => setGModelRoutingRows((prev) => [...prev, { model: '', accounts: '' }])}
-                  className="btn-secondary h-7 px-2 text-[11px]"
+                  disabled={routingAccountOptions.length === 0}
+                  onClick={() => {
+                    const rule = { id: crypto.randomUUID(), model: '', accountIds: [] };
+                    setGModelRoutingRows((prev) => [...prev, rule]);
+                  }}
+                  className="btn-secondary h-7 px-2 text-[11px] disabled:opacity-50"
                 >
                   <Plus className="h-3 w-3" />
                   添加规则
                 </button>
               </div>
-              {gModelRoutingRows.map((row, idx) => (
-                <div key={idx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
-                  <FormInput
-                    value={row.model}
-                    onChange={(e) =>
-                      setGModelRoutingRows((prev) =>
-                        prev.map((x, i) => (i === idx ? { ...x, model: e.target.value } : x)),
-                      )
-                    }
-                    placeholder="claude-sonnet*"
-                    className="input-field h-8 font-mono text-xs sm:col-span-5"
-                  />
-                  <FormInput
-                    value={row.accounts}
-                    onChange={(e) =>
-                      setGModelRoutingRows((prev) =>
-                        prev.map((x, i) => (i === idx ? { ...x, accounts: e.target.value } : x)),
-                      )
-                    }
-                    placeholder="acc_id_1, acc_id_2"
-                    className="input-field h-8 font-mono text-xs sm:col-span-6"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setGModelRoutingRows((prev) => prev.filter((_, i) => i !== idx))}
-                    className="btn-secondary h-8 px-2 text-rose-500 sm:col-span-1"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
+              {gModelRoutingRows.length === 0 && routingAccountOptions.length === 0 && (
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  {editingGroupId ? '请先为该分组绑定渠道' : '创建分组并绑定渠道后即可添加规则'}
+                </p>
+              )}
+              {gModelRoutingRows.map((row) => {
+                const unavailableCount = row.accountIds.filter((id) => !routingAccountIds.has(id)).length;
+                return (
+                  <div key={row.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-1.5 sm:grid-cols-[minmax(0,5fr)_minmax(0,6fr)_auto]">
+                    <FormInput
+                      value={row.model}
+                      onChange={(e) =>
+                        setGModelRoutingRows((prev) =>
+                          prev.map((item) => (item.id === row.id ? { ...item, model: e.target.value } : item)),
+                        )
+                      }
+                      aria-label="模型 ID 或通配符"
+                      placeholder="claude-sonnet*"
+                      className="input-field col-span-2 h-8 min-w-0 font-mono text-xs sm:col-span-1"
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <Select
+                        multiple
+                        searchable
+                        size="xs"
+                        ariaLabel="优先渠道"
+                        value={row.accountIds}
+                        options={routingAccountOptions}
+                        onChange={(accountIds) =>
+                          setGModelRoutingRows((prev) =>
+                            prev.map((item) => item.id === row.id ? { ...item, accountIds } : item),
+                          )
+                        }
+                        placeholder="选择渠道"
+                        searchPlaceholder="搜索渠道名称或备注"
+                        emptyText={routingAccountOptions.length === 0 ? '该分组暂无绑定渠道' : '没有匹配的渠道'}
+                      />
+                      {unavailableCount > 0 && (
+                        <button
+                          type="button"
+                          className="text-left text-[11px] text-neutral-500 hover:underline dark:text-neutral-400"
+                          onClick={() => setGModelRoutingRows((prev) => prev.map((item) => item.id === row.id
+                            ? { ...item, accountIds: item.accountIds.filter((id) => routingAccountIds.has(id)) }
+                            : item))}
+                        >
+                          移除 {unavailableCount} 个未绑定渠道
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="删除模型路由规则"
+                      onClick={() => setGModelRoutingRows((prev) => prev.filter((item) => item.id !== row.id))}
+                      className="btn-secondary h-8 px-2 text-rose-500"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
