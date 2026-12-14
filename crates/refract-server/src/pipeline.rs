@@ -1132,19 +1132,30 @@ fn apply_overload_cooldown(
     true
 }
 
+fn is_request_body_buffer_capacity_error(error: &CanonicalError) -> bool {
+    error.http_status == 503
+        && error.message.to_ascii_lowercase().contains("request body buffering capacity is exhausted")
+}
+
+fn report_upstream_failure(
+    state: &AppState,
+    account_id: &str,
+    error: &CanonicalError,
+) -> RetryDisposition {
+    if is_request_body_buffer_capacity_error(error) {
+        return error.retry_disposition(FirstByteBarrier::PreFirstByte);
+    }
+    state.router.report_failure(account_id, error, FirstByteBarrier::PreFirstByte, Instant::now())
+}
+
 async fn record_stream_account_outcome(
     state: &AppState,
     account_id: &str,
-    model: &str,
     error: Option<&CanonicalError>,
     duration_ms: u64,
 ) {
     if let Some(error) = error {
-        if upstream_model_unsupported(error) {
-            state.mark_model_unsupported(account_id, model, error);
-            return;
-        }
-        if upstream_request_rejected(error) {
+        if upstream_model_unsupported(error) || upstream_request_rejected(error) {
             return;
         }
         apply_stream_account_rule(state, account_id, error).await;
@@ -1161,7 +1172,9 @@ async fn record_stream_account_outcome(
 }
 
 async fn apply_stream_account_rule(state: &AppState, account_id: &str, error: &CanonicalError) {
-    if upstream_model_unsupported(error) || upstream_request_rejected(error) {
+    if upstream_model_unsupported(error) || upstream_request_rejected(error)
+        || is_request_body_buffer_capacity_error(error)
+    {
         return;
     }
     let message = error.message.to_ascii_lowercase();
@@ -1210,8 +1223,7 @@ async fn handle_upstream_account_failure(
     if err.upstream_code.as_deref() == Some("oauth_refresh_unavailable") {
         return (true, raw_body);
     }
-    if upstream_model_unsupported(err) {
-        state.mark_model_unsupported(account_id, model, err);
+    if upstream_model_unsupported(err) || is_request_body_buffer_capacity_error(err) {
         return (false, raw_body);
     }
     let body_lower = raw_body
@@ -1985,11 +1997,11 @@ fn upstream_model_unsupported(error: &CanonicalError) -> bool {
     if upstream_request_category(error).is_some_and(|category| category != "invalid_request") {
         return false;
     }
-    error.kind == ErrorKind::ModelNotFound
-        || is_model_unsupported_error(error.http_status, &error.message)
-        || error.upstream_code.as_deref().is_some_and(|code| {
+    let has_model_code = matches!(error.http_status, 400 | 403 | 404 | 422)
+        && error.upstream_code.as_deref().is_some_and(|code| {
             matches!(code.to_ascii_lowercase().as_str(), "model_not_found" | "model_unavailable" | "model_not_supported" | "unsupported_model")
-        })
+        });
+    has_model_code || is_model_unsupported_error(error.http_status, &error.message)
 }
 
 /// Errors caused by caller input/policies (LinkSyncx defaults) do not degrade channel availability.
@@ -2351,7 +2363,6 @@ async fn try_self_accounts_chat(
                     && (key_snap.self_account_ids.is_empty()
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
                     && crate::state::account_supports_model(a, model)
-                    && !state.is_model_marked_unsupported(&a.id, model)
             })
             .filter_map(|a| {
                 let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
@@ -2383,7 +2394,7 @@ async fn try_self_accounts_chat(
             if !guard.accounts.get(&acc.id).is_some_and(|account| {
                 account.enabled && account.owner_tenant_id == Some(key_snap.tenant_id)
                     && self_account_available(account, model, Utc::now())
-            }) || state.is_model_marked_unsupported(&acc.id, model) {
+            }) {
                 continue;
             }
         }
@@ -2489,7 +2500,7 @@ async fn try_self_accounts_chat(
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
                                 record_stream_account_outcome(
-                                    &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
+                                    &state_c, &acc_id_str, err_ref, report.metrics.total_duration_ms,
                                 ).await;
                                 state_c
                                     .enqueue_charge(RequestChargeEvent {
@@ -2704,9 +2715,7 @@ async fn try_self_accounts_chat(
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         continue;
                     }
-                    if upstream_model_unsupported(&err) {
-                        state.mark_model_unsupported(&acc.id, model, &err);
-                    } else {
+                    if !upstream_model_unsupported(&err) {
                         let err_kind_str = format!("{:?}", err.kind);
                         let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
                             err.http_status,
@@ -3418,16 +3427,9 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "渠道已禁用");
             continue;
         }
-        let unsupported_reason = if !acc_supports_model_flag {
-            Some("请求模型不在渠道配置或已同步模型范围内")
-        } else if state.is_model_marked_unsupported(&decision.account_id, &model) {
-            Some("上游此前返回模型不可用，当前请求暂时跳过此渠道")
-        } else {
-            None
-        };
-        if let Some(reason) = unsupported_reason {
+        if !acc_supports_model_flag {
             saw_model_unsupported = true;
-            failover.skip(&decision, reason);
+            failover.skip(&decision, "请求模型不在渠道配置或已同步模型范围内");
             continue;
         }
         if !acc_has_explicit_mapping
@@ -3465,8 +3467,7 @@ async fn execute_chat_request_inner(
             continue;
         };
         if decision.sticky_hit
-            && (!state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())
-                || state.is_model_marked_unsupported(&decision.account_id, &model))
+            && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())
         {
             failover.skip(&decision, "会话绑定的渠道已无法处理本次请求");
             continue;
@@ -3692,7 +3693,7 @@ async fn execute_chat_request_inner(
                                     state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
                                 }
                                 record_stream_account_outcome(
-                                    &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
+                                    &state_c, &acc_id_str, err_ref, report.metrics.total_duration_ms,
                                 ).await;
 
                                 state_c
@@ -3966,7 +3967,6 @@ async fn execute_chat_request_inner(
                         }
                         let _ = state.driver.take_raw_error_body(&decision.account_id);
                         if path_suffix.as_deref() != Some("/compact") {
-                            state.mark_model_unsupported(&decision.account_id, &model, &err);
                             saw_model_unsupported = true;
                         }
                         failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
@@ -4014,12 +4014,7 @@ async fn execute_chat_request_inner(
                             failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                             break;
                         }
-                        let disp = state.router.report_failure(
-                            &decision.account_id,
-                            &err,
-                            FirstByteBarrier::PreFirstByte,
-                            Instant::now(),
-                        );
+                        let disp = report_upstream_failure(&state, &decision.account_id, &err);
                         if disp == RetryDisposition::FailoverNextAccount {
                             failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                             break;
@@ -4318,7 +4313,6 @@ async fn try_self_accounts_image(
                     && (key_snap.self_account_ids.is_empty()
                         || key_snap.self_account_ids.iter().any(|id| id == &a.id))
                     && crate::state::account_supports_model(a, model)
-                    && !state.is_model_marked_unsupported(&a.id, model)
             })
             .filter_map(|a| {
                 let (protocol, path) = a.runtime.endpoint.select_upstream_protocol(ingress, &fallback_protocols)?;
@@ -4390,9 +4384,7 @@ async fn try_self_accounts_image(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
-                if upstream_model_unsupported(&err) {
-                    state.mark_model_unsupported(&acc.id, model, &err);
-                } else {
+                if !upstream_model_unsupported(&err) {
                     let err_kind_str = format!("{:?}", err.kind);
                     let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
                         err.http_status,
@@ -4612,9 +4604,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
             excluded.push(decision.account_id);
             continue;
         }
-        if !acc_supports_model_flag
-            || state.is_model_marked_unsupported(&decision.account_id, &model)
-        {
+        if !acc_supports_model_flag {
             saw_model_unsupported = true;
             excluded.push(decision.account_id);
             continue;
@@ -4724,7 +4714,6 @@ pub(crate) async fn execute_prepared_image_with_ip(
             }
             Err(err) => {
                 if upstream_model_unsupported(&err) {
-                    state.mark_model_unsupported(&decision.account_id, &model, &err);
                     saw_model_unsupported = true;
                     excluded.push(decision.account_id);
                     continue;
@@ -4753,12 +4742,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                             Some(err.message.clone()),
                         )
                         .await;
-                    let disp = state.router.report_failure(
-                        &decision.account_id,
-                        &err,
-                        FirstByteBarrier::PreFirstByte,
-                        Instant::now(),
-                    );
+                    let disp = report_upstream_failure(&state, &decision.account_id, &err);
                     if disp == RetryDisposition::FailoverNextAccount {
                         excluded.push(decision.account_id.clone());
                         last_upstream_failure = Some((
@@ -5371,14 +5355,21 @@ mod tests {
         apply_stream_account_rule(&state, "acc_pool", &unavailable).await;
         assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
 
-        let model_error = CanonicalError::new(
-            ErrorKind::UpstreamUnavailable,
+        let capacity_error = refract_upstream::map_http_error(
             503,
+            r#"{"error":{"code":"model_unavailable","message":"Request body buffering capacity is exhausted; retry later"}}"#,
+            None,
+        );
+        assert!(!upstream_model_unsupported(&capacity_error));
+        assert_eq!(
+            report_upstream_failure(&state, "acc_std", &capacity_error),
+            RetryDisposition::FailoverNextAccount,
+        );
+        let model_error = CanonicalError::bad_request(
             "The requested model is unavailable. Please select a supported model.",
         );
-        record_stream_account_outcome(&state, "acc_pool", "unsupported-fixture", Some(&model_error), 12).await;
-        assert!(state.is_model_marked_unsupported("acc_pool", "unsupported-fixture"));
-        assert!(!state.is_model_marked_unsupported("acc_pool", "gpt-4o"));
+        assert!(upstream_model_unsupported(&model_error));
+        record_stream_account_outcome(&state, "acc_pool", Some(&model_error), 12).await;
         {
             let guard = state.records.read().await;
             assert!(guard.accounts["acc_pool"].temp_unschedulable_until.is_none());
@@ -5402,12 +5393,12 @@ mod tests {
             guard.accounts.insert(oauth.id.clone(), oauth);
         }
         let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
-        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&context_error), 12).await;
+        record_stream_account_outcome(&state, "oauth_stream", Some(&context_error), 12).await;
         assert!(state.records.read().await.accounts["oauth_stream"].overload_until.is_none());
         let coded_overload = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "Please retry.")
             .with_upstream_meta(Some("server_is_overloaded".into()), None, None);
-        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", Some(&coded_overload), 12).await;
-        record_stream_account_outcome(&state, "oauth_stream", "gpt-4o", None, 12).await;
+        record_stream_account_outcome(&state, "oauth_stream", Some(&coded_overload), 12).await;
+        record_stream_account_outcome(&state, "oauth_stream", None, 12).await;
         let guard = state.records.read().await;
         let oauth = &guard.accounts["oauth_stream"];
         let until = oauth.overload_until.unwrap();

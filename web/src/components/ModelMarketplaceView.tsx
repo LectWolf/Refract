@@ -10,7 +10,7 @@ import {
   Layers,
   Search,
 } from 'lucide-react';
-import { getModelTokenEstimates, getPublicCatalog, type ModelTokenEstimate } from '../lib/api';
+import { getModelTokenEstimates, getPublicCatalog, type GroupModelTokenEstimates } from '../lib/api';
 import { formatCnyShort } from '../lib/format';
 import {
   formatContextThreshold,
@@ -303,7 +303,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'chat' | 'image' | 'embedding'>('all');
   const [selectedGroupSlug, setSelectedGroupSlug] = useState<string>('');
-  const [tokenEstimates, setTokenEstimates] = useState<Record<string, ModelTokenEstimate>>({});
+  const [tokenEstimates, setTokenEstimates] = useState<GroupModelTokenEstimates>({});
 
   useEffect(() => {
     getPublicCatalog()
@@ -337,6 +337,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
     [catalog, selectedGroupSlug],
   );
   const activeMultiplierRatio = activeGroup ? activeGroup.rate_multiplier_bps / 10000 : 1;
+  const activeTokenEstimates = activeGroup?.id ? tokenEstimates[activeGroup.id] : undefined;
 
   const filteredModels = useMemo(() => {
     const priced = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
@@ -498,7 +499,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   {item.entries.map(({ id, protocols }) => {
                     const copyId = `${item.rule?.id ?? item.model_id}-${id}`;
-                    const estimate = Object.hasOwn(tokenEstimates, id) ? tokenEstimates[id] : undefined;
+                    const estimate = activeTokenEstimates && Object.hasOwn(activeTokenEstimates, id) ? activeTokenEstimates[id] : undefined;
                     return (
                       <div key={id} className="inline-flex max-w-full items-stretch overflow-hidden rounded-md border border-neutral-200/80 bg-neutral-50 dark:border-white/10 dark:bg-white/5">
                         <Tooltip

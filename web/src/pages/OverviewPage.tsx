@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, Coins, Cpu, ShieldCheck, TrendingUp, Wallet } from 'lucide-react';
+import { Activity, Coins, Cpu, ShieldCheck, TrendingUp, Wallet } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   Area,
@@ -109,21 +109,16 @@ export function OverviewPage({ overview: initialOverview, onNavigate, onOpenMode
         />
       </div>
 
-      {/* Failback Notice */}
       {overview && overview.probing_failback_accounts.length > 0 && (
-        <div className="surface-card rounded-2xl border-amber-500/30 bg-amber-500/6 p-4">
-          <div className="flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            主账户异常已切备用，正在执行 5m → 10m 探测回切
-          </div>
+        <div className="surface-card rounded-2xl p-4">
+          <div className="text-xs font-semibold">等待恢复的主用渠道</div>
           <div className="mt-2.5 flex flex-wrap gap-2">
             {overview.probing_failback_accounts.map((item) => (
               <div
                 key={item.id}
-                className="rounded-lg border border-amber-500/20 bg-white/80 px-3 py-1.5 text-xs text-neutral-800 dark:bg-[#18181B] dark:text-amber-200"
+                className="rounded-lg border border-neutral-200/70 px-3 py-1.5 text-xs dark:border-white/10"
               >
-                <span className="font-semibold">{item.name}</span> · 第 {item.attempt} 次探活 ·{' '}
-                {item.reason}
+                {item.name}
               </div>
             ))}
           </div>

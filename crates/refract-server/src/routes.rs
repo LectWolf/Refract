@@ -990,7 +990,7 @@ pub(crate) struct ModelTokenEstimateSnapshot {
     updated_at: std::time::Instant,
     min_hit_pct: u8,
     groups: Vec<Uuid>,
-    estimates: HashMap<String, refract_store::usage_report::ModelTokenEstimate>,
+    estimates: refract_store::usage_report::GroupModelTokenEstimates,
 }
 
 async fn public_model_token_estimates(State(state): State<AppState>) -> Response {
@@ -998,20 +998,22 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
 
     let mut cached = state.model_token_estimates.lock().await;
     let catalog = state.cache.pricing_snapshot().await;
-    let (min_hit_pct, mut groups, public_models) = {
+    let (min_hit_pct, public_models) = {
         let records = state.records.read().await;
-        let mut groups = Vec::new();
-        let mut public_models = HashSet::new();
+        let mut public_models = HashMap::new();
         for group in records.groups.iter().filter(|group| group.enabled && group.visibility == GroupVisibility::Public) {
             if let Ok(id) = Uuid::parse_str(&group.id) {
-                groups.push(id);
-                public_models.extend(compute_group_available_models(group, &records.accounts, &catalog));
+                let models = compute_group_available_models(group, &records.accounts, &catalog);
+                if !models.is_empty() {
+                    public_models.insert(id, models.into_iter().collect::<HashSet<_>>());
+                }
             }
         }
-        (records.site_settings.channel_cache_min_hit_pct, groups, public_models)
+        (records.site_settings.channel_cache_min_hit_pct, public_models)
     };
+    let mut groups: Vec<_> = public_models.keys().copied().collect();
     groups.sort_unstable();
-    if groups.is_empty() || public_models.is_empty() {
+    if groups.is_empty() {
         return Json(json!({ "items": {} })).into_response();
     }
 
@@ -1052,7 +1054,13 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
     }
 
     let items: HashMap<_, _> = cached.as_ref().into_iter().flat_map(|snapshot| &snapshot.estimates)
-        .filter(|(id, _)| public_models.contains(*id))
+        .filter_map(|(group_id, estimates)| {
+            let visible = public_models.get(group_id)?;
+            let models: HashMap<_, _> = estimates.iter()
+                .filter(|(model, _)| visible.contains(*model))
+                .collect();
+            (!models.is_empty()).then_some((group_id, models))
+        })
         .collect();
     Json(json!({ "items": items })).into_response()
 }
@@ -7888,7 +7896,6 @@ async fn verify_group_model(
     let active_accounts: Vec<_> = accounts.iter().filter(|account| {
         account.auth_error.is_none()
             && state.router.get_account(&account.id).is_some_and(|slot| slot.is_routable(now))
-            && !state.is_model_marked_unsupported(&account.id, model)
     }).collect();
     let mut routes = model_protocol_routes(&group, &active_accounts, &catalog, model);
     routes.sort_by_key(|route| {

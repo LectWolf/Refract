@@ -219,7 +219,7 @@ pub fn spawn_failback_probe_loop(state: AppState) {
                     }
                 }.await.err().map(|reason| crate::pipeline::redact_sensitive_text(&reason));
                 if let Some(reason) = failure {
-                    warn!(account_id = %acc_id, %reason, "Primary account failback probe still failing");
+                    tracing::debug!(account_id = %acc_id, %reason, "Primary account failback probe still failing");
                     state.router.record_probe_result(&acc_id, false, Some(reason), Instant::now());
                 } else {
                     info!(account_id = %acc_id, "Primary account recovered, auto-failing back");

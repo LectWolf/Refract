@@ -1706,7 +1706,6 @@ pub struct AppState {
     pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
     pub(crate) open_design_sessions: Arc<std::sync::Mutex<HashMap<String, OpenDesignDeviceSession>>>,
-    pub unsupported_models: Arc<std::sync::Mutex<HashMap<(String, String), Instant>>>,
     pub email_verify_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
     pub password_reset_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
     pub cancel_rate_windows: Arc<RwLock<HashMap<Uuid, VecDeque<Instant>>>>,
@@ -1799,7 +1798,6 @@ impl AppState {
             key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            unsupported_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
             password_reset_codes: Arc::new(RwLock::new(HashMap::new())),
             cancel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
@@ -2101,7 +2099,6 @@ impl AppState {
             key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            unsupported_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
             password_reset_codes: Arc::new(RwLock::new(HashMap::new())),
             cancel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
@@ -2203,33 +2200,6 @@ impl AppState {
                 }
             }
         }
-    }
-
-    pub fn is_model_marked_unsupported(&self, account_id: &str, model: &str) -> bool {
-        let mut map = self.unsupported_models.lock().expect("unsupported_models lock");
-        let key = (account_id.to_string(), model.to_string());
-        if let Some(until) = map.get(&key) {
-            if Instant::now() < *until {
-                return true;
-            }
-            map.remove(&key);
-        }
-        false
-    }
-
-    pub fn mark_model_unsupported(&self, account_id: &str, model: &str, error: &CanonicalError) {
-        let mut map = self.unsupported_models.lock().expect("unsupported_models lock");
-        map.insert(
-            (account_id.to_string(), model.to_string()),
-            Instant::now() + Duration::from_secs(600),
-        );
-        tracing::warn!(
-            account_id,
-            model,
-            upstream_status = error.http_status,
-            error_kind = ?error.kind,
-            "Temporarily skipping model on channel after model-unavailable response"
-        );
     }
 
     pub fn try_acquire_account_conc(&self, account_id: &str, limit: Option<u32>) -> bool {
@@ -2965,9 +2935,7 @@ impl AppState {
                 if !in_group {
                     continue;
                 }
-                if !account_supports_group_model(acc, model, mapped_model)
-                    || self.is_model_marked_unsupported(&acc.id, model)
-                {
+                if !account_supports_group_model(acc, model, mapped_model) {
                     continue;
                 }
                 has_supporting_account = true;

@@ -25,6 +25,8 @@ pub struct ModelTokenEstimate {
     pub requests: u64,
 }
 
+pub type GroupModelTokenEstimates = HashMap<Uuid, HashMap<String, ModelTokenEstimate>>;
+
 #[derive(Default)]
 struct ModelTokenSample {
     requests: u64,
@@ -33,7 +35,7 @@ struct ModelTokenSample {
 }
 
 #[derive(Default)]
-pub struct ModelTokenSamples(HashMap<String, ModelTokenSample>);
+pub struct ModelTokenSamples(HashMap<Uuid, HashMap<String, ModelTokenSample>>);
 
 impl ModelTokenSamples {
     pub fn record_event(&mut self, event: &RequestChargeEvent, min_hit_rate: f64) {
@@ -49,36 +51,40 @@ impl ModelTokenSamples {
             || matches!(event.ingress_protocol, Protocol::OpenAiImage | Protocol::GeminiImage);
         let has_search = event.usage.web_search_calls > 0 || event.cost.web_search_calls > 0;
         if let Some(charge) = event.cost.settled_token_nano(has_images, has_search) {
-            self.add(&event.model, 1, tokens, charge);
+            self.add(event.group_id, &event.model, 1, tokens, charge);
         }
     }
 
-    fn add(&mut self, model: &str, requests: u64, tokens: u64, charge: f64) {
+    fn add(&mut self, group_id: Uuid, model: &str, requests: u64, tokens: u64, charge: f64) {
         if tokens == 0 || !charge.is_finite() || charge <= 0.0 {
             return;
         }
-        let sample = self.0.entry(model.to_owned()).or_default();
+        let sample = self.0.entry(group_id).or_default().entry(model.to_owned()).or_default();
         sample.requests += requests;
         sample.tokens = sample.tokens.saturating_add(tokens);
         sample.cost_nano += charge;
     }
 
-    pub fn into_estimates(self) -> HashMap<String, ModelTokenEstimate> {
-        self.0.into_iter().filter_map(|(model, sample)| {
-            (sample.requests >= MIN_MODEL_TOKEN_SAMPLES).then(|| (
-                model,
-                ModelTokenEstimate {
-                    million_tokens_per_yuan: sample.tokens as f64 / sample.cost_nano
-                        * (NANO_PER_CNY as f64 / 1_000_000.0),
-                    requests: sample.requests,
-                },
-            ))
+    pub fn into_estimates(self) -> GroupModelTokenEstimates {
+        self.0.into_iter().filter_map(|(group_id, samples)| {
+            let estimates: HashMap<_, _> = samples.into_iter().filter_map(|(model, sample)| {
+                (sample.requests >= MIN_MODEL_TOKEN_SAMPLES).then(|| (
+                    model,
+                    ModelTokenEstimate {
+                        million_tokens_per_yuan: sample.tokens as f64 / sample.cost_nano
+                            * (NANO_PER_CNY as f64 / 1_000_000.0),
+                        requests: sample.requests,
+                    },
+                ))
+            }).collect();
+            (!estimates.is_empty()).then_some((group_id, estimates))
         }).collect()
     }
 }
 
 #[derive(FromRow)]
 struct ModelTokenRow {
+    group_id: Uuid,
     model: String,
     requests: i64,
     tokens: i64,
@@ -98,7 +104,7 @@ impl PgStore {
     ) -> Result<ModelTokenSamples, CanonicalError> {
         let query = format!(
             "WITH eligible AS (
-                 SELECT model, cost_nano_cny, cost_breakdown,
+                 SELECT group_id, model, cost_nano_cny, cost_breakdown,
                         uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens
                         + output_tokens + CASE WHEN upstream_protocol IN ('GeminiGenAi', 'GeminiImage')
                                                THEN reasoning_tokens ELSE 0 END AS tokens,
@@ -111,13 +117,13 @@ impl PgStore {
                    AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
                    AND cost_nano_cny > 0 AND cache_hit_rate >= $4
              )
-             SELECT model, count(*) AS requests, sum(tokens)::bigint AS tokens,
+             SELECT group_id, model, count(*) AS requests, sum(tokens)::bigint AS tokens,
                     sum(cost_nano_cny)::float8 AS cost_nano_cny,
                     false AS has_images, false AS has_search, NULL::jsonb AS cost_breakdown
              FROM eligible WHERE tokens > 0 AND NOT (has_images OR has_search)
-             GROUP BY model
+             GROUP BY group_id, model
              UNION ALL
-             SELECT model, 1::bigint, tokens, cost_nano_cny::float8, has_images, has_search, cost_breakdown
+             SELECT group_id, model, 1::bigint, tokens, cost_nano_cny::float8, has_images, has_search, cost_breakdown
              FROM eligible WHERE tokens > 0 AND (has_images OR has_search) AND cost_breakdown IS NOT NULL"
         );
         let mut rows = sqlx::query_as::<_, ModelTokenRow>(&query)
@@ -132,7 +138,7 @@ impl PgStore {
                 Some(row.cost_nano_cny)
             };
             if let Some(charge) = charge {
-                samples.add(&row.model, row.requests as u64, row.tokens as u64, charge);
+                samples.add(row.group_id, &row.model, row.requests as u64, row.tokens as u64, charge);
             }
         }
         Ok(samples)
@@ -523,10 +529,28 @@ mod tests {
         samples.record_event(&event, 0.51);
         event.cost.total_nano_cny = 0;
         samples.record_event(&event, 0.5);
+
+        let second_group = Uuid::from_u128(1);
+        event.group_id = second_group;
+        event.model = "model-main".into();
+        event.cost.total_nano_cny = 1_000_000_000;
+        for _ in 0..100 {
+            samples.record_event(&event, 0.5);
+        }
+        let sparse_group = Uuid::from_u128(2);
+        event.group_id = sparse_group;
+        for _ in 0..99 {
+            samples.record_event(&event, 0.5);
+        }
+
         let estimates = samples.into_estimates();
-        assert!(!estimates.contains_key("model-alias"));
-        assert_eq!(estimates["model-main"].requests, 100);
-        assert_eq!(estimates["model-main"].million_tokens_per_yuan, 2.0);
+        let first_group = &estimates[&Uuid::nil()];
+        assert!(!first_group.contains_key("model-alias"));
+        assert_eq!(first_group["model-main"].requests, 100);
+        assert_eq!(first_group["model-main"].million_tokens_per_yuan, 2.0);
+        assert_eq!(estimates[&second_group]["model-main"].requests, 100);
+        assert_eq!(estimates[&second_group]["model-main"].million_tokens_per_yuan, 1.0);
+        assert!(!estimates.contains_key(&sparse_group));
     }
 
     #[tokio::test]

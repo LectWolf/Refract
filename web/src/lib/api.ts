@@ -381,8 +381,10 @@ export interface ModelTokenEstimate {
   requests: number;
 }
 
+export type GroupModelTokenEstimates = Record<string, Record<string, ModelTokenEstimate>>;
+
 export function getModelTokenEstimates(signal: AbortSignal) {
-  return apiFetch<{ items: Record<string, ModelTokenEstimate> }>('/api/public/model-token-estimates', { signal }, 'none');
+  return apiFetch<{ items: GroupModelTokenEstimates }>('/api/public/model-token-estimates', { signal }, 'none');
 }
 
 export async function listUserKeys(): Promise<{

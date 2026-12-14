@@ -848,6 +848,92 @@ async fn e2e_fast_billing_uses_the_request_tier() {
 }
 
 #[tokio::test]
+async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let primary_hits = hits.clone();
+    let upstream = Router::new().route("/v1/chat/completions", post(move || {
+        let call = primary_hits.fetch_add(1, Ordering::Relaxed);
+        async move {
+            match call {
+                0 => (StatusCode::NOT_FOUND, Json(json!({
+                    "error": {"code": "model_not_found", "message": "The requested model is unavailable."}
+                }))),
+                1 => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                    "error": {"code": "model_unavailable", "message": "Request body buffering capacity is exhausted; retry later"}
+                }))),
+                _ => (StatusCode::OK, Json(json!({
+                    "id": "primary", "object": "chat.completion", "model": "routing-fixture", "created": 0,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "primary"}, "finish_reason": "stop"}]
+                }))),
+            }
+        }
+    }));
+    let backup = Router::new().route("/v1/chat/completions", post(|| async {
+        Json(json!({
+            "id": "backup", "object": "chat.completion", "model": "routing-fixture", "created": 0,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "backup"}, "finish_reason": "stop"}]
+        }))
+    }));
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}", primary_listener.local_addr().unwrap());
+    let backup_url = format!("http://{}", backup_listener.local_addr().unwrap());
+    let primary_task = tokio::spawn(async move { axum::serve(primary_listener, upstream).await.unwrap() });
+    let backup_task = tokio::spawn(async move { axum::serve(backup_listener, backup).await.unwrap() });
+
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    for (uri, payload) in [
+        ("/admin/accounts", json!({
+            "id": "routing-fixture-primary", "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Primary", "role": "primary", "priority": 0, "base_url": primary_url,
+            "enabled_protocols": ["open_ai_chat"], "upstream_models": ["routing-fixture"],
+            "credential": {"kind": "api_key", "key": "fixture"}
+        })),
+        ("/admin/accounts", json!({
+            "id": "routing-fixture-backup", "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Backup", "role": "backup", "priority": 0, "base_url": backup_url,
+            "enabled_protocols": ["open_ai_chat"], "upstream_models": ["routing-fixture"],
+            "credential": {"kind": "api_key", "key": "fixture"}
+        })),
+        ("/admin/prices", json!({
+            "model_id": "routing-fixture", "enabled": true,
+            "mode": {"mode": "per_token", "input_per_m_nano": 0, "output_per_m_nano": 0}
+        })),
+    ] {
+        let request = Request::post(uri)
+            .header("Authorization", "Bearer admin-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(payload.to_string())).unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::OK);
+    }
+
+    for (index, expected) in ["backup", "backup", "primary"].into_iter().enumerate() {
+        let request = Request::post("/v1/chat/completions")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "model": "routing-fixture",
+                "messages": [{"role": "user", "content": "fixture"}]
+            }).to_string())).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+        assert_eq!(result["id"], expected);
+        assert_eq!(hits.load(Ordering::Relaxed), index + 1);
+        assert!(matches!(
+            state.router.get_account("routing-fixture-primary").unwrap().health,
+            AccountHealth::Healthy
+        ));
+    }
+    primary_task.abort();
+    backup_task.abort();
+}
+
+#[tokio::test]
 async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     // Primary upstream always returns 503 Service temporarily unavailable / api_error.
     let pri_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
