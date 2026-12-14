@@ -849,7 +849,7 @@ async fn e2e_fast_billing_uses_the_request_tier() {
 
 #[tokio::test]
 async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, response::IntoResponse, routing::post};
     use refract_ir::ProtocolProbeStatus;
 
     let model = "deepseek-v4.1-flash";
@@ -858,11 +858,16 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
         assert_eq!(request["model"], upstream_model);
         assert_eq!(request["stream"], true);
         assert_eq!(request["store"], false);
+        if request["input"] == "reject-endpoint" {
+            return (StatusCode::METHOD_NOT_ALLOWED, Json(json!({
+                "error": {"code": "unsupported_endpoint", "message": "This model is not supported on this endpoint."}
+            }))).into_response();
+        }
         (
             [("content-type", "text/event-stream")],
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"direct-responses\"}\n\n\
              data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
-        )
+        ).into_response()
     })).route("/v1/chat/completions", post(move |Json(request): Json<Value>| async move {
         assert_eq!(request["model"], upstream_model);
         assert_eq!(request["stream"], true);
@@ -902,7 +907,6 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
     for (check, path, text) in [
         (None, "fast_path", "direct-responses"),
         (Some("HTTP 503: upstream overloaded"), "fast_path", "direct-responses"),
-        (Some("HTTP 405: method not allowed"), "ir_path", "converted-chat"),
     ] {
         if let Some(reason) = check {
             let mut records = state.records.write().await;
@@ -918,7 +922,33 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-refract-path"], path);
         assert!(read_body_string(response).await.contains(text));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let records = state.records.read().await;
+                if records.accounts["command-code-fixture"].model_protocol_checks.get(upstream_model)
+                    .and_then(|checks| checks.get(Protocol::OpenAiResponses.id())) == Some(&ProtocolProbeStatus::Supported)
+                {
+                    break;
+                }
+                drop(records);
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("normal streaming request did not verify the mapped model");
     }
+    state.records.write().await.accounts.get_mut("command-code-fixture").unwrap()
+        .model_protocol_checks.get_mut(upstream_model).unwrap().remove(Protocol::OpenAiResponses.id());
+    let rejected = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
+        "model": model, "input": "reject-endpoint", "stream": true
+    }))).await.unwrap();
+    assert!(!rejected.status().is_success());
+    assert!(matches!(state.records.read().await.accounts["command-code-fixture"]
+        .model_protocol_checks[upstream_model].get(Protocol::OpenAiResponses.id()),
+        Some(ProtocolProbeStatus::Unsupported { .. })));
+    let converted = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
+        "model": model, "input": "fixture", "stream": true
+    }))).await.unwrap();
+    assert_eq!(converted.headers()["x-refract-path"], "ir_path");
+    assert!(read_body_string(converted).await.contains("converted-chat"));
     let group_id = "01930000-0000-7000-8000-000000000001";
     let result = app.oneshot(Request::get("/api/public/catalog").body(Body::empty()).unwrap()).await.unwrap();
     let catalog: Value = serde_json::from_str(&read_body_string(result).await).unwrap();
@@ -2075,7 +2105,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         "endpoint": "embeddings",
         "converted": false,
         "upstream_protocol": "open_ai_embeddings",
-        "probe": "untested"
+        "probe": "supported"
     }]);
     assert_eq!(embedding["protocols"], embedding_protocol);
     let response = app.oneshot(

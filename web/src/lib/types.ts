@@ -1389,6 +1389,7 @@ export interface StudioJobRecord {
   images: string[];
   error?: string | null;
   latency_ms: number;
+  elapsed_ms?: number;
   created_at: string;
   completed_at?: string | null;
 }

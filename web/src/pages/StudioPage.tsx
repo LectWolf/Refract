@@ -112,6 +112,8 @@ interface StudioReferenceImage {
   sourceType: 'upload' | 'paste' | 'drop' | 'url' | 'gallery';
 }
 
+type PendingStudioJob = StudioJobRecord & { startedAtMonotonic: number };
+
 const COUNT_OPTIONS = [
   { value: '1', label: '1' },
   { value: '2', label: '2' },
@@ -253,8 +255,8 @@ export function StudioPage({ notify }: Props) {
 
   const [tab, setTab] = useState<'gallery' | 'agent'>(persistedInit.tab);
   const [works, setWorks] = useState<StudioWorkItem[]>([]);
-  const [pendingJobs, setPendingJobs] = useState<StudioJobRecord[]>([]);
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [pendingJobs, setPendingJobs] = useState<PendingStudioJob[]>([]);
+  const [nowTick, setNowTick] = useState(() => performance.now());
   const [loadingWorks, setLoadingWorks] = useState(true);
   const ackingJobIdsRef = useRef<Set<string>>(new Set());
 
@@ -421,10 +423,25 @@ export function StudioPage({ notify }: Props) {
 
   const syncServerJobs = useCallback(async () => {
     try {
+      const requestedAt = performance.now();
       const allJobs = await listStudioJobs();
+      const receivedAt = performance.now();
       const stillPending = allJobs.filter((j) => j.status === 'pending');
       const finished = allJobs.filter((j) => j.status === 'completed' || j.status === 'failed');
-      setPendingJobs(stillPending);
+      setNowTick(receivedAt);
+      setPendingJobs((previous) => {
+        const known = new Map(previous.map((job) => [job.id, job]));
+        const seenIds = new Set(allJobs.map((job) => job.id));
+        const pending = stillPending.map((job) => {
+          const existing = known.get(job.id)?.startedAtMonotonic;
+          const startedAt = job.elapsed_ms === undefined ? receivedAt : receivedAt - job.elapsed_ms;
+          return { ...job, startedAtMonotonic: Math.min(existing ?? startedAt, startedAt) };
+        });
+        return [
+          ...previous.filter((job) => job.startedAtMonotonic >= requestedAt && !seenIds.has(job.id)),
+          ...pending,
+        ];
+      });
 
       if (finished.length === 0) return;
 
@@ -514,6 +531,15 @@ export function StudioPage({ notify }: Props) {
       // Transient polling errors are ignored and retried on next tick
     }
   }, [notify]);
+
+  const trackSubmittedJob = useCallback((job: StudioJobRecord) => {
+    const receivedAt = performance.now();
+    setNowTick(receivedAt);
+    setPendingJobs((previous) => [
+      { ...job, startedAtMonotonic: receivedAt - (job.elapsed_ms ?? 0) },
+      ...previous.filter((item) => item.id !== job.id),
+    ]);
+  }, []);
 
   const refreshPlatformModels = useCallback(
     async (explicitKey?: string, silent = true) => {
@@ -689,7 +715,7 @@ export function StudioPage({ notify }: Props) {
       void syncServerJobs();
     }, 2000);
     const tickTimer = window.setInterval(() => {
-      setNowTick(Date.now());
+      setNowTick(performance.now());
     }, 1000);
     return () => {
       window.clearInterval(pollTimer);
@@ -768,7 +794,7 @@ export function StudioPage({ notify }: Props) {
         source: 'studio',
         reference_images: refImages.map((r) => ({ name: r.name, src: r.src })),
       });
-      setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      trackSubmittedJob(job);
       setTab('gallery');
       notify('已提交至画廊后台生成（刷新页面仍会继续）', 'success');
     } catch (e) {
@@ -803,7 +829,7 @@ export function StudioPage({ notify }: Props) {
         source: item.source === 'agent' ? 'agent' : 'studio',
         reference_images: item.referenceImages ?? [],
       });
-      setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      trackSubmittedJob(job);
       if (item.source === 'agent') {
         setAgentMessages((previous) => previous.map((message) => {
           const jobIds = message.jobIds?.map((id) => item.id === `${id}-err` ? job.id : id);
@@ -956,7 +982,7 @@ export function StudioPage({ notify }: Props) {
           });
           createdJobIds.push(job.id);
           submittedTasks.push({ ...taskSpec, model: job.model, size: job.size, quality: job.quality, n: job.n });
-          setPendingJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+          trackSubmittedJob(job);
         }
         const totalImages = chatRes.tasks.reduce(
           (sum, t) => sum + Math.max(1, Math.min(4, Math.round(t.n ?? 1))),
@@ -1747,8 +1773,8 @@ export function StudioPage({ notify }: Props) {
               <div className="grid grid-cols-1 gap-3 pb-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
                 {pendingJobs.map((job) => {
                   const elapsedSecs = Math.max(
-                    1,
-                    Math.round((nowTick - (Date.parse(job.created_at) || nowTick)) / 1000),
+                    0,
+                    Math.floor((nowTick - job.startedAtMonotonic) / 1000),
                   );
                   return (
                     <div
@@ -2101,7 +2127,7 @@ export function StudioPage({ notify }: Props) {
               {agentMessages.map((msg) => {
                 const linkedPending = (msg.jobIds ?? [])
                   .map((jid) => pendingJobs.find((p) => p.id === jid))
-                  .filter((x): x is StudioJobRecord => Boolean(x));
+                  .filter((job): job is PendingStudioJob => job !== undefined);
                 const linkedWorks = (msg.jobIds ?? []).length
                   ? works.filter((w) => msg.jobIds!.some((jid) => w.id.startsWith(`${jid}-`)))
                   : [];

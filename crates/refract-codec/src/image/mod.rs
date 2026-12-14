@@ -479,23 +479,6 @@ fn gemini_image_safety_blocked(root: &Value) -> bool {
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gemini_image_safety_blocks_are_request_errors() {
-        for body in [
-            br#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#.as_slice(),
-            br#"{"candidates":[{"finishReason":"IMAGE_SAFETY"}]}"#,
-        ] {
-            let error = GeminiImageCodec.decode_image_response(body).unwrap_err();
-            assert_eq!(error.http_status, 400);
-            assert_eq!(error.upstream_code.as_deref(), Some("content_policy_violation"));
-        }
-    }
-}
-
 const KNOWN_OPENAI_IMAGE_KEYS: &[&str] = &[
     "model",
     "prompt",
@@ -528,5 +511,22 @@ fn aspect_ratio_to_size(ar: &str) -> String {
         "16:9" => "1792x1024".to_string(),
         "9:16" => "1024x1792".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_image_safety_blocks_are_request_errors() {
+        for body in [
+            br#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#.as_slice(),
+            br#"{"candidates":[{"finishReason":"IMAGE_SAFETY"}]}"#,
+        ] {
+            let error = GeminiImageCodec.decode_image_response(body).unwrap_err();
+            assert_eq!(error.http_status, 400);
+            assert_eq!(error.upstream_code.as_deref(), Some("content_policy_violation"));
+        }
     }
 }

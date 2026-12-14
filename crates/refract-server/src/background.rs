@@ -174,6 +174,17 @@ pub fn spawn_oauth_persistence_loop(state: AppState) {
     });
 }
 
+pub fn spawn_model_protocol_persistence_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            state.flush_model_protocol_observations().await;
+        }
+    });
+}
+
 /// Periodically checks failed Primary accounts whose failback probe interval (5m -> 10m -> 10m) is due.
 pub fn spawn_failback_probe_loop(state: AppState) {
     tokio::spawn(async move {

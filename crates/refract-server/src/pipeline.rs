@@ -19,15 +19,29 @@ use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
     pricing::classify_image_resolution_tier,
 };
-use refract_upstream::UpstreamCall;
+use refract_upstream::{StreamAuditReport, UpstreamCall};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     image_form::ImageForm,
-    state::{AppState, account_supports_group_model, group_billing_model, resolve_group_channel_mapping},
+    state::{AppState, ProtocolObservation, account_supports_group_model, group_billing_model, is_explicit_endpoint_rejection, resolve_group_channel_mapping},
 };
+
+async fn finish_stream_protocol_observation(
+    observation: Option<ProtocolObservation>,
+    state: &AppState,
+    report: &StreamAuditReport,
+) {
+    if let Some(observation) = observation {
+        if let Some(error) = report.terminal_error.as_ref() {
+            observation.finish(state, Err(error)).await;
+        } else if report.barrier == FirstByteBarrier::Committed && report.stop_reason.is_some() {
+            observation.finish(state, Ok(())).await;
+        }
+    }
+}
 
 fn response_affinity_key(key: &ApiKeySnapshot, id: &str) -> String {
     format!("response:{}:{}:{:x}", key.tenant_id, key.api_key_id, Sha256::digest(id.as_bytes()))
@@ -2445,9 +2459,15 @@ async fn try_self_accounts_chat(
                 extra_headers,
                 path_suffix: path_suffix.map(str::to_string),
             };
+            let upstream_websocket = websocket.filter(|_| acc.responses_websocket
+                && ingress == Protocol::OpenAiResponses && upstream_protocol == ingress && path_suffix.is_none() && stream);
+            let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() {
+                state.observe_model_protocol(&runtime, &upstream_model, upstream_protocol.id()).await
+            } else {
+                None
+            };
             let call_res: Result<Response, CanonicalError> = if stream {
-                let websocket = websocket.filter(|_| acc.responses_websocket
-                    && ingress == Protocol::OpenAiResponses && upstream_protocol == ingress && path_suffix.is_none());
+                let websocket = upstream_websocket;
                 match state.driver.send_chat_stream_with_transport(&runtime, call, &decode_ctx, websocket).await {
                     Ok(outcome) => {
                         let path_label = match outcome.execution_path {
@@ -2470,10 +2490,12 @@ async fn try_self_accounts_chat(
                         let taken_conc_guard = acc_conc_guard.take();
                         let sticky_key_c = sticky_key.clone();
                         let previous_binding = sticky.clone();
+                        let observation = observation.take();
 
                         tokio::spawn(async move {
                             let _keep_acc_conc = taken_conc_guard;
                             if let Ok(mut report) = audit_rx.await {
+                                finish_stream_protocol_observation(observation, &state_c, &report).await;
                                 attach_image_request_billing_meta(
                                     &mut report.usage,
                                     &req_img_meta_c,
@@ -2573,6 +2595,9 @@ async fn try_self_accounts_chat(
                     .await
                 {
                     Ok(mut outcome) => {
+                        if let Some(observation) = observation.take() {
+                            observation.finish(state, Ok(())).await;
+                        }
                         if track && let Ok(value) = serde_json::from_slice::<Value>(&outcome.body)
                             && let Some(id) = stored_response_id(&value)
                         {
@@ -2650,6 +2675,9 @@ async fn try_self_accounts_chat(
                     return Ok(resp);
                 }
                 Err(err) => {
+                    if let Some(observation) = observation {
+                        observation.finish(state, Err(&err)).await;
+                    }
                     if risk_cfg.enabled
                         && risk_cfg.cyber_session_block_enabled
                         && let Some(reason) = detect_cyber_policy(
@@ -2718,7 +2746,9 @@ async fn try_self_accounts_chat(
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         continue;
                     }
-                    if !upstream_model_unsupported(&err) {
+                    if !upstream_model_unsupported(&err)
+                        && !(path_suffix.is_none() && upstream_websocket.is_none() && is_explicit_endpoint_rejection(&err))
+                    {
                         let err_kind_str = format!("{:?}", err.kind);
                         let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
                             err.http_status,
@@ -3582,10 +3612,16 @@ async fn execute_chat_request_inner(
                     None
                 },
             };
+            let upstream_websocket = websocket.filter(|_| acc_responses_websocket
+                && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
+                && path_suffix.is_none() && stream);
+            let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() {
+                state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id()).await
+            } else {
+                None
+            };
             let call_res: Result<Response, CanonicalError> = if stream && !is_compact_stream_bridge {
-                let websocket = websocket.filter(|_| acc_responses_websocket
-                    && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
-                    && path_suffix.is_none());
+                let websocket = upstream_websocket;
                 match state.driver.send_chat_stream_with_transport(&runtime, call, &decode_ctx, websocket).await {
                     Ok(outcome) => {
                         let path_label = match outcome.execution_path {
@@ -3615,10 +3651,12 @@ async fn execute_chat_request_inner(
                         let session_key_c = session_key.map(str::to_owned);
                         let redis_sticky_key_c = redis_sticky_key.clone();
                         let previous_binding_c = previous_binding.clone();
+                        let observation = observation.take();
 
                         tokio::spawn(async move {
                             let _keep_acc_conc = taken_conc_guard;
                             if let Ok(mut report) = audit_rx.await {
+                                finish_stream_protocol_observation(observation, &state_c, &report).await;
                                 attach_image_request_billing_meta(
                                     &mut report.usage,
                                     &req_img_meta_c,
@@ -3751,6 +3789,9 @@ async fn execute_chat_request_inner(
                     .await
                 {
                     Ok(mut outcome) => {
+                        if let Some(observation) = observation.take() {
+                            observation.finish(&state, Ok(())).await;
+                        }
                         if track && let Ok(value) = serde_json::from_slice::<Value>(&outcome.body)
                             && let Some(id) = stored_response_id(&value)
                         {
@@ -3871,6 +3912,9 @@ async fn execute_chat_request_inner(
                     return resp;
                 }
                 Err(err) => {
+                    if let Some(observation) = observation {
+                        observation.finish(&state, Err(&err)).await;
+                    }
                     // Cyber policy session quarantine (no failover, no channel penalty, zero cost).
                     if risk_cfg.enabled
                         && risk_cfg.cyber_session_block_enabled
@@ -3945,6 +3989,7 @@ async fn execute_chat_request_inner(
                     }
 
                     if upstream_model_unsupported(&err)
+                        || (path_suffix.is_none() && upstream_websocket.is_none() && is_explicit_endpoint_rejection(&err))
                         || (path_suffix.as_deref() == Some("/compact")
                             && matches!(err.http_status, 404 | 405 | 501))
                     {
@@ -4325,7 +4370,14 @@ async fn try_self_accounts_image(
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
         let call_started = Instant::now();
         let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model, false, None).await {
-            Ok(call) => state.driver.send_image(&runtime, call).await,
+            Ok(call) => {
+                let observation = state.observe_model_protocol(&runtime, &call.model, upstream_protocol.id()).await;
+                let outcome = state.driver.send_image(&runtime, call).await;
+                if let Some(observation) = observation {
+                    observation.finish(state, outcome.as_ref().map(|_| ())).await;
+                }
+                outcome
+            }
             Err(err) => Err(err),
         };
         match outcome {
@@ -4375,7 +4427,7 @@ async fn try_self_accounts_image(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
-                if !upstream_model_unsupported(&err) {
+                if !upstream_model_unsupported(&err) && !is_explicit_endpoint_rejection(&err) {
                     let err_kind_str = format!("{:?}", err.kind);
                     let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
                         err.http_status,
@@ -4632,7 +4684,12 @@ pub(crate) async fn execute_prepared_image_with_ip(
         let call_started = Instant::now();
         let upstream_model_c = upstream_model.clone();
         let eff_group_str = eff_group_id.to_string();
-        match state.driver.send_image(&runtime, call).await {
+        let observation = state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id()).await;
+        let outcome = state.driver.send_image(&runtime, call).await;
+        if let Some(observation) = observation {
+            observation.finish(&state, outcome.as_ref().map(|_| ())).await;
+        }
+        match outcome {
             Ok(mut outcome) => {
                 attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 if let (Some(tier), Some(detail)) = (resolution_tier, &mut outcome.usage.image_billing) {
@@ -4706,7 +4763,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
-                if upstream_model_unsupported(&err) {
+                if upstream_model_unsupported(&err) || is_explicit_endpoint_rejection(&err) {
                     saw_model_unsupported = true;
                     excluded.push(decision.account_id);
                     continue;

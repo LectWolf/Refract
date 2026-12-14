@@ -126,7 +126,7 @@ export function ChannelTestModal({
     setResult(null);
     try {
       if (tab === 'model') {
-        const prompts = samplePrompts.map((text) => text.trim());
+        const prompts = samplePrompts.map((text) => text.trim() ? text : '');
         const controller = new AbortController();
         sampleAbort.current = controller;
         const pending: SampleResult = { pending: true };

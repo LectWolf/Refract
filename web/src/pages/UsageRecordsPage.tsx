@@ -236,7 +236,8 @@ export function UsageRecordsPage({
   const [protocolFilter, setProtocolFilter] = useState('all');
   const [execPathFilter, setExecPathFilter] = useState<'all' | 'fast_path' | 'ir_path'>('all');
 
-  const [report, setReport] = useState<UsageReportData | null>(null);
+  const [reportResult, setReportResult] = useState<{ group: string; report: UsageReportData } | null>(null);
+  const report = reportResult?.group === groupFilter ? reportResult.report : null;
   const [loading, setLoading] = useState(true);
   const [pageRows, setPageRows] = useState<{ key: string; items: UsageRecordItem[] } | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'errors' | 'ranking'>('details');
@@ -317,7 +318,7 @@ export function UsageRecordsPage({
   } | null>(null);
   useEffect(() => {
     setPage(1);
-    setReport(null);
+    setReportResult(null);
     setSelectedError(null);
     setLoading(true);
     const previous = textFilters.current;
@@ -352,7 +353,9 @@ export function UsageRecordsPage({
     if (!currentQuery) return;
     const controller = new AbortController();
     void getUsageReport(currentQuery.params, controller.signal)
-      .then((result) => { if (!controller.signal.aborted) setReport(result); })
+      .then((result) => {
+        if (!controller.signal.aborted) setReportResult({ group: currentQuery.filters.group_id, report: result });
+      })
       .catch((error: Error) => { if (!controller.signal.aborted) onNotify(normalizeErrorMessage(error.message), 'error'); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
@@ -680,7 +683,10 @@ export function UsageRecordsPage({
               value={groupFilter}
               onChange={(value) => {
                 const option = groupOptions.find((group) => group.value === value);
-                if (option) setSelectedGroup(option);
+                if (option && value !== groupFilter) {
+                  setSelectedGroup(option);
+                  setModelFilter('all');
+                }
               }}
               options={groupOptions}
             />

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -418,6 +418,15 @@ pub struct AccountAdminRecord {
 }
 
 impl AccountAdminRecord {
+    fn protocol_observation_needed(&self, model: &str, protocol: &str) -> bool {
+        self.enabled
+            && match self.model_protocol_status(model, protocol) {
+                None | Some(ProtocolProbeStatus::Untested) => true,
+                Some(ProtocolProbeStatus::Unsupported { reason }) => !is_confirmed_protocol_rejection(reason),
+                Some(ProtocolProbeStatus::Supported) => false,
+            }
+    }
+
     pub(crate) fn model_protocol_status(&self, model: &str, protocol: &str) -> Option<&ProtocolProbeStatus> {
         self.model_protocol_checks.get(model).and_then(|checks| checks.get(protocol))
             .or_else(|| {
@@ -425,6 +434,11 @@ impl AccountAdminRecord {
                     candidate.id() == protocol && tested.as_str() == model
                 }).and_then(|(candidate, _)| self.probe_results.get(candidate))
             })
+    }
+
+    pub(crate) fn model_protocol_rejected(&self, model: &str, protocol: &str) -> bool {
+        matches!(self.model_protocol_status(model, protocol),
+            Some(ProtocolProbeStatus::Unsupported { reason }) if is_confirmed_protocol_rejection(reason))
     }
 
     pub(crate) fn select_model_protocol(
@@ -435,15 +449,11 @@ impl AccountAdminRecord {
     ) -> Option<(Protocol, ExecutionPath)> {
         let endpoint = &self.runtime.endpoint;
         let status = |protocol: Protocol| self.model_protocol_status(upstream_model, protocol.id());
-        let rejected = |protocol| matches!(
-            status(protocol),
-            Some(ProtocolProbeStatus::Unsupported { reason }) if is_confirmed_protocol_rejection(reason)
-        );
         let convertible = |protocol: Protocol| {
             protocol.is_image() == ingress.is_image()
                 && (ingress != Protocol::GeminiImage || protocol == Protocol::GeminiImage)
                 && endpoint.enabled_protocols.contains(&protocol)
-                && !rejected(protocol)
+                && !self.model_protocol_rejected(upstream_model, protocol.id())
         };
         if let Some((preferred, path)) = endpoint.select_model_upstream_protocol(ingress, fallback, upstream_model)
             && (path == ExecutionPath::FastPath || (preferred == Protocol::GeminiImage && ingress == Protocol::OpenAiImage))
@@ -520,6 +530,61 @@ pub(crate) fn is_confirmed_protocol_rejection(reason: &str) -> bool {
         || lower.contains("endpoint not supported");
     matches!(status, Some(404 | 405 | 415 | 501))
         || (matches!(status, Some(400 | 403 | 422)) && (model_rejected || protocol_rejected))
+}
+
+pub(crate) fn is_explicit_endpoint_rejection(error: &CanonicalError) -> bool {
+    if !matches!(error.http_status, 400 | 403 | 404 | 405 | 422 | 501) {
+        return false;
+    }
+    if error.upstream_code.as_deref().is_some_and(|code| {
+        matches!(code.to_ascii_lowercase().as_str(),
+            "unsupported_endpoint" | "endpoint_not_supported" | "unsupported_protocol" | "protocol_not_supported")
+    }) {
+        return true;
+    }
+    let message = error.message.to_ascii_lowercase();
+    [
+        "unsupported protocol", "protocol not supported", "unsupported endpoint",
+        "endpoint not supported", "not supported on this endpoint", "not available on this endpoint",
+        "not supported by this endpoint", "method not allowed",
+    ].into_iter().any(|text| message.contains(text))
+}
+
+pub(crate) struct ProtocolObservation {
+    runtime: UpstreamAccountRuntime,
+    credential: AccountCredential,
+    model: String,
+    protocol: &'static str,
+}
+
+impl ProtocolObservation {
+    pub(crate) async fn finish(self, state: &AppState, result: Result<(), &CanonicalError>) {
+        let status = match result {
+            Ok(()) => ProtocolProbeStatus::Supported,
+            Err(error) if is_explicit_endpoint_rejection(error) => ProtocolProbeStatus::Unsupported {
+                reason: format!("HTTP {}: unsupported endpoint", error.http_status),
+            },
+            Err(_) => return,
+        };
+        if state.creds.get(&self.runtime.account_id).await.as_ref() != Some(&self.credential) {
+            return;
+        }
+        let mut records = state.records.write().await;
+        if let Some(account) = records.accounts.get_mut(&self.runtime.account_id).filter(|account| {
+            account.runtime.endpoint == self.runtime.endpoint
+                && account.runtime.proxy == self.runtime.proxy
+                && account.runtime.profile == self.runtime.profile
+                && account.protocol_observation_needed(&self.model, self.protocol)
+        }) {
+            if matches!(status, ProtocolProbeStatus::Unsupported { .. })
+                && !account_supports_model(account, &self.model)
+            {
+                return;
+            }
+            account.model_protocol_checks.entry(self.model).or_default().insert(self.protocol.into(), status);
+            state.model_protocols_dirty.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1693,6 +1758,8 @@ pub struct StudioJobRecord {
     pub images: Vec<String>,
     pub error: Option<String>,
     pub latency_ms: u64,
+    #[serde(skip)]
+    pub started: Option<std::time::Instant>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
 }
@@ -1781,6 +1848,7 @@ pub struct AppState {
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
     site_persist_lock: Arc<Mutex<()>>,
+    model_protocols_dirty: Arc<AtomicBool>,
     account_inflight: Arc<std::sync::Mutex<HashMap<String, AccountConcurrency>>>,
     pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
@@ -1830,6 +1898,34 @@ impl OAuthRefresher for AccountOAuthRefresher {
 }
 
 impl AppState {
+    pub(crate) async fn observe_model_protocol(
+        &self,
+        runtime: &UpstreamAccountRuntime,
+        model: &str,
+        protocol: &'static str,
+    ) -> Option<ProtocolObservation> {
+        if model.is_empty() || model.len() > 256 || model.contains('*') {
+            return None;
+        }
+        if !self.records.read().await.accounts.get(&runtime.account_id)
+            .is_some_and(|account| account.protocol_observation_needed(model, protocol))
+        {
+            return None;
+        }
+        Some(ProtocolObservation {
+            runtime: runtime.clone(),
+            credential: self.creds.get(&runtime.account_id).await?,
+            model: model.into(),
+            protocol,
+        })
+    }
+
+    pub async fn flush_model_protocol_observations(&self) {
+        if self.model_protocols_dirty.swap(false, Ordering::AcqRel) {
+            self.persist_site_state().await;
+        }
+    }
+
     pub(crate) async fn select_route_account(
         &self,
         request: &RouteRequest,
@@ -1889,6 +1985,7 @@ impl AppState {
             web_dir: None,
             site_state_path: None,
             site_persist_lock: Arc::new(Mutex::new(())),
+            model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2190,6 +2287,7 @@ impl AppState {
             web_dir: cfg.web_dir.clone(),
             site_state_path,
             site_persist_lock: Arc::new(Mutex::new(())),
+            model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),

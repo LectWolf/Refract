@@ -185,6 +185,21 @@ impl UsageLogFilter<'_> {
         }
     }
 
+    fn push_group_filter(&self, query: &mut QueryBuilder<'_, Postgres>) {
+        if let Some(groups) = self.groups {
+            query
+                .push(" AND ((NOT is_self_account AND group_id = ANY(")
+                .push_bind(groups.to_vec())
+                .push("))");
+            if self.self_account {
+                query.push(" OR is_self_account");
+            }
+            query.push(")");
+        } else if self.self_account {
+            query.push(" AND is_self_account");
+        }
+    }
+
     fn push_filters(&self, query: &mut QueryBuilder<'_, Postgres>) {
         if let Some(users) = self.users {
             query
@@ -205,18 +220,7 @@ impl UsageLogFilter<'_> {
                 .push_bind(accounts.to_vec())
                 .push(")");
         }
-        if let Some(groups) = self.groups {
-            query
-                .push(" AND ((NOT is_self_account AND group_id = ANY(")
-                .push_bind(groups.to_vec())
-                .push("))");
-            if self.self_account {
-                query.push(" OR is_self_account");
-            }
-            query.push(")");
-        } else if self.self_account {
-            query.push(" AND is_self_account");
-        }
+        self.push_group_filter(query);
         if let Some(text) = self.key_name {
             query
                 .push(" AND strpos(lower(api_key_name), ")
@@ -359,13 +363,17 @@ fn usage_page_query(
 
 fn usage_options_query(filter: &UsageLogFilter<'_>) -> QueryBuilder<'static, Postgres> {
     let mut query = QueryBuilder::new(
-        "SELECT model, CASE WHEN is_self_account THEN NULL ELSE group_id END AS group_id,
-            is_self_account",
+        "SELECT model, group_id, is_self_account FROM (
+            SELECT CASE WHEN ",
     );
+    query.push(SUCCESS);
+    filter.push_group_filter(&mut query);
+    query.push(" AND btrim(model) <> '' THEN model END AS model,
+                CASE WHEN is_self_account THEN NULL ELSE group_id END AS group_id, is_self_account");
     filter.push_range(&mut query);
     query.push(
-        " GROUP BY GROUPING SETS ((model),
-        (CASE WHEN is_self_account THEN NULL ELSE group_id END, is_self_account))",
+        ") AS candidates GROUP BY GROUPING SETS ((model), (group_id, is_self_account))
+           HAVING model IS NOT NULL OR GROUPING(model) = 1",
     );
     query
 }
@@ -633,6 +641,20 @@ mod tests {
             all.iter().filter(|row| row.dimension == "tenant").count(),
             2
         );
+
+        sqlx::raw_sql(
+            "UPDATE request_logs SET model = CASE
+                WHEN status_code >= 400 THEN 'wrong-model'
+                WHEN is_self_account THEN 'personal-model'
+                ELSE 'platform-model' END;",
+        ).execute(&mut conn).await.unwrap();
+        filter.self_account = true;
+        let options: Vec<UsageFilterOption> = usage_options_query(&filter)
+            .build_query_as().fetch_all(&mut conn).await.unwrap();
+        let models: Vec<_> = options.iter().filter_map(|item| item.model.as_deref()).collect();
+        assert_eq!(models, ["personal-model"]);
+        assert!(options.iter().any(|item| item.group_id.is_some() && item.is_self_account == Some(false)));
+        filter.self_account = false;
 
         filter.tenant = Some(Uuid::from_u128(1));
         let own: Vec<UsageRollup> = fetch(&filter)
