@@ -169,8 +169,17 @@ pub fn compute_rate_limit_retry_after_ms(
         }
     }
 
-    if let Some(ra) = hdr_i64(headers, "retry-after").filter(|&s| s > 0) {
-        return Some((ra.min(7 * 86_400) as u64) * 1000);
+    if let Some(value) = headers.get("retry-after").and_then(|value| value.to_str().ok()) {
+        let value = value.trim();
+        let seconds = value.parse::<u64>().ok().or_else(|| {
+            httpdate::parse_http_date(value).ok().map(|retry_at| {
+                let delay = retry_at.duration_since(SystemTime::now()).unwrap_or_default();
+                delay.as_secs() + u64::from(delay.subsec_nanos() != 0)
+            })
+        });
+        if let Some(seconds) = seconds {
+            return Some(seconds.min(7 * 86_400) * 1000);
+        }
     }
 
     if let Ok(val) = serde_json::from_str::<Value>(body) {
@@ -1478,6 +1487,15 @@ mod tests {
         let error = map_http_error(502, r#"{"error":{"msg":"maximum prompt length exceeded","code":42}}"#, None);
         assert_eq!(error.kind, ErrorKind::BadRequest);
         assert_eq!(error.upstream_code.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn retry_after_supports_both_delay_seconds_and_http_date() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("1"));
+        assert_eq!(compute_rate_limit_retry_after_ms(&headers, "", None), Some(1_000));
+        headers.insert("retry-after", HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(compute_rate_limit_retry_after_ms(&headers, "", None), Some(0));
     }
 
     #[test]

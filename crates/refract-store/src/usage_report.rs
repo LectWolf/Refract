@@ -181,8 +181,8 @@ impl UsageLogFilter<'_> {
             .push_bind(self.end);
         if let Some(tenant) = self.tenant {
             query.push(" AND tenant_id = ").push_bind(tenant);
-            query.push(" AND NOT ").push(FAILOVER);
         }
+        query.push(" AND NOT ").push(FAILOVER);
     }
 
     fn push_group_filter(&self, query: &mut QueryBuilder<'_, Postgres>) {
@@ -625,7 +625,7 @@ mod tests {
             .await
             .unwrap();
         let total = all.iter().find(|row| row.dimension == "total").unwrap();
-        assert_eq!((total.successes, total.errors, total.failovers), (3, 1, 1));
+        assert_eq!((total.successes, total.errors, total.failovers), (3, 1, 0));
         assert_eq!(
             (total.actual_cost, total.standard_cost, total.input_tokens),
             (17, 14, 12)

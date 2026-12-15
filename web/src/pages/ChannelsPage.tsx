@@ -201,7 +201,7 @@ function ChannelSubscription({ account }: { account: AccountWithHealth }) {
   const expired = Boolean(expiresAt && expiry && expiry.getTime() <= Date.now());
   return (
     <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
-      {email && <span className="max-w-full truncate text-neutral-500 dark:text-neutral-400" title={email}>{email}</span>}
+      {email && <span className="max-w-full text-neutral-500 [overflow-wrap:anywhere] md:truncate dark:text-neutral-400" title={email}>{email}</span>}
       {plan && <span className="rounded bg-violet-500/12 px-1.5 font-medium uppercase text-violet-600 dark:text-violet-300">{plan}</span>}
       {expiry && (
         <span className={`font-mono-num inline-flex items-center gap-1 ${expired ? 'text-rose-500' : 'text-neutral-500 dark:text-neutral-400'}`}>
@@ -348,6 +348,7 @@ function channelStatus(row: AccountWithHealth, now: number): {
   kind: AccountWithHealth['health']['status'];
   label: string;
   reason?: string | null;
+  until?: string | null;
 } {
   const [temporary, rateLimit, overloaded, cooldown] = accountBlockTimes(row);
   const active = (until: string | null | undefined, reported?: boolean) =>
@@ -359,21 +360,81 @@ function channelStatus(row: AccountWithHealth, now: number): {
     return { kind: 'auth_expired', label: '凭据失效', reason: row.health.reason };
   }
   if (active(temporary, row.effective_temp_unschedulable)) {
-    return { kind: 'cooldown', label: '临时不可调度', reason: row.temp_unschedulable_reason ?? row.account.temp_unschedulable_reason };
+    return { kind: 'cooldown', label: '临时不可调度', reason: row.temp_unschedulable_reason ?? row.account.temp_unschedulable_reason, until: temporary };
   }
   if (active(overloaded, row.effective_overloaded)) {
-    return { kind: 'cooldown', label: '过载隔离', reason: undefined };
+    return { kind: 'cooldown', label: '上游过载冷却中', until: overloaded };
   }
   if (active(rateLimit, row.effective_rate_limited)) {
-    return { kind: 'cooldown', label: '限流冷却', reason: undefined };
+    return { kind: 'cooldown', label: '限流冷却', until: rateLimit };
   }
   if (row.health.status === 'cooldown' && active(cooldown, true)) {
-    return { kind: 'cooldown', label: '冷却中', reason: row.health.reason };
+    return { kind: 'cooldown', label: '冷却中', reason: row.health.reason, until: cooldown };
   }
   if (row.health.status === 'probing_failback') {
     return { kind: 'probing_failback', label: '等待恢复' };
   }
   return { kind: 'healthy', label: '在线' };
+}
+
+const channelStatusClasses = {
+  healthy: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+  cooldown: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  auth_expired: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+  probing_failback: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  disabled: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
+};
+
+function channelRecoveryTime(until: string) {
+  return new Date(until).toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+}
+
+function ChannelSchedulingStatus({ row, now, clearing, onRecover }: {
+  row: AccountWithHealth;
+  now: number;
+  clearing: boolean;
+  onRecover: () => void;
+}) {
+  const status = channelStatus(row, now);
+  const modelLimits = Object.entries(row.account.model_rate_limits ?? {})
+    .filter(([, until]) => Date.parse(until) > now);
+  const recoverable = status.kind === 'cooldown' || status.kind === 'probing_failback'
+    || (status.kind === 'healthy' && modelLimits.length > 0);
+
+  return (
+    <div className="min-w-0 space-y-1 whitespace-normal [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${channelStatusClasses[status.kind]}`}>{status.label}</span>
+        {row.account.pool_mode && <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">池模式</span>}
+        {recoverable && (
+          <button
+            type="button"
+            disabled={clearing}
+            onClick={onRecover}
+            className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+          >
+            <RotateCcw className={`h-2.5 w-2.5 ${clearing ? 'animate-spin' : ''}`} />
+            恢复调度
+          </button>
+        )}
+      </div>
+      {(status.reason || status.until) && (
+        <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-neutral-600 dark:text-neutral-300">
+          {status.reason && <span>{status.reason}</span>}
+          {status.until && <time dateTime={status.until}>恢复时间 {channelRecoveryTime(status.until)}</time>}
+        </div>
+      )}
+      {modelLimits.length > 0 && (
+        <ul className="space-y-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+          {modelLimits.map(([model, until]) => (
+            <li key={model}>模型 {model} 暂停至 <time dateTime={until}>{channelRecoveryTime(until)}</time></li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 export function ChannelsPage({
@@ -2005,17 +2066,7 @@ export function ChannelsPage({
                   const isProbing = probingId === acc.id;
                   const checked = selectedIds.includes(acc.id);
                   const spec = getPlatformSpec(acc.platform || 'custom');
-                  const status = channelStatus(row, statusNow);
-                  const hasRecoverableBlock = status.kind === 'cooldown'
-                    || status.kind === 'auth_expired'
-                    || status.kind === 'probing_failback';
-                  const statusClass = {
-                    healthy: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-                    cooldown: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-                    auth_expired: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
-                    probing_failback: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-                    disabled: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
-                  }[status.kind];
+
 
                   return (
                     <tr
@@ -2142,31 +2193,9 @@ export function ChannelsPage({
                             checked={isEnabled}
                             onChange={() => handleToggleEnabled(acc)}
                           />
-                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusClass}`}>
-                            {status.label}
-                          </span>
-                          {acc.pool_mode && (
-                            <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
-                              池模式
-                            </span>
-                          )}
-                          {hasRecoverableBlock && (
-                            <button
-                              type="button"
-                              disabled={clearingStatusId === acc.id}
-                              onClick={() => void handleClearStatus(acc.id)}
-                              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
-                            >
-                              <RotateCcw className="h-2.5 w-2.5" />
-                              恢复调度
-                            </button>
-                          )}
+                          <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === acc.id}
+                            onRecover={() => void handleClearStatus(acc.id)} />
                         </div>
-                        {status.reason && (
-                          <div className="mt-1 max-w-[180px] truncate text-[10px] text-amber-600/90 dark:text-amber-400/80">
-                            {status.reason}
-                          </div>
-                        )}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right align-middle">
                         <div className="inline-flex items-center gap-1.5">
@@ -2222,7 +2251,7 @@ export function ChannelsPage({
               const isProbing = probingId === acc.id;
               const checked = selectedIds.includes(acc.id);
               const spec = getPlatformSpec(acc.platform || 'custom');
-              const status = channelStatus(row, statusNow);
+              const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
               return (
                 <div key={acc.id} className={`space-y-2.5 p-3.5 text-xs ${!isEnabled ? 'opacity-65' : ''}`}>
                   <div className="flex items-start justify-between gap-2">
@@ -2243,38 +2272,47 @@ export function ChannelsPage({
                       <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Tooltip content={acc.name} truncate className="font-semibold text-neutral-900 dark:text-neutral-50">
-                            {acc.name}
-                          </Tooltip>
+                          <span className="min-w-0 font-semibold text-neutral-900 [overflow-wrap:anywhere] dark:text-neutral-50">{acc.name}</span>
                           <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
                             {platformDisplayName(spec.id)}
                           </span>
                         </div>
-                        {acc.note && <div className="mt-0.5 truncate text-[10px] text-neutral-400" title={acc.note}>{acc.note}</div>}
+                        {isUserOwnedChannel(row) && (
+                          <div className="mt-0.5 text-[10px] text-cyan-700 [overflow-wrap:anywhere] dark:text-cyan-300">
+                            自建{row.owner_username ? ` · ${row.owner_username}` : ''}
+                          </div>
+                        )}
+                        {acc.note && <div className="mt-0.5 text-[10px] text-neutral-500 [overflow-wrap:anywhere] dark:text-neutral-400">{acc.note}</div>}
                         <ChannelSubscription account={row} />
                       </div>
                     </div>
-                    <Switch size="sm" checked={isEnabled} onChange={() => handleToggleEnabled(acc)} />
+                    <div className="shrink-0">
+                      <Switch size="sm" checked={isEnabled} onChange={() => handleToggleEnabled(acc)} />
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                    {status.kind !== 'healthy' && status.kind !== 'disabled' && (
-                      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
-                        {status.label}
-                      </span>
-                    )}
+                    <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
+                      {acc.role === 'primary' ? '主用' : '备用'} · P{acc.priority}
+                    </span>
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
                       并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
                     </span>
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
                       {row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
                     </span>
-                    {boundGroups.slice(0, 2).map((group) => (
-                      <ChannelGroupBadge key={group.id} group={group} />
-                    ))}
-                    <ChannelGroupOverflow groups={boundGroups} />
+                    {boundGroups.map((group) => <ChannelGroupBadge key={group.id} group={group} />)}
+                    {boundGroups.length === 0 && <span className="text-neutral-500">未分组</span>}
                   </div>
-                  {status.reason && <div className="break-words text-[10px] text-amber-700 dark:text-amber-300">{status.reason}</div>}
+                  <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === acc.id}
+                    onRecover={() => void handleClearStatus(acc.id)} />
+                  <button type="button" onClick={() => openProxyModal(acc)}
+                    className="flex max-w-full items-start gap-1 text-left text-[10px] text-neutral-500 dark:text-neutral-400">
+                    <Globe className="mt-0.5 h-3 w-3 shrink-0" />
+                    <span className="[overflow-wrap:anywhere]">{boundProxy
+                      ? `${boundProxy.country} · ${boundProxy.name}`
+                      : acc.runtime.proxy.mode === 'direct' ? '直连出站' : '已配置代理'}</span>
+                  </button>
 
                   <ChannelBalance account={acc} />
                   {acc.balance_probe && acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={row.balance_window_stats} />}
@@ -2282,7 +2320,7 @@ export function ChannelsPage({
                     <AccountUsageWindow compact isOAuth quota={acc.oauth_quota} window5hStats={row.window_5h_stats} window7dStats={row.window_7d_stats} />
                   )}
                   <AntigravityAccountUsage snapshot={row.antigravity_usage} />
-                  <div className="flex items-center justify-end gap-1.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"
                       onClick={() => setTestTargetAcc(acc)}
@@ -3234,6 +3272,9 @@ export function ChannelsPage({
                         <span className="font-medium text-neutral-800 dark:text-neutral-100">启用池模式 (Pool Mode)</span>
                         <Switch size="sm" checked={aPoolMode} onChange={setAPoolMode} />
                       </div>
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {aPoolMode ? '上游错误按请求处理。配置的临时停调规则仍生效。' : '内置 HTTP 529 过载冷却为 10 分钟。'}
+                      </p>
                       {aPoolMode && (
                         <div className="grid grid-cols-2 gap-2 pt-1">
                           <div>

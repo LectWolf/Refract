@@ -1,3 +1,4 @@
+import { saveOfflineSiteInfo } from './publicSite';
 import type {
   AccountAdminRecord,
   AntigravityUsageSnapshot,
@@ -366,7 +367,10 @@ export function getPublicCatalog(force = false): Promise<PublicCatalog> {
   }
   const request = apiFetch<PublicCatalog>('/api/public/catalog', { cache: 'no-cache' }, 'none')
     .then((value) => {
-      if (catalogRequest === request) catalogSnapshot = { value, loadedAt: Date.now() };
+      if (catalogRequest === request) {
+        catalogSnapshot = { value, loadedAt: Date.now() };
+        if (value.site) saveOfflineSiteInfo(value.site);
+      }
       return value;
     })
     .finally(() => {
@@ -385,6 +389,32 @@ export type GroupModelTokenEstimates = Record<string, Record<string, ModelTokenE
 
 export function getModelTokenEstimates(signal: AbortSignal) {
   return apiFetch<{ items: GroupModelTokenEstimates }>('/api/public/model-token-estimates', { signal }, 'none');
+}
+
+export interface PerformanceMetric {
+  value: number;
+  samples: number;
+  window: '24h' | '7d';
+}
+
+export interface ModelPerformance {
+  success: PerformanceMetric | null;
+  cache: PerformanceMetric | null;
+  latency: (PerformanceMetric & { kind: 'first_token' | 'image' | 'embedding' }) | null;
+}
+
+export interface MarketplacePerformance {
+  sampled_at: string;
+  cache_threshold: number;
+  group: ModelPerformance;
+  models: Record<string, ModelPerformance>;
+  trend: { requests: number; successes: number }[];
+}
+
+export function getMarketplacePerformance(groupId: string, signal: AbortSignal) {
+  return apiFetch<MarketplacePerformance>(
+    `/api/public/model-performance/${encodeURIComponent(groupId)}`, { signal }, 'none',
+  );
 }
 
 export async function listUserKeys(): Promise<{

@@ -10,6 +10,7 @@ async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+httpdate = "1"
 refract-codec.workspace = true
 refract-ir.workspace = true
 reqwest.workspace = true

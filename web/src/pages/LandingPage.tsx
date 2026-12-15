@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   Cpu,
+  ExternalLink,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -15,6 +16,7 @@ import { PublicNavbar } from '../components/PublicNavbar';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { getPublicCatalog } from '../lib/api';
+import { publicHttpUrl } from '../lib/publicSite';
 import type { AuthUser, PublicCatalog } from '../lib/types';
 
 const ModelMarketplaceView = lazy(() => import('../components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
@@ -48,6 +50,8 @@ export function LandingPage({
   const apiBaseV1 = `${origin}/v1`;
   const siteBrandName = catalog?.site?.site_name?.trim() || 'Refract';
   const siteSubtitle = catalog?.site?.site_subtitle?.trim() || '全协议 AI 中转网关';
+  const statusPage = publicHttpUrl(catalog?.site?.status_page_url);
+  const contact = catalog?.site?.contact_text?.trim();
 
   useEffect(() => {
     getPublicCatalog()
@@ -482,9 +486,20 @@ curl ${apiBaseV1}/chat/completions \\
         </section>
       )}
 
-      <footer className="border-t border-neutral-200/80 py-6 text-center text-xs text-neutral-400 dark:border-white/8">
-        <span className="font-medium">{siteBrandName}</span>{' '}
-        <span className="ml-2">{siteSubtitle}</span>
+      <footer className="space-y-2 border-t border-neutral-200/80 px-4 py-6 text-center text-xs text-neutral-500 dark:border-white/8 dark:text-neutral-400">
+        <div><span className="font-medium">{siteBrandName}</span>{' '}
+          <span className="ml-2">{siteSubtitle}</span></div>
+        {(statusPage || contact) && (
+          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-center gap-x-5 gap-y-1.5">
+            {statusPage && (
+              <a href={statusPage} target="_blank" rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400">
+                服务公告 <ExternalLink aria-hidden="true" className="h-3 w-3" />
+              </a>
+            )}
+            {contact && <span className="whitespace-pre-line [overflow-wrap:anywhere]">{contact}</span>}
+          </div>
+        )}
       </footer>
     </div>
   );

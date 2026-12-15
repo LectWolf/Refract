@@ -8,6 +8,7 @@ export function accountBlockTimes(row: AccountWithHealth) {
     row.rate_limit_reset_at ?? account.rate_limit_reset_at,
     row.overload_until ?? account.overload_until,
     health.until,
+    ...Object.values(account.model_rate_limits ?? {}),
   ];
 }
 

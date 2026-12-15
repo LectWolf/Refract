@@ -10,7 +10,10 @@ import {
   Layers,
   Search,
 } from 'lucide-react';
-import { getModelTokenEstimates, getPublicCatalog, type GroupModelTokenEstimates } from '../lib/api';
+import {
+  getMarketplacePerformance, getModelTokenEstimates, getPublicCatalog,
+  type GroupModelTokenEstimates, type MarketplacePerformance,
+} from '../lib/api';
 import { formatCnyShort } from '../lib/format';
 import {
   formatContextThreshold,
@@ -20,11 +23,14 @@ import {
 } from '../lib/pricing';
 import type { ModelPriceRule, PublicCatalog } from '../lib/types';
 import { HoverCard } from './HoverCard';
+import { MarketplacePerformanceStrip, ModelPerformanceDetails } from './MarketplacePerformance';
 import { ModelIcon } from './ModelIcon';
 import { ModelProtocolBadges } from './ModelProtocolBadges';
 import { Tooltip } from './ui/Tooltip';
+import { Dialog } from './ui/Dialog';
 import { PlatformIcon } from './PlatformIcon';
 import { SegmentedControl } from './ui/SegmentedControl';
+import { Select } from './ui/Select';
 import { LoadingSkeleton } from './ui/LoadingSkeleton';
 import { FormInput } from './ui/FormField';
 
@@ -304,6 +310,8 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'chat' | 'image' | 'embedding'>('all');
   const [selectedGroupSlug, setSelectedGroupSlug] = useState<string>('');
   const [tokenEstimates, setTokenEstimates] = useState<GroupModelTokenEstimates>({});
+  const [performance, setPerformance] = useState<{ groupId: string; data: MarketplacePerformance }>();
+  const [performanceModel, setPerformanceModel] = useState<string | null>(null);
 
   useEffect(() => {
     getPublicCatalog()
@@ -338,6 +346,20 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   );
   const activeMultiplierRatio = activeGroup ? activeGroup.rate_multiplier_bps / 10000 : 1;
   const activeTokenEstimates = activeGroup?.id ? tokenEstimates[activeGroup.id] : undefined;
+  const activePerformance = performance?.groupId === activeGroup?.id ? performance?.data : undefined;
+  const selectedPerformance = performanceModel ? activePerformance?.models[performanceModel] : undefined;
+
+  useEffect(() => {
+    const groupId = activeGroup?.id;
+    if (!groupId) return;
+    const controller = new AbortController();
+    void getMarketplacePerformance(groupId, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setPerformance({ groupId, data });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [activeGroup?.id]);
 
   const filteredModels = useMemo(() => {
     const priced = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
@@ -372,6 +394,11 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
     onNotify?.(`已复制模型 ID：${text}`, 'success');
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
   };
+
+  function selectGroup(slug: string) {
+    setSelectedGroupSlug(slug);
+    setPerformanceModel(null);
+  }
 
   if (loadingCatalog) return <LoadingSkeleton layout="cards" label="正在加载模型广场" />;
 
@@ -429,7 +456,24 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
       </div>
 
       {(catalog?.groups?.length ?? 0) > 0 && (
-        <div role="group" aria-label="模型分组" className="mb-6 flex flex-wrap items-center gap-2">
+        <>
+        <div className="mb-4 md:hidden">
+          <Select
+            value={selectedGroupSlug}
+            onChange={selectGroup}
+            ariaLabel="模型分组"
+            prefix="分组"
+            searchable
+            searchPlaceholder="搜索分组"
+            options={catalog!.groups.map((group) => ({
+              value: group.slug,
+              label: group.name,
+              desc: `${group.rate_multiplier_bps === 0 ? '免费' : `${Number((group.rate_multiplier_bps / 10000).toFixed(2))}x`} · ${group.available_models?.length ?? 0} 个模型`,
+              icon: <PlatformIcon platform={group.category} size={14} />,
+            }))}
+          />
+        </div>
+        <div role="group" aria-label="模型分组" className="mb-5 hidden flex-wrap items-center gap-2 md:flex">
           {catalog!.groups.map((g) => {
             const active = selectedGroupSlug === g.slug;
             const mul = g.rate_multiplier_bps / 10000;
@@ -438,7 +482,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
               <button
                 key={g.slug}
                 type="button"
-                onClick={() => setSelectedGroupSlug(g.slug)}
+                onClick={() => selectGroup(g.slug)}
                 aria-pressed={active}
                 className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
                   active
@@ -464,6 +508,11 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
             );
           })}
         </div>
+        </>
+      )}
+
+      {activeGroup && activePerformance && (
+        <MarketplacePerformanceStrip name={activeGroup.name} data={activePerformance} />
       )}
 
       {filteredModels.length === 0 ? (
@@ -500,11 +549,12 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                   {item.entries.map(({ id, protocols }) => {
                     const copyId = `${item.rule?.id ?? item.model_id}-${id}`;
                     const estimate = activeTokenEstimates && Object.hasOwn(activeTokenEstimates, id) ? activeTokenEstimates[id] : undefined;
+                    const metrics = activePerformance && Object.hasOwn(activePerformance.models, id) ? activePerformance.models[id] : undefined;
                     return (
                       <div key={id} className="inline-flex max-w-full items-stretch overflow-hidden rounded-md border border-neutral-200/80 bg-neutral-50 dark:border-white/10 dark:bg-white/5">
                         <Tooltip
                           className="min-w-0"
-                          disabled={protocols.length === 0 && !estimate}
+                          disabled={protocols.length === 0 && !estimate && !metrics}
                           content={
                             <div className="space-y-1.5">
                               {protocols.length > 0 && <ModelProtocolBadges items={protocols} />}
@@ -512,6 +562,11 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                                 <div>
                                   <div className="font-semibold">¥1 ≈ {tokenEstimateFormat.format(estimate.million_tokens_per_yuan)} M Token</div>
                                   <div className="text-neutral-500 dark:text-neutral-400">近 7 天 · {estimate.requests.toLocaleString('zh-CN')} 次付费请求</div>
+                                </div>
+                              )}
+                              {metrics && (
+                                <div className="min-w-[148px] border-t border-neutral-200/80 pt-1.5 first:border-0 first:pt-0 dark:border-white/10">
+                                  <ModelPerformanceDetails performance={metrics} cacheThreshold={activePerformance?.cache_threshold ?? 0} />
                                 </div>
                               )}
                             </div>
@@ -527,6 +582,16 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                             {copiedId === copyId && <Check className="ml-1 inline h-3 w-3 text-emerald-500" />}
                           </button>
                         </Tooltip>
+                        {metrics && (
+                          <button
+                            type="button"
+                            aria-label={`查看 ${id} 运行数据`}
+                            onClick={() => setPerformanceModel(id)}
+                            className="flex shrink-0 items-center border-l border-neutral-200/80 px-2 text-emerald-700 dark:border-white/10 dark:text-emerald-400 md:hidden"
+                          >
+                            <Activity className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -541,6 +606,10 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
           ))}
         </div>
       )}
+      <Dialog open={Boolean(selectedPerformance)} onClose={() => setPerformanceModel(null)} title="模型运行数据"
+        description={performanceModel ?? undefined}>
+        {selectedPerformance && <ModelPerformanceDetails performance={selectedPerformance} cacheThreshold={activePerformance?.cache_threshold ?? 0} />}
+      </Dialog>
     </div>
   );
 }

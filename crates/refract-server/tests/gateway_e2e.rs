@@ -293,7 +293,7 @@ async fn image_timeout_survives_an_incompatible_backup() {
         assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
     }
 
-    for expected in [StatusCode::GATEWAY_TIMEOUT, StatusCode::SERVICE_UNAVAILABLE] {
+    for _ in 0..2 {
         let response = app.clone().oneshot(
             Request::post("/v1/images/generations")
                 .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
@@ -301,12 +301,9 @@ async fn image_timeout_survives_an_incompatible_backup() {
                 .body(Body::from(json!({"model": model, "prompt": "A blue circle"}).to_string()))
                 .unwrap(),
         ).await.unwrap();
-        assert_eq!(response.status(), expected, "{}", read_body_string(response).await);
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT, "{}", read_body_string(response).await);
     }
-    assert!(matches!(
-        state.router.get_account(primary_id).unwrap().health,
-        AccountHealth::ProbingFailback { .. },
-    ));
+    assert_eq!(state.router.get_account(primary_id).unwrap().health, AccountHealth::Healthy);
     upstream.abort();
 }
 
@@ -961,8 +958,8 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
 }
 
 #[tokio::test]
-async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
-    use axum::{Json, Router, routing::post};
+async fn temporary_upstream_rejections_only_affect_the_current_request() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     let hits = Arc::new(AtomicUsize::new(0));
@@ -973,14 +970,20 @@ async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
             match call {
                 0 => (StatusCode::NOT_FOUND, Json(json!({
                     "error": {"code": "model_not_found", "message": "The requested model is unavailable."}
-                }))),
+                }))).into_response(),
                 1 => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
                     "error": {"code": "model_unavailable", "message": "Request body buffering capacity is exhausted; retry later"}
-                }))),
+                }))).into_response(),
+                2..=4 => {
+                    let retry_after = if call == 2 { "30" } else { "1" };
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", retry_after)], Json(json!({
+                        "error": {"message": "Upstream rate limit exceeded, please retry later"}
+                    }))).into_response()
+                }
                 _ => (StatusCode::OK, Json(json!({
                     "id": "primary", "object": "chat.completion", "model": "routing-fixture", "created": 0,
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": "primary"}, "finish_reason": "stop"}]
-                }))),
+                }))).into_response(),
             }
         }
     }));
@@ -1004,6 +1007,7 @@ async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
             "id": "routing-fixture-primary", "group_id": "01930000-0000-7000-8000-000000000001",
             "name": "Primary", "role": "primary", "priority": 0, "base_url": primary_url,
             "enabled_protocols": ["open_ai_chat"], "upstream_models": ["routing-fixture"],
+            "pool_mode": true,
             "credential": {"kind": "api_key", "key": "fixture"}
         })),
         ("/admin/accounts", json!({
@@ -1024,7 +1028,7 @@ async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::OK);
     }
 
-    for (index, expected) in ["backup", "backup", "primary"].into_iter().enumerate() {
+    for (expected, expected_hits) in [("backup", 1), ("backup", 2), ("backup", 3), ("backup", 5), ("primary", 6)] {
         let request = Request::post("/v1/chat/completions")
             .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
             .header("Content-Type", "application/json")
@@ -1032,11 +1036,12 @@ async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
                 "model": "routing-fixture",
                 "messages": [{"role": "user", "content": "fixture"}]
             }).to_string())).unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), app.clone().oneshot(request))
+            .await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let result: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
         assert_eq!(result["id"], expected);
-        assert_eq!(hits.load(Ordering::Relaxed), index + 1);
+        assert_eq!(hits.load(Ordering::Relaxed), expected_hits);
         assert!(matches!(
             state.router.get_account("routing-fixture-primary").unwrap().health,
             AccountHealth::Healthy
@@ -1048,17 +1053,28 @@ async fn model_rejection_and_buffer_pressure_only_affect_the_current_request() {
 
 #[tokio::test]
 async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
-    // Primary upstream always returns 503 Service temporarily unavailable / api_error.
+    use std::sync::{Arc, atomic::{AtomicU16, AtomicUsize, Ordering}};
+
+    // The primary can return a generic outage or an explicit pool overload.
+    let overload = Arc::new(AtomicU16::new(503));
+    let upstream_overload = overload.clone();
+    let overload_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_overload_hits = overload_hits.clone();
     let pri_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pri_addr = pri_listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = pri_listener.accept().await {
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
-            let body =
-                r#"{"error":{"message":"Service temporarily unavailable","type":"api_error"}}"#;
+            let status = upstream_overload.load(Ordering::Relaxed);
+            let body = if status != 503 {
+                upstream_overload_hits.fetch_add(1, Ordering::Relaxed);
+                r#"{"error":{"message":"Our servers are currently overloaded","code":"server_is_overloaded"}}"#
+            } else {
+                r#"{"error":{"message":"Service temporarily unavailable","type":"api_error"}}"#
+            };
             let resp = format!(
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -1196,17 +1212,13 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     assert_eq!(anth_resp.status(), StatusCode::OK);
     assert_eq!(anth_resp.headers().get("x-accel-buffering").unwrap(), "no");
     assert_eq!(anth_resp.headers().get("x-refract-path").unwrap(), "ir_path");
-    let failed_over_request_id = anth_resp.headers()["x-refract-request-id"].to_str().unwrap().to_owned();
     let sse_text = read_body_string(anth_resp).await;
     assert!(sse_text.contains("event: message_start"));
     assert!(sse_text.contains("event: message_stop"));
 
-    // Primary account must now be in ProbingFailback state (waiting 5m -> 10m failback probes).
+    // A generic 503 can fail over without pausing the primary account.
     let pri_slot = state.router.get_account("acc_pri_e2e").unwrap();
-    assert!(matches!(
-        pri_slot.health,
-        AccountHealth::ProbingFailback { .. }
-    ));
+    assert_eq!(pri_slot.health, AccountHealth::Healthy);
     assert_eq!(pri_slot.role, AccountRole::Primary);
 
     // 4. OpenAI Chat request hits Backup OpenAiChat -> FastPath zero-copy passthrough.
@@ -1260,18 +1272,7 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
         .body(Body::empty()).unwrap();
     let report = app.clone().oneshot(report_request("all")).await.unwrap();
     let report: Value = serde_json::from_str(&read_body_string(report).await).unwrap();
-    let switches: Vec<_> = report["error_items"].as_array().unwrap().iter()
-        .filter(|it| it["error_kind"] == "RouteFailover").collect();
-    assert_eq!(switches.len(), 2);
-    let switch = switches.iter().find(|item| {
-        item["upstream_error_detail"].as_str().is_some_and(|detail| detail.contains(&failed_over_request_id))
-    }).unwrap();
-    assert_eq!(switch["cost_nano_cny"].as_i64(), Some(0));
-    let detail: Value = serde_json::from_str(switch["upstream_error_detail"].as_str().unwrap()).unwrap();
-    assert_eq!(detail["backup"], "Backup Chat");
-    assert_eq!(detail["primary_channels"][0]["channel"], "Primary Anthropic");
-    assert!(detail["primary_channels"][0]["reason"].as_str().unwrap().contains("HTTP 503"));
-    assert_eq!(detail["primary_channels"][0]["attempted"], true);
+    assert!(report["error_items"].as_array().unwrap().iter().all(|item| item["error_kind"] != "RouteFailover"));
     let personal = app.clone().oneshot(report_request("self")).await.unwrap();
     let personal: Value = serde_json::from_str(&read_body_string(personal).await).unwrap();
     let personal_errors = personal["error_items"].as_array().unwrap();
@@ -1285,7 +1286,7 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     let summary: Value = serde_json::from_str(&read_body_string(summary).await).unwrap();
     assert!(summary.get("items").is_none());
     assert_eq!(summary["summary"]["detail_count"], 2);
-    assert_eq!(summary["summary"]["error_count"], 3);
+    assert_eq!(summary["summary"]["error_count"], 1);
     for key in ["total_requests", "error_requests", "actual_cost_nano_cny", "avg_cache_hit_rate"] {
         assert_eq!(summary["summary"][key], report["summary"][key]);
     }
@@ -1346,6 +1347,54 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
 
     // Quick compile-time sanity check on Protocol::OpenAiChat export usage.
     assert!(Protocol::OpenAiChat.supports_streaming());
+
+    overload.store(502, Ordering::Relaxed);
+    let over_capacity = || Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("x-api-key", DEFAULT_LOCAL_DEV_KEY)
+        .header("Content-Type", "application/json")
+        .header("x-session-id", "pool-overload-e2e")
+        .body(Body::from(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 32,
+            "stream": true,
+            "messages": [{"role": "user", "content": "fresh overload test"}]
+        }).to_string()))
+        .unwrap();
+    for _ in 0..2 {
+        let response = app.clone().oneshot(over_capacity()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(read_body_string(response).await.contains("event: message_stop"));
+    }
+    assert_eq!(overload_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(state.router.get_account("acc_pri_e2e").unwrap().health, AccountHealth::Healthy);
+    {
+        let records = state.records.read().await;
+        assert!(records.accounts["acc_pri_e2e"].overload_until.is_none());
+        assert_eq!(records.channel_stats["acc_pri_e2e"].total_checks, 3);
+    }
+    overload.store(529, Ordering::Relaxed);
+    for _ in 0..2 {
+        let response = app.clone().oneshot(over_capacity()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(read_body_string(response).await.contains("event: message_stop"));
+    }
+    assert_eq!(overload_hits.load(Ordering::Relaxed), 3, "the second request skips the cooling channel");
+    let list = app.clone().oneshot(Request::get("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret").body(Body::empty()).unwrap()).await.unwrap();
+    let listing: Value = serde_json::from_str(&read_body_string(list).await).unwrap();
+    assert!(listing["items"].as_array().unwrap().iter().any(|row| {
+        row["account"]["id"] == "acc_pri_e2e" && row["effective_overloaded"] == true
+    }));
+    let recovered = app.clone().oneshot(Request::post("/admin/accounts/acc_pri_e2e/clear-status")
+        .header("Authorization", "Bearer admin-secret").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    assert!(state.records.read().await.accounts["acc_pri_e2e"].overload_until.is_none());
+    let response = app.oneshot(over_capacity()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(read_body_string(response).await.contains("event: message_stop"));
+    assert_eq!(overload_hits.load(Ordering::Relaxed), 4);
 }
 
 #[tokio::test]

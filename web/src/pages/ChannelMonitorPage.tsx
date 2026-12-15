@@ -307,7 +307,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                             <div className="flex min-w-0 items-center gap-3">
                               <PlatformIcon platform={grp.category} withBadge />
                               <div className="min-w-0">
-                                <div className="truncate text-sm font-bold text-neutral-900 dark:text-neutral-50">
+                                <div className="text-sm font-bold text-neutral-900 [overflow-wrap:anywhere] md:truncate dark:text-neutral-50">
                                   {grp.name}
                                 </div>
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -317,7 +317,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                                     {spec.label}
                                   </span>
                                   {node ? (
-                                    <span className="truncate text-[10px] text-neutral-500 dark:text-neutral-400" title={node.owner_username ?? node.group_name}>
+                                    <span className="min-w-0 text-[10px] text-neutral-500 [overflow-wrap:anywhere] dark:text-neutral-400">
                                       {node.owner_username || node.group_name || (node.role === "backup" ? "备用" : "主用")}
                                     </span>
                                   ) : <span className="font-mono-num inline-flex items-center gap-1 rounded-md bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
@@ -397,9 +397,9 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                             <span>现在</span>
                           </div>
                           {node && (
-                            <div className="mt-3 flex items-center justify-between gap-2 text-[10px]">
-                              <span className="min-w-0 truncate text-neutral-500 dark:text-neutral-400" title={node.last_error ?? undefined}>
-                                {node.last_error ? <span className="inline-flex max-w-full items-center gap-1 text-rose-500"><AlertCircle className="h-3 w-3 shrink-0" /><span className="truncate">{node.last_error}</span></span>
+                            <div className="mt-3 flex items-start justify-between gap-2 text-[10px]">
+                              <span className="min-w-0 text-neutral-500 dark:text-neutral-400">
+                                {node.last_error ? <span className="inline-flex max-w-full items-start gap-1 text-rose-500"><AlertCircle className="mt-0.5 h-3 w-3 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{node.last_error}</span></span>
                                   : node.last_checked_at ? `最近探测 ${formatDuration(node.last_latency_ms)}` : '尚无手动探测'}
                               </span>
                               <button type="button" disabled={busyId !== null || !node.enabled}

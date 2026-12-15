@@ -257,6 +257,7 @@ export function SettingsPage({
   const [siteSubtitle, setSiteSubtitle] = useState('全协议 AI 中转网关');
   const [siteLogoDataUrl, setSiteLogoDataUrl] = useState('');
   const [contactText, setContactText] = useState('');
+  const [statusPageUrl, setStatusPageUrl] = useState('');
   const [primaryApiUrl, setPrimaryApiUrl] = useState('');
   const [extraEndpoints, setExtraEndpoints] = useState<ApiEndpointConfig[]>([]);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -414,6 +415,7 @@ export function SettingsPage({
     setSiteSubtitle(s.site_subtitle || '全协议 AI 中转网关');
     setSiteLogoDataUrl(s.site_logo_data_url || '');
     setContactText(s.contact_text || '');
+    setStatusPageUrl(s.status_page_url || '');
     setPrimaryApiUrl(s.primary_api_url || '');
     setExtraEndpoints(s.extra_endpoints || []);
 
@@ -1014,7 +1016,7 @@ export function SettingsPage({
                     通用与站点品牌设置
                   </h3>
                   <p className="mt-0.5 text-xs text-neutral-400">
-                    控制站点名称、Logo、主接口地址、联系方式（展示于右上角用户菜单及页脚）
+                    管理站点名称、Logo、API 地址和公开联络信息
                   </p>
                 </div>
                 <button
@@ -1028,6 +1030,7 @@ export function SettingsPage({
                         site_subtitle: siteSubtitle.trim() || '全协议 AI 中转网关',
                         site_logo_data_url: siteLogoDataUrl,
                         contact_text: contactText.trim(),
+                        status_page_url: statusPageUrl.trim(),
                         primary_api_url: primaryApiUrl.trim().replace(/\/+$/, ''),
                         extra_endpoints: extraEndpoints
                           .filter((ep) => ep.url.trim())
@@ -1077,18 +1080,7 @@ export function SettingsPage({
                     className="input-field h-9.5 text-xs"
                   />
                 </div>
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                    联系方式文本
-                  </label>
-                  <FormInput
-                    value={contactText}
-                    onChange={(e) => setContactText(e.target.value)}
-                    placeholder="输入客服邮箱、工单链接或售后联系方式"
-                    className="input-field h-9.5 text-xs"
-                  />
-                </div>
-                <div>
+                <div className="md:col-span-2">
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     主 API 端点地址（留空使用当前站点域名）
                   </label>
@@ -1100,6 +1092,40 @@ export function SettingsPage({
                   />
                 </div>
               </div>
+
+              <section aria-labelledby="public-support-title" className="space-y-3 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">
+                <div>
+                  <h4 id="public-support-title" className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">备用公告与联系方式</h4>
+                  <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">显示在公开页脚。访问过本站的浏览器也能在离线页看到上次同步的内容。</p>
+                </div>
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div>
+                    <label htmlFor="site-status-page" className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">备用公告链接</label>
+                    <FormInput
+                      id="site-status-page"
+                      type="url"
+                      value={statusPageUrl}
+                      onChange={(event) => setStatusPageUrl(event.target.value)}
+                      placeholder="https://status.example.com"
+                      maxLength={2048}
+                      className="input-field h-9.5 text-xs"
+                    />
+                    <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">可填独立状态页或发布页，留空时隐藏入口。</p>
+                  </div>
+                  <div>
+                    <label htmlFor="site-public-contact" className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">联系方式文本</label>
+                    <FormInput
+                      id="site-public-contact"
+                      value={contactText}
+                      onChange={(event) => setContactText(event.target.value)}
+                      placeholder="例如 客服邮箱 support@example.com"
+                      maxLength={500}
+                      className="input-field h-9.5 text-xs"
+                    />
+                    <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">保留现有邮件模板中的联系方式，留空时隐藏。</p>
+                  </div>
+                </div>
+              </section>
 
               {/* Logo Upload */}
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-4 dark:border-white/8 dark:bg-[#141417]">

@@ -820,6 +820,7 @@ export interface SiteSettings {
   site_subtitle: string;
   site_logo_data_url: string;
   contact_text: string;
+  status_page_url?: string;
   primary_api_url: string;
   extra_endpoints: ApiEndpointConfig[];
   aff_enabled: boolean;
@@ -1080,6 +1081,8 @@ export interface UsageRecordItem {
   status_code: number;
   error_kind: string | null;
   error_category?: string | null;
+  error_source?: 'upstream' | 'request' | 'configuration' | 'gateway' | null;
+  affects_channel_availability?: boolean | null;
   user_error_message?: string | null;
   upstream_status_code?: number | null;
   upstream_error_message?: string | null;

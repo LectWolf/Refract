@@ -191,6 +191,26 @@ const ERROR_CATEGORY_LABELS: Record<string, string> = {
   other: '请求异常',
 };
 
+const ERROR_SOURCE_LABELS = {
+  upstream: '上游',
+  request: '请求或密钥',
+  configuration: '模型或分组配置',
+  gateway: '网关',
+};
+
+function ErrorAvailability({ item }: { item: UsageRecordItem }) {
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+      {item.error_source && <span>{ERROR_SOURCE_LABELS[item.error_source]}</span>}
+      {typeof item.affects_channel_availability === 'boolean' && (
+        <span className={item.affects_channel_availability ? 'text-amber-700 dark:text-amber-300' : undefined}>
+          {item.affects_channel_availability ? '计入渠道可用率' : '不计入渠道可用率'}
+        </span>
+      )}
+    </span>
+  );
+}
+
 const LEDGER_KIND_LABELS: Record<string, string> = {
   recharge: '人工调整',
   payment: '在线支付',
@@ -1612,7 +1632,7 @@ export function UsageRecordsPage({
                               {item.error_category === 'route_failover' ? '主备切换' : item.status_code}
                             </span>
                           </td>
-                          <td className="max-w-[180px] px-2 py-2.5">
+                          <td className="max-w-[180px] space-y-0.5 px-2 py-2.5">
                             <div className="flex items-center gap-1.5">
                               <span className="shrink-0 rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                                 {catLabel}
@@ -1621,6 +1641,7 @@ export function UsageRecordsPage({
                                 {item.user_error_message || '请求未成功，本次未产生扣费'}
                               </span>
                             </div>
+                            <ErrorAvailability item={item} />
                           </td>
                           <td className="font-mono-num whitespace-nowrap px-2 py-2.5 text-[10.5px] text-neutral-500">
                             {formatLatencyFigure(item.total_duration_ms)}
@@ -1684,6 +1705,7 @@ export function UsageRecordsPage({
                       <span>{formatRequestModeLabel(item)}</span>
                       <span>{formatLatencyFigure(item.total_duration_ms)}</span>
                     </div>
+                    <ErrorAvailability item={item} />
                     <div className="leading-relaxed text-neutral-700 [overflow-wrap:anywhere] dark:text-neutral-200">
                       {item.user_error_message || '请求未成功，点击查看详情'}
                     </div>
@@ -1755,7 +1777,7 @@ export function UsageRecordsPage({
       >
         {selectedError && (
           <div className="space-y-4 text-xs">
-            <div className="grid gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="grid min-w-0 gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 [overflow-wrap:anywhere] sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
               {selectedError.error_category !== 'route_failover' && <div>
                 <div className="text-[10px] text-neutral-400">返回状态码</div>
                 <div className="font-mono-num mt-0.5 font-semibold text-rose-600 dark:text-rose-400">
@@ -1767,6 +1789,7 @@ export function UsageRecordsPage({
                 <div className="mt-0.5 font-medium text-neutral-800 dark:text-neutral-200">
                   {ERROR_CATEGORY_LABELS[selectedError.error_category || 'other'] || '请求异常'}
                 </div>
+                <ErrorAvailability item={selectedError} />
               </div>
               <div>
                 <div className="text-[10px] text-neutral-400">计费状态</div>
@@ -1831,22 +1854,20 @@ export function UsageRecordsPage({
                   <span className="font-semibold text-amber-700 dark:text-amber-300">
                     管理员上游诊断信息
                   </span>
-                  <div className="font-mono-num flex items-center gap-2 text-[11px] text-neutral-500">
+                  <div className="font-mono-num flex min-w-0 flex-wrap items-center gap-2 text-[11px] text-neutral-500 [overflow-wrap:anywhere]">
                     {selectedError.account_name && (
                       <span>渠道：{selectedError.account_name}</span>
                     )}
-                    <span>
-                      上游状态：HTTP {selectedError.upstream_status_code ?? selectedError.status_code}
-                    </span>
+                    {selectedError.upstream_status_code != null && <span>上游状态 HTTP {selectedError.upstream_status_code}</span>}
                   </div>
                 </div>
                 {selectedError.upstream_error_message && (
-                  <div className="rounded-lg border border-neutral-200/80 bg-white/80 px-3 py-2 font-mono text-[11px] text-neutral-800 dark:border-white/10 dark:bg-black/30 dark:text-neutral-200">
+                  <div className="rounded-lg border border-neutral-200/80 bg-white/80 px-3 py-2 font-mono text-[11px] text-neutral-800 [overflow-wrap:anywhere] dark:border-white/10 dark:bg-black/30 dark:text-neutral-200">
                     {selectedError.upstream_error_message}
                   </div>
                 )}
                 {selectedError.upstream_error_detail && (
-                  <pre className="max-h-48 overflow-auto rounded-lg border border-neutral-200/80 bg-neutral-900 p-3 font-mono text-[11px] text-neutral-100 dark:border-white/10">
+                  <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-neutral-200/80 bg-neutral-900 p-3 font-mono text-[11px] text-neutral-100 [overflow-wrap:anywhere] dark:border-white/10">
                     {selectedError.upstream_error_detail}
                   </pre>
                 )}

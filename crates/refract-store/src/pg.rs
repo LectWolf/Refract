@@ -61,6 +61,20 @@ pub struct GroupMonitorLog {
     pub ttft_ms: Option<i32>,
 }
 
+#[derive(FromRow)]
+pub struct PublicPerformanceLog {
+    pub model: String,
+    pub account_id: Option<Uuid>,
+    pub request_at: DateTime<Utc>,
+    pub status_code: i32,
+    pub error_kind: Option<String>,
+    pub upstream_message: Option<String>,
+    pub cache_hit_rate: Option<f64>,
+    pub request_mode: Option<String>,
+    pub ttft_ms: Option<i32>,
+    pub duration_ms: i32,
+}
+
 #[derive(Debug, sqlx::FromRow)]
 pub struct GroupCacheMinute {
     pub group_id: Uuid,
@@ -337,6 +351,35 @@ impl PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(pg_err)
+    }
+
+    pub async fn visit_public_performance_logs(
+        &self,
+        group_id: Uuid,
+        models: &[String],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        mut visit: impl FnMut(PublicPerformanceLog),
+    ) -> Result<(), CanonicalError> {
+        use crate::usage_report::EVENT_TIME;
+        let query = format!(
+            "SELECT model, account_id, {EVENT_TIME} AS request_at, status_code, error_kind,
+                    COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message,
+                    cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens
+                        + cache_write_5m_tokens + cache_write_1h_tokens, 0) AS cache_hit_rate,
+                    request_mode, ttft_ms, total_duration_ms AS duration_ms
+             FROM request_logs
+             WHERE group_id = $1 AND created_at >= $2
+               AND {EVENT_TIME} >= $2 AND {EVENT_TIME} < $3
+               AND model = ANY($4) AND NOT is_self_account
+               AND error_kind IS DISTINCT FROM 'RouteFailover'",
+        );
+        let mut rows = sqlx::query_as::<_, PublicPerformanceLog>(&query)
+            .bind(group_id).bind(start).bind(end).bind(models).fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(pg_err)? {
+            visit(row);
+        }
+        Ok(())
     }
 
     pub async fn connect(database_url: &str, max_connections: u32) -> Result<Self, CanonicalError> {

@@ -412,8 +412,6 @@ pub struct AccountAdminRecord {
     pub last_balance_error: Option<String>,
     #[serde(skip)]
     pub openai_403_strikes: Vec<DateTime<Utc>>,
-    #[serde(skip)]
-    pub pool_failure_timestamps: Vec<DateTime<Utc>>,
     pub runtime: AccountRuntimeDto,
 }
 
@@ -1003,6 +1001,8 @@ pub struct SiteSettings {
     #[serde(default)]
     pub contact_text: String,
     #[serde(default)]
+    pub status_page_url: String,
+    #[serde(default)]
     pub primary_api_url: String,
     #[serde(default)]
     pub extra_endpoints: Vec<ApiEndpointConfig>,
@@ -1060,6 +1060,7 @@ impl Default for SiteSettings {
             site_subtitle: "全协议 AI 中转网关".to_string(),
             site_logo_data_url: String::new(),
             contact_text: String::new(),
+            status_page_url: String::new(),
             primary_api_url: String::new(),
             extra_endpoints: Vec::new(),
             aff_enabled: true,
@@ -1116,6 +1117,7 @@ pub struct PublicSiteSettings {
     pub site_subtitle: String,
     pub site_logo_data_url: String,
     pub contact_text: String,
+    pub status_page_url: String,
     pub primary_api_url: String,
     pub extra_endpoints: Vec<ApiEndpointConfig>,
     pub aff_enabled: bool,
@@ -1146,6 +1148,7 @@ impl From<&SiteSettings> for PublicSiteSettings {
             site_subtitle: s.site_subtitle.clone(),
             site_logo_data_url: s.site_logo_data_url.clone(),
             contact_text: s.contact_text.clone(),
+            status_page_url: s.status_page_url.clone(),
             primary_api_url: s.primary_api_url.clone(),
             extra_endpoints: s.extra_endpoints.clone(),
             aff_enabled: s.aff_enabled,
@@ -1174,6 +1177,7 @@ pub struct AdminSiteSettingsView {
     pub site_subtitle: String,
     pub site_logo_data_url: String,
     pub contact_text: String,
+    pub status_page_url: String,
     pub primary_api_url: String,
     pub extra_endpoints: Vec<ApiEndpointConfig>,
     pub aff_enabled: bool,
@@ -1240,6 +1244,7 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
             site_subtitle: s.site_subtitle.clone(),
             site_logo_data_url: s.site_logo_data_url.clone(),
             contact_text: s.contact_text.clone(),
+            status_page_url: s.status_page_url.clone(),
             primary_api_url: s.primary_api_url.clone(),
             extra_endpoints: s.extra_endpoints.clone(),
             aff_enabled: s.aff_enabled,
@@ -1838,6 +1843,7 @@ pub struct AppState {
     pub mem_logs: Arc<InMemoryLedgerSink>,
     pub(crate) group_status_samples: Arc<tokio::sync::Mutex<HashMap<&'static str, Arc<crate::routes::GroupStatusSample>>>>,
     pub(crate) model_token_estimates: Arc<tokio::sync::Mutex<Option<crate::routes::ModelTokenEstimateSnapshot>>>,
+    pub(crate) public_performance: crate::public_performance::PerformanceCache,
     pub(crate) group_picker_cache: Arc<RwLock<HashMap<Uuid, crate::group_cache::CacheSnapshot>>>,
     pub records: Arc<RwLock<LocalRuntimeRecords>>,
     pub pg: Option<PgStore>,
@@ -1975,6 +1981,7 @@ impl AppState {
             mem_logs,
             group_status_samples: Default::default(),
             model_token_estimates: Default::default(),
+            public_performance: Default::default(),
             group_picker_cache: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg: None,
@@ -2168,7 +2175,13 @@ impl AppState {
             records.revoked_sessions.retain(|_, expires| *expires > Utc::now().timestamp());
             if !blob.accounts.is_empty() {
                 records.accounts = blob.accounts;
-                for acc in records.accounts.values() {
+                for acc in records.accounts.values_mut() {
+                    if acc.temp_unschedulable_reason.as_deref()
+                        .is_some_and(|reason| reason.starts_with("pool_mode 熔断保护"))
+                    {
+                        acc.temp_unschedulable_until = None;
+                        acc.temp_unschedulable_reason = None;
+                    }
                     let rt = UpstreamAccountRuntime {
                         public_only: acc.owner_tenant_id.is_some(),
                         account_id: acc.id.clone(),
@@ -2277,6 +2290,7 @@ impl AppState {
             mem_logs,
             group_status_samples: Default::default(),
             model_token_estimates: Default::default(),
+            public_performance: Default::default(),
             group_picker_cache: Default::default(),
             records: runtime_records,
             pg,
@@ -3207,16 +3221,16 @@ impl AppState {
         latency_ms: u64,
         err_msg: Option<String>,
     ) {
-        if !ok
-            && crate::pipeline::is_client_availability_ignored_error(
-                status_code,
-                None,
-                err_msg.as_deref(),
-            )
-        {
-            return;
-        }
         let mut guard = self.records.write().await;
+        if !ok {
+            let error = refract_upstream::map_http_error(status_code, err_msg.as_deref().unwrap_or(""), None);
+            if !crate::pipeline::counts_for_upstream_availability(&error)
+                || (crate::pipeline::is_upstream_overload(&error)
+                    && guard.accounts.get(account_id).is_some_and(|account| account.pool_mode))
+            {
+                return;
+            }
+        }
         let st = guard
             .channel_stats
             .entry(account_id.to_string())
@@ -3337,7 +3351,7 @@ impl AppState {
                 }
                 if account.temp_unschedulable_reason.as_deref() == Some(OPENAI_401_COOLDOWN)
                     && account.temp_unschedulable_until.is_none_or(|until| {
-                        until <= update.completed_at + chrono::Duration::minutes(5)
+                        until <= update.completed_at + chrono::Duration::minutes(10)
                     })
                 {
                     account.temp_unschedulable_until = None;
@@ -3999,7 +4013,7 @@ mod tests {
                     last_balance_checked_at: None,
                     last_balance_error: None,
                     openai_403_strikes: Vec::new(),
-                    pool_failure_timestamps: Vec::new(),
+
                     runtime: AccountRuntimeDto {
                         endpoint: chat_ep,
                         capabilities: refract_ir::CapabilityFlags::default(),
@@ -4060,7 +4074,7 @@ mod tests {
                     last_balance_checked_at: None,
                     last_balance_error: None,
                     openai_403_strikes: Vec::new(),
-                    pool_failure_timestamps: Vec::new(),
+
                     runtime: AccountRuntimeDto {
                         endpoint: img_ep,
                         capabilities: img_caps,

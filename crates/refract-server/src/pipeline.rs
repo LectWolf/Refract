@@ -19,7 +19,7 @@ use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
     pricing::classify_image_resolution_tier,
 };
-use refract_upstream::{StreamAuditReport, UpstreamCall};
+use refract_upstream::{StreamAuditReport, UpstreamCall, UpstreamRateLimitSnapshot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1090,10 +1090,9 @@ async fn self_sticky_account(state: &AppState, key: Option<&str>) -> Option<Stri
 async fn clear_account_transient_strikes(state: &AppState, account_id: &str) {
     let mut guard = state.records.write().await;
     if let Some(acc) = guard.accounts.get_mut(account_id)
-        && (!acc.openai_403_strikes.is_empty() || !acc.pool_failure_timestamps.is_empty())
+        && !acc.openai_403_strikes.is_empty()
     {
         acc.openai_403_strikes.clear();
-        acc.pool_failure_timestamps.clear();
     }
 }
 
@@ -1135,28 +1134,32 @@ fn apply_temporary_account_rule(
     true
 }
 
-fn apply_overload_cooldown(
-    account: &mut crate::state::AccountAdminRecord,
-    error: &CanonicalError,
-    raw: &str,
-    now: DateTime<Utc>,
-) -> bool {
-    if error.http_status < 500
-        || !(error.upstream_code.as_deref() == Some("server_is_overloaded")
-            || [error.message.as_str(), raw].iter().any(|message| {
-            let message = message.to_ascii_lowercase();
-            message.contains("currently overloaded")
-                || message.contains("servers are overloaded")
-                || message.contains("server is overloaded")
-        }))
-    {
-        return false;
-    }
-    let until = now + chrono::Duration::minutes(5);
-    if account.overload_until.is_none_or(|current| until > current) {
-        account.overload_until = Some(until);
-    }
-    true
+const POOL_OVERLOAD_KIND: &str = "PoolUpstreamOverload";
+const UPSTREAM_ACCOUNT_ERROR_KIND: &str = "UpstreamAccountError";
+
+fn overload_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["currently overloaded", "servers are overloaded", "server is overloaded"]
+        .iter().any(|marker| message.contains(marker))
+}
+
+pub(crate) fn is_upstream_overload_response(status: u16, message: &str) -> bool {
+    status == 529 || ((status == 400 || status >= 500)
+        && (overload_message(message) || message.to_ascii_lowercase().contains("selected model is at capacity")))
+}
+
+pub(crate) fn is_upstream_overload(error: &CanonicalError) -> bool {
+    let is_overload_code = |code: &str| {
+        code.eq_ignore_ascii_case("server_is_overloaded") || code.eq_ignore_ascii_case("overloaded_error")
+    };
+    error.upstream_code.as_deref().is_some_and(is_overload_code)
+        || error.upstream_type.as_deref().is_some_and(is_overload_code)
+        || is_upstream_overload_response(error.http_status, &error.message)
+}
+
+async fn is_pool_overload(state: &AppState, account_id: &str, error: &CanonicalError) -> bool {
+    is_upstream_overload(error) && state.records.read().await.accounts.get(account_id)
+        .is_some_and(|account| account.pool_mode)
 }
 
 fn is_request_body_buffer_capacity_error(error: &CanonicalError) -> bool {
@@ -1164,69 +1167,59 @@ fn is_request_body_buffer_capacity_error(error: &CanonicalError) -> bool {
         && error.message.to_ascii_lowercase().contains("request body buffering capacity is exhausted")
 }
 
-fn report_upstream_failure(
-    state: &AppState,
-    account_id: &str,
+fn should_fail_over(error: &CanonicalError) -> bool {
+    is_upstream_overload(error)
+        || error.retry_disposition(FirstByteBarrier::PreFirstByte) == RetryDisposition::FailoverNextAccount
+}
+
+fn pool_retry_delay(
     error: &CanonicalError,
-) -> RetryDisposition {
-    if is_request_body_buffer_capacity_error(error) {
-        return error.retry_disposition(FirstByteBarrier::PreFirstByte);
+    allowed_statuses: &[u16],
+    retries_done: u32,
+    max_retries: u32,
+) -> Option<Duration> {
+    if retries_done >= max_retries
+        || !allowed_statuses.contains(&error.http_status)
+        || upstream_request_rejected(error)
+    {
+        return None;
     }
-    state.router.report_failure(account_id, error, FirstByteBarrier::PreFirstByte, Instant::now())
+
+    if error.http_status == 429 && let Some(wait_ms) = error.retry_after_ms {
+        return (retries_done == 0 && wait_ms <= 1_000)
+            .then(|| Duration::from_millis(wait_ms.max(150)));
+    }
+
+    Some(Duration::from_millis(150))
 }
 
 async fn record_stream_account_outcome(
     state: &AppState,
     account_id: &str,
+    model: &str,
     error: Option<&CanonicalError>,
     duration_ms: u64,
-) {
+    rate_limits: Option<&UpstreamRateLimitSnapshot>,
+) -> bool {
     if let Some(error) = error {
-        if upstream_model_unsupported(error) || upstream_request_rejected(error) {
-            return;
+        apply_account_failure_policy(state, account_id, model, error, None, rate_limits, true).await;
+        let pool_overload = is_pool_overload(state, account_id, error).await;
+        if pool_overload || !counts_for_upstream_availability(error) {
+            return pool_overload;
         }
-        apply_stream_account_rule(state, account_id, error).await;
     } else {
+        if let Some(rate_limits) = rate_limits {
+            state.apply_rate_limit_snapshot(account_id, rate_limits).await;
+        }
         clear_account_transient_strikes(state, account_id).await;
     }
     state.record_channel_outcome(
-        account_id,
-        error.is_none(),
-        error.map_or(200, |error| error.http_status),
-        duration_ms,
-        error.map(|error| error.message.clone()),
+        account_id, error.is_none(), error.map_or(200, |error| error.http_status),
+        duration_ms, error.map(|error| error.message.clone()),
     ).await;
+    false
 }
 
-async fn apply_stream_account_rule(state: &AppState, account_id: &str, error: &CanonicalError) {
-    if upstream_model_unsupported(error) || upstream_request_rejected(error)
-        || is_request_body_buffer_capacity_error(error)
-    {
-        return;
-    }
-    let message = error.message.to_ascii_lowercase();
-    let updated = {
-        let mut guard = state.records.write().await;
-        let Some(account) = guard.accounts.get_mut(account_id) else { return; };
-        let now = Utc::now();
-        if !apply_temporary_account_rule(account, error, &message, "", now, true)
-            && !(account.credential_kind == "oauth:ChatGptCodex"
-                && apply_overload_cooldown(account, error, "", now))
-        {
-            return;
-        }
-        account.clone()
-    };
-    if updated.owner_tenant_id.is_none() {
-        state.sync_account_constraints_to_router(&updated);
-    }
-    state.persist_site_state().await;
-}
-
-/// Applies LinkSyncx-parity upstream error semantics (pool rolling breaker, temp_unschedulable rules,
-/// 403 3-strike + HTML/CF-1010 immunity, 401 1st-strike refresh window escalation, 429 exact reset, 529 overload).
-/// Returns `true` if the failure was handled via constraint isolation (without permanent AuthExpired disabling).
-/// Returns `(isolated, raw_body)` so passthrough rules can inspect the raw upstream response.
 async fn handle_upstream_account_failure(
     state: &AppState,
     account_id: &str,
@@ -1235,153 +1228,178 @@ async fn handle_upstream_account_failure(
 ) -> (bool, Option<String>) {
     let rate_limits = state.driver.take_rate_limits(account_id);
     let raw_body = state.driver.take_raw_error_body(account_id);
-    if upstream_request_rejected(err) {
-        return (false, raw_body);
-    }
-    if let Some(rl) = rate_limits {
-        state.apply_rate_limit_snapshot(account_id, &rl).await;
-    }
+    let isolated = apply_account_failure_policy(
+        state, account_id, model, err, raw_body.as_deref(), rate_limits.as_ref(), false,
+    ).await;
+    (isolated, raw_body)
+}
+
+async fn apply_account_failure_policy(
+    state: &AppState,
+    account_id: &str,
+    model: &str,
+    err: &CanonicalError,
+    raw_body: Option<&str>,
+    rate_limits: Option<&UpstreamRateLimitSnapshot>,
+    in_stream: bool,
+) -> bool {
     if err.upstream_code.as_deref() == Some(refract_upstream::auth::OAUTH_REFRESH_REVOKED) {
         if state.apply_oauth_refresh_updates().await {
             state.persist_site_state().await;
         }
-        return (true, raw_body);
+        return true;
     }
     if err.upstream_code.as_deref() == Some("oauth_refresh_unavailable") {
-        return (true, raw_body);
+        return true;
     }
-    if upstream_model_unsupported(err) || is_request_body_buffer_capacity_error(err) {
-        return (false, raw_body);
+    if is_request_body_buffer_capacity_error(err)
+        || (upstream_request_rejected(err) && !is_upstream_account_error(err)
+            && !upstream_model_unsupported(err) && !is_upstream_overload(err))
+        || is_explicit_endpoint_rejection(err)
+    {
+        return false;
     }
-    let body_lower = raw_body
-        .as_deref()
-        .unwrap_or(&err.message)
-        .to_ascii_lowercase();
+
+    let body_lower = raw_body.unwrap_or(&err.message).to_ascii_lowercase();
     let msg_lower = err.message.to_ascii_lowercase();
     let now = Utc::now();
+    let pool_mode = state.records.read().await.accounts.get(account_id).is_some_and(|account| account.pool_mode);
+    if !pool_mode && err.http_status == 429 && !is_upstream_overload(err)
+        && let Some(rate_limits) = rate_limits
+    {
+        state.apply_rate_limit_snapshot(account_id, rate_limits).await;
+    }
+    let has_refresh_token = err.http_status == 401 && !pool_mode
+        && matches!(state.creds.get(account_id).await,
+            Some(refract_upstream::AccountCredential::OAuth { state, .. }) if !state.refresh_token.trim().is_empty());
 
-    let (isolated, trigger_oauth_refresh, updated_acc, should_persist) = {
+    let refresh_deadline = {
         let mut guard = state.records.write().await;
-        let Some(acc) = guard.accounts.get_mut(account_id) else {
-            return (false, raw_body);
-        };
-        let mut persist = false;
-        let mut refresh_oauth = false;
-        let mut handled_by_constraint = false;
-
-        if apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, acc.pool_mode)
-            || apply_overload_cooldown(acc, err, &body_lower, now)
+        let Some(acc) = guard.accounts.get_mut(account_id) else { return false; };
+        let mut refresh_deadline = None;
+        if err.http_status != 401
+            && apply_temporary_account_rule(acc, err, &msg_lower, &body_lower, now, in_stream)
         {
-            persist = true;
-            handled_by_constraint = true;
+            // Explicit channel rules also apply in pool mode.
         } else if acc.pool_mode {
-            acc.pool_failure_timestamps
-                .retain(|ts| (now - *ts).num_seconds() <= 60);
-            acc.pool_failure_timestamps.push(now);
-            if acc.pool_failure_timestamps.len() >= 5 {
-                acc.temp_unschedulable_until = Some(now + chrono::Duration::seconds(120));
-                acc.temp_unschedulable_reason =
-                    Some("pool_mode 熔断保护 (60s内失败5次)".to_string());
-                persist = true;
+            return false;
+        } else if err.http_status == 529 {
+            extend_account_deadline(&mut acc.overload_until, now + chrono::Duration::minutes(10));
+        } else if is_upstream_overload(err) {
+            return false;
+        } else if upstream_model_unsupported(err) {
+            if !matches!(err.http_status, 400 | 404) || model.is_empty() {
+                return false;
             }
-            handled_by_constraint = true;
-        }
-
-        if !acc.pool_mode && !handled_by_constraint {
+            extend_model_limit(acc, model, now + chrono::Duration::minutes(30));
+        } else {
             match err.http_status {
-                403 => {
-                    if body_lower.contains("<html") || body_lower.contains("error code: 1010") {
-                        acc.temp_unschedulable_until = Some(now + chrono::Duration::seconds(60));
-                        acc.temp_unschedulable_reason =
-                            Some("403 HTML/Cloudflare 1010 瞬态冷却".to_string());
-                        handled_by_constraint = true;
-                        persist = true;
-                    } else {
-                        acc.openai_403_strikes
-                            .retain(|ts| (now - *ts).num_minutes() <= 180);
-                        acc.openai_403_strikes.push(now);
-                        let strikes = acc.openai_403_strikes.len();
-                        if strikes < 3 || acc.owner_tenant_id.is_some() {
-                            acc.temp_unschedulable_until =
-                                Some(now + chrono::Duration::minutes(10));
-                            acc.temp_unschedulable_reason =
-                                Some(format!("Upstream 403 temporary cooldown ({strikes}/3)"));
-                            handled_by_constraint = true;
-                            persist = true;
-                        }
+                403 if is_proxy_block(&body_lower) => return false,
+                403 if acc.platform == "openai" || acc.credential_kind == "api_key" => {
+                    acc.openai_403_strikes.retain(|ts| (now - *ts).num_minutes() < 180);
+                    acc.openai_403_strikes.push(now);
+                    let strikes = acc.openai_403_strikes.len();
+                    if strikes >= 3 {
+                        acc.auth_error = Some("上游多次拒绝访问（HTTP 403），请检查上游权限".into());
+                    } else if extend_account_deadline(&mut acc.temp_unschedulable_until, now + chrono::Duration::minutes(10)) {
+                        acc.temp_unschedulable_reason = Some(format!("上游拒绝访问（HTTP 403，{strikes}/3）"));
                     }
                 }
-                401 if acc.credential_kind == "oauth:ChatGptCodex" => {
-                    if acc.temp_unschedulable_until.is_none_or(|until| until <= now) {
-                        acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(5));
-                        acc.temp_unschedulable_reason = Some(crate::state::OPENAI_401_COOLDOWN.into());
-                        persist = true;
-                    }
-                    handled_by_constraint = true;
-                }
+                403 => acc.auth_error = Some("上游拒绝访问（HTTP 403），请检查上游权限".into()),
                 401 => {
-                    let was_401 = acc
-                        .temp_unschedulable_reason
-                        .as_deref()
-                        .is_some_and(|r| r.contains("401"));
-                    if !was_401 || acc.owner_tenant_id.is_some() {
-                        acc.temp_unschedulable_until = Some(now + chrono::Duration::minutes(5));
-                        acc.temp_unschedulable_reason =
-                            Some(crate::state::OPENAI_401_COOLDOWN.to_string());
-                        if !was_401 && acc.credential_kind.starts_with("oauth") {
-                            refresh_oauth = true;
+                    let revoked = matches!(err.upstream_code.as_deref(), Some("token_invalidated" | "token_revoked"))
+                        || (acc.platform == "openai" && raw_body.is_some_and(|raw| {
+                            serde_json::from_str::<Value>(raw).ok().is_some_and(|v| v["detail"] == "Unauthorized")
+                        }));
+                    if has_refresh_token && !revoked {
+                        let until = now + chrono::Duration::minutes(10);
+                        if !acc.temp_unschedulable_until.is_some_and(|current| current > now)
+                            && extend_account_deadline(&mut acc.temp_unschedulable_until, until)
+                        {
+                            acc.temp_unschedulable_reason = Some(crate::state::OPENAI_401_COOLDOWN.to_string());
+                            refresh_deadline = Some(until);
                         }
-                        handled_by_constraint = true;
-                        persist = true;
+                    } else {
+                        acc.auth_error = Some("上游凭据无效（HTTP 401），请更新凭据或重新授权".into());
+                    }
+                }
+                402 | 400 if is_upstream_account_error(err) => {
+                    if err.http_status == 402 && matches!(acc.platform.as_str(), "command_code" | "deepseek" | "kimi" | "minimax" | "zhipu") {
+                        if extend_account_deadline(&mut acc.temp_unschedulable_until, now + chrono::Duration::minutes(10)) {
+                            acc.temp_unschedulable_reason = Some("上游余额不足（HTTP 402）".into());
+                        }
+                    } else {
+                        acc.auth_error = Some(format!("上游账号或计费异常（HTTP {}），请检查上游账号", err.http_status));
                     }
                 }
                 429 => {
-                    let wait_ms = err.retry_after_ms.unwrap_or(60_000).max(5_000) as i64;
-                    let reset_dt = now + chrono::Duration::milliseconds(wait_ms);
-                    if body_lower.contains("model_rate_limit")
-                        || body_lower.contains("per model")
-                        || body_lower.contains("for model")
+                    let wait_ms = err.retry_after_ms.unwrap_or(5_000).clamp(5_000, 7 * 86_400_000) as i64;
+                    let reset = now + chrono::Duration::milliseconds(wait_ms);
+                    if !model.is_empty()
+                        && ["model_rate_limit", "per model", "for model"].iter().any(|term| body_lower.contains(term))
                     {
-                        acc.model_rate_limits.insert(model.to_string(), reset_dt);
-                    } else if acc.rate_limit_reset_at.is_none_or(|cur| reset_dt > cur) {
-                        acc.rate_limit_reset_at = Some(reset_dt);
+                        extend_model_limit(acc, model, reset);
+                    } else {
+                        extend_account_deadline(&mut acc.rate_limit_reset_at, reset);
                     }
-                    handled_by_constraint = true;
-                    persist = true;
                 }
-                529 => {
-                    let wait_ms = err.retry_after_ms.unwrap_or(60_000).max(5_000) as i64;
-                    let until = now + chrono::Duration::milliseconds(wait_ms);
-                    if acc.overload_until.is_none_or(|cur| until > cur) {
-                        acc.overload_until = Some(until);
-                    }
-                    handled_by_constraint = true;
-                    persist = true;
-                }
-                _ => {}
+                _ => return false,
             }
         }
-
-        (handled_by_constraint, refresh_oauth, acc.clone(), persist)
+        if acc.owner_tenant_id.is_none() {
+            state.sync_account_constraints_to_router(acc);
+        }
+        refresh_deadline
     };
 
-    if updated_acc.owner_tenant_id.is_none() {
-        state.sync_account_constraints_to_router(&updated_acc);
-    }
-    if trigger_oauth_refresh {
-        let state_bg = state.clone();
-        let aid = account_id.to_string();
+    if let Some(until) = refresh_deadline {
+        let state = state.clone();
+        let account_id = account_id.to_owned();
         tokio::spawn(async move {
-            let _ = state_bg.creds.force_refresh(&aid).await;
+            if state.creds.force_refresh(&account_id).await.is_ok() {
+                let mut records = state.records.write().await;
+                if let Some(account) = records.accounts.get_mut(&account_id)
+                    && account.temp_unschedulable_reason.as_deref() == Some(crate::state::OPENAI_401_COOLDOWN)
+                    && account.temp_unschedulable_until == Some(until)
+                {
+                    account.temp_unschedulable_until = None;
+                    account.temp_unschedulable_reason = None;
+                    state.sync_account_constraints_to_router(account);
+                }
+            }
+            state.apply_oauth_refresh_updates().await;
+            state.persist_site_state().await;
         });
     }
-    if should_persist {
-        let state_bg = state.clone();
-        tokio::spawn(async move {
-            state_bg.persist_site_state().await;
-        });
+    state.persist_site_state().await;
+    true
+}
+
+fn extend_account_deadline(deadline: &mut Option<DateTime<Utc>>, until: DateTime<Utc>) -> bool {
+    if deadline.is_some_and(|current| current >= until) {
+        return false;
     }
-    (isolated, raw_body)
+    *deadline = Some(until);
+    true
+}
+
+fn extend_model_limit(account: &mut crate::state::AccountAdminRecord, model: &str, until: DateTime<Utc>) {
+    account.model_rate_limits.entry(model.to_owned())
+        .and_modify(|current| *current = (*current).max(until))
+        .or_insert(until);
+}
+
+fn is_proxy_block(lower: &str) -> bool {
+    lower.contains("<html") || lower.contains("<!doctype html") || lower.contains("error code: 1010")
+}
+
+fn is_upstream_account_error(error: &CanonicalError) -> bool {
+    if matches!(error.http_status, 401 | 402) {
+        return true;
+    }
+    let message = error.message.to_ascii_lowercase();
+    error.http_status == 400 && ["organization has been disabled", "identity verification is required", "credit balance is too low"]
+        .iter().any(|phrase| message.contains(phrase))
 }
 
 fn filter_blocked_beta_headers(
@@ -1898,8 +1916,14 @@ fn upstream_request_rejected(error: &CanonicalError) -> bool {
     upstream_request_category(error).is_some()
 }
 
-fn request_log_error_kind(error: &CanonicalError) -> String {
-    if upstream_request_category(error) == Some("content_policy") {
+fn request_log_error_kind(error: &CanonicalError, pool_overload: bool) -> String {
+    if pool_overload {
+        POOL_OVERLOAD_KIND.to_string()
+    } else if is_upstream_account_error(error)
+        || (error.http_status == 403 && !upstream_request_rejected(error) && !upstream_model_unsupported(error))
+    {
+        UPSTREAM_ACCOUNT_ERROR_KIND.to_string()
+    } else if upstream_request_category(error) == Some("content_policy") {
         "content_policy".to_string()
     } else if upstream_model_unsupported(error) {
         format!("{:?}", ErrorKind::ModelNotFound)
@@ -2031,12 +2055,35 @@ fn upstream_model_unsupported(error: &CanonicalError) -> bool {
     has_model_code || is_model_unsupported_error(error.http_status, &error.message)
 }
 
+pub(crate) fn counts_for_upstream_availability(error: &CanonicalError) -> bool {
+    if is_request_body_buffer_capacity_error(error) {
+        return false;
+    }
+    if is_upstream_account_error(error) || is_upstream_overload(error) {
+        return true;
+    }
+    !upstream_request_rejected(error) && !upstream_model_unsupported(error)
+        && !is_explicit_endpoint_rejection(error)
+        && (matches!(error.http_status, 403 | 429)
+            || !is_client_availability_ignored_error(error.http_status, None, Some(&error.message)))
+}
+
 /// Errors caused by caller input/policies (LinkSyncx defaults) do not degrade channel availability.
 pub fn is_client_availability_ignored_error(
     status_code: u16,
     error_kind: Option<&str>,
     msg: Option<&str>,
 ) -> bool {
+    if error_kind == Some(UPSTREAM_ACCOUNT_ERROR_KIND) {
+        return false;
+    }
+    if matches!(error_kind, Some(POOL_OVERLOAD_KIND | "ApiKeyUpstreamOverload"))
+        || msg.is_some_and(|message| message.contains("Request body buffering capacity is exhausted")
+            || message.contains("已达到用户最大并发请求上限")
+            || message.contains("WebSocket 请求等待并发名额超时"))
+    {
+        return true;
+    }
     matches!(
         classify_channel_error(status_code, error_kind, msg),
         "authentication"
@@ -2052,6 +2099,39 @@ pub fn is_client_availability_ignored_error(
     )
 }
 
+pub(crate) fn logged_failure_affects_availability(
+    account_id: Option<Uuid>,
+    status: u16,
+    kind: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    account_id.is_some() && (matches!((status, kind), (401, Some("UpstreamAuthExpired")) | (402, Some("UpstreamUnavailable")) | (429, Some("RateLimited")))
+        || !is_client_availability_ignored_error(status, kind, message))
+}
+
+pub(crate) fn request_error_source(
+    account_id: Option<Uuid>,
+    status: u16,
+    kind: Option<&str>,
+    message: Option<&str>,
+) -> &'static str {
+    let category = classify_channel_error(status, kind, message);
+    if account_id.is_some()
+        && (logged_failure_affects_availability(account_id, status, kind, message)
+            || matches!(kind, Some(POOL_OVERLOAD_KIND | "ApiKeyUpstreamOverload")))
+    {
+        "upstream"
+    } else if matches!(category, "model_unsupported" | "group_access" | "not_found") {
+        "configuration"
+    } else if matches!(category, "authentication" | "quota_or_balance" | "invalid_request" | "context_limit" | "content_policy" | "client_cancelled")
+        || (status == 429 && account_id.is_none())
+    {
+        "request"
+    } else {
+        "gateway"
+    }
+}
+
 /// LinkSyncx-inspired error categorization and user-safe message sanitization.
 /// Users never see upstream URLs, keys, channel IDs or raw provider traces.
 pub fn sanitize_user_error(
@@ -2061,6 +2141,14 @@ pub fn sanitize_user_error(
 ) -> (&'static str, String) {
     if error_kind == Some(ROUTE_FAILOVER_KIND) {
         return ("route_failover", "主用渠道不可用，已尝试备用渠道".to_string());
+    }
+    if error_kind == Some(UPSTREAM_ACCOUNT_ERROR_KIND) {
+        return ("upstream", "上游账号认证、权限或余额异常，请稍后重试".to_string());
+    }
+    if matches!(error_kind, Some(POOL_OVERLOAD_KIND | "ApiKeyUpstreamOverload"))
+        || is_upstream_overload_response(status_code, upstream_msg.unwrap_or(""))
+    {
+        return ("upstream", "上游当前过载，请稍后重试".to_string());
     }
     let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
     let msg_l = upstream_msg.unwrap_or("").to_ascii_lowercase();
@@ -2144,10 +2232,16 @@ async fn enqueue_failed_charge_event(
     is_self_account: bool,
     client_ip: Option<&str>,
 ) {
-    state.enqueue_charge(failed_charge_event(
+    let mut event = failed_charge_event(
         request_id, key_snap, group_id, account_id, model, ingress, upstream_protocol,
         execution_path, request_mode, reasoning_effort, err, duration_ms, is_self_account, client_ip,
-    )).await;
+    );
+    if let Some(id) = account_id
+        && is_pool_overload(state, &id.to_string(), err).await
+    {
+        event.error_kind = Some(POOL_OVERLOAD_KIND.to_string());
+    }
+    state.enqueue_charge(event).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2195,7 +2289,11 @@ fn failed_charge_event(
             cost: CostBreakdown::default(),
             upstream_cost_nano_cny: 0,
             profit_nano_cny: 0,
-            error_kind: Some(request_log_error_kind(err)),
+            error_kind: Some(if account_id.is_some() {
+                request_log_error_kind(err, false)
+            } else {
+                format!("{:?}", err.kind)
+            }),
             request_mode: Some(request_mode),
             reasoning_effort,
             upstream_status_code: Some(err.http_status),
@@ -2210,6 +2308,8 @@ fn failed_charge_event(
 struct PlatformFailover {
     excluded: Vec<String>,
     primary_failures: HashMap<String, String>,
+    last_upstream_failure: Option<(RouteDecision, CanonicalError, u64)>,
+    keep_existing_sticky: bool,
     recorded: bool,
 }
 
@@ -2506,6 +2606,7 @@ async fn try_self_accounts_chat(
     let candidates = sort_self_accounts(state, candidates, bound_account, trace);
 
     let mut last_err = None;
+    let mut saw_pool_overload = false;
     for (acc, upstream_protocol, execution_path) in candidates {
         let mapped = refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned();
         let sticky_hit = bound_account == Some(acc.id.as_str());
@@ -2560,7 +2661,7 @@ async fn try_self_accounts_chat(
             2
         };
         let mut did_rectify = false;
-        let mut _self_pool_retries = 0u32;
+        let mut pool_retries_done = 0u32;
         for _pass in 0..max_passes {
             let mut extra_headers = extra_headers.to_vec();
             forward_turn_state(&mut extra_headers, turn_state, &acc.id);
@@ -2602,7 +2703,7 @@ async fn try_self_accounts_chat(
                         let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
-                        let sticky_key_c = sticky_key.clone();
+                        let sticky_key_c = sticky_key.clone().filter(|_| !saw_pool_overload);
                         let previous_binding = sticky.clone();
                         let observation = observation.take();
 
@@ -2645,13 +2746,9 @@ async fn try_self_accounts_chat(
                                     })
                                     .to_string()
                                 });
-                                if let Some(ref rl) = report.rate_limits
-                                    && !err_ref.is_some_and(upstream_request_rejected)
-                                {
-                                    state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
-                                }
-                                record_stream_account_outcome(
-                                    &state_c, &acc_id_str, err_ref, report.metrics.total_duration_ms,
+                                let pool_overload = record_stream_account_outcome(
+                                    &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
+                                    report.rate_limits.as_ref(),
                                 ).await;
                                 state_c
                                     .enqueue_charge(RequestChargeEvent {
@@ -2671,7 +2768,7 @@ async fn try_self_accounts_chat(
                                         cost: CostBreakdown::default(),
                                         upstream_cost_nano_cny: 0,
                                         profit_nano_cny: 0,
-                                        error_kind: err_ref.map(request_log_error_kind),
+                                        error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: err_ref.map(|_| err_status),
@@ -2797,7 +2894,7 @@ async fn try_self_accounts_chat(
                 Ok(resp) => {
                     trace.record(&acc.id, if sticky_hit { "selected_sticky" } else { "selected" },
                         Some(upstream_protocol), None);
-                    if !stream {
+                    if !stream && !saw_pool_overload {
                         remember_routed_session(state, sticky_key.as_deref(),
                             sticky_key.as_deref(), sticky.as_deref(), &acc.id).await;
                     }
@@ -2867,38 +2964,19 @@ async fn try_self_accounts_chat(
                             continue;
                         }
                     }
-                    if acc.pool_mode
-                        && acc.pool_mode_retry_status_codes.contains(&err.http_status)
-                        && _self_pool_retries < acc.pool_mode_retry_count
-                        && !upstream_request_rejected(&err)
+                    if acc.pool_mode && let Some(delay) = pool_retry_delay(
+                        &err, &acc.pool_mode_retry_status_codes, pool_retries_done, acc.pool_mode_retry_count,
+                    )
                     {
-                        _self_pool_retries += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        pool_retries_done += 1;
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
-                    if !upstream_model_unsupported(&err)
-                        && !(path_suffix.is_none() && upstream_websocket.is_none() && is_explicit_endpoint_rejection(&err))
-                    {
-                        let err_kind_str = format!("{:?}", err.kind);
-                        let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
-                            err.http_status,
-                            Some(&err_kind_str),
-                            Some(&err.message),
-                        );
-                        if !ignored || matches!(err.http_status, 401 | 403 | 429 | 529) {
-                            handle_upstream_account_failure(state, &acc.id, model, &err).await;
-                        }
-                        if !ignored {
-                            state
-                                .record_channel_outcome(
-                                    &acc.id,
-                                    false,
-                                    err.http_status,
-                                    call_started.elapsed().as_millis() as u64,
-                                    Some(err.message.clone()),
-                                )
-                                .await;
-                        }
+                    let (isolated, _) = handle_upstream_account_failure(state, &acc.id, model, &err).await;
+                    saw_pool_overload |= !isolated && is_upstream_overload(&err);
+                    if counts_for_upstream_availability(&err) && !(acc.pool_mode && is_upstream_overload(&err)) {
+                        state.record_channel_outcome(&acc.id, false, err.http_status,
+                            call_started.elapsed().as_millis() as u64, Some(err.message.clone())).await;
                     }
                     last_err = Some(SelfAccountFailure {
                         error: err,
@@ -3471,6 +3549,7 @@ async fn execute_chat_request_inner(
             path_suffix.as_deref() == Some("/compact"),
         ).await {
             Ok(d) => d,
+            Err(_) if failover.last_upstream_failure.is_some() => break,
             Err(e) => {
                 let final_err = if saw_model_unsupported {
                     CanonicalError::bad_request(format!(
@@ -3636,10 +3715,10 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "渠道并发已满或排队等待超时");
             continue;
         };
-        if decision.sticky_hit
-            && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())
-        {
-            failover.skip(&decision, "会话绑定的渠道已无法处理本次请求");
+        if state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
+            !account.enabled || !self_account_available(account, &model, Utc::now())
+        }) || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
+            failover.skip(&decision, "渠道在派发前已不可调度");
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
@@ -3689,39 +3768,15 @@ async fn execute_chat_request_inner(
             let blockers = state.router.primary_blockers(
                 &route_req, &failover.primary_failures, &decision.account_id, now,
             );
-            let main_reason = blockers.iter().find(|(id, _, _)| {
-                failover.primary_failures.get(id).is_some_and(|reason| reason.starts_with("HTTP "))
-            }).or_else(|| blockers.first());
-            if let Some((primary_id, primary_name, reason)) = main_reason {
-                let backup = state.router.get_account(&decision.account_id)
-                    .map(|slot| slot.name).unwrap_or_else(|| decision.account_id.clone());
-                let action = if failover.primary_failures.get(primary_id).is_some_and(|reason| reason.starts_with("HTTP ")) {
-                    "调用失败"
-                } else {
-                    "本次未发送"
-                };
-                let message = format!("主用「{primary_name}」{action}，改用备用「{backup}」：{reason}");
-                let err = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
-                let mut event = failed_charge_event(
-                    Uuid::now_v7(), &key_snap, eff_group_id, Uuid::parse_str(primary_id).ok(),
-                    &model, ingress, decision.upstream_protocol, decision.execution_path,
-                    request_mode.clone(), reasoning_effort.clone(), &err,
-                    req_started.elapsed().as_millis() as u64, false, client_ip.as_deref(),
-                );
-                event.error_kind = Some(ROUTE_FAILOVER_KIND.to_string());
-                event.upstream_status_code = None;
-                event.upstream_error_detail = Some(json!({
-                    "request_id": request_id,
-                    "backup": backup,
-                    "primary_channels": blockers.iter().map(|(id, channel, cause)| json!({
-                        "channel": channel,
-                        "reason": redact_sensitive_text(cause),
-                        "attempted": failover.primary_failures.get(id).is_some_and(|reason| reason.starts_with("HTTP ")),
-                    })).collect::<Vec<_>>(),
-                }).to_string());
-                state.enqueue_charge(event).await;
-                failover.recorded = true;
+            if !blockers.is_empty() {
+                let attempts = blockers.into_iter().map(|(id, channel, reason)| {
+                    let attempted = failover.primary_failures.get(&id).is_some_and(|detail| detail.starts_with("HTTP "));
+                    (id, channel, redact_sensitive_text(&reason), attempted)
+                }).collect::<Vec<_>>();
+                tracing::info!(target: "refract::routing", %request_id, %eff_group_id, %model,
+                    backup_account_id = %decision.account_id, primary = ?attempts, "改用备用渠道");
             }
+            failover.recorded = true;
         }
 
         let call_started = Instant::now();
@@ -3782,7 +3837,7 @@ async fn execute_chat_request_inner(
                         let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
-                        let session_key_c = session_key.map(str::to_owned);
+                        let session_key_c = session_key.filter(|_| !failover.keep_existing_sticky).map(str::to_owned);
                         let redis_sticky_key_c = redis_sticky_key.clone();
                         let previous_binding_c = previous_binding.clone();
                         let observation = observation.take();
@@ -3847,13 +3902,9 @@ async fn execute_chat_request_inner(
                                 };
                                 let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
-                                if let Some(ref rl) = report.rate_limits
-                                    && !err_ref.is_some_and(upstream_request_rejected)
-                                {
-                                    state_c.apply_rate_limit_snapshot(&acc_id_str, rl).await;
-                                }
-                                record_stream_account_outcome(
-                                    &state_c, &acc_id_str, err_ref, report.metrics.total_duration_ms,
+                                let pool_overload = record_stream_account_outcome(
+                                    &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
+                                    report.rate_limits.as_ref(),
                                 ).await;
 
                                 state_c
@@ -3874,7 +3925,7 @@ async fn execute_chat_request_inner(
                                         cost,
                                         upstream_cost_nano_cny: upstream_cost_nano,
                                         profit_nano_cny: profit_nano,
-                                        error_kind: err_ref.map(request_log_error_kind),
+                                        error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: has_err.then_some(err_status),
@@ -4039,7 +4090,7 @@ async fn execute_chat_request_inner(
 
             match call_res {
                 Ok(resp) => {
-                    if !stream || is_compact_stream_bridge {
+                    if (!stream || is_compact_stream_bridge) && !failover.keep_existing_sticky {
                         remember_routed_session(&state, session_key, redis_sticky_key.as_deref(),
                             previous_binding.as_deref(), &decision.account_id).await;
                     }
@@ -4112,13 +4163,12 @@ async fn execute_chat_request_inner(
                         }
                     }
 
-                    if acc_pool_mode
-                        && acc_pool_retry_codes.contains(&err.http_status)
-                        && pool_retries_done < acc_pool_retry_count
-                        && !upstream_request_rejected(&err)
+                    if acc_pool_mode && let Some(delay) = pool_retry_delay(
+                        &err, &acc_pool_retry_codes, pool_retries_done, acc_pool_retry_count,
+                    )
                     {
                         pool_retries_done += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
 
@@ -4127,12 +4177,7 @@ async fn execute_chat_request_inner(
                         || (path_suffix.as_deref() == Some("/compact")
                             && matches!(err.http_status, 404 | 405 | 501))
                     {
-                        if let Some(rl) = state.driver.take_rate_limits(&decision.account_id) {
-                            state
-                                .apply_rate_limit_snapshot(&decision.account_id, &rl)
-                                .await;
-                        }
-                        let _ = state.driver.take_raw_error_body(&decision.account_id);
+                        let _ = handle_upstream_account_failure(&state, &decision.account_id, &model, &err).await;
                         if path_suffix.as_deref() != Some("/compact") {
                             saw_model_unsupported = true;
                         }
@@ -4143,58 +4188,25 @@ async fn execute_chat_request_inner(
                         let guard = state.records.read().await;
                         guard.error_passthrough_rules.clone()
                     };
-                    let err_kind_str = format!("{:?}", err.kind);
-                    let raw_err_body: Option<String>;
-                    let request_rejected = upstream_request_rejected(&err);
-                    let ignored = request_rejected || is_client_availability_ignored_error(
-                        err.http_status,
-                        Some(&err_kind_str),
-                        Some(&err.message),
+                    let (isolated, raw_err_body) = handle_upstream_account_failure(
+                        &state, &decision.account_id, &model, &err,
+                    ).await;
+                    let pool_overload = is_pool_overload(&state, &decision.account_id, &err).await;
+                    let matched_rule = match_error_passthrough_rule(
+                        &err, &acc_platform, raw_err_body.as_deref(), &passthrough_rules,
                     );
-                    if !request_rejected && (!ignored || matches!(err.http_status, 401 | 403 | 429 | 529)) {
-                        let (isolated, captured_raw) = handle_upstream_account_failure(
-                            &state,
-                            &decision.account_id,
-                            &model,
-                            &err,
-                        )
-                        .await;
-                        raw_err_body = captured_raw;
-                        let matched_rule = match_error_passthrough_rule(
-                            &err,
-                            &acc_platform,
-                            raw_err_body.as_deref(),
-                            &passthrough_rules,
-                        );
-                        if !ignored && !matched_rule.is_some_and(|r| r.skip_monitoring) {
-                            state
-                                .record_channel_outcome(
-                                    &decision.account_id,
-                                    false,
-                                    err.http_status,
-                                    call_started.elapsed().as_millis() as u64,
-                                    Some(err.message.clone()),
-                                )
-                                .await;
-                        }
-                        if isolated {
-                            failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
-                            break;
-                        }
-                        let disp = report_upstream_failure(&state, &decision.account_id, &err);
-                        if disp == RetryDisposition::FailoverNextAccount {
-                            failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
-                            break;
-                        }
-                    } else {
-                        if let Some(rl) = state.driver.take_rate_limits(&decision.account_id)
-                            && !request_rejected
-                        {
-                            state
-                                .apply_rate_limit_snapshot(&decision.account_id, &rl)
-                                .await;
-                        }
-                        raw_err_body = state.driver.take_raw_error_body(&decision.account_id);
+                    if counts_for_upstream_availability(&err) && !pool_overload
+                        && !matched_rule.is_some_and(|rule| rule.skip_monitoring)
+                    {
+                        state.record_channel_outcome(&decision.account_id, false, err.http_status,
+                            call_started.elapsed().as_millis() as u64, Some(err.message.clone())).await;
+                    }
+                    if isolated || (!upstream_request_rejected(&err) || is_upstream_overload(&err)) && should_fail_over(&err) {
+                        failover.keep_existing_sticky |= !isolated;
+                        failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
+                        failover.last_upstream_failure =
+                            Some((decision.clone(), err, call_started.elapsed().as_millis() as u64));
+                        break;
                     }
                     RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                     enqueue_failed_charge_event(
@@ -4231,6 +4243,15 @@ async fn execute_chat_request_inner(
     }
 
     RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+    if let Some((decision, error, duration_ms)) = failover.last_upstream_failure {
+        enqueue_failed_charge_event(
+            &state, request_id, &key_snap, eff_group_id,
+            Uuid::parse_str(&decision.account_id).ok(), &model, ingress,
+            decision.upstream_protocol, decision.execution_path, request_mode,
+            reasoning_effort, &error, duration_ms, false, client_ip.as_deref(),
+        ).await;
+        return error_to_http_response(&error, ingress);
+    }
     let exhausted = if saw_model_unsupported {
         CanonicalError::bad_request(format!(
             "当前分组暂无支持模型 \"{model}\" 的可用渠道，请切换支持该模型的分组或密钥"
@@ -4480,6 +4501,7 @@ async fn try_self_accounts_image(
     let candidates = sort_self_accounts(state, candidates, sticky.as_deref(), trace);
 
     let mut last_err = None;
+    let mut saw_pool_overload = false;
     for (acc, upstream_protocol, execution_path) in candidates {
         let sticky_hit = sticky.as_deref() == Some(acc.id.as_str());
         let conc_guard = if sticky_hit {
@@ -4519,8 +4541,10 @@ async fn try_self_accounts_image(
             Ok(mut outcome) => {
                 trace.record(&acc.id, if sticky_hit { "selected_sticky" } else { "selected" },
                     Some(upstream_protocol), None);
-                remember_routed_session(state, sticky_key.as_deref(), sticky_key.as_deref(),
-                    sticky.as_deref(), &acc.id).await;
+                if !saw_pool_overload {
+                    remember_routed_session(state, sticky_key.as_deref(), sticky_key.as_deref(),
+                        sticky.as_deref(), &acc.id).await;
+                }
                 attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 let path_label = match outcome.execution_path {
                     ExecutionPath::FastPath => "fast_path",
@@ -4567,27 +4591,11 @@ async fn try_self_accounts_image(
             }
             Err(err) => {
                 trace.record(&acc.id, "attempt_failed", Some(upstream_protocol), Some(&err));
-                if !upstream_model_unsupported(&err) && !is_explicit_endpoint_rejection(&err) {
-                    let err_kind_str = format!("{:?}", err.kind);
-                    let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
-                        err.http_status,
-                        Some(&err_kind_str),
-                        Some(&err.message),
-                    );
-                    if !ignored || matches!(err.http_status, 401 | 403 | 429 | 529) {
-                        handle_upstream_account_failure(state, &acc.id, model, &err).await;
-                    }
-                    if !ignored {
-                        state
-                            .record_channel_outcome(
-                                &acc.id,
-                                false,
-                                err.http_status,
-                                call_started.elapsed().as_millis() as u64,
-                                Some(err.message.clone()),
-                            )
-                            .await;
-                    }
+                let (isolated, _) = handle_upstream_account_failure(state, &acc.id, model, &err).await;
+                saw_pool_overload |= !isolated && is_upstream_overload(&err);
+                if counts_for_upstream_availability(&err) && !(acc.pool_mode && is_upstream_overload(&err)) {
+                    state.record_channel_outcome(&acc.id, false, err.http_status,
+                        call_started.elapsed().as_millis() as u64, Some(err.message.clone())).await;
                 }
                 last_err = Some(SelfAccountFailure {
                     error: err,
@@ -4723,6 +4731,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
     let mut last_upstream_failure = None;
+    let mut saw_pool_overload = false;
     let sticky_key = scope_sticky_key(key_snap.api_key_id, eff_group_id, request.session_signal.as_deref());
     let redis_sticky_key = sticky_key.as_ref().map(|key| format!("sticky:{eff_group_id}:{key}"));
     let persisted_sticky = match (&state.redis, &redis_sticky_key) {
@@ -4827,7 +4836,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
             excluded.push(decision.account_id);
             continue;
         };
-        if decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now()) {
+        if state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
+            !account.enabled || !self_account_available(account, &model, Utc::now())
+        }) || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
             excluded.push(decision.account_id);
             continue;
         }
@@ -4852,8 +4863,10 @@ pub(crate) async fn execute_prepared_image_with_ip(
         }
         match outcome {
             Ok(mut outcome) => {
-                remember_routed_session(&state, sticky_key.as_deref(), redis_sticky_key.as_deref(),
-                    previous_binding.as_deref(), &decision.account_id).await;
+                if !saw_pool_overload {
+                    remember_routed_session(&state, sticky_key.as_deref(), redis_sticky_key.as_deref(),
+                        previous_binding.as_deref(), &decision.account_id).await;
+                }
                 attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 if let (Some(tier), Some(detail)) = (resolution_tier, &mut outcome.usage.image_billing) {
                     detail.size = Some(tier.to_owned());
@@ -4926,45 +4939,24 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
+                let (isolated, _) = handle_upstream_account_failure(
+                    &state, &decision.account_id, &model, &err,
+                ).await;
                 if upstream_model_unsupported(&err) || is_explicit_endpoint_rejection(&err) {
                     saw_model_unsupported = true;
                     excluded.push(decision.account_id);
                     continue;
                 }
-                let request_rejected = upstream_request_rejected(&err);
-                if request_rejected || matches!(err.http_status, 401 | 403 | 429 | 529) {
-                    let (isolated, _) =
-                        handle_upstream_account_failure(&state, &decision.account_id, &model, &err).await;
-                    if isolated {
-                        excluded.push(decision.account_id);
-                        continue;
-                    }
+                let pool_overload = is_pool_overload(&state, &decision.account_id, &err).await;
+                if counts_for_upstream_availability(&err) && !pool_overload {
+                    state.record_channel_outcome(&decision.account_id, false, err.http_status,
+                        call_started.elapsed().as_millis() as u64, Some(err.message.clone())).await;
                 }
-                let err_kind_str = format!("{:?}", err.kind);
-                if !request_rejected && !is_client_availability_ignored_error(
-                    err.http_status,
-                    Some(&err_kind_str),
-                    Some(&err.message),
-                ) {
-                    state
-                        .record_channel_outcome(
-                            &decision.account_id,
-                            false,
-                            err.http_status,
-                            call_started.elapsed().as_millis() as u64,
-                            Some(err.message.clone()),
-                        )
-                        .await;
-                    let disp = report_upstream_failure(&state, &decision.account_id, &err);
-                    if disp == RetryDisposition::FailoverNextAccount {
-                        excluded.push(decision.account_id.clone());
-                        last_upstream_failure = Some((
-                            decision,
-                            err,
-                            call_started.elapsed().as_millis() as u64,
-                        ));
-                        continue;
-                    }
+                if isolated || (!upstream_request_rejected(&err) || is_upstream_overload(&err)) && should_fail_over(&err) {
+                    saw_pool_overload |= !isolated;
+                    excluded.push(decision.account_id.clone());
+                    last_upstream_failure = Some((decision, err, call_started.elapsed().as_millis() as u64));
+                    continue;
                 }
                 enqueue_failed_charge_event(
                     &state,
@@ -5190,7 +5182,11 @@ pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Respon
             }
         }),
     };
-    (status, Json(body)).into_response()
+    let mut response = (status, Json(body)).into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS && let Some(wait_ms) = err.retry_after_ms {
+        response.headers_mut().insert(header::RETRY_AFTER, wait_ms.div_ceil(1_000).into());
+    }
+    response
 }
 
 /// Formats `NormalizedUsage` + `RequestMetrics` + `CostBreakdown` into user-readable summary JSON.
@@ -5422,7 +5418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_mode_and_403_strikes_and_cf1010_and_temp_unsched_rules() {
+    async fn upstream_error_policy_handles_pool_mode_and_ordinary_account_state() {
         let state = AppState::new_local("adm");
         let mk_acc = |id: &str, pool_mode: bool| crate::state::AccountAdminRecord {
             id: id.to_string(),
@@ -5478,7 +5474,7 @@ mod tests {
             last_balance_checked_at: None,
             last_balance_error: None,
             openai_403_strikes: vec![],
-            pool_failure_timestamps: vec![],
+
             runtime: crate::state::AccountRuntimeDto {
                 endpoint: refract_ir::ProtocolEndpointConfig::new("https://api.example.com"),
                 capabilities: refract_ir::CapabilityFlags::default(),
@@ -5505,138 +5501,68 @@ mod tests {
             guard.accounts.insert("acc_self".into(), self_account);
         }
 
-        // 1. CF 1010 immunity -> does NOT record strike
-        let err_cf = CanonicalError::new(ErrorKind::UpstreamAuthExpired, 403, "error code: 1010");
-        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_cf).await.0);
-        {
-            let guard = state.records.read().await;
-            let a = guard.accounts.get("acc_std").unwrap();
-            assert_eq!(a.openai_403_strikes.len(), 0);
-            assert!(a.temp_unschedulable_until.is_some());
-        }
+        let cloudflare = refract_upstream::map_http_error(403, "error code: 1010", None);
+        assert!(!handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &cloudflare).await.0);
 
-        // 2. Non-HTML 403 3-strike progression
-        let err_403 = CanonicalError::new(ErrorKind::UpstreamAuthExpired, 403, "invalid api key");
-        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
-        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
-        // 3rd strike escalates (returns isolated = false so router marks AuthExpired)
-        assert!(!handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_403).await.0);
-
-        for _ in 0..3 {
-            assert!(handle_upstream_account_failure(&state, "acc_self", "gpt-4o", &err_403).await.0);
-        }
-        {
-            let guard = state.records.read().await;
-            let account = &guard.accounts["acc_self"];
-            let now = Utc::now();
-            assert!(!self_account_available(account, "gpt-4o", now));
-            assert!(self_account_available(account, "gpt-4o", now + chrono::Duration::minutes(11)));
-        }
-        let invalidated = CanonicalError::new(ErrorKind::UpstreamAuthExpired, 401, "Encountered invalidated oauth token for user, failing request");
-        assert!(handle_upstream_account_failure(&state, "acc_self", "gpt-4o", &invalidated).await.0);
-        {
-            let guard = state.records.read().await;
-            let account = &guard.accounts["acc_self"];
-            assert!(account.auth_error.is_none(), "access-token 401 alone is recoverable");
-            assert!(self_account_available(account, "gpt-4o", Utc::now() + chrono::Duration::days(1)));
-        }
-
-        // 3. Custom temp_unschedulable rule match
-        let err_rule = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "upstream bad_gateway_kw");
-        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &err_rule).await.0);
-        {
-            let guard = state.records.read().await;
-            let a = guard.accounts.get("acc_std").unwrap();
-            assert_eq!(a.temp_unschedulable_reason.as_deref(), Some("custom 502 rule"));
-        }
-
-        // 4. Pool mode 60s rolling 5-failure breaker (always returns isolated=true, never permanently kills)
-        for i in 0..5 {
-            assert!(handle_upstream_account_failure(&state, "acc_pool", "gpt-4o", &err_403).await.0);
-            let guard = state.records.read().await;
-            let a = guard.accounts.get("acc_pool").unwrap();
-            if i == 4 {
-                assert!(a.temp_unschedulable_reason.as_deref().unwrap_or("").contains("pool_mode"));
+        let overload = refract_upstream::map_http_error(529, "Provider overloaded", None);
+        let generic_failure = refract_upstream::map_http_error(502, "Bad Gateway", None);
+        let throttled = refract_upstream::map_http_error(429, "Rate limited", Some(30_000));
+        let unauthorized = refract_upstream::map_http_error(401, "Invalid API key", None);
+        let forbidden = refract_upstream::map_http_error(403, "Upstream access denied", None);
+        let model_rejected = refract_upstream::map_http_error(404,
+            r#"{"error":{"code":"model_not_found","message":"Unsupported model"}}"#, None);
+        let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
+        for _ in 0..6 {
+            for error in [&overload, &generic_failure, &throttled, &unauthorized, &forbidden, &model_rejected, &context_error] {
+                assert!(!handle_upstream_account_failure(&state, "acc_pool", "gpt-4o", error).await.0);
             }
         }
-
-        // A keyword-only overload rule handles both HTTP and streamed failures, including pool mode.
-        for id in ["acc_std", "acc_pool"] {
-            let mut guard = state.records.write().await;
-            let account = guard.accounts.get_mut(id).unwrap();
-            account.temp_unschedulable_until = None;
-            account.temp_unschedulable_rules.push(crate::state::TempUnschedulableRule {
-                error_code: 0,
-                keywords: vec!["servers are currently overloaded".into()],
-                duration_minutes: 5,
-                description: "OAuth upstream overload".into(),
-            });
-        }
-        let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "generic unavailable");
-        apply_stream_account_rule(&state, "acc_pool", &unavailable).await;
-        assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
-
-        let capacity_error = refract_upstream::map_http_error(
-            503,
-            r#"{"error":{"code":"model_unavailable","message":"Request body buffering capacity is exhausted; retry later"}}"#,
-            None,
-        );
-        assert!(!upstream_model_unsupported(&capacity_error));
-        assert_eq!(
-            report_upstream_failure(&state, "acc_std", &capacity_error),
-            RetryDisposition::FailoverNextAccount,
-        );
-        let model_error = CanonicalError::bad_request(
-            "The requested model is unavailable. Please select a supported model.",
-        );
-        assert!(upstream_model_unsupported(&model_error));
-        record_stream_account_outcome(&state, "acc_pool", Some(&model_error), 12).await;
+        assert!(record_stream_account_outcome(&state, "acc_pool", "gpt-4o", Some(&overload), 12, None).await);
         {
             let guard = state.records.read().await;
-            assert!(guard.accounts["acc_pool"].temp_unschedulable_until.is_none());
+            let pool = &guard.accounts["acc_pool"];
+            assert!(self_account_available(pool, "gpt-4o", Utc::now()));
+            assert!(pool.openai_403_strikes.is_empty());
             assert!(!guard.channel_stats.contains_key("acc_pool"));
+            assert!(guard.accounts["acc_std"].openai_403_strikes.is_empty());
         }
-
-        let message = "Our servers are currently overloaded. Please try again later.";
-        let http = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
-        let sse = CanonicalError::new(ErrorKind::UpstreamUnavailable, 500, message);
-        let start = Utc::now();
-        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &http).await.0);
-        assert!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_until.is_none());
-        apply_stream_account_rule(&state, "acc_pool", &sse).await;
+        assert!(!handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &generic_failure).await.0);
+        assert!(should_fail_over(&generic_failure));
+        let now = Utc::now();
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &overload).await.0);
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &throttled).await.0);
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &model_rejected).await.0);
         {
-            let mut guard = state.records.write().await;
-            let mut oauth = mk_acc("oauth_stream", false);
-            oauth.owner_tenant_id = Some(Uuid::now_v7());
-            oauth.credential_kind = "oauth:ChatGptCodex".into();
-            oauth.temp_unschedulable_enabled = false;
-            oauth.temp_unschedulable_rules.clear();
-            guard.accounts.insert(oauth.id.clone(), oauth);
+            let guard = state.records.read().await;
+            let account = &guard.accounts["acc_std"];
+            assert!(account.overload_until.unwrap() >= now + chrono::Duration::minutes(10));
+            assert!(account.rate_limit_reset_at.unwrap() >= now + chrono::Duration::seconds(30));
+            assert!(account.model_rate_limits["gpt-4o"] >= now + chrono::Duration::minutes(30));
         }
-        let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
-        record_stream_account_outcome(&state, "oauth_stream", Some(&context_error), 12).await;
-        assert!(state.records.read().await.accounts["oauth_stream"].overload_until.is_none());
-        let coded_overload = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "Please retry.")
-            .with_upstream_meta(Some("server_is_overloaded".into()), None, None);
-        record_stream_account_outcome(&state, "oauth_stream", Some(&coded_overload), 12).await;
-        record_stream_account_outcome(&state, "oauth_stream", None, 12).await;
-        let guard = state.records.read().await;
-        let oauth = &guard.accounts["oauth_stream"];
-        let until = oauth.overload_until.unwrap();
-        assert!(until >= start + chrono::Duration::minutes(5));
-        assert!(until <= Utc::now() + chrono::Duration::minutes(5));
-        assert!(!self_account_available(oauth, "gpt-4o", start));
-        assert!(self_account_available(oauth, "gpt-4o", until));
-        for id in ["acc_std", "acc_pool"] {
-            let account = &guard.accounts[id];
-            let until = account.temp_unschedulable_until.unwrap();
-            assert_eq!(account.temp_unschedulable_reason.as_deref(), Some("OAuth upstream overload"));
-            assert!(until >= start + chrono::Duration::minutes(5));
-            assert!(until <= Utc::now() + chrono::Duration::minutes(5));
-            assert!(!self_account_available(account, "gpt-4o", start));
-            assert!(self_account_available(account, "gpt-4o", until + chrono::Duration::seconds(1)));
+        for _ in 0..3 {
+            assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &forbidden).await.0);
         }
+        assert!(state.records.read().await.accounts["acc_std"].auth_error.is_some());
+        assert!(handle_upstream_account_failure(&state, "acc_self", "gpt-4o", &unauthorized).await.0);
+        assert!(state.records.read().await.accounts["acc_self"].auth_error.is_some());
 
+        let explicit = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "upstream bad_gateway_kw");
+        assert!(handle_upstream_account_failure(&state, "acc_pool", "gpt-4o", &explicit).await.0);
+        assert_eq!(state.records.read().await.accounts["acc_pool"].temp_unschedulable_reason.as_deref(), Some("custom 502 rule"));
+        assert!(counts_for_upstream_availability(&unauthorized));
+        assert!(!counts_for_upstream_availability(&context_error));
+        assert!(!counts_for_upstream_availability(&model_rejected));
+        let account_id = Some(Uuid::now_v7());
+        for (account, status, kind, source, counted) in [
+            (account_id, 401, Some(UPSTREAM_ACCOUNT_ERROR_KIND), "upstream", true),
+            (account_id, 529, Some(POOL_OVERLOAD_KIND), "upstream", false),
+            (account_id, 502, None, "upstream", true),
+            (None, 401, None, "request", false),
+            (None, 503, None, "gateway", false),
+        ] {
+            assert_eq!(request_error_source(account, status, kind, None), source);
+            assert_eq!(logged_failure_affects_availability(account, status, kind, None), counted);
+        }
     }
 
     #[test]

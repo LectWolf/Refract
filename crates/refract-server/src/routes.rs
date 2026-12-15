@@ -80,6 +80,7 @@ pub fn build_app(state: AppState) -> Router {
         // Public Catalog & Landing APIs (unauthenticated)
         .route("/api/public/catalog", get(public_catalog))
         .route("/api/public/model-token-estimates", get(public_model_token_estimates))
+        .route("/api/public/model-performance/{group_id}", get(crate::public_performance::model_performance))
         .route("/api/public/version", get(public_version))
         .route("/api/announcements", get(public_list_announcements))
         .route("/api/aff/validate", get(public_validate_aff))
@@ -790,7 +791,7 @@ fn pricing_category(mode: &PricingMode) -> &'static str {
     }
 }
 
-fn compute_group_available_models(
+pub(crate) fn compute_group_available_models(
     grp: &GroupConfig,
     accounts: &HashMap<String, AccountAdminRecord>,
     catalog: &refract_store::PricingCatalog,
@@ -5488,6 +5489,12 @@ fn serialize_usage_row(
         "group_multiplier_bps": ev.cost.group_multiplier_bps,
         "user_multiplier_bps": ev.cost.user_multiplier_bps,
     });
+    if is_err {
+        let kind = ev.error_kind.as_deref();
+        let message = ev.upstream_error_message.as_deref();
+        obj["error_source"] = json!(crate::pipeline::request_error_source(ev.account_id, ev.status_code, kind, message));
+        obj["affects_channel_availability"] = json!(crate::pipeline::logged_failure_affects_availability(ev.account_id, ev.status_code, kind, message));
+    }
     obj["input_original_unit_price_per_m_nano_cny"] = json!(original_unit_price(
         cost.input_nano_cny,
         ev.usage.uncached_input_tokens
@@ -5528,14 +5535,9 @@ fn serialize_usage_row(
         );
         map.insert("profit_nano_cny".to_string(), json!(ev.profit_nano_cny));
         if is_err {
-            map.insert(
-                "upstream_status_code".to_string(),
-                if ev.error_kind.as_deref() == Some(crate::pipeline::ROUTE_FAILOVER_KIND) {
-                    Value::Null
-                } else {
-                    json!(ev.upstream_status_code.unwrap_or(ev.status_code))
-                },
-            );
+            map.insert("upstream_status_code".to_string(), json!(
+                if ev.account_id.is_some() { ev.upstream_status_code } else { None }
+            ));
             map.insert(
                 "upstream_error_message".to_string(),
                 json!(
@@ -5771,7 +5773,7 @@ async fn postgres_usage_report(
         "total_requests": total.successes,
         "error_requests": total.errors,
         "detail_count": total.successes,
-        "error_count": total.errors + total.failovers,
+        "error_count": total.errors,
         "total_tokens": total_tokens(total),
         "input_tokens": total.input_tokens,
         "output_tokens": total.output_tokens,
@@ -6177,9 +6179,8 @@ async fn user_usage(
     };
     let range_scoped: Vec<&RequestChargeEvent> = events
         .filter(|ev| {
-            include_all
-                || (ev.tenant_id == snap.tenant_id
-                    && ev.error_kind.as_deref() != Some(crate::pipeline::ROUTE_FAILOVER_KIND))
+            (include_all || ev.tenant_id == snap.tenant_id)
+                && ev.error_kind.as_deref() != Some(crate::pipeline::ROUTE_FAILOVER_KIND)
         })
         .filter(|ev| {
             let ts = event_timestamp(ev);
@@ -8930,10 +8931,7 @@ async fn admin_upsert_account(
             .as_ref()
             .map(|e| e.openai_403_strikes.clone())
             .unwrap_or_default(),
-        pool_failure_timestamps: existing
-            .as_ref()
-            .map(|e| e.pool_failure_timestamps.clone())
-            .unwrap_or_default(),
+
         runtime: AccountRuntimeDto {
             endpoint,
             capabilities: req.capabilities,
@@ -9065,7 +9063,7 @@ async fn admin_duplicate_account(
     copy.last_balance_checked_at = None;
     copy.last_balance_error = None;
     copy.openai_403_strikes.clear();
-    copy.pool_failure_timestamps.clear();
+
     let runtime = copy.upstream_runtime();
     let (_, normalized_copy_groups) =
         normalize_account_groups(Some(copy.group_id.clone()), copy.group_ids.clone());
@@ -9324,7 +9322,7 @@ async fn admin_import_accounts(
             last_balance_checked_at: None,
             last_balance_error: None,
             openai_403_strikes: Vec::new(),
-            pool_failure_timestamps: Vec::new(),
+
             runtime: AccountRuntimeDto {
                 endpoint,
                 capabilities,
@@ -9599,7 +9597,7 @@ async fn group_status_sample(
                    ts: DateTime<Utc>, status: u16, kind: Option<&str>,
                    message: Option<&str>, hit: f64, ttft: Option<u64>| {
         let ok = status < 400 && kind.is_none();
-        if !ok && crate::pipeline::is_client_availability_ignored_error(status, kind, message) {
+        if !ok && !crate::pipeline::logged_failure_affects_availability(account_id, status, kind, message) {
             return;
         }
         let elapsed = (ts - cutoff).num_seconds().clamp(0, window_secs - 1);
@@ -12335,7 +12333,7 @@ async fn admin_clear_account_status(
         rec.overload_until = None;
         rec.model_rate_limits.clear();
         rec.openai_403_strikes.clear();
-        rec.pool_failure_timestamps.clear();
+
         rec.clone()
     };
     if updated.owner_tenant_id.is_none() {
@@ -13532,6 +13530,7 @@ struct UpdateGeneralSettingsReq {
     site_subtitle: Option<String>,
     site_logo_data_url: Option<String>,
     contact_text: Option<String>,
+    status_page_url: Option<String>,
     primary_api_url: Option<String>,
     extra_endpoints: Option<Vec<ApiEndpointConfig>>,
     aff_enabled: Option<bool>,
@@ -13592,6 +13591,14 @@ async fn admin_delete_payment_provider(
     Json(json!({ "ok": true })).into_response()
 }
 
+fn valid_optional_public_url(value: &str) -> bool {
+    let link = value.trim();
+    link.is_empty() || (link.len() <= 2048 && reqwest::Url::parse(link).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host().is_some()
+            && url.username().is_empty() && url.password().is_none()
+    }))
+}
+
 async fn admin_set_general_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -13606,14 +13613,13 @@ async fn admin_set_general_settings(
     if req.channel_cache_min_hit_pct.is_some_and(|pct| pct > 100) {
         return error_to_http_response(&CanonicalError::bad_request("缓存率门槛需在 0% 到 100% 之间"), Protocol::OpenAiChat);
     }
-    if let Some(link) = req.payment.as_ref().and_then(|payment| payment.redeem_purchase_url.as_deref()) {
-        let link = link.trim();
-        if !link.is_empty() && (link.len() > 2048 || !reqwest::Url::parse(link).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https") && url.host().is_some()
-                && url.username().is_empty() && url.password().is_none()
-        })) {
-            return error_to_http_response(&CanonicalError::bad_request("请输入有效的 HTTP 或 HTTPS 卡密购买链接"), Protocol::OpenAiChat);
-        }
+    if req.status_page_url.as_deref().is_some_and(|url| !valid_optional_public_url(url)) {
+        return error_to_http_response(&CanonicalError::bad_request("备用公告链接须为有效的 HTTP 或 HTTPS 地址"), Protocol::OpenAiChat);
+    }
+    if req.payment.as_ref().and_then(|payment| payment.redeem_purchase_url.as_deref())
+        .is_some_and(|url| !valid_optional_public_url(url))
+    {
+        return error_to_http_response(&CanonicalError::bad_request("请输入有效的 HTTP 或 HTTPS 卡密购买链接"), Protocol::OpenAiChat);
     }
     let updated = {
         let mut guard = state.records.write().await;
@@ -13638,6 +13644,9 @@ async fn admin_set_general_settings(
         }
         if let Some(v) = req.contact_text {
             s.contact_text = v.trim().to_string();
+        }
+        if let Some(v) = req.status_page_url {
+            s.status_page_url = v.trim().to_string();
         }
         if let Some(v) = req.primary_api_url {
             s.primary_api_url = v.trim().trim_end_matches('/').to_string();
@@ -18103,10 +18112,7 @@ async fn user_upsert_account(
             .as_ref()
             .map(|e| e.openai_403_strikes.clone())
             .unwrap_or_default(),
-        pool_failure_timestamps: existing
-            .as_ref()
-            .map(|e| e.pool_failure_timestamps.clone())
-            .unwrap_or_default(),
+
         runtime: AccountRuntimeDto {
             endpoint,
             capabilities: req.capabilities,

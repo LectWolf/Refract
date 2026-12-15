@@ -1893,6 +1893,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "httpdate",
  "refract-codec",
  "refract-ir",
  "reqwest",

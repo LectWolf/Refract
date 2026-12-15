@@ -1,8 +1,14 @@
+/// <reference types="vite/client" />
+
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
 import './index.css';
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.register('/refract-offline-worker.js').catch(() => {});
+}
 
 window.addEventListener('vite:preloadError', (event) => {
   try {
