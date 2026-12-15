@@ -108,7 +108,7 @@ async fn relay_turn_state(
     }
 }
 
-async fn remember_platform_session(
+async fn remember_routed_session(
     state: &AppState,
     key: Option<&str>,
     redis_key: Option<&str>,
@@ -1072,6 +1072,19 @@ fn scope_sticky_key(api_key_id: Uuid, group_id: Uuid, signal: Option<&str>) -> O
         h.update(sig.as_bytes());
         format!("{:x}", h.finalize())
     })
+}
+
+fn self_sticky_key(key: &ApiKeySnapshot, signal: Option<&str>) -> Option<String> {
+    scope_sticky_key(key.api_key_id, key.tenant_id, signal).map(|key| format!("self:{key}"))
+}
+
+async fn self_sticky_account(state: &AppState, key: Option<&str>) -> Option<String> {
+    let key = key?;
+    if let Some(account) = state.router.session_account(key, Instant::now()) {
+        return Some(account);
+    }
+    let redis = state.redis.as_ref()?;
+    redis.get_ephemeral(key).await.ok().flatten()
 }
 
 async fn clear_account_transient_strikes(state: &AppState, account_id: &str) {
@@ -2273,41 +2286,161 @@ struct SelfAccountFailure {
     path: ExecutionPath,
 }
 
+#[derive(Default)]
+struct SelfRouteTrace {
+    decisions: Vec<Value>,
+    omitted: usize,
+}
+
+impl SelfRouteTrace {
+    fn record(
+        &mut self,
+        account_id: &str,
+        reason: &'static str,
+        protocol: Option<Protocol>,
+        error: Option<&CanonicalError>,
+    ) {
+        const MAX_DECISIONS: usize = 32;
+        if self.decisions.len() == MAX_DECISIONS {
+            self.omitted += 1;
+            return;
+        }
+        self.decisions.push(json!({
+            "account_id": account_id,
+            "reason": reason,
+            "upstream_protocol": protocol.map(Protocol::id),
+            "status": error.map(|e| e.http_status),
+            "error_kind": error.map(|e| format!("{:?}", e.kind)),
+        }));
+    }
+
+    fn skipped(&mut self, account_id: &str, reason: &'static str) {
+        self.record(account_id, reason, None, None);
+    }
+
+    fn log(
+        &self,
+        request_id: Uuid,
+        key: &ApiKeySnapshot,
+        model: &str,
+        ingress: Protocol,
+        outcome: &'static str,
+    ) {
+        tracing::info!(
+            target: "refract::self_routing",
+            %request_id,
+            api_key_id = %key.api_key_id,
+            group_id = %key.group_id,
+            model = %redact_sensitive_text(model).chars().take(160).collect::<String>(),
+            protocol = ingress.id(),
+            %outcome,
+            decisions = ?self.decisions,
+            omitted = self.omitted,
+            "自建账号选路",
+        );
+    }
+}
+
 fn self_account_available(account: &crate::state::AccountAdminRecord, model: &str, now: DateTime<Utc>) -> bool {
-    if account.auth_error.is_some() || crate::state::account_provider_quota(account).is_exhausted(now.timestamp()) {
-        return false;
+    self_account_unavailability(account, model, now).is_none()
+}
+
+fn self_account_unavailability(
+    account: &crate::state::AccountAdminRecord,
+    model: &str,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    if account.auth_error.is_some() {
+        return Some("auth_error");
     }
-    if [
-        account.temp_unschedulable_until,
-        account.rate_limit_reset_at,
-        account.overload_until,
-        account.model_rate_limits.get(model).copied(),
-    ].into_iter().flatten().any(|until| until > now) {
-        return false;
+    if crate::state::account_provider_quota(account).is_exhausted(now.timestamp()) {
+        return Some("provider_quota_exhausted");
     }
-    let Some(quota) = account.oauth_quota.as_ref() else { return true };
+    for (until, reason) in [
+        (account.temp_unschedulable_until, "temporarily_unschedulable"),
+        (account.rate_limit_reset_at, "rate_limited"),
+        (account.overload_until, "overloaded"),
+        (account.model_rate_limits.get(model).copied(), "model_rate_limited"),
+    ] {
+        if until.is_some_and(|until| until > now) {
+            return Some(reason);
+        }
+    }
+    let quota = account.oauth_quota.as_ref()?;
     let exhausted = |used: Option<u32>, resets_at: Option<DateTime<Utc>>, threshold: Option<f64>| {
         let threshold = threshold.unwrap_or(100.0);
         threshold > 0.0
             && used.is_some_and(|used| f64::from(used) >= threshold)
             && resets_at.is_none_or(|reset| reset > now)
     };
-    (quota.window_5h_absent || !exhausted(quota.window_5h_used_pct, quota.window_5h_reset_at, account.auto_pause_5h_threshold))
-        && !exhausted(quota.window_7d_used_pct, quota.window_7d_reset_at, account.auto_pause_7d_threshold)
+    if !quota.window_5h_absent
+        && exhausted(quota.window_5h_used_pct, quota.window_5h_reset_at, account.auto_pause_5h_threshold)
+    {
+        return Some("quota_5h_exhausted");
+    }
+    exhausted(quota.window_7d_used_pct, quota.window_7d_reset_at, account.auto_pause_7d_threshold)
+        .then_some("quota_7d_exhausted")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn self_account_candidates(
+    state: &AppState,
+    key: &ApiKeySnapshot,
+    model: &str,
+    ingress: Protocol,
+    fallback_protocols: &[Protocol],
+    required_account: Option<&str>,
+    trace: &mut SelfRouteTrace,
+) -> Vec<(crate::state::AccountAdminRecord, Protocol, ExecutionPath)> {
+    let now = Utc::now();
+    let guard = state.records.read().await;
+    guard.accounts.values()
+        .filter(|a| a.owner_tenant_id == Some(key.tenant_id))
+        .filter_map(|a| {
+            let reason = if !a.enabled {
+                Some("disabled")
+            } else if required_account.is_some_and(|id| id != a.id) {
+                Some("different_continuation_account")
+            } else if !key.self_account_ids.is_empty() && !key.self_account_ids.contains(&a.id) {
+                Some("outside_key_scope")
+            } else {
+                self_account_unavailability(a, model, now)
+                    .or_else(|| (!crate::state::account_supports_model(a, model)).then_some("model_unsupported"))
+            };
+            if let Some(reason) = reason {
+                trace.skipped(&a.id, reason);
+                return None;
+            }
+            let target = refract_router::resolve_wildcard_map(&a.model_mapping, model);
+            let Some((protocol, path)) = a.select_model_protocol(
+                ingress, fallback_protocols, target.map(String::as_str).unwrap_or(model),
+            ) else {
+                trace.skipped(&a.id, "protocol_unsupported");
+                return None;
+            };
+            if required_account.is_some() && path != ExecutionPath::FastPath {
+                trace.skipped(&a.id, "continuation_requires_direct_protocol");
+                return None;
+            }
+            Some((a.clone(), protocol, path))
+        })
+        .collect()
 }
 
 fn sort_self_accounts(
     state: &AppState,
     candidates: Vec<(crate::state::AccountAdminRecord, Protocol, ExecutionPath)>,
     sticky: Option<&str>,
+    trace: &mut SelfRouteTrace,
 ) -> Vec<(crate::state::AccountAdminRecord, Protocol, ExecutionPath)> {
     let mut ranked: Vec<_> = candidates.into_iter().filter_map(|candidate| {
         let account = &candidate.0;
         let weight = refract_router::load_adjusted_weight(account.weight,
             state.active_account_conc(&account.id), account.concurrency_limit.unwrap_or(0));
-        let tier = (account.role != refract_router::AccountRole::Primary,
-            sticky != Some(account.id.as_str()), account.priority);
+        let tier = (sticky != Some(account.id.as_str()),
+            account.role != refract_router::AccountRole::Primary, account.priority);
         if weight == 0 && sticky != Some(account.id.as_str()) {
+            trace.skipped(&account.id, "concurrency_unavailable");
             return None;
         }
         let last_used = state.router.account_last_used(&account.id);
@@ -2356,6 +2489,7 @@ async fn try_self_accounts_chat(
     turn_state: Option<&(String, String)>,
     req_img_meta: &ImageRequestBillingMeta,
     store: bool,
+    trace: &mut SelfRouteTrace,
 ) -> Result<Response, Option<SelfAccountFailure>> {
     let fallback_protocols = [
         Protocol::OpenAiChat,
@@ -2363,35 +2497,13 @@ async fn try_self_accounts_chat(
         Protocol::AnthropicMessages,
         Protocol::GeminiGenAi,
     ];
-    let now = Utc::now();
-    let candidates = {
-        let guard = state.records.read().await;
-        guard
-            .accounts
-            .values()
-            .filter(|a| {
-                a.owner_tenant_id == Some(key_snap.tenant_id)
-                    && a.enabled
-                    && required_account_id.is_none_or(|id| id == a.id)
-                    && self_account_available(a, model, now)
-                    && (key_snap.self_account_ids.is_empty()
-                        || key_snap.self_account_ids.iter().any(|id| id == &a.id))
-                    && crate::state::account_supports_model(a, model)
-            })
-            .filter_map(|a| {
-                let target = refract_router::resolve_wildcard_map(&a.model_mapping, model);
-                let (protocol, path) = a.select_model_protocol(
-                    ingress, &fallback_protocols, target.map(String::as_str).unwrap_or(model),
-                )?;
-                if required_account_id.is_some() && path != ExecutionPath::FastPath { return None; }
-                Some((a.clone(), protocol, path))
-            })
-            .collect()
-    };
+    let candidates = self_account_candidates(
+        state, key_snap, model, ingress, &fallback_protocols, required_account_id, trace,
+    ).await;
     let sticky_key = sticky_key.filter(|_| required_account_id.is_none());
-    let sticky = sticky_key.as_deref().and_then(|key| state.router.session_account(key, Instant::now()));
+    let sticky = self_sticky_account(state, sticky_key.as_deref()).await;
     let bound_account = required_account_id.or(sticky.as_deref());
-    let candidates = sort_self_accounts(state, candidates, bound_account);
+    let candidates = sort_self_accounts(state, candidates, bound_account, trace);
 
     let mut last_err = None;
     for (acc, upstream_protocol, execution_path) in candidates {
@@ -2402,8 +2514,8 @@ async fn try_self_accounts_chat(
         } else {
             AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
         };
-        let Some(conc_guard) = conc_guard
-        else {
+        let Some(conc_guard) = conc_guard else {
+            trace.skipped(&acc.id, "concurrency_unavailable");
             continue;
         };
         if sticky_hit {
@@ -2412,6 +2524,7 @@ async fn try_self_accounts_chat(
                 account.enabled && account.owner_tenant_id == Some(key_snap.tenant_id)
                     && self_account_available(account, model, Utc::now())
             }) {
+                trace.skipped(&acc.id, "account_unavailable_after_sticky_wait");
                 continue;
             }
         }
@@ -2436,6 +2549,7 @@ async fn try_self_accounts_chat(
         };
         let track = tracks_response(ingress, upstream_protocol, store && !stateless_responses, path_suffix);
         if required_account_id.is_some() && stateless_responses {
+            trace.skipped(&acc.id, "continuation_unsupported");
             continue;
         }
 
@@ -2501,10 +2615,22 @@ async fn try_self_accounts_chat(
                                     &req_img_meta_c,
                                 );
                                 let err_ref = report.terminal_error.as_ref();
-                                if err_ref.is_none() && report.barrier == FirstByteBarrier::Committed
-                                    && let Some(key) = sticky_key_c.as_deref()
-                                {
-                                    state_c.router.remember_routed_session(key, previous_binding.as_deref(), &acc_id_str);
+                                if let Some(error) = err_ref {
+                                    tracing::info!(
+                                        target: "refract::self_routing",
+                                        %request_id,
+                                        api_key_id = %key_snap_c.api_key_id,
+                                        account_id = %acc_id_str,
+                                        protocol = upstream_proto.id(),
+                                        status = error.http_status,
+                                        kind = ?error.kind,
+                                        first_byte_committed = report.barrier == FirstByteBarrier::Committed,
+                                        "自建账号流式请求终止",
+                                    );
+                                }
+                                if err_ref.is_none() && report.barrier == FirstByteBarrier::Committed {
+                                    remember_routed_session(&state_c, sticky_key_c.as_deref(),
+                                        sticky_key_c.as_deref(), previous_binding.as_deref(), &acc_id_str).await;
                                 }
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
                                 let redacted_upstream_msg =
@@ -2669,12 +2795,16 @@ async fn try_self_accounts_chat(
 
             match call_res {
                 Ok(resp) => {
-                    if !stream && let Some(key) = sticky_key.as_deref() {
-                        state.router.remember_routed_session(key, sticky.as_deref(), &acc.id);
+                    trace.record(&acc.id, if sticky_hit { "selected_sticky" } else { "selected" },
+                        Some(upstream_protocol), None);
+                    if !stream {
+                        remember_routed_session(state, sticky_key.as_deref(),
+                            sticky_key.as_deref(), sticky.as_deref(), &acc.id).await;
                     }
                     return Ok(resp);
                 }
                 Err(err) => {
+                    trace.record(&acc.id, "attempt_failed", Some(upstream_protocol), Some(&err));
                     if let Some(observation) = observation {
                         observation.finish(state, Err(&err)).await;
                     }
@@ -3080,9 +3210,8 @@ async fn execute_chat_request_inner(
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     if is_self_routing && (required_account.is_none() || required_is_self) {
-        let self_sticky = scope_sticky_key(
-            key_snap.api_key_id, key_snap.tenant_id, signal.as_deref(),
-        ).map(|key| format!("self:{key}"));
+        let self_sticky = self_sticky_key(&key_snap, signal.as_deref());
+        let mut trace = SelfRouteTrace::default();
         match try_self_accounts_chat(
             &state,
             &key_snap,
@@ -3106,14 +3235,19 @@ async fn execute_chat_request_inner(
             turn_state.as_ref(),
             &req_img_meta,
             store,
+            &mut trace,
         )
         .await
         {
-            Ok(resp) => return resp,
+            Ok(resp) => {
+                trace.log(request_id, &key_snap, &model, ingress, "self_account");
+                return resp;
+            }
             Err(maybe_err) if key_snap.routing_mode == "self_only" || required_is_self
                 || maybe_err.as_ref().is_some_and(|failure| {
                     upstream_request_category(&failure.error) == Some("content_policy")
                 }) => {
+                trace.log(request_id, &key_snap, &model, ingress, "request_failed");
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
@@ -3146,7 +3280,7 @@ async fn execute_chat_request_inner(
                 return error_to_http_response(&failure.error, ingress);
             }
             Err(_) => {
-                // `self_first`: fall through to paid platform group routing.
+                trace.log(request_id, &key_snap, &model, ingress, "platform_fallback");
             }
         }
     }
@@ -3664,7 +3798,7 @@ async fn execute_chat_request_inner(
                                 let has_err = report.terminal_error.is_some();
                                 let err_ref = report.terminal_error.as_ref();
                                 if !has_err && report.barrier == FirstByteBarrier::Committed {
-                                    remember_platform_session(&state_c, session_key_c.as_deref(),
+                                    remember_routed_session(&state_c, session_key_c.as_deref(),
                                         redis_sticky_key_c.as_deref(), previous_binding_c.as_deref(), &acc_id_str).await;
                                 }
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
@@ -3906,7 +4040,7 @@ async fn execute_chat_request_inner(
             match call_res {
                 Ok(resp) => {
                     if !stream || is_compact_stream_bridge {
-                        remember_platform_session(&state, session_key, redis_sticky_key.as_deref(),
+                        remember_routed_session(&state, session_key, redis_sticky_key.as_deref(),
                             previous_binding.as_deref(), &decision.account_id).await;
                     }
                     return resp;
@@ -4181,6 +4315,7 @@ pub(crate) struct ImageRequest {
     form: Option<ImageForm>,
     edit: bool,
     billing: ImageRequestBillingMeta,
+    session_signal: Option<String>,
 }
 
 pub(crate) fn image_tier_dimensions(tier: &str) -> Option<&'static str> {
@@ -4203,6 +4338,7 @@ impl ImageRequest {
             raw_body,
             form: None,
             edit: !image.input_images.is_empty(),
+            session_signal: None,
             billing: ImageRequestBillingMeta {
                 reference_image_count: image.input_images.len() as u32,
                 size: image.size,
@@ -4229,6 +4365,7 @@ impl ImageRequest {
                 form: Some(form),
                 edit: edit || billing.reference_image_count > 0,
                 billing,
+                session_signal: None,
             });
         }
 
@@ -4241,7 +4378,12 @@ impl ImageRequest {
             _ => return Err(CanonicalError::bad_request("请指定图像模型 model")),
         };
         let billing = extract_image_request_meta(&raw_body, None);
-        Ok(Self { model: model.to_owned(), raw_body, form: None, edit, billing })
+        Ok(Self { model: model.to_owned(), raw_body, form: None, edit, billing, session_signal: None })
+    }
+
+    pub(crate) fn with_session(mut self, session: Option<String>) -> Self {
+        self.session_signal = session.map(|session| format!("image:{session}"));
+        self
     }
 
     fn validate_pricing(&self, mode: &PricingMode) -> Result<Option<&'static str>, CanonicalError> {
@@ -4326,45 +4468,38 @@ async fn try_self_accounts_image(
     request: &ImageRequest,
     request_id: Uuid,
     client_ip: Option<&str>,
+    trace: &mut SelfRouteTrace,
 ) -> Result<(Bytes, &'static str), Option<SelfAccountFailure>> {
     let model = request.model.as_str();
-    let fallback_protocols = [
-        Protocol::OpenAiImage,
-        Protocol::OpenAiChat,
-        Protocol::GeminiGenAi,
-    ];
-    let now = Utc::now();
-    let candidates = {
-        let guard = state.records.read().await;
-        guard
-            .accounts
-            .values()
-            .filter(|a| {
-                a.owner_tenant_id == Some(key_snap.tenant_id)
-                    && a.enabled
-                    && self_account_available(a, model, now)
-                    && (key_snap.self_account_ids.is_empty()
-                        || key_snap.self_account_ids.iter().any(|id| id == &a.id))
-                    && crate::state::account_supports_model(a, model)
-            })
-            .filter_map(|a| {
-                let target = refract_router::resolve_wildcard_map(&a.model_mapping, model);
-                let (protocol, path) = a.select_model_protocol(
-                    ingress, &fallback_protocols, target.map(String::as_str).unwrap_or(model),
-                )?;
-                Some((a.clone(), protocol, path))
-            })
-            .collect()
-    };
-    let candidates = sort_self_accounts(state, candidates, None);
+    let fallback_protocols = [Protocol::OpenAiImage, Protocol::GeminiImage];
+    let candidates = self_account_candidates(
+        state, key_snap, model, ingress, &fallback_protocols, None, trace,
+    ).await;
+    let sticky_key = self_sticky_key(key_snap, request.session_signal.as_deref());
+    let sticky = self_sticky_account(state, sticky_key.as_deref()).await;
+    let candidates = sort_self_accounts(state, candidates, sticky.as_deref(), trace);
 
     let mut last_err = None;
     for (acc, upstream_protocol, execution_path) in candidates {
-        let Some(_acc_conc_guard) =
+        let sticky_hit = sticky.as_deref() == Some(acc.id.as_str());
+        let conc_guard = if sticky_hit {
+            AccountConcGuard::acquire_sticky(state, &acc.id, acc.concurrency_limit).await
+        } else {
             AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
-        else {
+        };
+        let Some(_acc_conc_guard) = conc_guard else {
+            trace.skipped(&acc.id, "concurrency_unavailable");
             continue;
         };
+        if sticky_hit
+            && !state.records.read().await.accounts.get(&acc.id).is_some_and(|account| {
+                account.enabled && account.owner_tenant_id == Some(key_snap.tenant_id)
+                    && self_account_available(account, model, Utc::now())
+            })
+        {
+            trace.skipped(&acc.id, "account_unavailable_after_sticky_wait");
+            continue;
+        }
         let runtime = acc.upstream_runtime();
         let mapped = refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned();
         let upstream_model = mapped.unwrap_or_else(|| model.to_string());
@@ -4382,6 +4517,10 @@ async fn try_self_accounts_image(
         };
         match outcome {
             Ok(mut outcome) => {
+                trace.record(&acc.id, if sticky_hit { "selected_sticky" } else { "selected" },
+                    Some(upstream_protocol), None);
+                remember_routed_session(state, sticky_key.as_deref(), sticky_key.as_deref(),
+                    sticky.as_deref(), &acc.id).await;
                 attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 let path_label = match outcome.execution_path {
                     ExecutionPath::FastPath => "fast_path",
@@ -4427,6 +4566,7 @@ async fn try_self_accounts_image(
                 return Ok((outcome.body, path_label));
             }
             Err(err) => {
+                trace.record(&acc.id, "attempt_failed", Some(upstream_protocol), Some(&err));
                 if !upstream_model_unsupported(&err) && !is_explicit_endpoint_rejection(&err) {
                     let err_kind_str = format!("{:?}", err.kind);
                     let ignored = upstream_request_rejected(&err) || is_client_availability_ignored_error(
@@ -4493,6 +4633,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     if is_self_routing {
+        let mut trace = SelfRouteTrace::default();
         match try_self_accounts_image(
             &state,
             &key_snap,
@@ -4500,14 +4641,19 @@ pub(crate) async fn execute_prepared_image_with_ip(
             &request,
             request_id,
             client_ip.as_deref(),
+            &mut trace,
         )
         .await
         {
-            Ok(ok) => return Ok(ok),
+            Ok(ok) => {
+                trace.log(request_id, &key_snap, &model, ingress, "self_account");
+                return Ok(ok);
+            }
             Err(maybe_err) if key_snap.routing_mode == "self_only"
                 || maybe_err.as_ref().is_some_and(|failure| {
                     upstream_request_category(&failure.error) == Some("content_policy")
                 }) => {
+                trace.log(request_id, &key_snap, &model, ingress, "request_failed");
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
@@ -4538,7 +4684,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 .await;
                 return Err(failure.error);
             }
-            Err(_) => {}
+            Err(_) => trace.log(request_id, &key_snap, &model, ingress, "platform_fallback"),
         }
     }
 
@@ -4577,11 +4723,17 @@ pub(crate) async fn execute_prepared_image_with_ip(
     let mut excluded = Vec::new();
     let mut saw_model_unsupported = false;
     let mut last_upstream_failure = None;
+    let sticky_key = scope_sticky_key(key_snap.api_key_id, eff_group_id, request.session_signal.as_deref());
+    let redis_sticky_key = sticky_key.as_ref().map(|key| format!("sticky:{eff_group_id}:{key}"));
+    let persisted_sticky = match (&state.redis, &redis_sticky_key) {
+        (Some(redis), Some(key)) => redis.get_ephemeral(key).await.ok().flatten(),
+        _ => None,
+    };
     let route_req = RouteRequest {
         group_id: eff_group_id.to_string(),
         ingress_protocol: ingress,
         requested_model: model.clone(),
-        sticky_key: None,
+        sticky_key: sticky_key.clone(),
         required_account_id: None,
         require_thinking: false,
         require_vision: false,
@@ -4589,8 +4741,10 @@ pub(crate) async fn execute_prepared_image_with_ip(
     };
 
     for _ in 0..8 {
+        let now = Instant::now();
+        let previous_binding = sticky_key.as_deref().and_then(|key| state.router.session_account(key, now));
         let decision = match state.select_route_account(
-            &route_req, &excluded, Instant::now(), None, false,
+            &route_req, &excluded, now, persisted_sticky.as_deref(), false,
         ).await {
             Ok(d) => d,
             Err(e) if last_upstream_failure.is_none()
@@ -4664,12 +4818,19 @@ pub(crate) async fn execute_prepared_image_with_ip(
             excluded.push(decision.account_id);
             continue;
         }
-        let Some(_acc_conc_guard) =
+        let conc_guard = if decision.sticky_hit {
+            AccountConcGuard::acquire_sticky(&state, &decision.account_id, acc_conc_limit).await
+        } else {
             AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
-        else {
+        };
+        let Some(_acc_conc_guard) = conc_guard else {
             excluded.push(decision.account_id);
             continue;
         };
+        if decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now()) {
+            excluded.push(decision.account_id);
+            continue;
+        }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
         let call = request.upstream_call(
@@ -4691,6 +4852,8 @@ pub(crate) async fn execute_prepared_image_with_ip(
         }
         match outcome {
             Ok(mut outcome) => {
+                remember_routed_session(&state, sticky_key.as_deref(), redis_sticky_key.as_deref(),
+                    previous_binding.as_deref(), &decision.account_id).await;
                 attach_image_request_billing_meta(&mut outcome.usage, &request.billing);
                 if let (Some(tier), Some(detail)) = (resolution_tier, &mut outcome.usage.image_billing) {
                     detail.size = Some(tier.to_owned());
@@ -5331,6 +5494,14 @@ mod tests {
             let mut self_account = mk_acc("acc_self", false);
             self_account.owner_tenant_id = Some(Uuid::now_v7());
             self_account.credential_kind = "oauth:ChatGptCodex".to_string();
+            let mut backup = self_account.clone();
+            backup.id = "self_backup".into();
+            backup.role = refract_router::AccountRole::Backup;
+            let eligible = [self_account.clone(), backup];
+            let ranked = sort_self_accounts(&state, eligible.into_iter()
+                .map(|account| (account, Protocol::OpenAiImage, ExecutionPath::FastPath)).collect(),
+                Some("self_backup"), &mut SelfRouteTrace::default());
+            assert_eq!(ranked[0].0.id, "self_backup");
             guard.accounts.insert("acc_self".into(), self_account);
         }
 

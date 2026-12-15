@@ -56,7 +56,7 @@ use crate::{
     payment,
     pipeline::{
         AccountConcGuard, ImageRequest, check_key_policies, error_to_http_response, execute_chat_request_full,
-        execute_image_internal, execute_image_internal_with_ip, execute_prepared_image_with_ip,
+        execute_prepared_image_with_ip,
         extract_bearer_or_api_key, image_http_response, summarize_charge_event,
     },
     state::{
@@ -1759,7 +1759,8 @@ async fn handle_gemini(
     }) {
         let outcome = match ImageRequest::parse_gemini(model.to_owned(), body) {
             Ok(request) => execute_prepared_image_with_ip(
-                state, key_snap, Protocol::GeminiImage, request, Some(client_ip),
+                state, key_snap, Protocol::GeminiImage,
+                request.with_session(extract_sticky_key(&headers)), Some(client_ip),
             ).await,
             Err(error) => Err(error),
         };
@@ -1795,7 +1796,8 @@ async fn handle_openai_image(
     let content_type = headers.get(CONTENT_TYPE).and_then(|header| header.to_str().ok());
     let outcome = match ImageRequest::parse(body, content_type, uri.path().ends_with("/edits")).await {
         Ok(request) => execute_prepared_image_with_ip(
-            state, key_snap, Protocol::OpenAiImage, request, Some(client_ip),
+            state, key_snap, Protocol::OpenAiImage,
+            request.with_session(extract_sticky_key(&headers)), Some(client_ip),
         ).await,
         Err(error) => Err(error),
     };
@@ -3141,6 +3143,7 @@ async fn handle_image_async(
         Ok(request) => request,
         Err(error) => return error_to_http_response(&error, Protocol::OpenAiImage),
     };
+    let request = request.with_session(extract_sticky_key(&headers));
     let rec = enqueue_async_image_task_inner(state, key_snap, request, kind, client_ip).await;
     (StatusCode::ACCEPTED, Json(rec)).into_response()
 }
@@ -3195,6 +3198,7 @@ async fn handle_create_image_batch(
     }
     let client_ip = extract_client_ip(&headers, peer);
     let batch_id = format!("imgbatch_{}", Uuid::now_v7().simple());
+    let session = extract_sticky_key(&headers);
     let total = req.requests.len();
     let mut item_states = Vec::with_capacity(total);
     let mut work_items = Vec::with_capacity(total);
@@ -3240,6 +3244,7 @@ async fn handle_create_image_batch(
             let st = state_bg.clone();
             let ks = key_snap.clone();
             let ip = client_ip.clone();
+            let session = session.clone();
             let bid_c = bid.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
@@ -3251,14 +3256,12 @@ async fn handle_create_image_batch(
                         item.status = "in_progress".to_string();
                     }
                 }
-                let res = execute_image_internal_with_ip(
-                    st.clone(),
-                    ks,
-                    Protocol::OpenAiImage,
-                    body_bytes,
-                    Some(ip),
-                )
-                .await;
+                let res = match ImageRequest::parse(body_bytes, None, false).await {
+                    Ok(request) => execute_prepared_image_with_ip(
+                        st.clone(), ks, Protocol::OpenAiImage, request.with_session(session), Some(ip),
+                    ).await,
+                    Err(error) => Err(error),
+                };
                 let mut g = st.image_batches.write().await;
                 if let Some(b) = g.get_mut(&bid_c) {
                     if let Some(item) = b.items.get_mut(idx) {
@@ -3982,11 +3985,15 @@ async fn studio_create_job(
     let raw_body = Bytes::from(serde_json::to_vec(&Value::Object(payload_map)).unwrap_or_default());
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
+    let session = extract_sticky_key(&headers);
 
     tokio::spawn(async move {
-        let outcome =
-            execute_image_internal(bg_state.clone(), key_snap, Protocol::OpenAiImage, raw_body)
-                .await;
+        let outcome = match ImageRequest::parse(raw_body, None, false).await {
+            Ok(request) => execute_prepared_image_with_ip(
+                bg_state.clone(), key_snap, Protocol::OpenAiImage, request.with_session(session), None,
+            ).await,
+            Err(error) => Err(error),
+        };
         let latency_ms = started.elapsed().as_millis() as u64;
 
         let mut guard = bg_state.records.write().await;
@@ -18601,6 +18608,26 @@ mod tests {
                     ),
                 )
             }),
+        )
+        .route(
+            "/v1/messages",
+            post(|Json(body): Json<Value>| async move {
+                let stop_index = if body["messages"][0]["content"] == "late-stop" { 0 } else { 2 };
+                (
+                    [("Content-Type", "text/event-stream")],
+                    format!(concat!(
+                        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"fixture\"}}}}\n\n",
+                        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\"}}}}\n\n",
+                        "data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"text\"}}}}\n\n",
+                        "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"text_delta\",\"text\":\"184, 77, \"}}}}\n\n",
+                        "data: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n",
+                        "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"text_delta\",\"text\":\"312\"}}}}\n\n",
+                        "data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
+                        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\n",
+                        "data: {{\"type\":\"message_stop\"}}\n\n",
+                    ), stop_index),
+                )
+            }),
         );
         let task = tokio::spawn(async move {
             axum::serve(listener, mock_upstream).await.unwrap();
@@ -18699,6 +18726,23 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let text = std::str::from_utf8(&body).unwrap();
         assert!(text.contains("complete reply") && text.contains("\"ok\":true"));
+        for (prompt, expected) in [("late-stop", "\"ok\":true"), ("unknown-stop", "expected 1, got 2")] {
+            let proto = refract_ir::Protocol::AnthropicMessages;
+            let (_, builder) = super::account_test_request(
+                &client, &runtime, &[], proto, "fixture", super::AccountTestPrompt::new(prompt, None),
+                super::AccountTestKind::StreamingSample,
+            );
+            let response = super::stream_account_model_sample(
+                runtime.account_id.clone(), builder, proto, "anthropic".into(), "fixture".into(),
+                std::time::Instant::now(),
+            ).await;
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(text.contains(expected), "{text}");
+            if prompt == "late-stop" {
+                assert!(text.contains("184, 77, ") && text.contains("312"), "{text}");
+            }
+        }
         for proto in [refract_ir::Protocol::AnthropicMessages, refract_ir::Protocol::GeminiGenAi] {
             let (_, builder) = super::account_test_request(
                 &client, &runtime, &[], proto, "fixture", super::AccountTestPrompt::new("fixture", None),

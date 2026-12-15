@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { ModelIcon } from '../components/ModelIcon';
 import { Dialog } from '../components/ui/Dialog';
 import { SafeImage } from '../components/ui/SafeImage';
@@ -2153,7 +2154,9 @@ export function StudioPage({ notify }: Props) {
                           : 'border border-neutral-200/80 bg-neutral-50/90 text-neutral-800 dark:border-white/10 dark:bg-white/[0.04] dark:text-neutral-200'
                       }`}
                     >
-                      {msg.content && <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>}
+                      {msg.content && (msg.role === 'assistant'
+                        ? <MarkdownRenderer content={msg.content} className="[overflow-wrap:anywhere]" />
+                        : <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>)}
                       <StudioReferencePreviews images={attachedImages} label="参考图" onPreview={setPreviewReference} />
                       {msg.loading && (
                         <div className="flex items-center gap-2 text-[11px] text-emerald-500">

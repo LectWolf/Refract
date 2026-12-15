@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use refract_ir::{
@@ -471,6 +471,7 @@ impl OutboundCodec for AnthropicCodec {
 pub struct AnthropicStreamDecoder {
     sse: SseParser,
     sm: StreamStateMachine,
+    closed_blocks: HashSet<u32>,
     pending_stop_reason: StopReason,
     web_search_calls: u32,
 }
@@ -503,6 +504,7 @@ impl AnthropicStreamDecoder {
                         .or_else(|| val.get("type").and_then(Value::as_str))
                         .unwrap_or_default();
 
+                    let frame_start = out.len();
                     match ev_type {
                         "ping" => {
                             out.extend(self.sm.push(IrStreamEvent::KeepAlive)?);
@@ -631,7 +633,11 @@ impl AnthropicStreamDecoder {
                         }
                         "content_block_stop" => {
                             let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
-                            out.extend(self.sm.push(IrStreamEvent::BlockStop { index })?);
+                            // An upstream may close a block after starting the next one.
+                            // The IR state machine has already emitted that block's stop.
+                            if !self.closed_blocks.contains(&index) {
+                                out.extend(self.sm.push(IrStreamEvent::BlockStop { index })?);
+                            }
                         }
                         "message_delta" => {
                             if let Some(sr) = val
@@ -657,6 +663,17 @@ impl AnthropicStreamDecoder {
                             })?);
                         }
                         _ => {}
+                    }
+                    for event in &out[frame_start..] {
+                        match event {
+                            IrStreamEvent::BlockStart { index, .. } => {
+                                self.closed_blocks.remove(index);
+                            }
+                            IrStreamEvent::BlockStop { index } => {
+                                self.closed_blocks.insert(*index);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
