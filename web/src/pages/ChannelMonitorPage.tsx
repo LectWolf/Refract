@@ -126,6 +126,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
           id: node.id, name: node.name, category: node.platform, node,
           total_requests: node.total_requests ?? 0, cache_hit_rate: node.cache_hit_rate,
           success_rate: node.success_rate, avg_ttft_ms: node.avg_ttft_ms, buckets: node.buckets ?? [],
+          historical_reference: node.historical_reference,
           healthy_account_count: 0, account_count: 0, effective_multiplier_bps: 0,
         }))
       : groups.map((group) => ({ ...group, node: undefined }));
@@ -283,10 +284,12 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                   {sec.items.map((grp) => {
                     const spec = getPlatformSpec(grp.category);
                     const hasRequests = grp.total_requests > 0;
-                    const cacheDisplay =
-                      grp.cache_hit_rate !== null && grp.cache_hit_rate !== undefined
-                        ? formatPercent(grp.cache_hit_rate)
-                        : '—';
+                    const reference = grp.historical_reference;
+                    const metrics = [
+                      { label: '缓存率', current: grp.cache_hit_rate, historical: reference?.cache_hit_rate, format: formatPercent },
+                      { label: '成功率', current: grp.success_rate, historical: reference?.success_rate, format: (value: number) => `${value.toFixed(1)}%` },
+                      { label: '平均首字', current: grp.avg_ttft_ms, historical: reference?.avg_ttft_ms, format: formatDuration },
+                    ];
 
                     const node = grp.node;
                     const onlineStatus = node ? nodeHealth(node) :
@@ -339,16 +342,19 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                           </div>
 
                           <div className="mt-3 grid grid-cols-3 gap-1.5">
-                            {[
-                              ['缓存率', cacheDisplay],
-                              ['成功率', grp.success_rate == null ? '—' : `${grp.success_rate.toFixed(1)}%`],
-                              ['平均首字', formatDuration(grp.avg_ttft_ms)],
-                            ].map(([label, value]) => (
-                              <div key={label} className="min-w-0 rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2 py-2 dark:border-white/8 dark:bg-white/[0.025]">
-                                <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">{label}</div>
-                                <div className={`font-mono-num mt-1 whitespace-nowrap text-xs font-semibold ${label === '成功率' ? availabilityStyle(grp.success_rate).text : 'text-neutral-800 dark:text-neutral-100'}`}>{value}</div>
-                              </div>
-                            ))}
+                            {metrics.map(({ label, current, historical, format }) => {
+                              const value = current ?? historical;
+                              const estimated = current == null && historical != null;
+                              return (
+                                <div key={label} className="min-w-0 rounded-xl border border-neutral-200/70 bg-neutral-50/70 px-2 py-2 dark:border-white/8 dark:bg-white/[0.025]">
+                                  <div className="whitespace-nowrap text-[10px] text-neutral-500 dark:text-neutral-400">{label}</div>
+                                  <div className={`font-mono-num mt-1 whitespace-nowrap text-xs font-semibold ${label === '成功率' ? availabilityStyle(value).text : 'text-neutral-800 dark:text-neutral-100'}`}>
+                                    {estimated && <span aria-label="历史参考值" className="mr-0.5 text-neutral-500 dark:text-neutral-400">≈</span>}
+                                    {value == null ? '—' : format(value)}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         </div>
 

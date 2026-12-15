@@ -9510,6 +9510,7 @@ struct GroupMonitorQuery {
 }
 
 const GROUP_STATUS_BUCKET_COUNT: usize = 18;
+const MONITOR_REFERENCE_MIN_SAMPLES: u64 = 5;
 
 #[derive(Clone, Default)]
 struct BucketAcc {
@@ -9573,16 +9574,75 @@ fn monitor_success_rate(success: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| ((success as f64 / total as f64) * 1000.0).round() / 10.0)
 }
 
+fn needs_monitor_reference(item: &Value) -> bool {
+    ["success_rate", "cache_hit_rate", "avg_ttft_ms"]
+        .iter().any(|metric| item[*metric].is_null())
+}
+
+fn add_monitor_reference(item: &mut Value, history: &GroupAgg) {
+    let mut reference = serde_json::Map::new();
+    if item["success_rate"].is_null() && history.total >= MONITOR_REFERENCE_MIN_SAMPLES {
+        reference.insert("success_rate".into(), json!(monitor_success_rate(history.success, history.total)));
+    }
+    if item["cache_hit_rate"].is_null() && history.hit_count >= MONITOR_REFERENCE_MIN_SAMPLES {
+        reference.insert("cache_hit_rate".into(), json!(history.hit_sum / history.hit_count as f64));
+    }
+    if item["avg_ttft_ms"].is_null() && history.ttft_cnt >= MONITOR_REFERENCE_MIN_SAMPLES {
+        reference.insert("avg_ttft_ms".into(), json!(history.ttft_sum / history.ttft_cnt));
+    }
+    if !reference.is_empty() {
+        item["historical_reference"] = Value::Object(reference);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn monitor_reference_fills_only_missing_metrics_with_enough_samples() {
+    let mut item = json!({"success_rate": 0.0, "cache_hit_rate": null, "avg_ttft_ms": null});
+    let history = GroupAgg {
+        total: 10,
+        success: 9,
+        hit_sum: 4.5,
+        hit_count: 5,
+        ttft_sum: 2_000,
+        ttft_cnt: 4,
+        ..GroupAgg::default()
+    };
+    assert!(needs_monitor_reference(&item));
+    add_monitor_reference(&mut item, &history);
+    assert_eq!(item["success_rate"], 0.0);
+    assert_eq!(item["historical_reference"], json!({"cache_hit_rate": 0.9}));
+    assert!(item["avg_ttft_ms"].is_null());
+}
+
+async fn monitor_reference_sample(
+    state: &AppState,
+    range: &str,
+    items: &[Value],
+) -> Option<std::sync::Arc<GroupStatusSample>> {
+    let (cache_key, window) = match range {
+        "90m" | "24h" => ("reference_7d", "7d"),
+        "7d" => ("reference_30d", "30d"),
+        _ => return None,
+    };
+    if !items.iter().any(needs_monitor_reference) {
+        return None;
+    }
+    let (_, seconds) = monitor_range(Some(window));
+    group_status_sample(state, cache_key, seconds, 60).await.ok()
+}
+
 async fn group_status_sample(
     state: &AppState,
     range_key: &'static str,
     window_secs: i64,
+    cache_secs: u64,
 ) -> Result<std::sync::Arc<GroupStatusSample>, CanonicalError> {
     let mut cache = state.group_status_samples.lock().await;
     let min_hit_pct = state.records.read().await.site_settings.channel_cache_min_hit_pct;
     if let Some(sample) = cache.get(range_key)
         && sample.min_hit_pct == min_hit_pct
-        && sample.sampled_at.elapsed() < std::time::Duration::from_secs(10)
+        && sample.sampled_at.elapsed() < std::time::Duration::from_secs(cache_secs)
     {
         return Ok(sample.clone());
     }
@@ -9670,7 +9730,7 @@ async fn user_group_status_monitor(
     };
 
     let (range_key, window_secs) = monitor_range(q.range.as_deref());
-    let sample = match group_status_sample(&state, range_key, window_secs).await {
+    let sample = match group_status_sample(&state, range_key, window_secs, 10).await {
         Ok(sample) => sample,
         Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
     };
@@ -9703,7 +9763,7 @@ async fn user_group_status_monitor(
         }
     }
 
-    let items: Vec<Value> = visible_groups
+    let mut items: Vec<Value> = visible_groups
         .into_iter()
         .map(|g| {
             let eff_bps = tenant
@@ -9741,6 +9801,14 @@ async fn user_group_status_monitor(
             })
         })
         .collect();
+    drop(guard);
+    if let Some(history) = monitor_reference_sample(&state, range_key, &items).await {
+        for item in &mut items {
+            if let Some(agg) = item["id"].as_str().and_then(|id| history.per_group.get(id)) {
+                add_monitor_reference(item, agg);
+            }
+        }
+    }
 
     Json(json!({ "range": range_key, "items": items })).into_response()
 }
@@ -9765,7 +9833,7 @@ async fn admin_channel_monitor(
         return r;
     }
     let (range, seconds) = monitor_range(query.range.as_deref());
-    let sample = match group_status_sample(&state, range, seconds).await {
+    let sample = match group_status_sample(&state, range, seconds, 10).await {
         Ok(sample) => sample,
         Err(err) => return error_to_http_response(&err, Protocol::OpenAiChat),
     };
@@ -9780,6 +9848,15 @@ async fn admin_channel_monitor(
         item["cache_hit_rate"] = json!(agg.filter(|agg| agg.hit_count > 0).map(|agg| agg.hit_sum / agg.hit_count as f64));
         item["avg_ttft_ms"] = json!(agg.and_then(|agg| agg.ttft_sum.checked_div(agg.ttft_cnt)));
         item["buckets"] = json!(monitor_buckets(&sample, agg));
+    }
+    if let Some(history) = monitor_reference_sample(&state, range, &items).await {
+        for item in &mut items {
+            let agg = item["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|id| history.per_node.get(&(id, is_self)));
+            if let Some(agg) = agg {
+                add_monitor_reference(item, agg);
+            }
+        }
     }
     Json(json!({ "items": items })).into_response()
 }

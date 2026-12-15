@@ -981,6 +981,12 @@ export interface UserKeyActivity {
 
 export type ChannelMonitorScope = 'platform' | 'self_accounts';
 
+export interface MonitorHistoricalReference {
+  cache_hit_rate?: number;
+  success_rate?: number;
+  avg_ttft_ms?: number;
+}
+
 export interface ChannelMonitorItem {
   id: string;
   name: string;
@@ -1012,6 +1018,7 @@ export interface ChannelMonitorItem {
   success_rate?: number | null;
   cache_hit_rate?: number | null;
   buckets?: GroupStatusBucket[];
+  historical_reference?: MonitorHistoricalReference;
 }
 
 export interface UsageDimensionItem {
@@ -1240,6 +1247,7 @@ export interface GroupStatusItem {
   avg_ttft_ms: number | null;
   sample_sufficient: boolean;
   buckets: GroupStatusBucket[];
+  historical_reference?: MonitorHistoricalReference;
 }
 
 export interface GroupStatusMonitorResponse {
