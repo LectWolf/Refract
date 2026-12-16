@@ -26,6 +26,7 @@ import {
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { PaymentOverview, paymentMethodLabel, paymentStatusLabel } from '../components/PaymentOverview';
 import { PrismLogo } from '../components/PrismLogo';
+import { RewardSettingsForm } from '../components/RewardSettingsForm';
 import { Dialog } from '../components/ui/Dialog';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
@@ -168,6 +169,7 @@ type SettingsSection =
   | 'passthrough'
   | 'upstream'
   | 'aff'
+  | 'rewards'
   | 'version';
 
 type AffAuditTab = 'invites' | 'commissions' | 'transfers';
@@ -200,6 +202,12 @@ const NAV_ITEMS: { key: SettingsSection; label: string; desc: string; icon: Reac
     label: '支付设置',
     desc: '支付策略 · 服务商管理',
     icon: <CreditCard className="h-4 w-4" />,
+  },
+  {
+    key: 'rewards',
+    label: '签到活动',
+    desc: '每日额度 · 注册邀请奖励',
+    icon: <Gift className="h-4 w-4" />,
   },
   {
     key: 'security',
@@ -2243,6 +2251,11 @@ export function SettingsPage({
         </Dialog>
 
         {/* 4. Security: Panel Rate Limiter & Request Rectifier */}
+        {section === 'rewards' && (
+          <RewardSettingsForm settings={settings?.site?.rewards} inviteEnabled={settings?.site?.aff_enabled}
+            onSaved={onRefresh} onNotify={onNotify} />
+        )}
+
         {section === 'security' && (
           <div className="space-y-5">
             <div className="surface-card space-y-5 rounded-2xl p-5 sm:p-6">

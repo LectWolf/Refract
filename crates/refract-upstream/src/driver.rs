@@ -240,6 +240,31 @@ pub struct UpstreamCall {
     pub raw_body: Bytes,
     pub extra_headers: Vec<(String, String)>,
     pub path_suffix: Option<String>,
+    pub receipt_hook: Option<ReceiptHook>,
+}
+
+type ReceiptFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type ReceiptCallback = dyn Fn(String) -> ReceiptFuture + Send + Sync;
+
+/// Called for every HTTP response, including a response the gateway will retry.
+#[derive(Clone)]
+pub struct ReceiptHook(pub Arc<ReceiptCallback>);
+
+impl ReceiptHook {
+    pub async fn observe(&self, response: &reqwest::Response) {
+        if crate::probe::is_a6_endpoint(response.url())
+            && let Some(id) = response.headers().get("x-oneapi-request-id").and_then(|value| value.to_str().ok())
+            && !id.is_empty() && id.len() <= 64 && !id.contains(',')
+        {
+            (self.0)(id.to_owned()).await;
+        }
+    }
+}
+
+impl std::fmt::Debug for ReceiptHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReceiptHook")
+    }
 }
 
 fn append_url_suffix(url: String, suffix: Option<&str>) -> String {
@@ -460,7 +485,7 @@ impl UpstreamDriver {
                 &url,
                 outbound_body,
                 call.extra_headers,
-                Some(Duration::from_secs(120)),
+                (Some(Duration::from_secs(120)), call.receipt_hook.as_ref()),
             )
             .await?;
 
@@ -582,7 +607,7 @@ impl UpstreamDriver {
             let resp = self
                 .send_with_auth_retry_timeout(
                     account, (call.ingress, call.upstream), &url, outbound_body, extra_headers,
-                    None,
+                    (None, call.receipt_hook.as_ref()),
                 )
                 .await?;
             let rate_limits = parse_rate_limit_headers(resp.headers());
@@ -761,7 +786,7 @@ impl UpstreamDriver {
                 &url,
                 outbound_body,
                 call.extra_headers,
-                Some(timeout),
+                (Some(timeout), call.receipt_hook.as_ref()),
             )
             .await?;
         let raw_resp = resp.bytes().await.map_err(|e| {
@@ -898,7 +923,7 @@ impl UpstreamDriver {
         url: &str,
         body: Bytes,
         extra_headers: Vec<(String, String)>,
-        timeout: Option<Duration>,
+        (timeout, receipt_hook): (Option<Duration>, Option<&ReceiptHook>),
     ) -> Result<reqwest::Response, CanonicalError> {
         let (ingress, upstream_protocol) = protocols;
         if account.public_only {
@@ -953,6 +978,9 @@ impl UpstreamDriver {
                 }
             })?;
 
+            if let Some(hook) = receipt_hook {
+                hook.observe(&resp).await;
+            }
             if resp.status().is_success() {
                 if let Some(rl) = parse_rate_limit_headers(resp.headers())
                     && let Ok(mut guard) = self.last_rate_limits.lock()

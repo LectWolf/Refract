@@ -15,6 +15,9 @@ use crate::{
 };
 use refract_ir::{ExecutionPath, NormalizedUsage, Protocol, RequestMetrics};
 
+#[path = "a6_cost.rs"]
+pub mod a6_cost;
+
 /// User-facing request performance & billing detail row.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct RequestLogItem {
@@ -109,7 +112,7 @@ macro_rules! request_event_columns {
                     output_tokens, reasoning_tokens, image_count, ttft_ms, total_duration_ms, \
                     error_kind, request_mode, reasoning_effort, upstream_status_code, \
                     upstream_error_message, upstream_error_detail, web_search_calls, cost_breakdown, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip"
+                    web_search_nano_cny, service_tier, is_self_account, client_ip, a6_cost_pending"
     };
 }
 pub(super) use request_event_columns;
@@ -150,6 +153,7 @@ pub(crate) struct LogRow {
     web_search_calls: i32,
     web_search_nano_cny: i64,
     cost_breakdown: Option<sqlx::types::Json<CostBreakdown>>,
+    a6_cost_pending: bool,
     service_tier: Option<String>,
     is_self_account: bool,
     client_ip: Option<String>,
@@ -209,6 +213,7 @@ pub(crate) async fn decode_request_events(
                     ttft_ms: r.ttft_ms.map(|v| v.max(0) as u64),
                     total_duration_ms: r.total_duration_ms.max(0) as u64,
                 },
+                a6_cost_pending: r.a6_cost_pending,
                 cost: r.cost_breakdown.map(|cost| cost.0).unwrap_or_else(|| CostBreakdown {
                     total_nano_cny: r.cost_nano_cny,
                     group_multiplier_bps: r.group_multiplier_bps.max(0) as u32,
@@ -234,6 +239,38 @@ pub(crate) async fn decode_request_events(
 }
 
 impl PgStore {
+    pub async fn reward_usage_totals(
+        &self,
+        keys: &[Uuid],
+        from: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<(i64, i64, i64, i64), CanonicalError> {
+        sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE ok),
+                    coalesce(sum(uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
+                        + cache_write_1h_tokens + output_tokens
+                        + CASE WHEN upstream_protocol = 'GeminiGenAi' THEN reasoning_tokens ELSE 0 END)
+                        FILTER (WHERE ok), 0)::bigint,
+                    coalesce(sum(upstream_cost_nano_cny), 0)::bigint,
+                    count(*) FILTER (WHERE a6_cost_pending)
+             FROM (
+                 SELECT *, status_code >= 200 AND status_code < 300 AND error_kind IS NULL AS ok
+                 FROM request_logs WHERE created_at >= $1 AND created_at < $2
+                     AND api_key_id = ANY($3) AND error_kind IS DISTINCT FROM 'RouteFailover'
+             ) AS reward_logs",
+        )
+        .bind(from).bind(until).bind(keys).fetch_one(self.pool()).await.map_err(pg_err)
+    }
+
+    pub async fn reward_qualifying_requests(&self, tenant: Uuid, start: DateTime<Utc>, limit: u32) -> Result<i64, CanonicalError> {
+        sqlx::query_scalar("SELECT count(DISTINCT id) FROM (
+            SELECT id FROM request_logs WHERE tenant_id=$1 AND created_at >= $2
+            AND status_code>=200 AND status_code<300 AND error_kind IS NULL AND cost_nano_cny>0
+            AND account_id IS NOT NULL AND NOT is_self_account LIMIT $3
+        ) AS eligible")
+            .bind(tenant).bind(start).bind(i64::from(limit)).fetch_one(self.pool()).await.map_err(pg_err)
+    }
+
     pub async fn overview_totals(
         &self,
         start: DateTime<Utc>,
@@ -781,6 +818,7 @@ impl PgStore {
         .map_err(pg_err)?;
 
         Ok(row.map(|r| ApiKeySnapshot {
+            reward_key: false,
             api_key_id: r.api_key_id,
             api_key_name: r.api_key_name,
             tenant_id: r.tenant_id,
@@ -866,7 +904,7 @@ impl LedgerSink for PgLedgerSink {
                     output_tokens, reasoning_tokens, image_count, cache_hit_rate, ttft_ms, total_duration_ms, \
                     tps, error_kind, request_mode, reasoning_effort, upstream_status_code, \
                     upstream_error_message, upstream_error_detail, web_search_calls, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown \
+                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown, a6_cost_pending \
                  ) VALUES ( \
                     $1, $2, $3, $4, $5, $6, $7, \
                     $8, $9, $10, $11, \
@@ -876,7 +914,8 @@ impl LedgerSink for PgLedgerSink {
                     $21, $22, $23, $24, $25, $26, \
                     $27, $28, $29, $30, $31, \
                     $32, $33, $34, \
-                    $35, $36, $37, $38, $39 \
+                    $35, $36, $37, $38, $39, \
+                    $40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1) \
                  ) ON CONFLICT DO NOTHING",
             )
             .bind(ev.request_id)
@@ -918,6 +957,7 @@ impl LedgerSink for PgLedgerSink {
             .bind(ev.is_self_account)
             .bind(&ev.client_ip)
             .bind(sqlx::types::Json(&ev.cost))
+            .bind(ev.a6_cost_pending)
             .execute(&mut *tx)
             .await
             .map_err(pg_err)?;

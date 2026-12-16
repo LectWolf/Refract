@@ -93,6 +93,8 @@ function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T
 const AffiliatePage = lazyPage(() => import('./pages/AffiliatePage').then((module) => ({ default: module.AffiliatePage })));
 const AnnouncementsPage = lazyPage(() => import('./pages/AnnouncementsPage').then((module) => ({ default: module.AnnouncementsPage })));
 const ApiKeysPage = lazyPage(() => import('./pages/ApiKeysPage').then((module) => ({ default: module.ApiKeysPage })));
+const RewardsPage = lazyPage(() => import('./pages/RewardsPage').then((module) => ({ default: module.RewardsPage })));
+const RewardReminder = lazy(() => import('./components/RewardReminder').then((module) => ({ default: module.RewardReminder })));
 const BalancePage = lazyPage(() => import('./pages/BalancePage').then((module) => ({ default: module.BalancePage })));
 const ChannelMonitorPage = lazyPage(() => import('./pages/ChannelMonitorPage').then((module) => ({ default: module.ChannelMonitorPage })));
 const ChannelsPage = lazyPage(() => import('./pages/ChannelsPage').then((module) => ({ default: module.ChannelsPage })));
@@ -155,6 +157,7 @@ type ViewKey =
   | 'studio'
   | 'billing'
   | 'aff'
+  | 'rewards'
   | 'groups'
   | 'channels'
   | 'monitor'
@@ -168,7 +171,7 @@ type ViewKey =
 const consolePageChunks = {
   overview: OverviewPage, usage: UsageRecordsPage, keys: ApiKeysPage,
   self_accounts: MyAccountsPage, models: ModelMarketplaceView, studio: StudioPage,
-  billing: BalancePage, aff: AffiliatePage, groups: GroupsPage, channels: ChannelsPage,
+  billing: BalancePage, aff: AffiliatePage, rewards: RewardsPage, groups: GroupsPage, channels: ChannelsPage,
   monitor: ChannelMonitorPage, pricing: PricingPage, proxies: ProxiesPage, users: UsersPage,
   redeem: RedeemPage, announcements: AnnouncementsPage, settings: SettingsPage,
 } satisfies Record<ViewKey, { preload: () => Promise<unknown> }>;
@@ -195,6 +198,7 @@ const consoleViews: Partial<Record<string, ViewKey>> = {
   '/portal/monitor': 'monitor',
   '/portal/billing': 'billing',
   '/portal/aff': 'aff',
+  '/portal/rewards': 'rewards',
   '/studio': 'studio',
   '/console/logs': 'usage',
   '/console/models': 'models',
@@ -273,6 +277,7 @@ export function App() {
   }, [systemDark]);
   const [authChecked, setAuthChecked] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [rewardClaimRevision, setRewardClaimRevision] = useState(0);
   const [hasTokenAccess, setHasTokenAccess] = useState(() => !getSessionToken() && Boolean(getAdminToken()));
   const startupAuth = useRef<Promise<Awaited<ReturnType<typeof getAuthMe>>> | null>(null);
 
@@ -810,6 +815,12 @@ export function App() {
             label: '邀请返利',
             icon: <Gift className="h-4 w-4" />,
           },
+          {
+            path: '/portal/rewards',
+            key: 'rewards',
+            label: '签到奖励',
+            icon: <Gift className="h-4 w-4" />,
+          },
         ],
       },
       {
@@ -1302,7 +1313,8 @@ export function App() {
                     onNotify={notify}
                   />
                 )}
-                {viewKey === 'keys' && <ApiKeysPage onNotify={notify} />}
+                {viewKey === 'keys' && <ApiKeysPage key={rewardClaimRevision} onNotify={notify} />}
+                {viewKey === 'rewards' && <RewardsPage onNotify={notify} onNavigate={navigate} />}
                 {viewKey === 'self_accounts' && <MyAccountsPage onNotify={notify} />}
                 {viewKey === 'models' && <ModelMarketplaceView compact onNotify={notify} />}
                 {viewKey === 'studio' && <StudioPage notify={notify} onNavigate={navigate} />}
@@ -1399,6 +1411,14 @@ export function App() {
           </main>
         </div>
       </div>
+
+      {currentUser && siteSettings?.rewards_enabled && viewKey !== 'rewards' && (
+        <Suspense fallback={null}>
+          <RewardReminder key={currentUser.id} userId={currentUser.id}
+            blocked={announcementsOpen || cmdOpen || mobileNavOpen}
+            onClaimed={() => setRewardClaimRevision((revision) => revision + 1)} onNotify={notify} />
+        </Suspense>
+      )}
 
       {/* Announcements History Dialog */}
       <Dialog

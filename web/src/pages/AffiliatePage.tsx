@@ -204,7 +204,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
           ) : (
             <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {data!.invites.map((inv) => (
-                <div key={inv.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-3 text-xs">
+                <div key={inv.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3.5 py-3 text-xs sm:px-5">
                   <div className="min-w-0 wrap-anywhere">
                     <div className="font-medium text-neutral-900 dark:text-neutral-100">
                       {inv.invitee_username}
@@ -213,7 +213,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
                       {inv.invitee_email || '未绑定邮箱'}
                     </div>
                   </div>
-                  <div className="font-mono-num text-[11px] text-neutral-400">
+                  <div className="font-mono-num whitespace-nowrap text-right text-[10px] text-neutral-400 sm:text-[11px]">
                     {new Date(inv.created_at).toLocaleString('zh-CN', { hour12: false })}
                   </div>
                 </div>
@@ -226,7 +226,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
           ) : (
             <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {data!.commissions.map((c) => (
-                <div key={c.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-3 text-xs">
+                <div key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3.5 py-3 text-xs sm:px-5">
                   <div className="min-w-0 wrap-anywhere">
                     <div className="font-medium text-neutral-900 dark:text-neutral-100">
                       来自 {c.invitee_username} 的充值返利
@@ -236,7 +236,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
                       {formatCnyShort(c.recharge_nano_cny)}
                     </div>
                   </div>
-                  <div className="text-right">
+                  <div className="text-right whitespace-nowrap">
                     <div className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
                       +{formatCnyShort(c.commission_nano_cny)}
                     </div>
@@ -253,8 +253,8 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
         ) : (
           <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
             {data!.transfers.map((tr) => (
-              <div key={tr.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-3 text-xs">
-                <div>
+              <div key={tr.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3.5 py-3 text-xs sm:px-5">
+                <div className="min-w-0 wrap-anywhere">
                   <div className="font-medium text-neutral-900 dark:text-neutral-100">
                     返利提取至消费余额
                   </div>
@@ -262,7 +262,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
                     转入后余额 {formatCnyShort(tr.balance_after_nano_cny)}
                   </div>
                 </div>
-                <div className="text-right">
+                <div className="text-right whitespace-nowrap">
                   <div className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
                     +{formatCnyShort(tr.amount_nano_cny)}
                   </div>

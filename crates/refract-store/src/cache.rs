@@ -20,6 +20,8 @@ fn default_routing_mode() -> String {
 pub struct ApiKeySnapshot {
     pub api_key_id: Uuid,
     #[serde(default)]
+    pub reward_key: bool,
+    #[serde(default)]
     pub api_key_name: String,
     pub tenant_id: Uuid,
     pub group_id: Uuid,
@@ -126,6 +128,7 @@ mod tests {
         let now = Instant::now();
         let key_hash = hash_secret("sk-refract-demo");
         let snap = ApiKeySnapshot {
+            reward_key: false,
             api_key_id: Uuid::now_v7(),
             api_key_name: "Demo Key".into(),
             tenant_id: Uuid::now_v7(),

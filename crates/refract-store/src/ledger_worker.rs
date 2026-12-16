@@ -32,6 +32,8 @@ pub struct RequestChargeEvent {
     pub cost: CostBreakdown,
     #[serde(default)]
     pub upstream_cost_nano_cny: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub a6_cost_pending: bool,
     #[serde(default)]
     pub profit_nano_cny: i64,
     pub error_kind: Option<String>,
@@ -284,6 +286,7 @@ mod tests {
                 ..CostBreakdown::default()
             },
             upstream_cost_nano_cny: 600,
+            a6_cost_pending: false,
             profit_nano_cny: 400,
             error_kind: None,
             request_mode: Some("sync".to_string()),

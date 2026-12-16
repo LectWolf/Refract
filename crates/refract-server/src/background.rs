@@ -335,6 +335,10 @@ pub fn spawn_balance_probe_loop(state: AppState) {
     });
 }
 
+pub fn spawn_a6_reconciliation_loop(state: AppState) {
+    crate::a6_reconciliation::spawn(state);
+}
+
 /// Periodically queries 5h/7d quota snapshots for enabled OAuth accounts (ChatGPT Codex & Claude),
 /// refreshing on startup/missing snapshot, after window resets expire, or every 5 minutes.
 pub fn spawn_oauth_quota_probe_loop(state: AppState) {

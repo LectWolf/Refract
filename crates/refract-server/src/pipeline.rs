@@ -2288,6 +2288,7 @@ fn failed_charge_event(
             },
             cost: CostBreakdown::default(),
             upstream_cost_nano_cny: 0,
+            a6_cost_pending: false,
             profit_nano_cny: 0,
             error_kind: Some(if account_id.is_some() {
                 request_log_error_kind(err, false)
@@ -2666,6 +2667,7 @@ async fn try_self_accounts_chat(
             let mut extra_headers = extra_headers.to_vec();
             forward_turn_state(&mut extra_headers, turn_state, &acc.id);
             let call = UpstreamCall {
+                receipt_hook: None,
                 ingress,
                 upstream: upstream_protocol,
                 execution_path,
@@ -2767,6 +2769,7 @@ async fn try_self_accounts_chat(
                                         metrics: report.metrics,
                                         cost: CostBreakdown::default(),
                                         upstream_cost_nano_cny: 0,
+                                        a6_cost_pending: false,
                                         profit_nano_cny: 0,
                                         error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
                                         request_mode: Some(request_mode_c),
@@ -2860,6 +2863,7 @@ async fn try_self_accounts_chat(
                                 metrics: outcome.metrics,
                                 cost: CostBreakdown::default(),
                                 upstream_cost_nano_cny: 0,
+                                a6_cost_pending: false,
                                 profit_nano_cny: 0,
                                 error_kind: None,
                                 request_mode: Some(request_mode.to_string()),
@@ -3132,10 +3136,9 @@ async fn execute_chat_request_inner(
     let signal = sticky_signal(client_headers, Some(&parsed), &model, sticky_key.as_deref());
     let cyber_keys = cyber_session_keys(key_snap.api_key_id, sticky_key.as_deref(), Some(&parsed));
     let req_img_meta = json_image_request_meta(&parsed);
-    let store = parsed["store"] != false;
+    let store = !key_snap.reward_key && parsed["store"] != false;
     let previous = parsed["previous_response_id"].as_str()
         .filter(|id| !id.trim().is_empty()).map(str::to_owned);
-    drop(parsed);
     let forwarded_headers = extract_forwarded_upstream_headers(client_headers, has_compaction_trigger);
     let turn_state = if ingress == Protocol::OpenAiResponses {
         resolve_turn_state(&state, &key_snap, client_headers).await
@@ -3166,6 +3169,26 @@ async fn execute_chat_request_inner(
         .await;
         return error_to_http_response(&e, ingress);
     }
+
+    let mut reward_hold = None;
+    let raw_body = if key_snap.reward_key {
+        if path_suffix.is_some() || has_compaction_trigger {
+            return error_to_http_response(
+                &CanonicalError::bad_request("签到专用 Key 请发送完整上下文进行对话"),
+                ingress,
+            );
+        }
+        match crate::rewards::reserve(&state, &key_snap, request_id, ingress, &mut parsed).await {
+            Ok(hold) => {
+                reward_hold = Some(hold);
+                Bytes::from(parsed.to_string())
+            }
+            Err(error) => return error_to_http_response(&error, ingress),
+        }
+    } else {
+        raw_body
+    };
+    drop(parsed);
 
     // 0.5 Cyber session block pre-check (LinkSyncx-style session quarantine).
     let (risk_cfg, rectifier_cfg) = {
@@ -3601,6 +3624,7 @@ async fn execute_chat_request_inner(
             acc_intercept_warmup,
             acc_blocked_betas,
             acc_responses_websocket,
+            a6_receipt,
         ) = {
             let guard = state.records.read().await;
             let rt = guard.runtimes.get(&decision.account_id).cloned();
@@ -3666,6 +3690,9 @@ async fn execute_chat_request_inner(
                 acc_rec.is_some_and(|a| a.intercept_warmup),
                 acc_rec.map(|a| a.blocked_betas.clone()).unwrap_or_default(),
                 acc_rec.is_some_and(|a| a.responses_websocket),
+                crate::a6_reconciliation::receipt_hook(
+                    &state, acc_rec, request_id, guard.subscription_cost_plans.contains_key(&decision.account_id),
+                ),
             )
         };
         let Some(runtime) = runtime else {
@@ -3694,7 +3721,7 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "模型不在渠道允许范围内");
             continue;
         }
-        if min_margin_bps > 0 {
+        if min_margin_bps > 0 && !key_snap.reward_key {
             let sell_bps = (i64::from(eff_group_bps) * i64::from(eff_user_bps)) / 10_000;
             let margin_bps = if sell_bps > 0 {
                 ((sell_bps - i64::from(cost_mult_bps)) * 10_000) / sell_bps
@@ -3787,8 +3814,10 @@ async fn execute_chat_request_inner(
         };
         let mut did_rectify = false;
         let mut pool_retries_done = 0u32;
+        let use_a6_cost = a6_receipt.is_some();
         for _pass in 0..max_passes {
             let call = UpstreamCall {
+                receipt_hook: a6_receipt.clone(),
                 ingress,
                 upstream: decision.upstream_protocol,
                 execution_path: decision.execution_path,
@@ -3801,7 +3830,7 @@ async fn execute_chat_request_inner(
                     None
                 },
             };
-            let upstream_websocket = websocket.filter(|_| acc_responses_websocket
+            let upstream_websocket = websocket.filter(|_| !key_snap.reward_key && !use_a6_cost && acc_responses_websocket
                 && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
                 && path_suffix.is_none() && stream);
             let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() {
@@ -3841,8 +3870,10 @@ async fn execute_chat_request_inner(
                         let redis_sticky_key_c = redis_sticky_key.clone();
                         let previous_binding_c = previous_binding.clone();
                         let observation = observation.take();
+                        let reward_hold = reward_hold.take();
 
                         tokio::spawn(async move {
+                            let _reward_hold = reward_hold;
                             let _keep_acc_conc = taken_conc_guard;
                             if let Ok(mut report) = audit_rx.await {
                                 finish_stream_protocol_observation(observation, &state_c, &report).await;
@@ -3887,7 +3918,7 @@ async fn execute_chat_request_inner(
                                         )
                                         .unwrap_or_else(|_| CostBreakdown::default())
                                 };
-                                let upstream_cost_nano = if has_err || monthly_cost {
+                                let upstream_cost_nano = if has_err || monthly_cost || use_a6_cost {
                                     0
                                 } else {
                                     platform_request_upstream_cost(
@@ -3924,6 +3955,7 @@ async fn execute_chat_request_inner(
                                         metrics: report.metrics,
                                         cost,
                                         upstream_cost_nano_cny: upstream_cost_nano,
+                                        a6_cost_pending: use_a6_cost,
                                         profit_nano_cny: profit_nano,
                                         error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
                                         request_mode: Some(request_mode_c),
@@ -3998,7 +4030,7 @@ async fn execute_chat_request_inner(
                                 eff_user_bps,
                             )
                             .unwrap_or_default();
-                        let upstream_cost_nano = if monthly_cost {
+                        let upstream_cost_nano = if monthly_cost || use_a6_cost {
                             0
                         } else {
                             platform_request_upstream_cost(
@@ -4045,6 +4077,7 @@ async fn execute_chat_request_inner(
                                 metrics: outcome.metrics,
                                 cost,
                                 upstream_cost_nano_cny: upstream_cost_nano,
+                                a6_cost_pending: use_a6_cost,
                                 profit_nano_cny: profit_nano,
                                 error_kind: None,
                                 request_mode: Some(request_mode.clone()),
@@ -4470,6 +4503,7 @@ impl ImageRequest {
             None => self.raw_body.clone(),
         };
         Ok(UpstreamCall {
+            receipt_hook: None,
             ingress,
             upstream,
             execution_path,
@@ -4576,6 +4610,7 @@ async fn try_self_accounts_image(
                         metrics: outcome.metrics,
                         cost: CostBreakdown::default(),
                         upstream_cost_nano_cny: 0,
+                        a6_cost_pending: false,
                         profit_nano_cny: 0,
                         error_kind: None,
                         request_mode: Some("image".to_string()),
@@ -4632,6 +4667,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
     request: ImageRequest,
     client_ip: Option<String>,
 ) -> Result<(Bytes, &'static str), CanonicalError> {
+    if key_snap.reward_key {
+        return Err(CanonicalError::bad_request("签到专用 Key 仅用于对话"));
+    }
     let _key_concurrency = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let model = request.model.clone();
 
@@ -4774,6 +4812,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
             acc_allowed_models,
             acc_conc_limit,
             grp_search_price_nano,
+            a6_receipt,
         ) = {
             let guard = state.records.read().await;
             let rt = guard.runtimes.get(&decision.account_id).cloned();
@@ -4802,6 +4841,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
                 acc_rec.and_then(|a| a.concurrency_limit),
                 grp_rec.and_then(|g| g.web_search_price_per_call_nano),
+                crate::a6_reconciliation::receipt_hook(
+                    &state, acc_rec, request_id, guard.subscription_cost_plans.contains_key(&decision.account_id),
+                ),
             )
         };
         let Some(runtime) = runtime else {
@@ -4844,7 +4886,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
-        let call = request.upstream_call(
+        let mut call = request.upstream_call(
             ingress,
             decision.upstream_protocol,
             decision.execution_path,
@@ -4852,6 +4894,8 @@ pub(crate) async fn execute_prepared_image_with_ip(
             edit_only,
             resolution_tier,
         ).await?;
+        let use_a6_cost = a6_receipt.is_some();
+        call.receipt_hook = a6_receipt;
 
         let call_started = Instant::now();
         let upstream_model_c = upstream_model.clone();
@@ -4881,7 +4925,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                         eff_user_bps,
                     )
                     .unwrap_or_default();
-                let upstream_cost_nano = if monthly_cost {
+                let upstream_cost_nano = if monthly_cost || use_a6_cost {
                     0
                 } else {
                     platform_request_upstream_cost(
@@ -4925,6 +4969,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                         metrics: outcome.metrics,
                         cost,
                         upstream_cost_nano_cny: upstream_cost_nano,
+                        a6_cost_pending: use_a6_cost,
                         profit_nano_cny: profit_nano,
                         error_kind: None,
                         request_mode: Some("image".to_string()),

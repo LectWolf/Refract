@@ -648,7 +648,7 @@ export function UsageRecordsPage({
 
         {/* Main Filter Row (matching Figure 2) */}
         <div
-          className={`grid grid-cols-1 gap-2.5 sm:grid-cols-2 ${
+          className={`grid grid-cols-2 gap-2.5 [&>*]:min-w-0 ${
             showAdminScopeCols ? 'lg:grid-cols-[1fr_1fr_1fr_1fr_auto]' : 'lg:grid-cols-[1fr_1fr_1fr_auto]'
           }`}
         >
@@ -712,7 +712,7 @@ export function UsageRecordsPage({
             />
           </div>
 
-          <div className="flex items-end gap-1.5">
+          <div className={`flex items-end gap-1.5 ${showAdminScopeCols ? 'col-span-2 lg:col-span-1' : ''}`}>
             <button
               type="button"
               onClick={() => setShowMoreFilters((v) => !v)}
@@ -743,7 +743,7 @@ export function UsageRecordsPage({
         {/* Expanded Detailed Filters Row */}
         {showMoreFilters && (
           <div
-            className={`grid grid-cols-1 gap-2.5 border-t border-dashed border-neutral-200/80 pt-3 sm:grid-cols-2 lg:grid-cols-6 dark:border-white/10`}
+            className="grid grid-cols-2 gap-2.5 border-t border-dashed border-neutral-200/80 pt-3 lg:grid-cols-6 dark:border-white/10 [&>*]:min-w-0"
           >
             {showAdminScopeCols && (
               <div>
@@ -868,10 +868,10 @@ export function UsageRecordsPage({
           <div className="font-mono-num mt-2 text-lg font-bold text-neutral-900 sm:text-2xl dark:text-neutral-50">
             {summary ? formatCompactTokens(summary.total_tokens) : '—'}
           </div>
-          {summary && <div className="font-mono-num mt-1 truncate text-[11px] text-neutral-400">
-            输入 {formatCompactTokens(summary.input_tokens)} · 输出{' '}
-            {formatCompactTokens(summary.output_tokens)} · 缓存{' '}
-            {formatCompactTokens(summary.cache_read_tokens)}
+          {summary && <div className="font-mono-num mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-neutral-400">
+            <span className="whitespace-nowrap">输入 {formatCompactTokens(summary.input_tokens)}</span>
+            <span className="whitespace-nowrap">输出 {formatCompactTokens(summary.output_tokens)}</span>
+            <span className="whitespace-nowrap">缓存 {formatCompactTokens(summary.cache_read_tokens)}</span>
           </div>}
         </div>
 
@@ -1279,7 +1279,7 @@ export function UsageRecordsPage({
                                       </span>
                                       {showAdminScopeCols && item.upstream_cost_nano_cny !== undefined && (
                                         <span className="text-[10px] text-neutral-400 dark:text-neutral-500">
-                                          成本 {formatCny(item.upstream_cost_nano_cny, 6)}
+                                          {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}
                                         </span>
                                       )}
                                     </>
@@ -1369,8 +1369,7 @@ export function UsageRecordsPage({
                                     <div className="flex justify-between">
                                       <span className="text-neutral-400">上游成本 / 毛利</span>
                                       <span className="font-mono-num">
-                                        {formatCny(item.upstream_cost_nano_cny, 6)} /{' '}
-                                        {formatCny(item.profit_nano_cny ?? 0, 6)}
+                                        {item.a6_cost_pending ? '待对账' : `${formatCny(item.upstream_cost_nano_cny, 6)} / ${formatCny(item.profit_nano_cny ?? 0, 6)}`}
                                       </span>
                                     </div>
                                   )}

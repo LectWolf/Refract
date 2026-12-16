@@ -81,7 +81,9 @@ export function OverviewPage({ overview: initialOverview, onNavigate, onOpenMode
         <KpiCard
           title="上游成本"
           value={overview ? `¥${Number(upstreamStr || 0).toFixed(4)}` : '—'}
-          sub={`含按量费用与包月成本 · 缓存命中 ${overview ? formatPercent(overview.avg_cache_hit_rate) : '—'}`}
+          sub={overview?.a6_cost_pending_requests
+            ? `A6 待对账 ${overview.a6_cost_pending_requests} 次 · 缓存命中 ${formatPercent(overview.avg_cache_hit_rate)}`
+            : `含按量费用与包月成本 · 缓存命中 ${overview ? formatPercent(overview.avg_cache_hit_rate) : '—'}`}
           icon={<Coins className="h-4 w-4 text-amber-500" />}
         />
         <KpiCard

@@ -124,7 +124,7 @@ interface Props {
   onNotify: (msg: string, variant?: 'success' | 'error' | 'info', action?: ToastAction) => void;
 }
 
-type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'command_code' | 'open_design' | 'custom';
+type BalancePreset = 'general' | 'deepseek' | 'kimi' | 'newapi' | 'sub2api' | 'a6api' | 'command_code' | 'open_design' | 'custom';
 type OAuthAddMethod = 'browser' | 'refresh_token' | 'token' | 'codex_json';
 
 const channelNameOrder = new Intl.Collator('en-US');
@@ -167,7 +167,8 @@ function ChannelGroupOverflow({ groups }: { groups: GroupConfig[] }) {
 function formatBalanceAmount(amount: number, currency?: string) {
   const magnitude = Math.abs(amount);
   const number = magnitude !== 0 && magnitude < 0.005 ? String(magnitude) : magnitude.toFixed(2);
-  return `${amount < 0 ? '-' : ''}${currency === 'USD' ? '$' : ''}${number}`;
+  const symbol = currency === 'USD' ? '$' : currency === 'CNY' ? '¥' : '';
+  return `${amount < 0 ? '-' : ''}${symbol}${number}`;
 }
 
 function ChannelBalance({ account }: { account: AccountAdminRecord }) {
@@ -274,6 +275,19 @@ function buildBalancePreset(preset: BalancePreset): BalanceProbeConfig {
         interval_secs: 300,
         low_balance_threshold: 1,
       };
+    case 'a6api':
+      return {
+        url_template: 'https://a6api.vip/api/user/self',
+        method: 'GET',
+        extra_headers: [],
+        used_path: 'data.used_quota',
+        remaining_path: 'data.quota',
+        unit_divisor: 1,
+        template: 'a6api',
+        interval_secs: 300,
+        low_balance_threshold: null,
+        follow_upstream_multiplier: false,
+      };
     case 'sub2api':
       return {
         url_template: '{{baseUrl}}/v1/usage',
@@ -308,6 +322,7 @@ function detectBalancePreset(cfg?: BalanceProbeConfig | null): BalancePreset {
   if (!cfg) return 'general';
   if (cfg.template === 'command_code') return 'command_code';
   if (cfg.template === 'open_design') return 'open_design';
+  if (cfg.template === 'a6api') return 'a6api';
   if (cfg.template === 'deepseek' || cfg.url_template.includes('/user/balance')) return 'deepseek';
   if (cfg.template === 'kimi' || cfg.url_template.includes('/users/me/balance')) return 'kimi';
   if (cfg.template === 'newapi' || cfg.url_template.includes('/api/user/self')) return 'newapi';
@@ -575,6 +590,7 @@ export function ChannelsPage({
   const [costModelRateDraft, setCostModelRateDraft] = useState('1.000');
   const [savingCostMul, setSavingCostMul] = useState(false);
   const costAccountId = costTarget?.id;
+  const a6CostTarget = accounts.some(row => row.account.id === costAccountId && row.a6_actual_cost);
 
   useEffect(() => {
     if (!costAccountId) return;
@@ -596,6 +612,7 @@ export function ChannelsPage({
   const [balUrl, setBalUrl] = useState('');
   const [balHeaders, setBalHeaders] = useState('');
   const [balControlKey, setBalControlKey] = useState('');
+  const [balA6UserId, setBalA6UserId] = useState('');
   const [balUsedPath, setBalUsedPath] = useState('');
   const [balLimitPath, setBalLimitPath] = useState('');
   const [balRemPath, setBalRemPath] = useState('');
@@ -1660,8 +1677,9 @@ export function ChannelsPage({
     ));
     setBalMethod(cfg.method || 'GET');
     setBalUrl(cfg.url_template || '');
-    setBalHeaders(preset === 'open_design' ? '' : formatHeaderLines(cfg.extra_headers));
+    setBalHeaders(preset === 'open_design' || preset === 'a6api' ? '' : formatHeaderLines(cfg.extra_headers));
     setBalControlKey('');
+    setBalA6UserId(cfg.extra_headers.find(([name]) => name.toLowerCase() === 'new-api-user')?.[1] ?? '');
     setBalUsedPath(cfg.used_path || '');
     setBalLimitPath(cfg.limit_path || '');
     setBalRemPath(cfg.remaining_path || '');
@@ -1677,6 +1695,7 @@ export function ChannelsPage({
   function applyBalPreset(next: BalancePreset) {
     cancelDesignAuthorization();
     setBalPreset(next);
+    setBalControlKey('');
     if (next === 'custom') return;
     const cfg = buildBalancePreset(next);
     setBalMethod(cfg.method);
@@ -1694,12 +1713,22 @@ export function ChannelsPage({
   }
 
   function buildBalancePayload(): BalanceProbeConfig {
-    const isProviderPreset = balPreset === 'open_design' || balPreset === 'command_code';
+    const isProviderPreset = balPreset === 'open_design' || balPreset === 'command_code' || balPreset === 'a6api';
     const controlKey = balControlKey.trim().replace(/^Bearer\s+/i, '');
     const interval = Number(balIntervalSecs);
     const threshold = balLowThreshold.trim() ? Number(balLowThreshold) : null;
     if (!Number.isSafeInteger(interval) || interval < 0) throw new Error('自动轮询间隔须为非负整数');
     if (threshold !== null && !Number.isFinite(threshold)) throw new Error('低余额阈值须为有效数字');
+    if (balPreset === 'a6api') {
+      const headers: [string, string][] = [['New-Api-User', balA6UserId.trim()]];
+      if (controlKey) headers.push(['Authorization', controlKey]);
+      return {
+        ...buildBalancePreset('a6api'),
+        extra_headers: headers,
+        interval_secs: interval,
+        low_balance_threshold: threshold,
+      };
+    }
     return {
       url_template: isProviderPreset ? buildBalancePreset(balPreset).url_template : balUrl.trim(),
       method: balMethod,
@@ -1719,6 +1748,9 @@ export function ChannelsPage({
 
   function validateBalancePayload(payload: BalanceProbeConfig) {
     if (!payload.url_template) throw new Error('请先填写请求 URL 模板');
+    if (payload.template === 'a6api' && !/^[1-9]\d*$/.test(balA6UserId.trim())) {
+      throw new Error('请填写 A6API 个人设置中的数字用户 ID');
+    }
     if (payload.template === 'open_design') {
       const auth = payload.extra_headers[0]?.[1];
       if (auth ? !/^Bearer vela_ctrl_\S+$/.test(auth) : !designAuthorized) {
@@ -2154,7 +2186,7 @@ export function ChannelsPage({
                       </td>
                       <td className="min-w-[220px] whitespace-normal px-3 py-3 align-middle">
                         <div className="flex items-center gap-1.5 font-mono-num text-[11px] font-medium text-neutral-800 dark:text-neutral-200">
-                          <span>{row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}</span>
+                          <span>{row.a6_actual_cost ? '上游实扣' : row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}</span>
                           {acc.balance_probe && (
                             <button
                               type="button"
@@ -2299,7 +2331,7 @@ export function ChannelsPage({
                       并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
                     </span>
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
-                      {row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
+                      {row.a6_actual_cost ? '上游实扣' : row.monthly_cost ? '包月' : formatMultiplier(acc.cost_multiplier_bps ?? 10000)}
                     </span>
                     {boundGroups.map((group) => <ChannelGroupBadge key={group.id} group={group} />)}
                     {boundGroups.length === 0 && <span className="text-neutral-500">未分组</span>}
@@ -3555,6 +3587,7 @@ export function ChannelsPage({
                 { value: 'kimi', label: 'Kimi' },
                 { value: 'newapi', label: 'NewAPI' },
                 { value: 'sub2api', label: 'Sub2API' },
+                { value: 'a6api', label: 'A6API' },
                 { value: 'open_design', label: 'Open Design' },
                 { value: 'custom', label: '自定义' },
               ]}
@@ -3587,6 +3620,19 @@ export function ChannelsPage({
                 <span>手动输入控制密钥</span>
                 <FormInput type="password" name="refract_open_design_control_key" placeholder={designAuthorized ? '留空沿用已保存密钥' : 'vela_ctrl_…'} value={balControlKey}
                   disabled={designAuthorizing} onChange={(event) => setBalControlKey(event.target.value)} className="input-field h-9 font-mono text-xs" />
+              </label>
+            </div>
+          ) : balPreset === 'a6api' ? (
+            <div className="grid gap-3 sm:grid-cols-[1fr_minmax(0,2fr)]">
+              <label className="block space-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+                <span>A6API 用户 ID</span>
+                <FormInput inputMode="numeric" value={balA6UserId} onChange={(event) => setBalA6UserId(event.target.value)} />
+              </label>
+              <label className="block space-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+                <span>A6API 系统访问令牌</span>
+                <FormInput type="password" name="refract_a6_system_token" value={balControlKey}
+                  placeholder={balTarget?.balance_probe?.template === 'a6api' ? '留空沿用已保存令牌' : '在 A6API 个人设置中获取'}
+                  onChange={(event) => setBalControlKey(event.target.value)} />
               </label>
             </div>
           ) : <>
@@ -3727,7 +3773,7 @@ export function ChannelsPage({
                     剩余 {formatBalanceAmount(balResult.remaining, balResult.currency)}
                   </span>
                 )}
-                {balResult.used != null && <span>已用：{balResult.used}</span>}
+                {balResult.used != null && <span>已用：{balPreset === 'a6api' ? formatBalanceAmount(balResult.used, balResult.currency) : balResult.used}</span>}
                 {balResult.limit != null && <span>总额：{balResult.limit}</span>}
                 {!balResult.unlimited && balResult.remaining == null && balResult.used == null && balResult.limit == null && (
                   <span className="text-neutral-500 dark:text-neutral-400">上游未返回余额</span>
@@ -3783,8 +3829,9 @@ export function ChannelsPage({
         maxWidthClass="max-w-lg"
       >
         {costLoadError && <p role="alert" className="text-xs text-rose-500">{costLoadError}</p>}
+        {a6CostTarget && <p className="text-sm text-neutral-600 dark:text-neutral-300">上游成本按 A6API 已结算的实际扣款自动回填。可在余额协议中管理 A6API 账户。</p>}
         {!costSettings && !costLoadError && <Loader2 className="mx-auto my-5 h-5 w-5 animate-spin text-neutral-400" />}
-        {costSettings && (
+        {!a6CostTarget && costSettings && (
           <SegmentedControl
             className="mb-4"
             size="sm"
@@ -3793,10 +3840,10 @@ export function ChannelsPage({
             options={[{ value: 'multiplier', label: '按倍率' }, { value: 'monthly', label: '包月成本' }]}
           />
         )}
-        {costSettings && costMode === 'monthly' && (
+        {!a6CostTarget && costSettings && costMode === 'monthly' && (
           <ChannelMonthlyCost settings={costSettings} saving={savingCostMul} onSave={handleSaveCostModal} onClose={() => setCostTarget(null)} />
         )}
-        {costTarget && costSettings && costMode === 'multiplier' &&
+        {!a6CostTarget && costTarget && costSettings && costMode === 'multiplier' &&
           (() => {
             const costModels = Array.from(
               new Set([
@@ -4393,16 +4440,16 @@ export function ChannelsPage({
                   </div>
                   <div className="flex flex-wrap gap-3 text-[11px]">
                     <span className="font-mono-num rounded-md bg-neutral-100 px-2.5 py-1 dark:bg-white/8">
-                      {detailItem.monthly_cost ? '包月成本' : `默认成本倍率 ${formatMultiplier(acc.cost_multiplier_bps ?? 10000)}`}
+                      {detailItem.a6_actual_cost ? 'A6API 实扣成本' : detailItem.monthly_cost ? '包月成本' : `默认成本倍率 ${formatMultiplier(acc.cost_multiplier_bps ?? 10000)}`}
                     </span>
-                    {acc.declared_multiplier_bps != null && (
+                    {!detailItem.a6_actual_cost && acc.declared_multiplier_bps != null && (
                       <span className="font-mono-num rounded-md bg-sky-500/10 px-2.5 py-1 text-sky-700 dark:text-sky-300">
                         上游声明倍率：{formatMultiplier(acc.declared_multiplier_bps)}
                       </span>
                     )}
                     <ChannelBalance account={acc} />
                   </div>
-                  {perModelEntries.length > 0 && (
+                  {!detailItem.a6_actual_cost && perModelEntries.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
                       {perModelEntries.map(([m, bps]) => (
                         <span

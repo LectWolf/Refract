@@ -183,6 +183,9 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/user/profile", get(user_profile))
         .route("/api/user/balance-alert", put(user_update_balance_alert))
         .route("/api/user/wallet-summary", get(user_wallet_summary))
+        .route("/api/user/rewards", get(user_rewards))
+        .route("/api/user/rewards/reminder", get(user_reward_reminder))
+        .route("/api/user/rewards/claim", post(user_claim_reward))
         .route("/api/user/keys", get(user_list_keys).post(user_create_key))
         .route("/api/user/keys/activity", get(user_key_activity))
         .route(
@@ -245,6 +248,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/subscription-costs", get(admin_list_subscription_costs).post(admin_save_subscription_cost))
         .route("/admin/accounts/{id}/cost-settings", get(admin_account_cost_settings).put(admin_save_account_cost_settings))
         .route("/admin/groups", get(admin_list_groups).post(admin_upsert_group))
+        .route("/admin/groups/{id}/reward-models", get(admin_reward_models))
         .route("/admin/groups/{id}/model-protocols", get(admin_group_model_protocols).post(admin_verify_group_model))
         .route("/admin/groups/reorder", post(admin_reorder_groups))
         .route("/admin/groups/{id}", delete(admin_delete_group))
@@ -353,6 +357,7 @@ pub fn build_app(state: AppState) -> Router {
             post(admin_refund_payment_order),
         )
         .route("/admin/settings", get(admin_get_settings))
+        .route("/admin/rewards/stats", get(admin_reward_stats))
         .route("/admin/system/version-check", get(admin_check_version))
         .route("/admin/settings/general", put(admin_set_general_settings))
         .route("/admin/settings/payment-providers/{id}", delete(admin_delete_payment_provider))
@@ -1912,6 +1917,12 @@ async fn handle_openai_responses_ws(
             Ok(k) => k,
             Err(resp) => return resp,
         };
+    if key_snap.reward_key {
+        return error_to_http_response(
+            &CanonicalError::bad_request("签到专用 Key 请使用 HTTP 对话接口"),
+            Protocol::OpenAiResponses,
+        );
+    }
     let client_ip = extract_client_ip(&headers, peer);
     ws.on_upgrade(move |socket| {
         run_openai_responses_ws_loop(state, key_snap, headers, client_ip, socket)
@@ -2586,6 +2597,12 @@ async fn handle_anthropic_count_tokens(
         .ok()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| "claude-sonnet-4-5".to_string());
+    if key_snap.reward_key {
+        if let Err(error) = check_key_policies(&key_snap, &req_model) {
+            return error_to_http_response(&error, Protocol::AnthropicMessages);
+        }
+        return Json(json!({"input_tokens": estimate_tokens_from_json(&body)})).into_response();
+    }
 
     let candidates = {
         let guard = state.records.read().await;
@@ -2645,6 +2662,12 @@ async fn handle_responses_input_tokens(
         .ok()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| "gpt-4o".to_string());
+    if key_snap.reward_key {
+        if let Err(error) = check_key_policies(&key_snap, &req_model) {
+            return error_to_http_response(&error, Protocol::OpenAiResponses);
+        }
+        return Json(json!({"object":"response.input_tokens","input_tokens":estimate_tokens_from_json(&body)})).into_response();
+    }
 
     let candidates = {
         let guard = state.records.read().await;
@@ -2708,6 +2731,12 @@ async fn handle_get_response_by_id(
             Ok(k) => k,
             Err(resp) => return resp,
         };
+    if key_snap.reward_key {
+        return error_to_http_response(
+            &CanonicalError::bad_request("签到专用 Key 使用无状态对话"),
+            Protocol::OpenAiResponses,
+        );
+    }
     let candidates = {
         let guard = state.records.read().await;
         select_aux_candidates(&guard, &key_snap, Protocol::OpenAiResponses, None)
@@ -2783,6 +2812,9 @@ async fn handle_openai_embeddings(
         Ok(k) => k,
         Err(resp) => return resp,
     };
+    if key_snap.reward_key {
+        return error_to_http_response(&CanonicalError::bad_request("签到专用 Key 仅用于对话"), Protocol::OpenAiChat);
+    }
     let _key_concurrency = crate::pipeline::KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let client_ip = extract_client_ip(&headers, peer);
     let model = serde_json::from_slice::<Value>(&body)
@@ -2836,6 +2868,8 @@ async fn handle_openai_embeddings(
     let started = std::time::Instant::now();
     let mut last_failure: Option<(u16, String)> = None;
     for acc in candidates.into_iter().take(4) {
+        let monthly = state.records.read().await.subscription_cost_plans.contains_key(&acc.id);
+        let a6_receipt = crate::a6_reconciliation::receipt_hook(&state, Some(&acc), req_id, monthly);
         let mapped_model = resolve_group_channel_mapping(&acc, &model, target)
             .or(target)
             .unwrap_or(&model);
@@ -2880,6 +2914,9 @@ async fn handle_openai_embeddings(
         let Ok(resp) = rb.send().await else {
             continue;
         };
+        if let Some(hook) = &a6_receipt {
+            hook.observe(&resp).await;
+        }
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -2935,6 +2972,7 @@ async fn handle_openai_embeddings(
                     key_snap.user_multiplier_bps,
                 )
                 .unwrap_or_default();
+            let profit_nano_cny = if a6_receipt.is_some() { cost.total_nano_cny } else { 0 };
             state
                 .enqueue_charge(RequestChargeEvent {
                     request_id: req_id,
@@ -2955,7 +2993,8 @@ async fn handle_openai_embeddings(
                     },
                     cost,
                     upstream_cost_nano_cny: 0,
-                    profit_nano_cny: 0,
+                    a6_cost_pending: a6_receipt.is_some(),
+                    profit_nano_cny,
                     error_kind: None,
                     request_mode: Some("embeddings".to_string()),
                     reasoning_effort: None,
@@ -3787,7 +3826,9 @@ async fn resolve_studio_session_tenant(
     if let Some(sess) = state.verify_session(&token).await {
         return Ok(sess.tenant_id);
     }
-    if let Ok(snap) = state.authenticate_api_key(&token).await {
+    if let Ok(snap) = state.authenticate_api_key(&token).await
+        && !snap.reward_key
+    {
         return Ok(snap.tenant_id);
     }
     let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "登录状态已失效，请重新登录");
@@ -3887,7 +3928,7 @@ async fn studio_create_job(
             guard
                 .api_keys
                 .values()
-                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active)
+                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active && !k.reward_key)
                 .max_by_key(|k| k.name == "创作工作台专用 Key")
                 .and_then(|k| k.raw_key.clone())
         };
@@ -4077,7 +4118,7 @@ async fn resolve_user_identity(
     if let Some(sess) = state.verify_session(&raw).await {
         let guard = state.records.read().await;
         if let Some(t) = guard.tenants.get(&sess.tenant_id) {
-            let matching_key = guard.api_keys.values().find(|k| k.tenant_id == t.id && !k.deleted);
+            let matching_key = guard.api_keys.values().find(|k| k.tenant_id == t.id && !k.deleted && !k.reward_key);
             let (api_key_id, api_key_name, group_id, group_slug, spent_nano_cny, quota_nano_cny) =
                 match matching_key {
                     Some(k) => (
@@ -4098,6 +4139,7 @@ async fn resolve_user_identity(
                     ),
                 };
             return Ok(refract_store::ApiKeySnapshot {
+                reward_key: false,
                 api_key_id,
                 api_key_name,
                 tenant_id: t.id,
@@ -4124,10 +4166,17 @@ async fn resolve_user_identity(
         let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "此操作需要控制台登录");
         return Err(error_to_http_response(&err, Protocol::OpenAiChat));
     }
-    state
+    let snapshot = state
         .authenticate_api_key(&raw)
         .await
-        .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))
+        .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))?;
+    if snapshot.reward_key {
+        return Err(error_to_http_response(
+            &CanonicalError::new(ErrorKind::Forbidden, 403, "此操作需要控制台登录"),
+            Protocol::OpenAiChat,
+        ));
+    }
+    Ok(snapshot)
 }
 
 #[derive(Deserialize)]
@@ -4303,6 +4352,63 @@ async fn user_update_balance_alert(
     Json(json!({"ok": true})).into_response()
 }
 
+async fn user_rewards(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
+        Ok(snap) => snap, Err(response) => return response,
+    };
+    let now = Utc::now();
+    let qualified = match crate::rewards::qualifying_requests(&state, snap.tenant_id, now).await {
+        Ok(count) => count, Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+    };
+    let guard = state.records.read().await;
+    ([(CACHE_CONTROL, "no-store")], Json(crate::rewards::view(&guard, snap.tenant_id, qualified, now))).into_response()
+}
+
+async fn user_reward_reminder(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
+        Ok(snap) => snap,
+        Err(response) => return response,
+    };
+    let now = Utc::now();
+    let qualified = match crate::rewards::qualifying_requests(&state, snap.tenant_id, now).await {
+        Ok(count) => count,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+    };
+    let guard = state.records.read().await;
+    let reminder = crate::rewards::reminder(&guard, snap.tenant_id, qualified, now);
+    ([(CACHE_CONTROL, "no-store")], Json(reminder)).into_response()
+}
+
+async fn admin_reward_stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    match crate::rewards::admin_stats(&state, Utc::now()).await {
+        Ok(stats) => ([(CACHE_CONTROL, "no-store")], Json(stats)).into_response(),
+        Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+    }
+}
+
+async fn user_claim_reward(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let snap = match resolve_console_snapshot(&state, &headers).await {
+        Ok(snap) => snap, Err(response) => return response,
+    };
+    let now = Utc::now();
+    let result = async {
+        let qualified = crate::rewards::qualifying_requests(&state, snap.tenant_id, now).await?;
+        let mut guard = state.records.write().await;
+        crate::rewards::claim(&mut guard, snap.tenant_id, qualified, now)?;
+        Ok::<_, CanonicalError>(crate::rewards::view(&guard, snap.tenant_id, qualified, now))
+    }.await;
+    match result {
+        Ok(view) => {
+            state.persist_site_state().await;
+            ([(CACHE_CONTROL, "no-store")], Json(view)).into_response()
+        }
+        Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+    }
+}
+
 async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let snap = match resolve_console_snapshot(&state, &headers).await {
         Ok(k) => k,
@@ -4321,12 +4427,13 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             json!({
                 "id": k.id,
                 "name": k.name,
+                "reward_key": k.reward_key,
                 "key_prefix": k.key_prefix,
                 "raw_key": k.raw_key,
-                "group_id": k.group_id,
-                "group_slug": k.group_slug,
+                "group_id": if k.reward_key { guard.site_settings.rewards.group_id.unwrap_or(k.group_id) } else { k.group_id },
+                "group_slug": if k.reward_key { guard.site_settings.rewards.group_id.and_then(|id| guard.groups.iter().find(|g| g.id == id.to_string())).map_or(k.group_slug.as_str(), |g| g.slug.as_str()) } else { k.group_slug.as_str() },
                 "routing_mode": k.routing_mode,
-                "allowed_models": k.allowed_models,
+                "allowed_models": if k.reward_key { guard.site_settings.rewards.models() } else { k.allowed_models.as_slice() },
                 "created_at": k.creation_time(),
                 "expires_at": k.expires_at,
                 "quota_nano_cny": k.quota_nano_cny,
@@ -4602,6 +4709,7 @@ async fn user_create_key(
     let key_hash = hash_secret(&raw_key);
     let key_prefix = format!("{}...{}", &raw_key[..6], &raw_key[raw_key.len() - 4..]);
     let rec = ApiKeyRecord {
+        reward_key: false,
         id: Uuid::now_v7(),
         tenant_id: snap.tenant_id,
         group_id,
@@ -4711,6 +4819,9 @@ async fn user_update_key(
     let mut updated_json: Option<Value> = None;
     for rec in guard.api_keys.values_mut() {
         if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.deleted {
+            if rec.reward_key {
+                return error_to_http_response(&CanonicalError::bad_request("签到专用 Key 的配置由签到活动管理"), Protocol::OpenAiChat);
+            }
             if let Some(n) = &req.name {
                 let clean = n.trim();
                 if clean.is_empty() {
@@ -4831,7 +4942,7 @@ async fn user_delete_key(
     let mut guard = state.records.write().await;
     let mut found = false;
     for rec in guard.api_keys.values_mut() {
-        if rec.id == id && rec.tenant_id == snap.tenant_id {
+        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.reward_key {
             rec.deleted = true;
             found = true;
             break;
@@ -4861,7 +4972,7 @@ async fn user_restore_key(
     let mut guard = state.records.write().await;
     let mut found = false;
     for rec in guard.api_keys.values_mut() {
-        if rec.id == id && rec.tenant_id == snap.tenant_id {
+        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.reward_key {
             rec.deleted = false;
             found = true;
             break;
@@ -4891,7 +5002,7 @@ async fn user_toggle_key(
     let mut guard = state.records.write().await;
     let mut updated_active = None;
     for rec in guard.api_keys.values_mut() {
-        if rec.id == id && rec.tenant_id == snap.tenant_id {
+        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.reward_key {
             rec.active = !rec.active;
             updated_active = Some(rec.active);
             break;
@@ -5410,7 +5521,10 @@ fn serialize_usage_row(
     labels: &UsageLabels,
     include_all: bool,
 ) -> Value {
-    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, &labels.groups);
+    let (gid, mut gname) = usage_group(&ev.group_id, ev.is_self_account, &labels.groups);
+    if labels.reward_keys.contains(&ev.api_key_id) {
+        gname = "签到奖励".to_string();
+    }
     let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
     let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
         "image"
@@ -5534,6 +5648,9 @@ fn serialize_usage_row(
             json!(ev.upstream_cost_nano_cny),
         );
         map.insert("profit_nano_cny".to_string(), json!(ev.profit_nano_cny));
+        if ev.a6_cost_pending {
+            map.insert("a6_cost_pending".to_string(), json!(true));
+        }
         if is_err {
             map.insert("upstream_status_code".to_string(), json!(
                 if ev.account_id.is_some() { ev.upstream_status_code } else { None }
@@ -5594,6 +5711,7 @@ struct UsageRollups {
 
 struct UsageLabels {
     groups: HashMap<String, String>,
+    reward_keys: HashSet<Uuid>,
     tenants: HashMap<String, (String, String)>,
     accounts: HashMap<String, String>,
     original_price_catalog: Option<refract_store::PricingCatalog>,
@@ -6106,6 +6224,9 @@ async fn user_usage(
             .collect();
         UsageLabels {
             groups: g,
+            reward_keys: guard.api_keys.values()
+                .filter(|key| key.reward_key && (include_all || key.tenant_id == snap.tenant_id))
+                .map(|key| key.id).collect(),
             tenants: t,
             accounts: a,
             price_groups: if original_price_catalog.is_some() { guard.groups.clone() } else { Vec::new() },
@@ -7337,6 +7458,9 @@ async fn admin_save_account_cost_settings(
     let Some(account) = guard.accounts.get_mut(&id).filter(|a| a.owner_tenant_id.is_none()) else {
         return bad("未找到该平台渠道");
     };
+    if state.pg.is_some() && crate::a6_reconciliation::uses_actual_cost(account) {
+        return bad("此渠道已使用 A6API 实扣成本，可在余额协议中管理");
+    }
     match req {
         SaveAccountCostSettings::Multiplier { cost_multiplier_bps, model_cost_multipliers_bps } => {
             account.cost_multiplier_bps = cost_multiplier_bps;
@@ -7626,6 +7750,10 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap, Query
     let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
     let step = chrono::Duration::hours(if daily { 24 } else { 1 });
     let first_bin = start.timestamp() - (start.timestamp() + i64::from(offset.local_minus_utc())).rem_euclid(step.num_seconds());
+    let a6_cost_pending_requests = match &state.pg {
+        Some(pg) => pg.pending_a6_request_count(start).await.ok(),
+        None => None,
+    };
     let mut bucket_start = DateTime::from_timestamp(first_bin, 0).unwrap();
     let cny = |nano: i64| nano as f64 / NANO_PER_CNY as f64;
     let ratio = |profit: i64, revenue: i64| if revenue > 0 {
@@ -7762,6 +7890,7 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap, Query
         "total_revenue_cny": summary["total_revenue_cny"],
         "total_upstream_cost_nano_cny": summary["total_upstream_cost_nano_cny"],
         "total_upstream_cost_cny": summary["total_upstream_cost_cny"],
+        "a6_cost_pending_requests": a6_cost_pending_requests,
         "total_profit_nano_cny": summary["total_profit_nano_cny"],
         "total_profit_cny": summary["total_profit_cny"],
         "profit_margin_pct": summary["profit_margin_pct"],
@@ -7792,6 +7921,20 @@ async fn admin_list_groups(State(state): State<AppState>, headers: HeaderMap) ->
     let guard = state.records.read().await;
     let mut items = guard.groups.clone();
     items.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+    Json(json!({ "items": items })).into_response()
+}
+
+async fn admin_reward_models(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    let catalog = state.cache.pricing_snapshot().await;
+    let guard = state.records.read().await;
+    let Some(group) = guard.groups.iter().find(|group| group.id == id && group.enabled) else {
+        return error_to_http_response(&CanonicalError::bad_request("签到分组当前不可用"), Protocol::OpenAiChat);
+    };
+    let items: Vec<_> = compute_group_available_models(group, &guard.accounts, &catalog)
+        .into_iter().filter(|model| crate::rewards::allows_reward_model(group, model)).collect();
     Json(json!({ "items": items })).into_response()
 }
 
@@ -8089,6 +8232,7 @@ async fn verify_group_model_upstream(
     }
 
     let mut call = refract_upstream::UpstreamCall {
+        receipt_hook: None,
         ingress: protocol, upstream: protocol, execution_path: ExecutionPath::FastPath,
         model: model.to_owned(), raw_body: Bytes::new(), extra_headers: Vec::new(), path_suffix: None,
     };
@@ -8517,12 +8661,15 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
         let mut acc_view = acc.clone();
         clear_expired_account_blocks_for_view(&mut acc_view, now_utc);
         acc_view.balance_probe = acc.balance_probe_config();
+        redact_a6_balance_token(&mut acc_view);
         acc_view.oauth_quota = acc_view
             .oauth_quota
             .as_ref()
             .map(|q| q.normalized_for_display(now_utc));
         items.push(json!({
             "account": acc_view,
+            "a6_actual_cost": state.pg.is_some() && crate::a6_reconciliation::uses_actual_cost(acc)
+                && !guard.subscription_cost_plans.contains_key(&acc.id),
             "health": health_label,
             "active_concurrency": state.active_account_conc(&acc.id),
             "effective_temp_unschedulable": acc_view.temp_unschedulable_until.is_some(),
@@ -8962,7 +9109,9 @@ async fn admin_upsert_account(
             refresh_new_account_metadata(bg_state, bg_id, need_fetch_models).await;
         });
     }
-    Json(rec).into_response()
+    let mut view = rec;
+    redact_a6_balance_token(&mut view);
+    Json(view).into_response()
 }
 
 async fn admin_delete_account(
@@ -9000,7 +9149,7 @@ async fn admin_restore_account(
         return r;
     }
     let mut guard = state.records.write().await;
-    let Some(acc) = guard.deleted_accounts.remove(&id) else {
+    let Some(mut acc) = guard.deleted_accounts.remove(&id) else {
         return error_to_http_response(
             &CanonicalError::bad_request("未找到可恢复的账户"),
             Protocol::OpenAiChat,
@@ -9029,6 +9178,7 @@ async fn admin_restore_account(
     state.router.upsert_account(slot);
     guard.runtimes.insert(id.clone(), runtime);
     guard.accounts.insert(id, acc.clone());
+    redact_a6_balance_token(&mut acc);
     Json(acc).into_response()
 }
 
@@ -9088,6 +9238,7 @@ async fn admin_duplicate_account(
     let mut guard = state.records.write().await;
     guard.runtimes.insert(new_id.clone(), runtime);
     guard.accounts.insert(new_id, copy.clone());
+    redact_a6_balance_token(&mut copy);
     Json(copy).into_response()
 }
 
@@ -9150,9 +9301,10 @@ async fn admin_export_accounts(
         guard.accounts.values().cloned().collect()
     };
     let mut items = Vec::with_capacity(accounts.len());
-    for acc in accounts {
+    for mut acc in accounts {
         let (_, gids) = normalize_account_groups(Some(acc.group_id.clone()), acc.group_ids.clone());
         let cred = state.creds.get(&acc.id).await;
+        redact_a6_balance_token(&mut acc);
         items.push(json!({
             "id": acc.id,
             "group_id": acc.group_id,
@@ -11998,6 +12150,7 @@ async fn admin_set_account_balance_probe(
         return r;
     }
     let mut guard = state.records.write().await;
+    let monthly = guard.subscription_cost_plans.contains_key(&id);
     let Some(rec) = guard.accounts.get_mut(&id) else {
         return error_to_http_response(
             &CanonicalError::bad_request("未找到该上游账户"),
@@ -12006,6 +12159,12 @@ async fn admin_set_account_balance_probe(
     };
     if rec.manages_command_code_balance() {
         return error_to_http_response(&CanonicalError::bad_request("Command Code 额度由渠道自动管理"), Protocol::OpenAiChat);
+    }
+    if cfg.as_ref().is_some_and(|cfg| cfg.template.as_deref() == Some("a6api"))
+        && (!rec.runtime.endpoint.base_url.parse().is_ok_and(|url| refract_upstream::probe::is_a6_endpoint(&url))
+            || rec.owner_tenant_id.is_some() || monthly)
+    {
+        return error_to_http_response(&CanonicalError::bad_request("A6API 实扣成本仅适用于未启用包月的 A6API 渠道"), Protocol::OpenAiChat);
     }
     let cfg = match cfg.map(|config| resolve_balance_probe_config(config, rec.balance_probe.as_ref())).transpose() {
         Ok(config) => config,
@@ -12027,7 +12186,17 @@ async fn admin_set_account_balance_probe(
         state.sync_account_constraints_to_router(&record);
     }
     state.persist_site_state().await;
+    let mut record = record;
+    redact_a6_balance_token(&mut record);
     Json(record).into_response()
+}
+
+fn redact_a6_balance_token(account: &mut AccountAdminRecord) {
+    if let Some(config) = account.balance_probe.as_mut()
+        && config.template.as_deref() == Some("a6api")
+    {
+        config.extra_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    }
 }
 
 fn resolve_balance_probe_config(
@@ -12035,6 +12204,30 @@ fn resolve_balance_probe_config(
     existing: Option<&BalanceProbeConfig>,
 ) -> Result<BalanceProbeConfig, CanonicalError> {
     use refract_upstream::open_design::control_key;
+
+    if proposed.template.as_deref() == Some("a6api") {
+        let mut config = balance_probe_preset("a6api").expect("A6API balance preset");
+        let saved = existing.filter(|cfg| cfg.template.as_deref() == Some("a6api"));
+        for name in ["Authorization", "New-Api-User"] {
+            let find = |cfg: &BalanceProbeConfig| cfg.extra_headers.iter()
+                .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
+                .map(|(_, value)| value.trim().to_owned());
+            if let Some(value) = find(&proposed).or_else(|| saved.and_then(find)) {
+                config.extra_headers.push((name.to_string(), value));
+            }
+        }
+        if config.extra_headers.len() != 2 {
+            return Err(CanonicalError::bad_request("请填写 A6API 系统访问令牌和用户 ID"));
+        }
+        if !config.extra_headers[1].1.bytes().all(|byte| byte.is_ascii_digit())
+            || !config.extra_headers[1].1.parse::<u64>().is_ok_and(|id| id > 0)
+        {
+            return Err(CanonicalError::bad_request("A6API 用户 ID 须为正整数"));
+        }
+        config.interval_secs = proposed.interval_secs;
+        config.low_balance_threshold = proposed.low_balance_threshold;
+        return Ok(config);
+    }
 
     if proposed.template.as_deref() != Some("open_design") {
         return Ok(proposed);
@@ -12197,13 +12390,14 @@ pub async fn probe_single_account_balance(
     id: &str,
     override_cfg: Option<BalanceProbeConfig>,
 ) -> Result<BalanceProbeResult, CanonicalError> {
-    let (runtime, saved_cfg, configured_cfg, managed) = {
+    let (runtime, saved_cfg, configured_cfg, managed, monthly, self_account) = {
         let guard = state.records.read().await;
         let rt = guard.runtimes.get(id).cloned();
         let account = guard.accounts.get(id);
         let saved = account.and_then(|a| a.balance_probe.clone());
         let configured = account.and_then(AccountAdminRecord::balance_probe_config);
-        (rt, saved, configured, account.is_some_and(AccountAdminRecord::manages_command_code_balance))
+        (rt, saved, configured, account.is_some_and(AccountAdminRecord::manages_command_code_balance),
+         guard.subscription_cost_plans.contains_key(id), account.is_some_and(|account| account.owner_tenant_id.is_some()))
     };
     let Some(runtime) = runtime else {
         return Err(CanonicalError::bad_request("未找到该上游账户"));
@@ -12212,18 +12406,29 @@ pub async fn probe_single_account_balance(
         Some(config) => resolve_balance_probe_config(config, saved_cfg.as_ref())?,
         None => configured_cfg.ok_or_else(|| CanonicalError::bad_request("该账户尚未配置余额查询模板"))?,
     };
-    let client = runtime.client(&state.clients).await?;
+    let client = if raw_cfg.template.as_deref() == Some("a6api") {
+        if monthly || self_account || !runtime.endpoint.base_url.parse().is_ok_and(|url| refract_upstream::probe::is_a6_endpoint(&url)) {
+            return Err(CanonicalError::bad_request("A6API 实扣成本仅适用于未启用包月的 A6API 平台渠道"));
+        }
+        state.clients.client_for_oauth(&runtime.proxy).await?
+    } else {
+        runtime.client(&state.clients).await?
+    };
     let (raw_api_key, raw_access_token) = match state.creds.get(id).await {
         Some(AccountCredential::ApiKey { key, .. }) => (Some(key), None),
         Some(AccountCredential::OAuth { state: st, .. }) => (None, Some(st.access_token)),
         None => (None, None),
     };
-    let cfg = apply_probe_template_vars(
-        raw_cfg.clone(),
-        &runtime.endpoint.base_url,
-        raw_api_key.as_deref(),
-        raw_access_token.as_deref(),
-    );
+    let cfg = if raw_cfg.template.as_deref() == Some("a6api") {
+        raw_cfg.clone()
+    } else {
+        apply_probe_template_vars(
+            raw_cfg.clone(),
+            &runtime.endpoint.base_url,
+            raw_api_key.as_deref(),
+            raw_access_token.as_deref(),
+        )
+    };
     if runtime.public_only && !matches!(cfg.template.as_deref(), Some("command_code" | "open_design")) {
         refract_upstream::proxy::validate_public_url(&refract_upstream::probe::render_probe_url(
             &cfg.url_template, runtime.endpoint.base_url.trim_end_matches('/'),
@@ -13284,6 +13489,7 @@ async fn admin_create_api_key(
     let key_hash = hash_secret(&raw_key);
     let key_prefix = format!("{}...{}", &raw_key[..6], &raw_key[raw_key.len() - 4..]);
     let rec = ApiKeyRecord {
+        reward_key: false,
         id: Uuid::now_v7(),
         tenant_id: req.tenant_id,
         group_id: req.group_id,
@@ -13602,6 +13808,7 @@ struct PaymentUpdateReq {
 
 #[derive(Deserialize)]
 struct UpdateGeneralSettingsReq {
+    rewards: Option<crate::rewards::RewardSettings>,
     site_name: Option<String>,
     site_title: Option<String>,
     site_subtitle: Option<String>,
@@ -13679,10 +13886,16 @@ fn valid_optional_public_url(value: &str) -> bool {
 async fn admin_set_general_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<UpdateGeneralSettingsReq>,
+    Json(mut req): Json<UpdateGeneralSettingsReq>,
 ) -> Response {
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
+    }
+    if let Some(rewards) = &mut req.rewards {
+        rewards.normalize();
+        if let Err(error) = rewards.validate(&state) {
+            return error_to_http_response(&error, Protocol::OpenAiChat);
+        }
     }
     if req.site_title.as_deref().is_some_and(|title| title.trim().chars().count() > 120 || title.chars().any(char::is_control)) {
         return error_to_http_response(&CanonicalError::bad_request("站点标题最多 120 个字符，请使用单行文本"), Protocol::OpenAiChat);
@@ -13745,6 +13958,9 @@ async fn admin_set_general_settings(
         }
         if let Some(en) = req.aff_enabled {
             s.aff_enabled = en;
+        }
+        if let Some(rewards) = req.rewards {
+            s.rewards = rewards;
         }
         if let Some(rate) = req.aff_rate_bps {
             s.aff_rate_bps = rate.min(10_000);
@@ -19328,6 +19544,7 @@ mod tests {
             metrics: refract_ir::RequestMetrics { ttft_ms: Some(200), total_duration_ms: 500 },
             cost: Default::default(),
             upstream_cost_nano_cny: 0,
+            a6_cost_pending: false,
             profit_nano_cny: 0,
             error_kind: None,
             request_mode: None,

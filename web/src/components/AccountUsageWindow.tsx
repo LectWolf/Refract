@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Clock, KeyRound, RefreshCw } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
+import { ProgressBar } from './ui/ProgressBar';
 import { formatCny, formatCompactTokens } from '../lib/format';
 import type { AccountQuotaWindowStats, AccountWithHealth, BalanceProbeResult, OAuthQuotaSnapshot } from '../lib/types';
 
@@ -108,7 +109,6 @@ function WindowRow({
   stale?: boolean;
 }) {
   const pct = Math.max(0, Math.round(utilization ?? 0));
-  const barWidth = `${Math.min(100, Math.max(0, utilization ?? 0))}%`;
   const barColor =
     pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-emerald-500';
   const pctColor =
@@ -147,9 +147,7 @@ function WindowRow({
           </span>
           {utilization != null && (
             <>
-              <span role="progressbar" aria-label={`${label} 额度使用率`} aria-valuenow={Math.min(pct, 100)} className="h-1.5 w-7 shrink-0 overflow-hidden rounded-full bg-neutral-200 dark:bg-white/10">
-                <span className={`block h-full transition-all duration-300 ${barColor}`} style={{ width: barWidth }} />
-              </span>
+              <ProgressBar label={`${label} 额度使用率`} value={utilization} className="w-7" fillClassName={barColor} />
               <span className={`w-6 shrink-0 text-right font-semibold ${pctColor}`}>
                 {pct > 999 ? '>999%' : utilization > 0 && utilization < 1 ? '<1%' : `${pct}%`}
               </span>

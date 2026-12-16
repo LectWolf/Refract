@@ -1,7 +1,7 @@
 use refract_server::{
     AppState, ServerConfig,
     background::{
-        spawn_balance_probe_loop, spawn_codex_version_sync_loop, spawn_failback_probe_loop,
+        spawn_a6_reconciliation_loop, spawn_balance_probe_loop, spawn_codex_version_sync_loop, spawn_failback_probe_loop,
         spawn_group_picker_cache_loop, spawn_low_balance_email_loop,
         spawn_log_partition_maintenance_loop, spawn_model_protocol_persistence_loop, spawn_oauth_persistence_loop,
         spawn_oauth_refresh_loop, spawn_oauth_quota_probe_loop,
@@ -46,6 +46,7 @@ async fn main() {
     spawn_log_partition_maintenance_loop(state.clone());
     spawn_upstream_rate_probe_loop(state.clone());
     spawn_balance_probe_loop(state.clone());
+    spawn_a6_reconciliation_loop(state.clone());
     spawn_low_balance_email_loop(state.clone());
     spawn_oauth_persistence_loop(state.clone());
     spawn_model_protocol_persistence_loop(state.clone());

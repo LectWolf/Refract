@@ -13,6 +13,14 @@ use crate::profile::{
     CODEX_ORIGINATOR, current_codex_client_version, current_codex_user_agent, is_codex_backend_url,
 };
 
+const A6_ACCOUNT_BALANCE_URL: &str = "https://a6api.vip/api/user/self";
+pub const A6_SITE_STATUS_URL: &str = "https://a6api.vip/api/status";
+
+pub fn is_a6_endpoint(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && matches!(url.host_str(), Some("a6api.vip" | "media.a6api.net"))
+        && url.port_or_known_default() == Some(443)
+}
+
 /// Template-driven upstream balance/usage probe (e.g. `{{baseUrl}}/v1/usage`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BalanceProbeConfig {
@@ -116,6 +124,20 @@ pub fn balance_probe_preset(template: &str) -> Option<BalanceProbeConfig> {
             interval_secs: 300,
             low_balance_threshold: Some(1.0),
             follow_upstream_multiplier: true,
+            authorized_email: None,
+        }),
+        "a6api" => Some(BalanceProbeConfig {
+            url_template: A6_ACCOUNT_BALANCE_URL.to_string(),
+            method: default_method(),
+            extra_headers: Vec::new(),
+            used_path: Some("data.used_quota".to_string()),
+            limit_path: None,
+            remaining_path: Some("data.quota".to_string()),
+            unit_divisor: 1.0,
+            template: Some("a6api".to_string()),
+            interval_secs: 300,
+            low_balance_threshold: None,
+            follow_upstream_multiplier: false,
             authorized_email: None,
         }),
         "sub2api" | "linksyncx" => Some(BalanceProbeConfig {
@@ -231,6 +253,9 @@ pub async fn execute_balance_probe(
     if cfg.template.as_deref() == Some("open_design") {
         return crate::open_design::probe(client, base_url, &cfg.extra_headers).await;
     }
+    if cfg.template.as_deref() == Some("a6api") {
+        return probe_a6_account_balance(client, &cfg.extra_headers).await;
+    }
     let base = base_url.trim_end_matches('/');
     let sub2api = matches!(cfg.template.as_deref(), Some("sub2api" | "linksyncx"));
     let mut url = render_probe_url(&cfg.url_template, base);
@@ -273,7 +298,6 @@ pub async fn execute_balance_probe(
     let raw: Value = serde_json::from_str(&raw_text).map_err(|e| {
         CanonicalError::codec(format!("balance probe returned non-JSON payload: {e}"))
     })?;
-
     let div = if cfg.unit_divisor == 0.0 {
         1.0
     } else {
@@ -334,6 +358,101 @@ pub async fn execute_balance_probe(
         subscription_expires_at: None,
         raw,
     })
+}
+
+async fn probe_a6_account_balance(
+    client: &reqwest::Client,
+    headers: &[(String, String)],
+) -> Result<BalanceProbeResult, CanonicalError> {
+    let header = |name: &str| {
+        headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim()).filter(|value| !value.is_empty())
+    };
+    let token = header("authorization")
+        .ok_or_else(|| CanonicalError::bad_request("请填写 A6API 系统访问令牌"))?;
+    let user_id = header("new-api-user")
+        .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|id| id > 0))
+        .ok_or_else(|| CanonicalError::bad_request("请填写 A6API 个人设置中的数字用户 ID"))?;
+    let fetch = |request: reqwest::RequestBuilder| async move {
+        let response = request.timeout(Duration::from_secs(15)).send().await
+            .map_err(|_| CanonicalError::codec("无法连接 A6API 余额接口"))?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, status, format!("A6API 余额查询失败（HTTP {status}）")));
+        }
+        response.json::<Value>().await.map_err(|_| CanonicalError::codec("A6API 余额接口返回格式异常"))
+    };
+    let (account, site) = tokio::try_join!(
+        fetch(client.get(A6_ACCOUNT_BALANCE_URL).header("Authorization", token).header("New-Api-User", user_id)),
+        fetch(client.get(A6_SITE_STATUS_URL)),
+    )?;
+    parse_a6_account_balance(&account, &site)
+}
+
+fn parse_a6_account_balance(account: &Value, site: &Value) -> Result<BalanceProbeResult, CanonicalError> {
+    let number = |root: &Value, path: &str| {
+        extract_json_number(root, path).filter(|value| value.is_finite())
+    };
+    let remaining_quota = number(account, "data.quota")
+        .filter(|_| account["success"] == true)
+        .ok_or_else(|| CanonicalError::codec("A6API 未返回账户余额，请核对系统访问令牌和用户 ID"))?;
+    let used_quota = number(account, "data.used_quota");
+    let (quota_per_unit, payment_fx_rate) = a6_quota_fx(site)?;
+    let to_cny = |quota: f64| {
+        let amount = quota / quota_per_unit * payment_fx_rate;
+        amount.is_finite().then_some(amount)
+    };
+    let remaining = to_cny(remaining_quota)
+        .ok_or_else(|| CanonicalError::codec("A6API 余额超出可换算范围"))?;
+    Ok(BalanceProbeResult {
+        used: used_quota.and_then(to_cny),
+        limit: None,
+        remaining: Some(remaining),
+        unlimited: false,
+        windows: Vec::new(),
+        currency: Some("CNY".into()),
+        window_error: None,
+        account_email: None,
+        subscription_period_end: None,
+        subscription_expires_at: None,
+        raw: serde_json::json!({
+            "quota": remaining_quota,
+            "used_quota": used_quota,
+            "quota_per_unit": quota_per_unit,
+            "payment_fx_rate_cny_per_usd": payment_fx_rate,
+        }),
+    })
+}
+
+pub fn a6_quota_fx(site: &Value) -> Result<(f64, f64), CanonicalError> {
+    let positive = |path| extract_json_number(site, path)
+        .filter(|value| site["success"] == true && value.is_finite() && *value > 0.0);
+    let quota = positive("data.quota_per_unit")
+        .ok_or_else(|| CanonicalError::codec("A6API 未返回有效的美元额度换算比例"))?;
+    let fx = positive("data.payment_fx_rate_cny_per_usd")
+        .ok_or_else(|| CanonicalError::codec("A6API 未返回有效的人民币支付汇率"))?;
+    Ok((quota, fx))
+}
+
+#[cfg(test)]
+#[test]
+fn a6_balance_converts_quota_to_cny_without_personal_data() {
+    let site = serde_json::json!({"success": true, "data": {
+        "quota_per_unit": 500000,
+        "payment_fx_rate_cny_per_usd": "6.6986",
+        "usd_exchange_rate": 7.3
+    }});
+    let account = serde_json::json!({"success": true, "data": {"quota": -250000, "used_quota": 500000, "email": "fixture@example.test"}});
+    let result = parse_a6_account_balance(&account, &site).unwrap();
+    assert_eq!(result.remaining, Some(-3.3493));
+    assert_eq!(result.used, Some(6.6986));
+    assert_eq!(result.currency.as_deref(), Some("CNY"));
+    assert!(result.raw.get("email").is_none());
+    let legacy_rate_only = serde_json::json!({"success": true, "data": {
+        "quota_per_unit": 500000,
+        "usd_exchange_rate": 7.3
+    }});
+    assert!(parse_a6_account_balance(&account, &legacy_rate_only).is_err());
 }
 
 pub const CONNECTION_TEST_OUTPUT_TOKENS: u32 = 32;

@@ -43,6 +43,9 @@ import type {
   SelfAccountUsageStats,
   SettingsData,
   SiteSettings,
+  RewardView,
+  RewardReminderData,
+  AdminRewardStats,
   SmtpSettings,
   StudioJobRecord,
   StudioJobRefImage,
@@ -430,6 +433,22 @@ export async function listUserKeys(): Promise<{
   return apiFetch('/api/user/keys', {}, 'user');
 }
 
+export function getUserRewards(signal?: AbortSignal): Promise<RewardView> {
+  return apiFetch('/api/user/rewards', { signal, cache: 'no-store' }, 'user');
+}
+
+export function getRewardReminder(signal: AbortSignal): Promise<RewardReminderData | null> {
+  return apiFetch('/api/user/rewards/reminder', { signal, cache: 'no-store' }, 'user');
+}
+
+export function getAdminRewardStats(signal: AbortSignal): Promise<AdminRewardStats> {
+  return apiFetch('/admin/rewards/stats', { signal, cache: 'no-store' });
+}
+
+export function claimUserReward(): Promise<RewardView> {
+  return apiFetch('/api/user/rewards/claim', { method: 'POST' }, 'user');
+}
+
 export async function listUserKeyActivity(concurrencyOnly = false): Promise<UserKeyActivity[]> {
   const response = await apiFetch<{ items: UserKeyActivity[] }>(`/api/user/keys/activity${concurrencyOnly ? '?concurrency_only=1' : ''}`, {}, 'user');
   return response.items;
@@ -631,6 +650,11 @@ export function saveAccountCostSettings(id: string, payload: SaveAccountCostSett
 export async function listGroups(): Promise<GroupConfig[]> {
   const res = await apiFetch<{ items: GroupConfig[] }>('/admin/groups');
   return res.items;
+}
+
+export async function listRewardModels(groupId: string, signal: AbortSignal): Promise<string[]> {
+  const response = await apiFetch<{ items: string[] }>(`/admin/groups/${encodeURIComponent(groupId)}/reward-models`, { signal });
+  return response.items;
 }
 
 export async function upsertGroup(payload: {

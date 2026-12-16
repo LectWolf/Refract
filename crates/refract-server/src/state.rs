@@ -1012,6 +1012,8 @@ pub struct SiteSettings {
     pub aff_rate_bps: u32,
     #[serde(default = "default_aff_cap")]
     pub aff_max_per_user_nano_cny: i64,
+    #[serde(default)]
+    pub(crate) rewards: crate::rewards::RewardSettings,
     #[serde(default = "default_true")]
     pub registration_enabled: bool,
     #[serde(default)]
@@ -1066,6 +1068,7 @@ impl Default for SiteSettings {
             aff_enabled: true,
             aff_rate_bps: default_aff_rate_bps(),
             aff_max_per_user_nano_cny: default_aff_cap(),
+            rewards: Default::default(),
             registration_enabled: true,
             email_verify_enabled: false,
             email_whitelist_enabled: false,
@@ -1123,6 +1126,7 @@ pub struct PublicSiteSettings {
     pub aff_enabled: bool,
     pub aff_rate_bps: u32,
     pub aff_max_per_user_nano_cny: i64,
+    pub rewards_enabled: bool,
     pub registration_enabled: bool,
     pub email_verify_enabled: bool,
     pub email_whitelist_enabled: bool,
@@ -1154,6 +1158,7 @@ impl From<&SiteSettings> for PublicSiteSettings {
             aff_enabled: s.aff_enabled,
             aff_rate_bps: s.aff_rate_bps,
             aff_max_per_user_nano_cny: s.aff_max_per_user_nano_cny,
+            rewards_enabled: s.rewards.enabled,
             registration_enabled: s.registration_enabled,
             email_verify_enabled: s.email_verify_enabled,
             email_whitelist_enabled: s.email_whitelist_enabled,
@@ -1183,6 +1188,7 @@ pub struct AdminSiteSettingsView {
     pub aff_enabled: bool,
     pub aff_rate_bps: u32,
     pub aff_max_per_user_nano_cny: i64,
+    pub(crate) rewards: crate::rewards::RewardSettings,
     pub registration_enabled: bool,
     pub email_verify_enabled: bool,
     pub email_whitelist_enabled: bool,
@@ -1250,6 +1256,7 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
             aff_enabled: s.aff_enabled,
             aff_rate_bps: s.aff_rate_bps,
             aff_max_per_user_nano_cny: s.aff_max_per_user_nano_cny,
+            rewards: s.rewards.clone(),
             registration_enabled: s.registration_enabled,
             email_verify_enabled: s.email_verify_enabled,
             email_whitelist_enabled: s.email_whitelist_enabled,
@@ -1475,6 +1482,8 @@ struct SitePersistBlob {
     #[serde(default)]
     payment_orders: Vec<PaymentOrderRecord>,
     #[serde(default)]
+    reward_wallets: HashMap<Uuid, crate::rewards::RewardWallet>,
+    #[serde(default)]
     subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
     #[serde(default)]
     subscription_cost_plans: HashMap<String, crate::subscription_cost::SubscriptionCostPlan>,
@@ -1686,6 +1695,8 @@ pub struct ApiKeyRecord {
     pub name: String,
     pub key_prefix: String,
     pub key_hash: String,
+    #[serde(default)]
+    pub reward_key: bool,
     pub quota_nano_cny: Option<i64>,
     pub spent_nano_cny: i64,
     pub concurrency_limit: Option<u32>,
@@ -1794,6 +1805,7 @@ pub struct LocalRuntimeRecords {
     pub aff_commissions: Vec<AffCommissionRecord>,
     pub aff_transfers: Vec<AffTransferRecord>,
     pub payment_orders: Vec<PaymentOrderRecord>,
+    pub(crate) reward_wallets: HashMap<Uuid, crate::rewards::RewardWallet>,
     pub(crate) subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
     pub(crate) subscription_cost_plans: HashMap<String, crate::subscription_cost::SubscriptionCostPlan>,
     pub error_passthrough_rules: Vec<ErrorPassthroughRule>,
@@ -1825,6 +1837,7 @@ impl Default for LocalRuntimeRecords {
             aff_commissions: Vec::new(),
             aff_transfers: Vec::new(),
             payment_orders: Vec::new(),
+            reward_wallets: HashMap::new(),
             subscription_costs: Vec::new(),
             subscription_cost_plans: HashMap::new(),
             error_passthrough_rules: Vec::new(),
@@ -1857,6 +1870,7 @@ pub struct AppState {
     model_protocols_dirty: Arc<AtomicBool>,
     account_inflight: Arc<std::sync::Mutex<HashMap<String, AccountConcurrency>>>,
     pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
+    pub(crate) reward_holds: crate::rewards::RewardHolds,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
     pub(crate) open_design_sessions: Arc<std::sync::Mutex<HashMap<String, OpenDesignDeviceSession>>>,
     pub email_verify_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
@@ -1995,6 +2009,7 @@ impl AppState {
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
+            reward_holds: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
@@ -2133,11 +2148,13 @@ impl AppState {
 
         if let Some(blob) = loaded_blob {
             records.site_settings = blob.site_settings;
+            records.site_settings.rewards.normalize();
             records.announcements = blob.announcements;
             records.aff_invites = blob.aff_invites;
             records.aff_commissions = blob.aff_commissions;
             records.aff_transfers = blob.aff_transfers;
             records.payment_orders = blob.payment_orders;
+            records.reward_wallets = blob.reward_wallets;
             records.subscription_costs = blob.subscription_costs;
             records.subscription_cost_plans = blob.subscription_cost_plans;
             if let Some(days) = blob.log_retention_days {
@@ -2304,6 +2321,7 @@ impl AppState {
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
+            reward_holds: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
@@ -2364,6 +2382,7 @@ impl AppState {
             aff_transfers: guard.aff_transfers.clone(),
             tenant_aff,
             payment_orders: guard.payment_orders.clone(),
+            reward_wallets: guard.reward_wallets.clone(),
             subscription_costs: guard.subscription_costs.clone(),
             subscription_cost_plans: guard.subscription_cost_plans.clone(),
             tenant_allow_self_accounts,
@@ -2524,7 +2543,8 @@ impl AppState {
             let eff_bps = matched_grp
                 .map(|g| resolve_user_group_multiplier_bps(tenant, g))
                 .unwrap_or(tenant.rate_multiplier_bps);
-            let snap = ApiKeySnapshot {
+            let mut snap = ApiKeySnapshot {
+                reward_key: rec.reward_key,
                 api_key_id: rec.id,
                 api_key_name: rec.name.clone(),
                 tenant_id: rec.tenant_id,
@@ -2544,6 +2564,25 @@ impl AppState {
                 allow_self_accounts: tenant.allow_self_accounts,
                 self_account_ids: rec.self_account_ids.clone(),
             };
+            if rec.reward_key {
+                let settings = &guard.site_settings.rewards;
+                let wallet = guard.reward_wallets.get(&tenant.id);
+                let group = settings.group_id.and_then(|id| guard.groups.iter().find(|group| group.id == id.to_string() && group.enabled));
+                let now = Utc::now();
+                let can_use = settings.active(now) || crate::rewards::has_daily_credit(wallet, now)
+                    || crate::rewards::has_invite_credit(wallet);
+                let Some(group) = group.filter(|_| can_use && snap.active && !settings.models().is_empty()) else {
+                    return Err(CanonicalError::new(ErrorKind::Forbidden, 403, "签到专用 Key 当前没有可用活动或邀请额度"));
+                };
+                snap.group_id = settings.group_id.expect("configured group");
+                snap.group_slug = group.slug.clone();
+                snap.group_multiplier_bps = 0;
+                snap.user_multiplier_bps = 10_000;
+                snap.allowed_models = settings.models().to_vec();
+                snap.routing_mode = "fixed_group".into();
+                snap.allow_self_accounts = false;
+                return Ok(snap);
+            }
             drop(guard);
             self.cache.put_api_key(key_hash, snap.clone(), now).await;
             return if snap.active {
@@ -2581,6 +2620,7 @@ impl AppState {
     }
 
     pub async fn enqueue_charge(&self, event: RequestChargeEvent) {
+        crate::rewards::settle(self, &event).await;
         if !event.is_self_account && event.cost.total_nano_cny != 0 {
             let mut guard = self.records.write().await;
             if let Some(t) = guard.tenants.get_mut(&event.tenant_id) {
@@ -3042,8 +3082,9 @@ impl AppState {
                 invitee_username: user.username.clone(),
                 invitee_email: user.email.clone(),
                 aff_code: code,
-                created_at: Utc::now(),
+                created_at: user.created_at,
             });
+            crate::rewards::grant_invite(&mut guard, inv_id, &user);
         }
 
         // Auto-issue a default API key bound to the first available group (or auto fallback if none).
@@ -3059,6 +3100,7 @@ impl AppState {
         guard.api_keys.insert(
             key_hash.clone(),
             ApiKeyRecord {
+                reward_key: false,
                 id: Uuid::now_v7(),
                 tenant_id,
                 group_id,
@@ -3718,6 +3760,7 @@ fn guard_insert_local_key(
     records.api_keys.insert(
         key_hash.clone(),
         ApiKeyRecord {
+            reward_key: false,
             id: Uuid::parse_str("01930000-0000-7000-8000-000000000201").unwrap(),
             tenant_id,
             group_id,

@@ -755,7 +755,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         maxWidthClass="max-w-lg"
       >
         <div className="space-y-4 text-xs">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-2 gap-2.5 sm:gap-3 [&>*]:min-w-0">
             <div>
               <label className="mb-1.5 block font-medium text-neutral-600 dark:text-neutral-300">
                 账号名称

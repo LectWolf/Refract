@@ -686,8 +686,8 @@ export function StudioPage({ notify }: Props) {
         const stored = getStudioApiKey();
         const { items } = await listUserKeys();
         if (!active) return;
-        const exactMatch = stored ? items.find((k) => k.active && k.raw_key === stored) : undefined;
-        const namedMatch = items.find((k) => k.active && k.raw_key && k.name === '创作工作台专用 Key');
+        const exactMatch = stored ? items.find((k) => !k.reward_key && k.active && k.raw_key === stored) : undefined;
+        const namedMatch = items.find((k) => !k.reward_key && k.active && k.raw_key && k.name === '创作工作台专用 Key');
         const verifiedKey = (exactMatch ?? namedMatch)?.raw_key ?? '';
         if (verifiedKey !== stored) setStudioApiKey(verifiedKey);
         setStudioKeyState(verifiedKey);

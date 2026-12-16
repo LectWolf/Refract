@@ -397,16 +397,16 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
   return (
     <div className="space-y-6">
       {/* Top KPI Strip */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-neutral-500 dark:text-neutral-400">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
+        <div className="surface-card min-w-0 rounded-2xl p-3 sm:p-5">
+          <div className="flex items-center justify-between gap-1 text-xs font-medium text-neutral-500 dark:text-neutral-400">
             <span>当前可用余额</span>
-            <Wallet className="h-4 w-4 text-emerald-500" />
+            <Wallet className="h-4 w-4 shrink-0 text-emerald-500" />
           </div>
-          <div className="font-mono-num mt-2.5 text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
+          <div className="font-mono-num mt-2 wrap-anywhere text-lg font-bold tracking-tight text-neutral-900 dark:text-neutral-50 sm:text-2xl">
             {profile ? `¥${Number(profile.balance_cny).toFixed(4)}` : '-'}
           </div>
-          <div className="mt-2.5 flex items-center justify-end text-[11px] text-neutral-400">
+          <div className="mt-1.5 flex items-center justify-end text-[11px] text-neutral-400">
             <button
               type="button"
               onClick={() => void loadData()}
@@ -418,43 +418,43 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
           </div>
         </div>
 
-        <div className="surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-neutral-500 dark:text-neutral-400">
+        <div className="surface-card min-w-0 rounded-2xl p-3 sm:p-5">
+          <div className="flex items-center justify-between gap-1 text-xs font-medium text-neutral-500 dark:text-neutral-400">
             <span>账号总并发上限</span>
-            <Layers className="h-4 w-4 text-sky-500" />
+            <Layers className="h-4 w-4 shrink-0 text-sky-500" />
           </div>
-          <div className="font-mono-num mt-2.5 text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
+          <div className="font-mono-num mt-2 wrap-anywhere text-lg font-bold tracking-tight text-neutral-900 dark:text-neutral-50 sm:text-2xl">
             {profile?.concurrency_limit !== undefined ? `${profile.concurrency_limit} 并发` : '-'}
           </div>
-          <div className="mt-2.5 text-[11px] text-neutral-400">
+          <div className="mt-1.5 text-[11px] text-neutral-400">
             {profile?.rpm_limit && profile.rpm_limit > 0
               ? `默认单密钥限流 ${profile.rpm_limit} RPM`
               : '全账号 API 密钥共享该并发上限'}
           </div>
         </div>
 
-        <div className="surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-neutral-500 dark:text-neutral-400">
+        <div className="surface-card min-w-0 rounded-2xl p-3 sm:p-5">
+          <div className="flex items-center justify-between gap-1 text-xs font-medium text-neutral-500 dark:text-neutral-400">
             <span>历史累计消费</span>
-            <TrendingUp className="h-4 w-4 text-amber-500" />
+            <TrendingUp className="h-4 w-4 shrink-0 text-amber-500" />
           </div>
-          <div className="font-mono-num mt-2.5 text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
+          <div className="font-mono-num mt-2 wrap-anywhere text-lg font-bold tracking-tight text-neutral-900 dark:text-neutral-50 sm:text-2xl">
             {profile ? formatCnyShort(profile.spent_nano_cny) : '-'}
           </div>
-          <div className="mt-2.5 text-[11px] text-neutral-400">
+          <div className="mt-1.5 wrap-anywhere text-[11px] text-neutral-400">
             近 7 天 {analytics ? formatCnyShort(analytics.summary.total_cost_nano_cny) : '¥0.00'}
           </div>
         </div>
 
-        <div className="surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-neutral-500 dark:text-neutral-400">
+        <div className="surface-card min-w-0 rounded-2xl p-3 sm:p-5">
+          <div className="flex items-center justify-between gap-1 text-xs font-medium text-neutral-500 dark:text-neutral-400">
             <span>缓存命中率与调用</span>
-            <Activity className="h-4 w-4 text-violet-500" />
+            <Activity className="h-4 w-4 shrink-0 text-violet-500" />
           </div>
-          <div className="font-mono-num mt-2.5 text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
+          <div className="font-mono-num mt-2 text-lg font-bold tracking-tight text-neutral-900 dark:text-neutral-50 sm:text-2xl">
             {analytics ? formatPercent(analytics.summary.avg_cache_hit_rate) : '0.0%'}
           </div>
-          <div className="mt-2.5 text-[11px] text-neutral-400">
+          <div className="mt-1.5 text-[11px] text-neutral-400">
             近 7 天 · {analytics?.summary.total_requests ?? 0} 次成功请求
           </div>
         </div>
@@ -463,7 +463,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
       {/* Recharge & Redeem Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Card 1: Redeem Code */}
-        <div className="surface-card flex flex-col justify-between rounded-2xl p-6 lg:col-span-5">
+        <div className="surface-card flex min-w-0 flex-col justify-between rounded-2xl p-4 sm:p-6 lg:col-span-5">
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
@@ -519,7 +519,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
         </div>
 
         {/* Card 2: Online Payment Recharge */}
-        <div className="surface-card flex flex-col justify-between rounded-2xl p-6 lg:col-span-7">
+        <div className="surface-card flex min-w-0 flex-col justify-between rounded-2xl p-4 sm:p-6 lg:col-span-7">
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
@@ -606,7 +606,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                 </div>
 
                 {/* Custom Amount + Submit */}
-                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
+                <div className="flex items-end gap-2.5">
                   <div className="min-w-0 flex-1">
                     <label className="mb-1.5 block text-[11px] text-neutral-500 dark:text-neutral-400">
                       充值金额 (CNY)
@@ -632,14 +632,14 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                     type="button"
                     disabled={creatingOrder}
                     onClick={() => void handleStartOnlinePay()}
-                    className="btn-primary font-mono-num h-10.5 w-full shrink-0 justify-center whitespace-nowrap px-5 text-xs font-semibold disabled:opacity-50 sm:w-auto"
+                    className="btn-primary font-mono-num h-10.5 shrink-0 justify-center whitespace-nowrap px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-5"
                   >
                     {creatingOrder ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <ProviderBrandIcon type={selectedProvider} size={16} />
                     )}
-                    <span>{creatingOrder ? '创建订单...' : `确认支付 ${topupDisplay}`}</span>
+                    <span>{creatingOrder ? '创建订单…' : '确认支付'}{!creatingOrder && <span className="hidden sm:inline"> {topupDisplay}</span>}</span>
                   </button>
                 </div>
 
@@ -658,7 +658,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
         </div>
       </div>
 
-      <section className="surface-card space-y-3 rounded-2xl p-5 sm:p-6">
+      <section className="surface-card space-y-3 rounded-2xl p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-neutral-50">
             <Bell className="h-4 w-4 text-emerald-500" />
@@ -666,8 +666,8 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
           </h3>
           <Switch size="sm" label="余额邮件提醒" checked={alertEnabled} onChange={setAlertEnabled} disabled={!profile || savingAlert} />
         </div>
-        <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); void saveBalanceAlert(); }}>
-          <label className="min-w-0 text-xs text-neutral-600 dark:text-neutral-300">
+        <form className="flex items-end gap-2.5 sm:gap-3" onSubmit={(event) => { event.preventDefault(); void saveBalanceAlert(); }}>
+          <label className="min-w-0 flex-1 text-xs text-neutral-600 sm:max-w-48 dark:text-neutral-300">
             低于此金额时提醒（元）
             <FormInput
               className="input-field mt-1.5 h-9 w-full max-w-48 text-xs"
@@ -677,7 +677,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
               disabled={!alertEnabled || !profile || savingAlert}
             />
           </label>
-          <button type="submit" disabled={!profile || savingAlert} className="btn-secondary h-9 px-3 text-xs">
+          <button type="submit" disabled={!profile || savingAlert} className="btn-secondary h-9 shrink-0 px-3 text-xs">
             {savingAlert ? '保存中…' : '保存提醒'}
           </button>
         </form>

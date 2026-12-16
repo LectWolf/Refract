@@ -367,6 +367,7 @@ export interface AntigravityUsageSnapshot {
 
 export interface AccountWithHealth {
   monthly_cost?: boolean;
+  a6_actual_cost?: boolean;
   account: AccountAdminRecord;
   health: AccountHealth;
   active_concurrency?: number;
@@ -599,6 +600,7 @@ export interface ChargeLogItem {
   cost_nano_cny: number;
   cost_cny?: string;
   upstream_cost_nano_cny?: number;
+  a6_cost_pending?: boolean;
   upstream_cost_cny?: string;
   profit_nano_cny?: number;
   profit_cny?: string;
@@ -656,6 +658,7 @@ export interface OverviewData {
   total_revenue_nano_cny?: number;
   total_revenue_cny?: string;
   total_upstream_cost_nano_cny?: number;
+  a6_cost_pending_requests?: number | null;
   total_upstream_cost_cny?: string;
   total_profit_nano_cny?: number;
   total_profit_cny?: string;
@@ -814,6 +817,54 @@ export interface UpstreamProbeRuntimeStatus {
   results: UpstreamProbeAccountResult[];
 }
 
+export interface RewardSettings {
+  enabled: boolean;
+  group_id: string | null;
+  models: string[];
+  starts_on: string | null;
+  qualifying_requests: number;
+  daily_tokens: number;
+  daily_requests: number | null;
+  invite_tokens: number;
+}
+
+export interface RewardReminderData {
+  day: string;
+  tokens: number;
+  requests: number | null;
+}
+
+export interface AdminRewardStats {
+  day: string;
+  claimed_users: number;
+  successful_requests: number;
+  used_tokens: number;
+  upstream_cost_nano_cny: number;
+  pending_a6_requests: number;
+}
+
+export interface RewardView {
+  settings: RewardSettings;
+  active: boolean;
+  claimed: boolean;
+  period: { number: number; starts_on: string; ends_on: string } | null;
+  qualified_requests: number;
+  daily_remaining: number;
+  daily_tokens_total: number | null;
+  daily_requests_total: number | null;
+  daily_requests_remaining: number | null;
+  invite_remaining: number;
+  invite_count: number;
+  invite_tokens_earned: number;
+  invites: { id: string; name: string; tokens: number; granted_at: string }[];
+  key_id: string | null;
+  key_prefix: string | null;
+  raw_key: string | null;
+  aff_code: string | null;
+  primary_api_url: string;
+  group_name: string | null;
+}
+
 export interface SiteSettings {
   site_name: string;
   site_title?: string;
@@ -826,6 +877,8 @@ export interface SiteSettings {
   aff_enabled: boolean;
   aff_rate_bps: number;
   aff_max_per_user_nano_cny: number;
+  rewards?: RewardSettings;
+  rewards_enabled?: boolean;
   registration_enabled?: boolean;
   email_verify_enabled?: boolean;
   email_whitelist_enabled?: boolean;
@@ -955,6 +1008,7 @@ export interface UserApiKeyItem {
   id: string;
   created_at?: string | null;
   name: string;
+  reward_key?: boolean;
   key_prefix: string;
   raw_key?: string | null;
   group_id: string;
@@ -1070,6 +1124,7 @@ export interface UsageHeatmapCell {
 }
 
 export interface UsageRecordItem {
+  a6_cost_pending?: boolean;
   original_price_display?: OriginalPriceDisplay | null;
   id: string;
   created_at: string;

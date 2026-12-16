@@ -61,6 +61,7 @@ async fn interrupted_stream_fails_over_only_before_output() {
         device: refract_upstream::transport::DeviceProfile::default(),
     };
     let call = || UpstreamCall {
+        receipt_hook: None,
         ingress: Protocol::OpenAiChat,
         upstream: Protocol::OpenAiChat,
         execution_path: ExecutionPath::FastPath,
@@ -144,6 +145,7 @@ async fn driver_maps_503_api_error_for_pre_first_byte_failover() {
         .send_chat_stream(
             &runtime,
             UpstreamCall {
+                receipt_hook: None,
                 ingress: Protocol::AnthropicMessages,
                 upstream: Protocol::AnthropicMessages,
                 execution_path: ExecutionPath::FastPath,
@@ -225,6 +227,7 @@ async fn driver_executes_fast_path_and_cross_protocol_ir_path_streams() {
         .send_chat_stream(
             &runtime,
             UpstreamCall {
+                receipt_hook: None,
                 ingress: Protocol::OpenAiChat,
                 upstream: Protocol::OpenAiChat,
                 execution_path: ExecutionPath::FastPath,
@@ -258,6 +261,7 @@ async fn driver_executes_fast_path_and_cross_protocol_ir_path_streams() {
         .send_chat_stream(
             &runtime,
             UpstreamCall {
+                receipt_hook: None,
                 ingress: Protocol::AnthropicMessages,
                 upstream: Protocol::OpenAiChat,
                 execution_path: ExecutionPath::IrPath,
@@ -385,6 +389,7 @@ async fn antigravity_non_stream_uses_v1internal_envelope_and_unwraps_response() 
         .send_chat_non_stream(
             &runtime,
             UpstreamCall {
+                receipt_hook: None,
                 ingress: Protocol::GeminiGenAi,
                 upstream: Protocol::GeminiGenAi,
                 execution_path: ExecutionPath::FastPath,
@@ -448,6 +453,7 @@ async fn antigravity_stream_targets_sse_action_and_strips_envelope() {
         .send_chat_stream(
             &runtime,
             UpstreamCall {
+                receipt_hook: None,
                 ingress: Protocol::GeminiGenAi,
                 upstream: Protocol::GeminiGenAi,
                 execution_path: ExecutionPath::FastPath,
@@ -533,6 +539,7 @@ async fn device_identity_is_applied_to_upstream_requests() {
         },
     };
     let call = UpstreamCall {
+        receipt_hook: None,
         ingress: Protocol::OpenAiResponses,
         upstream: Protocol::OpenAiResponses,
         execution_path: ExecutionPath::FastPath,
