@@ -438,7 +438,16 @@ export function getUserRewards(signal?: AbortSignal): Promise<RewardView> {
 }
 
 export function getRewardReminder(signal: AbortSignal): Promise<RewardReminderData | null> {
-  return apiFetch('/api/user/rewards/reminder', { signal, cache: 'no-store' }, 'user');
+  return apiFetch('/api/user/rewards/reminder', { signal, cache: 'no-store' }, 'user', async (response) => {
+    const reminder: Partial<RewardReminderData> | null = await response.json();
+    if (!reminder) return null;
+
+    const { day, tokens, requests = null } = reminder;
+    if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+    if (typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens <= 0) return null;
+    if (requests !== null && (!Number.isSafeInteger(requests) || requests <= 0)) return null;
+    return { day, tokens, requests };
+  });
 }
 
 export function getAdminRewardStats(signal: AbortSignal): Promise<AdminRewardStats> {
