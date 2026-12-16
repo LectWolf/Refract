@@ -12161,10 +12161,11 @@ async fn admin_set_account_balance_probe(
         return error_to_http_response(&CanonicalError::bad_request("Command Code 额度由渠道自动管理"), Protocol::OpenAiChat);
     }
     if cfg.as_ref().is_some_and(|cfg| cfg.template.as_deref() == Some("a6api"))
-        && (!rec.runtime.endpoint.base_url.parse().is_ok_and(|url| refract_upstream::probe::is_a6_endpoint(&url))
-            || rec.owner_tenant_id.is_some() || monthly)
+        && let Err(error) = validate_a6_balance_channel(
+            &rec.runtime.endpoint.base_url, rec.owner_tenant_id.is_some(), monthly,
+        )
     {
-        return error_to_http_response(&CanonicalError::bad_request("A6API 实扣成本仅适用于未启用包月的 A6API 渠道"), Protocol::OpenAiChat);
+        return error_to_http_response(&error, Protocol::OpenAiChat);
     }
     let cfg = match cfg.map(|config| resolve_balance_probe_config(config, rec.balance_probe.as_ref())).transpose() {
         Ok(config) => config,
@@ -12189,6 +12190,23 @@ async fn admin_set_account_balance_probe(
     let mut record = record;
     redact_a6_balance_token(&mut record);
     Json(record).into_response()
+}
+
+fn validate_a6_balance_channel(
+    base_url: &str,
+    self_account: bool,
+    monthly: bool,
+) -> Result<(), CanonicalError> {
+    if !base_url.parse().is_ok_and(|url| refract_upstream::probe::is_a6_endpoint(&url)) {
+        return Err(CanonicalError::bad_request("A6API 余额协议需要使用 A6API 官方 HTTPS 接入地址"));
+    }
+    if self_account {
+        return Err(CanonicalError::bad_request("A6API 余额协议仅支持平台渠道"));
+    }
+    if monthly {
+        return Err(CanonicalError::bad_request("该渠道已启用包月成本，与 A6API 实扣成本冲突"));
+    }
+    Ok(())
 }
 
 fn redact_a6_balance_token(account: &mut AccountAdminRecord) {
@@ -12407,9 +12425,7 @@ pub async fn probe_single_account_balance(
         None => configured_cfg.ok_or_else(|| CanonicalError::bad_request("该账户尚未配置余额查询模板"))?,
     };
     let client = if raw_cfg.template.as_deref() == Some("a6api") {
-        if monthly || self_account || !runtime.endpoint.base_url.parse().is_ok_and(|url| refract_upstream::probe::is_a6_endpoint(&url)) {
-            return Err(CanonicalError::bad_request("A6API 实扣成本仅适用于未启用包月的 A6API 平台渠道"));
-        }
+        validate_a6_balance_channel(&runtime.endpoint.base_url, self_account, monthly)?;
         state.clients.client_for_oauth(&runtime.proxy).await?
     } else {
         runtime.client(&state.clients).await?

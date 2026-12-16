@@ -17,7 +17,11 @@ const A6_ACCOUNT_BALANCE_URL: &str = "https://a6api.vip/api/user/self";
 pub const A6_SITE_STATUS_URL: &str = "https://a6api.vip/api/status";
 
 pub fn is_a6_endpoint(url: &reqwest::Url) -> bool {
-    url.scheme() == "https" && matches!(url.host_str(), Some("a6api.vip" | "media.a6api.net"))
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("a6api.vip" | "a6api.cc" | "a6api666.top" | "cf.a6api.net" | "media.a6api.net")
+        )
         && url.port_or_known_default() == Some(443)
 }
 
@@ -689,6 +693,27 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn recognizes_a6_https_endpoints_on_official_hosts() {
+        for url in [
+            "https://a6api.vip/v1",
+            "https://a6api.cc/v1",
+            "https://a6api666.top/v1",
+            "https://cf.a6api.net:443/v1",
+            "https://media.a6api.net/v1",
+        ] {
+            assert!(is_a6_endpoint(&url.parse().unwrap()), "{url}");
+        }
+        for url in [
+            "http://a6api666.top/v1",
+            "https://a6api666.top:8443/v1",
+            "https://a6api666.top.example.test/v1",
+            "https://a6api.vip@example.test/v1",
+        ] {
+            assert!(!is_a6_endpoint(&url.parse().unwrap()), "{url}");
+        }
+    }
 
     #[test]
     fn renders_base_url_template_and_extracts_nested_json_numbers() {

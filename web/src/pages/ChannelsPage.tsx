@@ -3579,6 +3579,7 @@ export function ChannelsPage({
             <span className="text-[11px] font-medium text-neutral-500">快捷协议模板</span>
             <SegmentedControl
               size="sm"
+              className="max-w-full flex-wrap"
               value={balPreset}
               onChange={(v) => applyBalPreset(v as BalancePreset)}
               options={[
@@ -3623,16 +3624,17 @@ export function ChannelsPage({
               </label>
             </div>
           ) : balPreset === 'a6api' ? (
-            <div className="grid gap-3 sm:grid-cols-[1fr_minmax(0,2fr)]">
-              <label className="block space-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+              <label className="flex min-w-0 flex-col gap-1.5 text-xs text-neutral-500 dark:text-neutral-400">
                 <span>A6API 用户 ID</span>
-                <FormInput inputMode="numeric" value={balA6UserId} onChange={(event) => setBalA6UserId(event.target.value)} />
+                <FormInput name="refract_a6_user_id" inputMode="numeric" value={balA6UserId}
+                  onChange={(event) => setBalA6UserId(event.target.value)} className="input-field h-9 font-mono text-xs" />
               </label>
-              <label className="block space-y-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+              <label className="flex min-w-0 flex-col gap-1.5 text-xs text-neutral-500 dark:text-neutral-400">
                 <span>A6API 系统访问令牌</span>
                 <FormInput type="password" name="refract_a6_system_token" value={balControlKey}
                   placeholder={balTarget?.balance_probe?.template === 'a6api' ? '留空沿用已保存令牌' : '在 A6API 个人设置中获取'}
-                  onChange={(event) => setBalControlKey(event.target.value)} />
+                  onChange={(event) => setBalControlKey(event.target.value)} className="input-field h-9 font-mono text-xs" />
               </label>
             </div>
           ) : <>

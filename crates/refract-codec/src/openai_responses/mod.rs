@@ -832,8 +832,15 @@ impl OpenAiResponsesStreamDecoder {
                                 })?);
                             }
                         }
-                        "response.completed" | "response.incomplete" => {
+                        "response.completed" | "response.done" | "response.incomplete" => {
+                            if self.sm.is_finished() {
+                                continue;
+                            }
                             let resp = val.get("response").unwrap_or(&val);
+                            if let Some(err) = parse_json_error_payload(resp) {
+                                out.extend(self.sm.push(IrStreamEvent::Error(err))?);
+                                continue;
+                            }
                             self.web_search_calls = self.web_search_calls.saturating_add(
                                 count_responses_output_web_searches(
                                     resp.get("output").and_then(Value::as_array),
@@ -1238,8 +1245,12 @@ impl OpenAiResponsesTap {
                                 self.summary.usage.web_search_calls.max(self.web_search_calls);
                         }
                     }
-                    "response.completed" | "response.incomplete" => {
+                    "response.completed" | "response.done" | "response.incomplete" => {
                         let resp = val.get("response").unwrap_or(&val);
+                        if let Some(err) = parse_json_error_payload(resp) {
+                            self.summary.error = Some(err);
+                            continue;
+                        }
                         self.web_search_calls = self.web_search_calls.saturating_add(
                             count_responses_output_web_searches(
                                 resp.get("output").and_then(Value::as_array),
@@ -1654,6 +1665,25 @@ fn count_responses_output_web_searches(
 #[cfg(test)]
 mod web_search_tests {
     use super::*;
+
+    #[test]
+    fn responses_done_preserves_usage_for_passthrough_and_conversion() {
+        let event = b"event: response.done\ndata: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":20}}}\n\n";
+        let mut tap = Box::new(OpenAiResponsesTap::default());
+        tap.on_chunk(event);
+        let usage = tap.finish().usage;
+        assert_eq!(usage.uncached_input_tokens, 120);
+        assert_eq!(usage.output_tokens, 20);
+
+        let mut decoder = OpenAiResponsesCodec.new_stream_decoder();
+        let events = decoder.feed(event).unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            IrStreamEvent::UsageUpdate { usage, .. }
+                if usage.uncached_input_tokens == 120 && usage.output_tokens == 20
+        )));
+        let duplicate = String::from_utf8_lossy(event).replace("response.done", "response.completed");
+        assert!(decoder.feed(duplicate.as_bytes()).unwrap().is_empty());
+    }
 
     #[test]
     fn responses_tap_and_decode_deduplicate_web_search_calls() {

@@ -1140,6 +1140,10 @@ fn normalize_responses_tool_messages(body: &mut serde_json::Map<String, Value>) 
     changed
 }
 
+fn client_cancelled_stream() -> CanonicalError {
+    CanonicalError::new(ErrorKind::StreamInterrupted, 499, "client cancelled the response stream")
+}
+
 fn async_stream_fast_path(
     started: Instant,
     mut upstream: impl Stream<Item = Result<Bytes, CanonicalError>> + Unpin + Send + 'static,
@@ -1153,6 +1157,7 @@ fn async_stream_fast_path(
         let mut barrier = FirstByteBarrier::PreFirstByte;
         let mut ttft_ms = None;
         let mut terminal_error = None;
+        let mut client_cancelled = false;
 
         while let Some(item) = upstream.next().await {
             match item {
@@ -1164,6 +1169,7 @@ fn async_stream_fast_path(
                     barrier.commit();
                     tap.on_chunk(&chunk);
                     if tx.send(Ok(chunk)).await.is_err() {
+                        client_cancelled = true;
                         break;
                     }
                 }
@@ -1185,7 +1191,9 @@ fn async_stream_fast_path(
             },
             stop_reason: summary.stop_reason,
             warnings,
-            terminal_error: terminal_error.or(summary.error),
+            terminal_error: terminal_error.or(summary.error).or_else(|| {
+                (client_cancelled && summary.stop_reason.is_none()).then(client_cancelled_stream)
+            }),
             barrier,
             rate_limits,
         });
@@ -1322,6 +1330,9 @@ async fn emit_ir_events(
                     barrier.commit();
                 }
                 if tx.send(Ok(bytes)).await.is_err() {
+                    if stop_reason.is_none() && terminal_error.is_none() {
+                        *terminal_error = Some(client_cancelled_stream());
+                    }
                     return false;
                 }
             }
@@ -1410,6 +1421,23 @@ pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disconnected_responses_stream_is_not_logged_as_zero_usage_success() {
+        let (send_chunk, receive_chunk) = oneshot::channel();
+        let (audit_tx, audit_rx) = oneshot::channel();
+        let upstream = Box::pin(futures_util::stream::once(async move {
+            Ok(receive_chunk.await.unwrap())
+        }));
+        let response = async_stream_fast_path(
+            Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
+            Vec::new(), None, audit_tx,
+        );
+        drop(response);
+        send_chunk.send(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"text\"}\n\n")).unwrap();
+        let report = audit_rx.await.unwrap();
+        assert_eq!(report.terminal_error.unwrap().http_status, 499);
+    }
 
     #[tokio::test]
     async fn codex_http_compression_uses_the_final_body_and_matches_only_the_official_endpoint() {
