@@ -19148,6 +19148,19 @@ async fn user_probe_account_usage(
     probe_account_usage_inner(state, id).await
 }
 
+fn saved_codex_service_tier(
+    requested: Option<&str>,
+    existing: Option<&AccountAdminRecord>,
+) -> Result<Option<refract_ir::OpenAiServiceTier>, CanonicalError> {
+    match requested.map(str::trim) {
+        None => Ok(existing.and_then(|account| account.runtime.endpoint.codex_service_tier)),
+        Some("") => Ok(None),
+        Some(value) => refract_ir::OpenAiServiceTier::from_request(value)
+            .map(Some)
+            .ok_or_else(|| CanonicalError::bad_request("OAuth 服务档位须为跟随请求、Fast 或 Ultra Fast")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     async fn console_auth(state: &crate::state::AppState) -> String {
@@ -20646,18 +20659,5 @@ mod tests {
                 assert_eq!(entry["delta_nano_cny"], 1_000_000_000);
             }
         }
-    }
-}
-
-fn saved_codex_service_tier(
-    requested: Option<&str>,
-    existing: Option<&AccountAdminRecord>,
-) -> Result<Option<refract_ir::OpenAiServiceTier>, CanonicalError> {
-    match requested.map(str::trim) {
-        None => Ok(existing.and_then(|account| account.runtime.endpoint.codex_service_tier)),
-        Some("") => Ok(None),
-        Some(value) => refract_ir::OpenAiServiceTier::from_request(value)
-            .map(Some)
-            .ok_or_else(|| CanonicalError::bad_request("OAuth 服务档位须为跟随请求、Fast 或 Ultra Fast")),
     }
 }
