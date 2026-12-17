@@ -334,7 +334,7 @@ impl PgStore {
         sqlx::query_scalar(
             "SELECT COALESCE(SUM(cost_nano_cny), 0)::bigint
              FROM request_logs WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
-                AND status_code < 400 AND error_kind IS NULL",
+                AND error_kind IS DISTINCT FROM 'RouteFailover'",
         )
         .bind(tenant)
         .bind(from)
@@ -653,6 +653,10 @@ impl PgStore {
                 .get("priority_tier_multiplier_bps")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok());
+            let ultrafast_tier_multiplier_bps = price_config
+                .get("ultrafast_tier_multiplier_bps")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
             let flex_tier_multiplier_bps = price_config
                 .get("flex_tier_multiplier_bps")
                 .and_then(serde_json::Value::as_u64)
@@ -677,6 +681,7 @@ impl PgStore {
                     context_tiers,
                     web_search_price_per_call_nano,
                     priority_tier_multiplier_bps,
+                    ultrafast_tier_multiplier_bps,
                     flex_tier_multiplier_bps,
                 });
             }
@@ -700,6 +705,9 @@ impl PgStore {
             }
             if let Some(multiplier) = rule.priority_tier_multiplier_bps {
                 obj.insert("priority_tier_multiplier_bps".into(), multiplier.into());
+            }
+            if let Some(multiplier) = rule.ultrafast_tier_multiplier_bps {
+                obj.insert("ultrafast_tier_multiplier_bps".into(), multiplier.into());
             }
             if let Some(multiplier) = rule.flex_tier_multiplier_bps {
                 obj.insert("flex_tier_multiplier_bps".into(), multiplier.into());

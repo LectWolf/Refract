@@ -7,6 +7,12 @@ import type {
   AccountTestResult,
   AccountUsageStats,
   AccountWithHealth,
+  AccountTransferImpact,
+  FingerprintCatalog,
+  FingerprintMonitor,
+  FingerprintReview,
+  FingerprintSettings,
+  UserSelfAccount,
   AdminAffOverview,
   AdminPaymentOrderItem,
   AnnouncementRecord,
@@ -747,6 +753,36 @@ export async function upsertAccount(payload: Record<string, unknown>): Promise<A
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function getAccountTransferImpact(id: string) {
+  return apiFetch<AccountTransferImpact>(`/admin/accounts/${encodeURIComponent(id)}/assignment`);
+}
+
+export async function assignSelfAccount(id: string, ownerTenantId: string, memberTenantIds: string[], transferPreview?: string): Promise<void> {
+  await apiFetch(`/admin/accounts/${encodeURIComponent(id)}/assignment`, {
+    method: 'PUT',
+    body: JSON.stringify({ owner_tenant_id: ownerTenantId, member_tenant_ids: memberTenantIds, transfer_preview: transferPreview }),
+  });
+}
+
+export function getFingerprintCatalog(signal?: AbortSignal) {
+  return apiFetch<FingerprintCatalog>('/api/user/fingerprint/catalog', { signal }, 'user');
+}
+
+export function scoreFingerprint(expected: string, outputs: { text: string; expected_count: number }[], signal?: AbortSignal) {
+  return apiFetch<FingerprintReview>('/api/user/fingerprint/score', {
+    method: 'POST', body: JSON.stringify({ expected, outputs }), signal,
+  }, 'user');
+}
+
+export function updateFingerprintMonitor(
+  id: string, self: boolean, action: 'enable' | 'disable' | 'recover', settings?: FingerprintSettings,
+) {
+  return apiFetch<{ monitor: FingerprintMonitor | null }>(
+    `${self ? '/api/user' : '/admin'}/accounts/${encodeURIComponent(id)}/fingerprint-monitor`,
+    { method: 'PUT', body: JSON.stringify({ action, settings }) }, self ? 'user' : 'admin',
+  );
 }
 
 export async function deleteAccount(id: string): Promise<void> {
@@ -2175,8 +2211,8 @@ export async function refundAdminPaymentOrder(
   });
 }
 
-export async function listUserSelfAccounts(): Promise<AccountWithHealth[]> {
-  const res = await apiFetch<{ items: AccountWithHealth[] }>('/api/user/accounts', {}, 'user');
+export async function listUserSelfAccounts(): Promise<UserSelfAccount[]> {
+  const res = await apiFetch<{ items: UserSelfAccount[] }>('/api/user/accounts', {}, 'user');
   return res.items || [];
 }
 

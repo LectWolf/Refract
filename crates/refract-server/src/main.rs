@@ -47,6 +47,7 @@ async fn main() {
     spawn_upstream_rate_probe_loop(state.clone());
     spawn_balance_probe_loop(state.clone());
     spawn_a6_reconciliation_loop(state.clone());
+    refract_server::background::spawn_fingerprint_monitor_loop(state.clone());
     spawn_low_balance_email_loop(state.clone());
     spawn_oauth_persistence_loop(state.clone());
     spawn_model_protocol_persistence_loop(state.clone());

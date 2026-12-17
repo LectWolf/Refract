@@ -205,6 +205,18 @@ pub(crate) fn grant_invite(
     }
 }
 
+pub(crate) fn available_group(records: &LocalRuntimeRecords) -> Result<&refract_router::GroupConfig, CanonicalError> {
+    let group_id = records.site_settings.rewards.group_id.map(|id| id.to_string());
+    let group = group_id.as_ref().and_then(|id| records.groups.iter().find(|group| &group.id == id));
+    let message = match group {
+        Some(group) if group.enabled => return Ok(group),
+        Some(_) => "签到分组已停用",
+        None if group_id.as_ref().is_some_and(|id| records.deleted_groups.contains_key(id)) => "签到分组已删除",
+        None => "签到分组当前不可用",
+    };
+    Err(CanonicalError::new(ErrorKind::Forbidden, 403, message))
+}
+
 pub(crate) fn view(
     records: &LocalRuntimeRecords,
     tenant: Uuid,
@@ -214,6 +226,15 @@ pub(crate) fn view(
     let settings = &records.site_settings.rewards;
     let wallet = records.reward_wallets.get(&tenant);
     let claimed = wallet.is_some_and(|wallet| wallet.day == Some(today(now)));
+    let group_id = settings.group_id.map(|id| id.to_string());
+    let group = group_id.as_ref().and_then(|id| records.groups.iter().find(|group| &group.id == id));
+    let deleted = group_id.as_ref().and_then(|id| records.deleted_groups.get(id));
+    let group_status = match group {
+        Some(group) if group.enabled => "enabled",
+        Some(_) => "disabled",
+        None if deleted.is_some() => "deleted",
+        None => "unavailable",
+    };
     let active = settings.active(now);
     let daily = wallet.filter(|_| claimed);
     let key = records
@@ -252,7 +273,8 @@ pub(crate) fn view(
         "key_id": key.map(|key| key.id), "key_prefix": key.map(|key| &key.key_prefix),
         "raw_key": key.and_then(|key| key.raw_key.as_deref()),
         "aff_code": aff, "primary_api_url": records.site_settings.primary_api_url,
-        "group_name": settings.group_id.and_then(|id| records.groups.iter().find(|g| g.id == id.to_string())).map(|g| &g.name),
+        "group_name": group.or(deleted).map(|group| &group.name),
+        "group_status": group_status,
     })
 }
 
@@ -264,7 +286,8 @@ pub(crate) fn reminder(
 ) -> Option<Value> {
     let settings = &records.site_settings.rewards;
     let day = today(now);
-    (settings.active(now) && qualified >= settings.qualifying_requests && !settings.models().is_empty()
+    (settings.active(now) && available_group(records).is_ok()
+        && qualified >= settings.qualifying_requests && !settings.models().is_empty()
         && !records.reward_wallets.get(&tenant).is_some_and(|wallet| wallet.day == Some(day)))
         .then(|| json!({"day": day, "tokens": settings.daily_tokens, "requests": settings.daily_requests }))
 }
@@ -387,14 +410,8 @@ pub(crate) async fn qualifying_requests(
 
 fn issue_key(records: &mut LocalRuntimeRecords, tenant: Uuid) -> Result<(), CanonicalError> {
     let settings = &records.site_settings.rewards;
-    let group_id = settings
-        .group_id
-        .ok_or_else(|| CanonicalError::bad_request("签到分组尚未配置"))?;
-    let group = records
-        .groups
-        .iter()
-        .find(|g| g.enabled && g.id == group_id.to_string())
-        .ok_or_else(|| CanonicalError::bad_request("签到分组当前不可用"))?;
+    let group = available_group(records)?;
+    let group_id = settings.group_id.expect("available group has an id");
     let key = records
         .api_keys
         .values()
@@ -436,6 +453,9 @@ pub(crate) fn claim(
     now: DateTime<Utc>,
 ) -> Result<(), CanonicalError> {
     let settings = records.site_settings.rewards.clone();
+    if settings.active(now) {
+        available_group(records)?;
+    }
     if records
         .reward_wallets
         .get(&tenant)
@@ -703,7 +723,9 @@ fn credits_held(
 }
 
 pub(crate) async fn settle(state: &AppState, event: &RequestChargeEvent) {
-    if !(200..300).contains(&event.status_code) || event.error_kind.is_some() {
+    let cancelled_with_usage = event.status_code == 499
+        && (event.usage.total_input_tokens() > 0 || event.usage.billable_output_tokens() > 0);
+    if !cancelled_with_usage && (!(200..300).contains(&event.status_code) || event.error_kind.is_some()) {
         return;
     }
     if !state

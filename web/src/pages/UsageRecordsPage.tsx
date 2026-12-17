@@ -16,6 +16,8 @@ import {
   Coins,
   Crown,
   Database,
+  Eye,
+  EyeOff,
   FilePenLine,
   FileText,
   Globe,
@@ -146,6 +148,7 @@ function formatRequestModeLabel(item: UsageRecordItem): string {
   const mode = item.request_mode;
   if (mode === 'image' || item.image_count > 0 || item.billing_type === 'image') return '生图';
   if (mode === 'compact') return '压缩';
+  if (mode === 'native_search') return '原生搜索';
   if (mode === 'sync') return '同步';
   return '流式';
 }
@@ -180,6 +183,7 @@ function readFailoverDetail(item: UsageRecordItem | null) {
 }
 
 const ERROR_CATEGORY_LABELS: Record<string, string> = {
+  client_cancelled: '客户端取消',
   rate_limit: '限流拦截',
   quota: '余额与额度',
   auth: '权限鉴权',
@@ -239,6 +243,7 @@ export function UsageRecordsPage({
     null,
   );
   const [granularity, setGranularity] = useState<'hour' | 'day'>('hour');
+  const [hideCosts, setHideCosts] = useState(() => localStorage.getItem('refract.usage.hide-upstream-costs') === 'true');
   const [scope, setScope] = useState<'self' | 'all'>(isAdmin && !personalView ? 'all' : 'self');
 
   // Detailed filters (collapsed by default)
@@ -481,6 +486,7 @@ export function UsageRecordsPage({
 
   const summary = report?.summary;
   const showAdminScopeCols = isAdmin && scope === 'all';
+  const showUpstreamCosts = showAdminScopeCols && !hideCosts;
   const totalRecords = activeTab === 'details' ? (summary?.detail_count ?? 0) : (summary?.error_count ?? 0);
   const { totalPages, safePage } = pageBounds(totalRecords, page, pageSize);
   const rowReady = rowKey !== null && pageRows?.key === rowKey;
@@ -514,7 +520,9 @@ export function UsageRecordsPage({
     const groups = report?.filter_options?.groups ?? [];
     const options = [
       { value: 'all', label: '全部分组' },
-      ...groups.map((g) => ({ value: g.id, label: g.name })),
+      { value: 'self_account', label: '自建账号' },
+      { value: 'reward', label: '签到奖励' },
+      ...groups.filter((g) => g.id !== 'self_account' && g.id !== 'reward').map((g) => ({ value: g.id, label: g.name })),
     ];
     if (!options.some((option) => option.value === selectedGroup.value)) {
       options.push(selectedGroup);
@@ -1000,13 +1008,22 @@ export function UsageRecordsPage({
               </button>
             )}
           </div>
-          <div className="py-2 text-[11px] text-neutral-400">
+          <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-[11px] text-neutral-400">
+            {showAdminScopeCols && activeTab === 'details' && (
+              <button type="button" aria-pressed={hideCosts} className="btn-secondary h-7 px-2 text-[11px]" onClick={() => {
+                localStorage.setItem('refract.usage.hide-upstream-costs', String(!hideCosts));
+                setHideCosts(!hideCosts);
+              }}>
+                {hideCosts ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                {hideCosts ? '显示成本' : '隐藏成本'}
+              </button>
+            )}
             {activeLoading
               ? (activeTab === 'ranking' ? '正在加载排行…' : '正在同步明细…')
               : activeTab === 'details'
                 ? '悬停「TOKEN」或「费用」即可查看完整拆解与计算方式'
                 : activeTab === 'errors'
-                  ? '错误请求均不计费；点击行或详情可排查错误原因'
+                  ? '点击详情查看原因与实际计费情况'
                   : '按当前筛选范围内消费与用量排序 · 点击用户可直接下钻'}
           </div>
         </div>
@@ -1277,7 +1294,7 @@ export function UsageRecordsPage({
                                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                                         {formatCny(item.cost_nano_cny, 6)}
                                       </span>
-                                      {showAdminScopeCols && item.upstream_cost_nano_cny !== undefined && (
+                                      {showUpstreamCosts && item.upstream_cost_nano_cny !== undefined && (
                                         <span className="text-[10px] text-neutral-400 dark:text-neutral-500">
                                           {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}
                                         </span>
@@ -1333,17 +1350,17 @@ export function UsageRecordsPage({
                                     </span>
                                   </div>
                                 )}
-                                {item.service_tier && (
+                                {item.billing_service_tier && (
                                   <div className="flex justify-between">
-                                    <span className="text-neutral-400">服务档位</span>
+                                    <span className="text-neutral-400">计费档位</span>
                                     <span className="font-mono-num uppercase">
-                                      {item.service_tier}
+                                      {item.billing_service_tier === 'priority' || item.billing_service_tier === 'fast' ? 'Fast' : item.billing_service_tier === 'ultrafast' ? 'Ultra Fast' : item.billing_service_tier} · {formatMultiplier(item.service_tier_multiplier_bps ?? 10000)}
                                     </span>
                                   </div>
                                 )}
                                 <div className="border-t border-neutral-200/70 pt-1 dark:border-white/8">
                                   <div className="flex justify-between">
-                                    <span className="text-neutral-400">标准原价合计</span>
+                                    <span className="text-neutral-400">计费基数合计</span>
                                     <span className="font-mono-num">
                                       {formatCny(item.base_cost_nano_cny, 6)}
                                     </span>
@@ -1365,7 +1382,7 @@ export function UsageRecordsPage({
                                       )}
                                     </span>
                                   </div>
-                                  {showAdminScopeCols && item.upstream_cost_nano_cny !== undefined && (
+                                  {showUpstreamCosts && item.upstream_cost_nano_cny !== undefined && (
                                     <div className="flex justify-between">
                                       <span className="text-neutral-400">上游成本 / 毛利</span>
                                       <span className="font-mono-num">
@@ -1490,6 +1507,11 @@ export function UsageRecordsPage({
                           <div className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
                             {formatCny(item.cost_nano_cny, 6)}
                           </div>
+                          {showUpstreamCosts && !item.is_self_account && item.upstream_cost_nano_cny !== undefined && (
+                            <div className="font-mono-num mt-0.5 text-[10px] text-neutral-400">
+                              {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}
+                            </div>
+                          )}
                           <div className="font-mono-num mt-0.5 text-[10px] text-neutral-400">
                             {formatLatencyFigure(item.ttft_ms)} / {formatLatencyFigure(item.total_duration_ms)}
                           </div>
@@ -1695,7 +1717,7 @@ export function UsageRecordsPage({
                         <span className="[overflow-wrap:anywhere]">{item.model}</span>
                       </span>
                       <span className="font-mono-num shrink-0 rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
-                        {item.error_category === 'route_failover' ? '主备切换' : `HTTP ${item.status_code} · 不计费`}
+                        {item.error_category === 'route_failover' ? '主备切换' : `HTTP ${item.status_code} · ${item.cost_nano_cny > 0 ? formatCny(item.cost_nano_cny, 6) : '不计费'}`}
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px] text-neutral-500 dark:text-neutral-400">
@@ -1765,13 +1787,13 @@ export function UsageRecordsPage({
         title={
           selectedError?.error_category === 'route_failover'
             ? '主备切换详情'
-            : selectedError
+            : selectedError?.status_code === 499 ? '请求取消详情 · HTTP 499' : selectedError
             ? `错误请求详情 · HTTP ${selectedError.status_code}`
             : '错误请求详情'
         }
         description={selectedError?.error_category === 'route_failover'
           ? `${selectedError.model} · 切换记录不单独计费`
-          : selectedError ? `${selectedError.model} · 本次失败请求未产生计费扣款` : undefined}
+          : selectedError ? `${selectedError.model} · ${selectedError.cost_nano_cny > 0 ? `已计费 ${formatCny(selectedError.cost_nano_cny, 6)}` : '本次未产生扣费'}` : undefined}
         maxWidthClass="max-w-2xl"
       >
         {selectedError && (
@@ -1793,7 +1815,7 @@ export function UsageRecordsPage({
               <div>
                 <div className="text-[10px] text-neutral-400">计费状态</div>
                 <div className="font-mono-num mt-0.5 font-medium text-emerald-600 dark:text-emerald-400">
-                  未扣费 ({formatCny(0, 2)})
+                  {selectedError.cost_nano_cny > 0 ? `已计费 ${formatCny(selectedError.cost_nano_cny, 6)}` : '未扣费 (¥0.00)'}
                 </div>
               </div>
               <div>
@@ -1842,7 +1864,8 @@ export function UsageRecordsPage({
                 原因说明
               </div>
               <p className="leading-relaxed text-neutral-700 dark:text-neutral-200">
-                {(selectedError.error_category === 'route_failover' && selectedError.upstream_error_message)
+                {(selectedError.status_code === 499 && '客户端已断开连接或取消生成')
+                  || (selectedError.error_category === 'route_failover' && selectedError.upstream_error_message)
                   || selectedError.user_error_message || '当前请求处理失败，未产生扣费，请稍后重试。'}
               </p>
             </div>}
@@ -1851,13 +1874,13 @@ export function UsageRecordsPage({
               <div className="space-y-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-amber-700 dark:text-amber-300">
-                    管理员上游诊断信息
+                    {selectedError.status_code === 499 ? '管理员请求诊断信息' : '管理员上游诊断信息'}
                   </span>
                   <div className="font-mono-num flex min-w-0 flex-wrap items-center gap-2 text-[11px] text-neutral-500 [overflow-wrap:anywhere]">
                     {selectedError.account_name && (
                       <span>渠道：{selectedError.account_name}</span>
                     )}
-                    {selectedError.upstream_status_code != null && <span>上游状态 HTTP {selectedError.upstream_status_code}</span>}
+                    {selectedError.status_code === 499 ? <span>客户端取消 · HTTP 499</span> : selectedError.upstream_status_code != null && <span>上游状态 HTTP {selectedError.upstream_status_code}</span>}
                   </div>
                 </div>
                 {selectedError.upstream_error_message && (

@@ -74,11 +74,9 @@ export function formatCompactTokens(n: number | null | undefined): string {
   return String(Math.round(n));
 }
 
-const rewardTokenNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
+const rewardTokenNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 });
 
 export function formatRewardTokens(tokens: number): string {
-  if (tokens >= 100_000_000) return `${rewardTokenNumber.format(tokens / 100_000_000)} 亿`;
-  if (tokens >= 10_000) return `${rewardTokenNumber.format(tokens / 10_000)} 万`;
   return rewardTokenNumber.format(tokens);
 }
 

@@ -43,7 +43,7 @@ import {
 import { cnyToNano, formatCnyShort, formatMultiplier, nanoToCnyNumber } from '../lib/format';
 import { sortResolutionTiers } from '../lib/pricing';
 import type {
-  AccountWithHealth,
+  UserSelfAccount,
   ApiEndpointConfig,
   ModelPriceRule,
   UserApiKeyItem,
@@ -110,7 +110,7 @@ export function ApiKeysPage({ onNotify }: Props) {
     'auto_best_value' | 'fixed_group' | 'self_only' | 'self_first'
   >('fixed_group');
   const [allowSelfAccounts, setAllowSelfAccounts] = useState(false);
-  const [selfAccounts, setSelfAccounts] = useState<AccountWithHealth[]>([]);
+  const [selfAccounts, setSelfAccounts] = useState<UserSelfAccount[]>([]);
   const [selectedSelfAccountIds, setSelectedSelfAccountIds] = useState<string[]>([]);
   const [keyGroup, setKeyGroup] = useState('openai');
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -229,6 +229,12 @@ export function ApiKeysPage({ onNotify }: Props) {
       pick(candidates.filter((rule) => !rule.group_ids?.length));
   }
 
+  function currentGroupForKey(key: UserApiKeyItem) {
+    if (key.group_status && key.group_status !== 'enabled') return undefined;
+    return groups.find((group) => group.id === key.group_id)
+      ?? (key.group_status == null ? groupBySlug.get(key.group_slug) : undefined);
+  }
+
   function getModelsForKey(keyItem: UserApiKeyItem) {
     const mode = keyItem.routing_mode || 'fixed_group';
     const isAuto = mode === 'auto_best_value';
@@ -300,9 +306,8 @@ export function ApiKeysPage({ onNotify }: Props) {
     }
 
     if (!isSelfOnly) {
-      const targetGroups = isAuto
-        ? groups
-        : groups.filter((g) => g.slug === keyItem.group_slug || g.id === keyItem.group_id);
+      const fixedGroup = currentGroupForKey(keyItem);
+      const targetGroups = isAuto ? groups : fixedGroup ? [fixedGroup] : [];
 
       for (const g of targetGroups) {
         const origBps = g.rate_multiplier_bps ?? 10000;
@@ -351,7 +356,7 @@ export function ApiKeysPage({ onNotify }: Props) {
 
   function firstModelForKey(keyItem: UserApiKeyItem) {
     if (keyItem.reward_key) return keyItem.allowed_models?.[0];
-    const group = groupBySlug.get(keyItem.group_slug) ?? groups.find((item) => item.id === keyItem.group_id);
+    const group = currentGroupForKey(keyItem);
     const candidates = getModelsForKey(keyItem).filter(({ rule, modelId }) =>
       rule?.mode.mode !== 'per_image' && !modelId.includes('*'));
     const candidateIds = new Set(candidates.map(({ modelId }) => modelId));
@@ -395,10 +400,9 @@ export function ApiKeysPage({ onNotify }: Props) {
         </>
       );
     }
-    const grp =
-      (k.group_slug ? groupBySlug.get(k.group_slug) : undefined) ??
-      groups.find((g) => g.id === k.group_id);
-    const displayName = grp?.name || k.group_slug;
+    const grp = currentGroupForKey(k);
+    const displayName = grp?.name || k.group_name || k.group_slug || "未设置";
+    const unavailable = k.group_status === 'disabled' || k.group_status === 'deleted' || k.group_status === 'unavailable';
     const platformHint = grp?.category ?? k.group_slug;
     const pillCls = getPlatformPillClass(platformHint);
     const origBps = grp?.rate_multiplier_bps ?? 10000;
@@ -413,12 +417,12 @@ export function ApiKeysPage({ onNotify }: Props) {
             优先自建
           </span>
         )}
-        <span className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 ${textCls} font-medium ${pillCls}`}>
+        <span className={`inline-flex w-max max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 ${textCls} font-medium ${pillCls}`}>
           <PlatformIcon platform={platformHint} size={12} />
-          <span className="truncate max-w-[140px]">
+          <span className="max-w-[140px] truncate" title={displayName}>
             {mode === 'self_first' ? `回退 · ${displayName}` : displayName}
           </span>
-          {k.reward_key ? (
+          {!unavailable && (k.reward_key ? (
             <span className="shrink-0 border-l border-current/20 pl-1.5 text-[10px]">奖励额度</span>
           ) : grp && (
             <span className="font-mono-num inline-flex items-center gap-1 border-l border-current/20 pl-1.5 text-[10px]">
@@ -433,8 +437,11 @@ export function ApiKeysPage({ onNotify }: Props) {
                 <span className="opacity-85">{effMul}x</span>
               )}
             </span>
-          )}
+          ))}
         </span>
+        {unavailable && <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+          {k.group_status === 'disabled' ? '分组已停用' : k.group_status === 'deleted' ? '分组已删除' : '分组不可用'}
+        </span>}
       </>
     );
   }
@@ -1047,6 +1054,11 @@ export function ApiKeysPage({ onNotify }: Props) {
                 onChange={setKeyGroup}
                 groups={groups}
               />
+              {editingKey && keyGroup === editingKey.group_slug && (editingKey.group_status === 'disabled' || editingKey.group_status === 'deleted') && (
+                <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  「{editingKey.group_name || keyGroup}」{editingKey.group_status === 'deleted' ? '已删除' : '已停用'}，请选择启用的分组
+                </p>
+              )}
             </div>
           )}
 
@@ -1204,8 +1216,8 @@ export function ApiKeysPage({ onNotify }: Props) {
               : modelsModalKey.routing_mode === 'self_only'
                 ? '仅用自建模式 · 由您绑定的私有自建账号提供服务，平台余额 ¥0.00 免扣费'
                 : modelsModalKey.routing_mode === 'self_first'
-                  ? `优先自建模式 · 自建账号模型免扣费；回退分组：${groupBySlug.get(modelsModalKey.group_slug)?.name || modelsModalKey.group_slug}`
-                  : `固定分组路由 · ${groupBySlug.get(modelsModalKey.group_slug)?.name || modelsModalKey.group_slug}`
+                  ? `优先自建模式 · 自建账号模型免扣费；回退分组：${currentGroupForKey(modelsModalKey)?.name || modelsModalKey.group_name || modelsModalKey.group_slug}`
+                  : `固定分组路由 · ${currentGroupForKey(modelsModalKey)?.name || modelsModalKey.group_name || modelsModalKey.group_slug}`
             : undefined
         }
         maxWidthClass="max-w-3xl"

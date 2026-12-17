@@ -154,6 +154,8 @@ pub struct UsageLogFilter<'a> {
     pub accounts: Option<&'a [Uuid]>,
     pub groups: Option<&'a [Uuid]>,
     pub self_account: bool,
+    pub reward_filter: Option<bool>,
+    pub reward_keys: &'a [Uuid],
     pub key_name: Option<&'a str>,
     pub model: Option<&'a str>,
     pub success: Option<bool>,
@@ -186,6 +188,10 @@ impl UsageLogFilter<'_> {
     }
 
     fn push_group_filter(&self, query: &mut QueryBuilder<'_, Postgres>) {
+        if let Some(reward) = self.reward_filter {
+            query.push(if reward { " AND api_key_id = ANY(" } else { " AND NOT (api_key_id = ANY(" })
+                .push_bind(self.reward_keys.to_vec()).push(if reward { ")" } else { "))" });
+        }
         if let Some(groups) = self.groups {
             query
                 .push(" AND ((NOT is_self_account AND group_id = ANY(")
@@ -266,6 +272,7 @@ pub struct UsageFilterOption {
     pub model: Option<String>,
     pub group_id: Option<Uuid>,
     pub is_self_account: Option<bool>,
+    pub is_reward: Option<bool>,
 }
 
 pub struct UsageBucketBounds {
@@ -282,6 +289,7 @@ pub struct UsageRollup {
     pub model: Option<String>,
     pub group_id: Option<Uuid>,
     pub is_self_account: Option<bool>,
+    pub is_reward: Option<bool>,
     pub protocol: Option<String>,
     pub tenant_id: Option<Uuid>,
     pub trend_bucket: Option<i64>,
@@ -363,16 +371,18 @@ fn usage_page_query(
 
 fn usage_options_query(filter: &UsageLogFilter<'_>) -> QueryBuilder<'static, Postgres> {
     let mut query = QueryBuilder::new(
-        "SELECT model, group_id, is_self_account FROM (
+        "SELECT model, group_id, is_self_account, is_reward FROM (
             SELECT CASE WHEN ",
     );
     query.push(SUCCESS);
     filter.push_group_filter(&mut query);
     query.push(" AND btrim(model) <> '' THEN model END AS model,
-                CASE WHEN is_self_account THEN NULL ELSE group_id END AS group_id, is_self_account");
+                CASE WHEN is_self_account OR api_key_id = ANY(")
+        .push_bind(filter.reward_keys.to_vec()).push(") THEN NULL ELSE group_id END AS group_id,
+                is_self_account, api_key_id = ANY(").push_bind(filter.reward_keys.to_vec()).push(") AS is_reward");
     filter.push_range(&mut query);
     query.push(
-        ") AS candidates GROUP BY GROUPING SETS ((model), (group_id, is_self_account))
+        ") AS candidates GROUP BY GROUPING SETS ((model), (group_id, is_self_account, is_reward))
            HAVING model IS NOT NULL OR GROUPING(model) = 1",
     );
     query
@@ -384,8 +394,10 @@ fn usage_rollup_query(
 ) -> QueryBuilder<'static, Postgres> {
     let mut query = QueryBuilder::new(
             "WITH filtered AS (SELECT model,
-                CASE WHEN is_self_account THEN NULL ELSE group_id END AS group_id,
-                is_self_account, ingress_protocol AS protocol, tenant_id,
+                CASE WHEN is_self_account OR api_key_id = ANY(");
+    query.push_bind(filter.reward_keys.to_vec()).push(") THEN NULL ELSE group_id END AS group_id,
+                api_key_id = ANY(").push_bind(filter.reward_keys.to_vec()).push(") AS is_reward,
+                is_self_account, ingress_protocol AS protocol, tenant_id, status_code = 499 AS client_cancelled,
                 greatest(uncached_input_tokens, 0) AS input_tokens,
                 greatest(cache_read_tokens, 0) AS cache_read_tokens,
                 greatest(cache_write_5m_tokens, 0) + greatest(cache_write_1h_tokens, 0) AS cache_write_tokens,
@@ -394,8 +406,7 @@ fn usage_rollup_query(
                 coalesce((cost_breakdown->>'total_nano_cny')::bigint, cost_nano_cny) AS actual_cost,
                 coalesce((cost_breakdown->>'base_nano_cny')::bigint, 0) AS standard_cost,
                 greatest(total_duration_ms, 0) AS duration,
-                CASE WHEN ttft_ms IS NOT NULL THEN greatest(ttft_ms, 0) END AS first_token, ",
-        );
+                CASE WHEN ttft_ms IS NOT NULL THEN greatest(ttft_ms, 0) END AS first_token, ");
     query
         .push(SUCCESS)
         .push(" AS ok, ")
@@ -438,7 +449,7 @@ fn usage_rollup_query(
                 WHEN grouping(trend_bucket) = 0 THEN 'trend'
                 WHEN grouping(heatmap_bucket) = 0 THEN 'heatmap'
                 ELSE 'total' END AS dimension,
-                model, group_id, is_self_account, protocol, ",
+                model, group_id, is_self_account, is_reward, protocol, ",
         )
         .push(if filter.tenant.is_none() {
             "tenant_id"
@@ -460,6 +471,11 @@ fn usage_rollup_query(
         "actual_cost",
         "standard_cost",
     ] {
+        if matches!(column, "actual_cost" | "standard_cost") {
+            query.push("coalesce(sum(").push(column)
+                .push(") FILTER (WHERE NOT failover), 0)::bigint AS ").push(column).push(", ");
+            continue;
+        }
         query.push("coalesce(CASE WHEN grouping(trend_bucket) = 0 OR grouping(heatmap_bucket) = 0");
         if filter.tenant.is_none() {
             query.push(" OR grouping(tenant_id) = 0");
@@ -469,7 +485,7 @@ fn usage_rollup_query(
             .push(column)
             .push(") FILTER (WHERE NOT failover) ELSE sum(")
             .push(column)
-            .push(") FILTER (WHERE ok) END, 0)::bigint AS ")
+            .push(") FILTER (WHERE ok OR client_cancelled) END, 0)::bigint AS ")
             .push(column)
             .push(", ");
     }
@@ -482,7 +498,7 @@ fn usage_rollup_query(
                     nullif(input_tokens + cache_read_tokens + cache_write_for_hit, 0), 0))
                     FILTER (WHERE ok), 0) AS hit_sum
               FROM buckets
-              GROUP BY GROUPING SETS ((), (model), (group_id, is_self_account), (protocol),
+              GROUP BY GROUPING SETS ((), (model), (group_id, is_self_account, is_reward), (protocol),
                 (trend_bucket), (heatmap_bucket)",
     );
     if filter.tenant.is_none() {
@@ -600,6 +616,8 @@ mod tests {
             accounts: None,
             groups: None,
             self_account: false,
+            reward_filter: None,
+            reward_keys: &[],
             key_name: None,
             model: None,
             success: None,

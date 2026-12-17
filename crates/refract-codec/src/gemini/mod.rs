@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use refract_ir::{
@@ -68,7 +68,7 @@ impl InboundCodec for GeminiCodec {
 
         let mut messages = Vec::with_capacity(raw_contents.len());
         let mut fc_counter = 0usize;
-        let mut name_to_last_call_id: HashMap<String, String> = HashMap::new();
+        let mut pending_calls: HashMap<String, VecDeque<String>> = HashMap::new();
 
         for turn in raw_contents {
             let role_str = turn.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -81,7 +81,7 @@ impl InboundCodec for GeminiCodec {
                 let mut model_parts = Vec::new();
                 for p in parts_arr {
                     if let Some(part) =
-                        decode_gemini_part(p, &mut fc_counter, &mut name_to_last_call_id)
+                        decode_gemini_part(p, &mut fc_counter, &mut pending_calls)
                     {
                         model_parts.push(part);
                     }
@@ -103,12 +103,13 @@ impl InboundCodec for GeminiCodec {
                             .and_then(Value::as_str)
                             .unwrap_or("unknown_tool")
                             .to_string();
-                        let call_id = fr
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .or_else(|| name_to_last_call_id.get(&fn_name).cloned())
-                            .unwrap_or_else(|| format!("call_{fn_name}"));
+                        let pending = pending_calls.entry(fn_name.clone()).or_default();
+                        let call_id = if let Some(id) = fr.get("id").and_then(Value::as_str) {
+                            pending.retain(|candidate| candidate != id);
+                            id.to_owned()
+                        } else {
+                            pending.pop_front().unwrap_or_else(|| format!("call_{fn_name}"))
+                        };
                         let resp_text = fr
                             .get("response")
                             .map(|r| {
@@ -126,7 +127,7 @@ impl InboundCodec for GeminiCodec {
                             cache_hint: None,
                         });
                     } else if let Some(part) =
-                        decode_gemini_part(p, &mut fc_counter, &mut name_to_last_call_id)
+                        decode_gemini_part(p, &mut fc_counter, &mut pending_calls)
                     {
                         user_parts.push(part);
                     }
@@ -204,6 +205,7 @@ impl InboundCodec for GeminiCodec {
                     parts.push(json!({ "text": text }));
                 }
                 ContentPart::ToolCall {
+                    id,
                     name,
                     arguments_json,
                     thought_signature,
@@ -214,7 +216,7 @@ impl InboundCodec for GeminiCodec {
                     let mut obj = Map::new();
                     obj.insert(
                         "functionCall".to_string(),
-                        json!({ "name": name, "args": args }),
+                        json!({ "id": id, "name": name, "args": args }),
                     );
                     if let Some(sig) = thought_signature {
                         obj.insert("thoughtSignature".to_string(), json!(sig));
@@ -721,7 +723,7 @@ impl StreamDecoder for GeminiStreamDecoder {
 pub struct GeminiStreamEncoder {
     response_id: String,
     model: String,
-    tool_buffers: HashMap<u32, (String, String)>,
+    tool_buffers: HashMap<u32, (String, String, String)>,
     pending_thought_sig: Option<String>,
     usage: NormalizedUsage,
     sent_stop: bool,
@@ -777,8 +779,8 @@ impl StreamEncoder for GeminiStreamEncoder {
                 Ok(Bytes::new())
             }
             IrStreamEvent::BlockStart { index, kind } => {
-                if let BlockKind::ToolCall { name, .. } = kind {
-                    self.tool_buffers.insert(*index, (name.clone(), String::new()));
+                if let BlockKind::ToolCall { id, name } = kind {
+                    self.tool_buffers.insert(*index, (id.clone(), name.clone(), String::new()));
                 }
                 Ok(Bytes::new())
             }
@@ -798,19 +800,19 @@ impl StreamEncoder for GeminiStreamEncoder {
                 index,
                 arguments_delta,
             } => {
-                if let Some((_, buf)) = self.tool_buffers.get_mut(index) {
+                if let Some((_, _, buf)) = self.tool_buffers.get_mut(index) {
                     buf.push_str(arguments_delta);
                 }
                 Ok(Bytes::new())
             }
             IrStreamEvent::BlockStop { index } => {
-                if let Some((name, args_raw)) = self.tool_buffers.remove(index) {
+                if let Some((id, name, args_raw)) = self.tool_buffers.remove(index) {
                     let args: Value =
                         serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({}));
                     let mut part = Map::new();
                     part.insert(
                         "functionCall".to_string(),
-                        json!({ "name": name, "args": args }),
+                        json!({ "id": id, "name": name, "args": args }),
                     );
                     if let Some(sig) = self.pending_thought_sig.take() {
                         part.insert("thoughtSignature".to_string(), json!(sig));
@@ -931,6 +933,10 @@ impl PassthroughTap for GeminiTap {
         self.consume(events);
     }
 
+    fn has_stop_reason(&self) -> bool {
+        self.summary.stop_reason.is_some()
+    }
+
     fn finish(mut self: Box<Self>) -> TapSummary {
         let events = self.sse.finish();
         self.consume(events);
@@ -955,7 +961,7 @@ const KNOWN_GEMINI_REQUEST_KEYS: &[&str] = &[
 fn decode_gemini_part(
     p: &Value,
     fc_counter: &mut usize,
-    name_to_last_call_id: &mut HashMap<String, String>,
+    pending_calls: &mut HashMap<String, VecDeque<String>>,
 ) -> Option<ContentPart> {
     if let Some(text) = p.get("text").and_then(Value::as_str) {
         let is_thought = p.get("thought").and_then(Value::as_bool).unwrap_or(false);
@@ -1048,7 +1054,7 @@ fn decode_gemini_part(
                 *fc_counter += 1;
                 format!("call_{name}_{idx}")
             });
-        name_to_last_call_id.insert(name.clone(), id.clone());
+        pending_calls.entry(name.clone()).or_default().push_back(id.clone());
         let arguments_json = fc
             .get("args")
             .map(|a| a.to_string())
@@ -1111,6 +1117,7 @@ fn encode_gemini_message_parts(
                 }
             }
             ContentPart::ToolCall {
+                id,
                 name,
                 arguments_json,
                 thought_signature,
@@ -1135,7 +1142,7 @@ fn encode_gemini_message_parts(
                 let mut obj = Map::new();
                 obj.insert(
                     "functionCall".to_string(),
-                    json!({ "name": name, "args": args }),
+                    json!({ "id": id, "name": name, "args": args }),
                 );
                 if let Some(sig) = thought_signature {
                     obj.insert("thoughtSignature".to_string(), json!(sig));
@@ -1169,6 +1176,7 @@ fn encode_gemini_message_parts(
                     .join("\n");
                 parts.push(json!({
                     "functionResponse": {
+                        "id": tool_call_id,
                         "name": fn_name,
                         "response": { "result": text },
                     }

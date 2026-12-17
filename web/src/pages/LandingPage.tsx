@@ -13,12 +13,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { PublicNavbar } from '../components/PublicNavbar';
-import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { getPublicCatalog } from '../lib/api';
 import { publicHttpUrl } from '../lib/publicSite';
 import type { AuthUser, PublicCatalog } from '../lib/types';
 
+const ConnectionDocs = lazy(() => import('./ConnectionDocs').then((module) => ({ default: module.ConnectionDocs })));
 const ModelMarketplaceView = lazy(() => import('../components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
 
 interface LandingPageProps {
@@ -30,8 +30,6 @@ interface LandingPageProps {
   hasAdminAccess: boolean;
 }
 
-type SdkTab = 'claude_code' | 'codex' | 'openai_py' | 'anthropic_sdk' | 'curl';
-
 export function LandingPage({
   path,
   navigate,
@@ -42,11 +40,9 @@ export function LandingPage({
 }: LandingPageProps) {
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [sdkTab, setSdkTab] = useState<SdkTab>('claude_code');
-  const customPrimary = catalog?.site?.primary_api_url?.trim();
-  const origin =
-    (customPrimary && customPrimary.replace(/\/+$/, '')) ||
-    (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:5173');
+  const apiUrl = new URL(publicHttpUrl(catalog?.site?.primary_api_url) ?? window.location.origin);
+  const apiPath = apiUrl.pathname.replace(/\/+$/, '').replace(/\/v1$/, '').replace(/'/g, '%27');
+  const origin = `${apiUrl.origin}${apiPath}`;
   const apiBaseV1 = `${origin}/v1`;
   const siteBrandName = catalog?.site?.site_name?.trim() || 'Refract';
   const siteSubtitle = catalog?.site?.site_subtitle?.trim() || '全协议 AI 中转网关';
@@ -63,70 +59,6 @@ export function LandingPage({
     if (!await copyTextToClipboard(text)) return;
     setCopiedId(id);
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
-  };
-
-  const sdkSnippets: Record<SdkTab, { label: string; badge: string; code: string }> = {
-    claude_code: {
-      label: 'Claude Code',
-      badge: 'Anthropic Messages',
-      code: `# 配置 Claude Code 的 API 地址和密钥
-export ANTHROPIC_BASE_URL="${origin}"
-export ANTHROPIC_AUTH_TOKEN="sk-your-api-key"
-claude`,
-    },
-    codex: {
-      label: 'Codex CLI',
-      badge: 'OpenAI Responses',
-      code: `# Codex CLI 使用 /v1/responses 与 /v1/models
-export OPENAI_BASE_URL="${apiBaseV1}"
-export OPENAI_API_KEY="sk-your-api-key"
-codex`,
-    },
-    openai_py: {
-      label: 'OpenAI SDK',
-      badge: 'Chat / Images / Models',
-      code: `from openai import OpenAI
-
-client = OpenAI(
-    base_url="${apiBaseV1}",
-    api_key="sk-your-api-key",
-)
-
-print([m.id for m in client.models.list().data])
-resp = client.chat.completions.create(
-    model="gpt-6-luna",
-    messages=[{"role": "user", "content": "Hello Refract"}],
-)`,
-    },
-    anthropic_sdk: {
-      label: 'Anthropic SDK',
-      badge: '自动直通 / 转译',
-      code: `import anthropic
-
-client = anthropic.Anthropic(
-    base_url="${origin}",
-    api_key="sk-your-api-key",
-)
-
-msg = client.messages.create(
-    model="claude-opus-4-6",
-    max_tokens=512,
-    messages=[{"role": "user", "content": "你好"}],
-)`,
-    },
-    curl: {
-      label: 'cURL 验证',
-      badge: 'HTTP 请求示例',
-      code: `# 1. 拉取当前已启用定价的模型列表
-curl ${apiBaseV1}/models \\
-  -H "Authorization: Bearer sk-your-api-key"
-
-# 2. 对话补全请求
-curl ${apiBaseV1}/chat/completions \\
-  -H "Authorization: Bearer sk-your-api-key" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"Hi"}]}'`,
-    },
   };
 
   const isModelsRoute = path === '/models';
@@ -178,7 +110,7 @@ curl ${apiBaseV1}/chat/completions \\
                 <div className="flex max-w-md items-center justify-between gap-3 rounded-xl border border-neutral-200/90 bg-white px-4 py-2.5 shadow-2xs dark:border-white/10 dark:bg-[#141417]">
                   <div className="min-w-0">
                     <div className="text-[10px] font-medium uppercase tracking-wider text-neutral-400">
-                      API Base URL（与控制台同端口）
+                      API Base URL
                     </div>
                     <div className="font-mono-num truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                       {apiBaseV1}
@@ -387,101 +319,24 @@ curl ${apiBaseV1}/chat/completions \\
         </section>
       )}
 
-      {/* Quick Start Docs */}
-      {!isModelsRoute && (
-        <section className="mx-auto max-w-[1680px] px-4 pt-4 pb-16 sm:px-6 lg:px-8">
-          <div className="surface-card overflow-hidden rounded-2xl">
-            <div className="border-b border-neutral-200/80 px-4 py-5 sm:px-6 dark:border-white/8">
-              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                <div>
-                  <div className="flex items-center gap-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                    <Terminal className="h-3.5 w-3.5" />
-                    <span>接入文档</span>
-                  </div>
-                  <h2 className="mt-1 text-xl font-bold text-neutral-900 dark:text-white">
-                    客户端与 SDK 快速接入指南
-                  </h2>
-                  <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                    选择客户端，复制示例并替换 API 密钥与模型名。
-                  </p>
-                </div>
+      {isDocsRoute && (
+        <Suspense fallback={<div className="mx-auto max-w-[1320px] p-5"><LoadingSkeleton label="正在加载接入文档" /></div>}>
+          <ConnectionDocs key={currentUser?.id ?? 'guest'} origin={origin} siteName={siteBrandName} signedIn={Boolean(currentUser)} catalog={catalog} navigate={navigate} />
+        </Suspense>
+      )}
 
-              </div>
-
-              <div className="mt-4">
-                <SegmentedControl
-                  layoutId="landing-sdk-seg"
-                  size="sm"
-                  className="max-w-full flex-wrap"
-                  value={sdkTab}
-                  onChange={(v) => setSdkTab(v as SdkTab)}
-                  options={(Object.keys(sdkSnippets) as SdkTab[]).map((tab) => ({
-                    value: tab,
-                    label: sdkSnippets[tab].label,
-                  }))}
-                />
-              </div>
+      {showHero && (
+        <section className="mx-auto max-w-[1680px] px-4 pb-12 sm:px-6 lg:px-8">
+          <div className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-4 sm:p-5">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-semibold"><Terminal className="h-4 w-4 text-emerald-500" />客户端与 SDK 接入</h2>
+              <p className="mt-1 text-sm text-neutral-500 dark:text-neutral-400">配置 Codex、Claude Code 和 OpenCode，或通过 HTTP 与 SDK 调用 API。</p>
             </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-12">
-              <div className="min-w-0 bg-[#0B0B0D] p-4 text-neutral-100 sm:p-5 lg:col-span-7">
-                <div className="mb-3 flex items-center justify-between">
-                  <span className="rounded-md border border-white/10 bg-white/6 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                    {sdkSnippets[sdkTab].badge}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => copyText('sdk-code', sdkSnippets[sdkTab].code)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/6 px-2.5 py-1 text-xs text-neutral-200 transition hover:bg-white/12"
-                  >
-                    {copiedId === 'sdk-code' ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制代码</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <pre className="font-mono-num whitespace-pre-wrap wrap-anywhere text-xs leading-relaxed text-neutral-200">
-                  {sdkSnippets[sdkTab].code}
-                </pre>
-              </div>
-
-              <div className="border-t border-neutral-200/80 p-5 lg:col-span-5 lg:border-t-0 lg:border-l dark:border-white/8">
-                <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
-                  API 端点
-                </div>
-                <div className="mt-3 space-y-2">
-                  {(catalog?.protocols ?? [
-                    { id: 'models_list', name: 'Models List', endpoint: '/v1/models' },
-                    { id: 'open_ai_chat', name: 'OpenAI Chat', endpoint: '/v1/chat/completions' },
-                    { id: 'open_ai_responses', name: 'OpenAI Responses', endpoint: '/v1/responses' },
-                    { id: 'anthropic_messages', name: 'Anthropic Messages', endpoint: '/v1/messages' },
-                    { id: 'gemini_gen_ai', name: 'Gemini GenAI', endpoint: '/v1beta/models/{model}:generateContent' },
-                    { id: 'open_ai_image', name: 'OpenAI Image', endpoint: '/v1/images/generations' },
-                  ]).map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F9FA] px-3 py-2 text-xs dark:bg-[#141417]"
-                    >
-                      <span className="font-medium text-neutral-700 dark:text-neutral-200">
-                        {p.name}
-                      </span>
-                      <code className="font-mono-num wrap-anywhere text-[11px] text-emerald-600 dark:text-emerald-400">
-                        {p.endpoint}
-                      </code>
-                    </div>
-                  ))}
-                </div>
-
-
-              </div>
-            </div>
+            <a href="/docs" onClick={(event) => {
+              if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              navigate('/docs');
+            }} className="btn-secondary h-9 px-3 text-xs">查看接入文档<ArrowRight className="h-4 w-4" /></a>
           </div>
         </section>
       )}

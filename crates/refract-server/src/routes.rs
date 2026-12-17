@@ -145,6 +145,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/images/batches/{batch_id}", get(handle_get_image_batch))
         .route("/v1/alpha/search", post(handle_alpha_search))
         .route("/alpha/search", post(handle_alpha_search))
+        .route("/v1/tools/search", post(handle_native_search))
         .route("/v1/usage", get(handle_api_key_usage))
         .route("/usage", get(handle_api_key_usage))
         .route("/v1/sub2api/billing", get(handle_api_key_sub2api_billing))
@@ -200,6 +201,9 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/api/user/accounts/{id}", delete(user_delete_account))
         .route("/api/user/accounts/{id}/stats", get(user_account_stats))
+        .route("/api/user/accounts/{id}/fingerprint-monitor", put(user_fingerprint_monitor))
+        .route("/api/user/fingerprint/catalog", get(fingerprint_catalog))
+        .route("/api/user/fingerprint/score", post(fingerprint_score))
         .route(
             "/api/user/accounts/{id}/test",
             post(user_test_account_connection),
@@ -254,6 +258,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/groups/{id}", delete(admin_delete_group))
         .route("/admin/groups/{id}/restore", post(admin_restore_group))
         .route("/admin/accounts", get(admin_list_accounts).post(admin_upsert_account))
+        .route("/admin/accounts/{id}/assignment", get(admin_account_assignment_preview).put(admin_assign_self_account))
+        .route("/admin/accounts/{id}/fingerprint-monitor", put(admin_fingerprint_monitor))
         .route("/admin/antigravity/usage", get(admin_antigravity_usage))
         .route("/admin/accounts/fetch-models", post(admin_fetch_account_models))
         .route("/admin/oauth/generate-url", post(admin_oauth_generate_url))
@@ -983,6 +989,7 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
         "protocols": [
             { "id": "open_ai_chat", "name": "OpenAI Chat", "endpoint": "/v1/chat/completions" },
             { "id": "open_ai_responses", "name": "OpenAI Responses", "endpoint": "/v1/responses" },
+            { "id": "deepseek_native_search", "name": "DeepSeek 原生搜索", "endpoint": "/v1/tools/search" },
             { "id": "anthropic_messages", "name": "Anthropic Messages", "endpoint": "/v1/messages" },
             { "id": "gemini_gen_ai", "name": "Gemini GenAI", "endpoint": "/v1beta/models/{model}:generateContent" },
             { "id": "open_ai_image", "name": "OpenAI / GPT Image", "endpoint": "/v1/images/generations" },
@@ -1229,7 +1236,10 @@ fn model_protocol_support(
     catalog: &refract_store::PricingCatalog,
     model: &str,
 ) -> Vec<ModelProtocolSupport> {
-    let mut routes = model_protocol_routes(group, accounts, catalog, model, false);
+    summarize_model_protocol_routes(model_protocol_routes(group, accounts, catalog, model, false))
+}
+
+fn summarize_model_protocol_routes(mut routes: Vec<ModelProtocolRoute<'_>>) -> Vec<ModelProtocolSupport> {
     routes.sort_by_key(|route| {
         (route.ingress, route.ingress != route.upstream, route.status() != "supported",
             route.status() == "failed", route.upstream)
@@ -1295,17 +1305,40 @@ async fn discover_models(
         && matches!(key.routing_mode.as_str(), "self_only" | "self_first")
     {
         let accounts: Vec<_> = guard.accounts.values().filter(|account| {
-            account.enabled && account.owner_tenant_id == Some(key.tenant_id)
+            account.enabled && account.usable_by_tenant(key.tenant_id)
                 && (key.self_account_ids.is_empty() || key.self_account_ids.contains(&account.id))
         }).collect();
         let mut self_candidates = candidates.clone();
         if requested.is_none() {
             self_candidates.extend(accounts.iter().flat_map(|account| account_advertised_models(account)).map(str::to_owned));
         }
-        for model in self_candidates.into_iter().filter(|model| allowed_by_key(model)
-            && accounts.iter().any(|account| crate::state::account_supports_model(account, model))) {
+        for model in self_candidates.into_iter().filter(|model| allowed_by_key(model)) {
             let category = catalog.require_rule(&model).ok().map(|rule| pricing_category(&rule.mode));
-            models.insert(model, ModelEntry { category, protocols: Vec::new() });
+            let family = refract_ir::EndpointKind::infer_model_kind(&model);
+            let image = category == Some("image") || family == Some(refract_ir::EndpointKind::Image);
+            let mut routes = Vec::new();
+            for &account in &accounts {
+                let upstream_model = account.upstream_model_for_group(None, &model, false);
+                if account.fingerprint_paused(upstream_model) || !crate::state::account_supports_model(account, &model) {
+                    continue;
+                }
+                let candidates: &[Protocol] = if family == Some(refract_ir::EndpointKind::Embeddings) || category == Some("embedding") {
+                    &[]
+                } else if image {
+                    &crate::pipeline::SELF_IMAGE_PROTOCOLS
+                } else {
+                    &crate::pipeline::SELF_CHAT_PROTOCOLS
+                };
+                for &ingress in candidates {
+                    if let Some((upstream, _)) = account.select_model_protocol(ingress, candidates, upstream_model) {
+                        routes.push(ModelProtocolRoute { ingress: Some(ingress), upstream: Some(upstream), account, upstream_model });
+                    }
+                }
+            }
+            if !routes.is_empty() {
+                let protocols = summarize_model_protocol_routes(routes);
+                models.insert(model, ModelEntry { category, protocols });
+            }
         }
     }
     if key.as_ref().is_some_and(|key| key.routing_mode == "self_only" && key.allow_self_accounts) {
@@ -1331,7 +1364,8 @@ async fn discover_models(
         }
         let supports_model = |model: &str| group.supports_model(model) && allowed_by_key(model)
             && (accounts.is_empty() || accounts.iter().any(|account| {
-                crate::state::account_supports_group_model(account, model, group.mapped_model(model))
+                !account.fingerprint_paused(account.upstream_model_for_group(Some(group), model, false))
+                    && crate::state::account_supports_group_model(account, model, group.mapped_model(model))
             }));
         let mut group_candidates = candidates.clone();
         if requested.is_none() {
@@ -1459,11 +1493,13 @@ async fn handle_gemini_models(
     let query_key = query.get("key").or_else(|| query.get("api_key")).map(|key| key.trim());
     match discover_models(&state, &headers, query_key, Protocol::GeminiGenAi, None).await {
         Ok(models) => Json(json!({ "models": models.into_iter()
-            .filter(|(_, entry)| entry.category != Some("embedding"))
-            .map(|(id, _)| json!({
+            .filter_map(|(id, entry)| {
+                let methods = gemini_model_methods(&id, &entry);
+                (!methods.is_empty()).then(|| json!({
             "name": format!("models/{id}"), "displayName": id,
-            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
-        })).collect::<Vec<_>>() })).into_response(),
+                    "supportedGenerationMethods": methods,
+                }))
+            }).collect::<Vec<_>>() })).into_response(),
         Err(response) => response,
     }
 }
@@ -1605,10 +1641,15 @@ async fn authenticate_ingress(
         let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥");
         return Err(error_to_http_response(&err, ingress));
     };
-    state
+    let key = state
         .authenticate_api_key(&raw_key)
         .await
-        .map_err(|e| error_to_http_response(&e, ingress))
+        .map_err(|e| error_to_http_response(&e, ingress))?;
+    if key.routing_mode == "fixed_group" {
+        state.require_platform_group(key.tenant_id, key.group_id, key.reward_key).await
+            .map_err(|error| error_to_http_response(&error, ingress))?;
+    }
+    Ok(key)
 }
 
 fn extract_sticky_key(headers: &HeaderMap) -> Option<String> {
@@ -1745,17 +1786,38 @@ async fn handle_gemini(
     State(state): State<AppState>,
     OptionalPeerIp(peer): OptionalPeerIp,
     Path(model_action): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let key_snap = match authenticate_ingress(&state, &headers, Protocol::GeminiGenAi).await {
+    let key_snap = match authenticate_ingress_with_query(&state, &headers, &query, Protocol::GeminiGenAi).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
     let (model, action) = model_action
         .split_once(':')
         .unwrap_or((model_action.as_str(), "generateContent"));
-    let stream = action.starts_with("streamGenerateContent");
+    let stream = match action {
+        "generateContent" => false,
+        "streamGenerateContent" => true,
+        "countTokens" => {
+            if let Err(error) = check_key_policies(&key_snap, model) {
+                return error_to_http_response(&error, Protocol::GeminiGenAi);
+            }
+            let query_key = query.get("key").or_else(|| query.get("api_key")).map(String::as_str);
+            match discover_models(&state, &headers, query_key, Protocol::GeminiGenAi, Some(model)).await {
+                Ok(models) if models.get(model).is_some_and(|entry| gemini_model_methods(model, entry).contains(&"countTokens")) => {}
+                Ok(_) => return model_not_visible(model, Protocol::GeminiGenAi),
+                Err(response) => return response,
+            }
+            if !serde_json::from_slice::<Value>(&body).is_ok_and(|value| value.get("contents").is_some_and(Value::is_array)
+                || value.get("generateContentRequest").and_then(|request| request.get("contents")).is_some_and(Value::is_array)) {
+                return error_to_http_response(&CanonicalError::bad_request("countTokens 需要 contents 或 generateContentRequest.contents"), Protocol::GeminiGenAi);
+            }
+            return ([("x-refract-token-count", "estimated")], Json(json!({ "totalTokens": estimate_tokens_from_json(&body) }))).into_response();
+        }
+        _ => return error_to_http_response(&CanonicalError::new(ErrorKind::ModelNotFound, 404, "未开放该 Gemini 操作"), Protocol::GeminiGenAi),
+    };
     let client_ip = extract_client_ip(&headers, peer);
     if !stream && serde_json::from_slice::<Value>(&body).is_ok_and(|value| {
         value.get("generationConfig").or_else(|| value.get("generation_config"))
@@ -1860,6 +1922,49 @@ async fn handle_alpha_search(
     .await
 }
 
+#[derive(Deserialize)]
+struct NativeSearchRequest {
+    query: String,
+    count: Option<u32>,
+    need_content: Option<bool>,
+    model: Option<String>,
+}
+
+async fn handle_native_search(
+    State(state): State<AppState>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ingress = Protocol::OpenAiChat;
+    let key = match authenticate_ingress(&state, &headers, ingress).await {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if key.reward_key || matches!(key.routing_mode.as_str(), "self_only" | "self_first") {
+        return error_to_http_response(&CanonicalError::new(
+            ErrorKind::Forbidden, 403, "DeepSeek 原生搜索需要固定分组或智能路由密钥",
+        ), ingress);
+    }
+    let request: NativeSearchRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return error_to_http_response(&CanonicalError::bad_request(format!("无效的搜索请求：{error}")), ingress),
+    };
+    if request.query.trim().is_empty() || request.count == Some(0) {
+        return error_to_http_response(&CanonicalError::bad_request("query 不能为空，count 必须大于 0"), ingress);
+    }
+    let model = request.model.as_deref().map(str::trim).filter(|model| !model.is_empty())
+        .unwrap_or("deepseek-flash").to_owned();
+    let mut upstream = json!({ "query": request.query });
+    if let Some(count) = request.count { upstream["count"] = json!(count); }
+    if let Some(need_content) = request.need_content { upstream["need_content"] = json!(need_content); }
+    let client_ip = extract_client_ip(&headers, peer);
+    execute_chat_request_full(
+        state, key, ingress, Bytes::from(upstream.to_string()), Some(model), Some(false),
+        None, Some(client_ip), None, Some(refract_upstream::NATIVE_SEARCH_SUFFIX.to_owned()),
+    ).await
+}
+
 fn estimate_tokens_from_json(raw: &Bytes) -> u64 {
     if raw.is_empty() {
         return 1;
@@ -1883,10 +1988,15 @@ async fn authenticate_ingress_with_query(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }) {
-        state
+        let key = state
             .authenticate_api_key(&raw_key)
             .await
-            .map_err(|e| error_to_http_response(&e, ingress))
+            .map_err(|e| error_to_http_response(&e, ingress))?;
+        if key.routing_mode == "fixed_group" {
+            state.require_platform_group(key.tenant_id, key.group_id, key.reward_key).await
+                .map_err(|error| error_to_http_response(&error, ingress))?;
+        }
+        Ok(key)
     } else {
         let err = CanonicalError::new(ErrorKind::Unauthorized, 401, "缺少 API 密钥");
         Err(error_to_http_response(&err, ingress))
@@ -2538,6 +2648,9 @@ fn select_aux_candidates(
 ) -> Vec<AccountAdminRecord> {
     let is_self_routing = key_snap.allow_self_accounts
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
+    let group_id = key_snap.group_id.to_string();
+    let group = guard.groups.iter().find(|group| group.id == group_id && group.enabled
+        && guard.tenants.get(&key_snap.tenant_id).is_some_and(|tenant| user_can_access_group(tenant, group)));
     let mut self_cands = Vec::new();
     let mut group_cands = Vec::new();
 
@@ -2550,9 +2663,10 @@ fn select_aux_candidates(
         {
             continue;
         }
-        if let Some(owner) = acc.owner_tenant_id {
+        if acc.owner_tenant_id.is_some() {
             if is_self_routing
-                && owner == key_snap.tenant_id
+                && acc.usable_by_tenant(key_snap.tenant_id)
+                && model.is_none_or(|model| !acc.fingerprint_paused(acc.upstream_model_for_group(None, model, false)))
                 && (key_snap.self_account_ids.is_empty()
                     || key_snap.self_account_ids.iter().any(|id| id == &acc.id))
             {
@@ -2561,11 +2675,10 @@ fn select_aux_candidates(
             continue;
         }
         if key_snap.routing_mode != "self_only"
-            && (acc.group_id == key_snap.group_id.to_string()
-                || acc
-                    .group_ids
-                    .iter()
-                    .any(|g| g == &key_snap.group_id.to_string()))
+            && group.is_some_and(|group| {
+                (acc.group_id == group.id || acc.group_ids.contains(&group.id))
+                    && model.is_none_or(|model| !acc.fingerprint_paused(acc.upstream_model_for_group(Some(group), model, false)))
+            })
         {
             group_cands.push(acc.clone());
         }
@@ -2825,6 +2938,9 @@ async fn handle_openai_embeddings(
     if let Err(error) = check_key_policies(&key_snap, &model) {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
+    if let Err(error) = state.require_platform_group(key_snap.tenant_id, key_snap.group_id, key_snap.reward_key).await {
+        return error_to_http_response(&error, Protocol::OpenAiChat);
+    }
     let route_now = std::time::Instant::now();
     let group_id = key_snap.group_id.to_string();
     let group = state.router.group(&group_id);
@@ -2846,7 +2962,7 @@ async fn handle_openai_embeddings(
         let guard = state.records.read().await;
         guard.accounts.values()
             .filter(|account| account.enabled
-                && (account.owner_tenant_id.is_none() || account.owner_tenant_id == Some(key_snap.tenant_id))
+                && account.owner_tenant_id.is_none()
                 && (account.group_id == group_id || account.group_ids.contains(&group_id))
                 && account_routes_embeddings(account)
                 && crate::state::account_supports_group_model(account, &model, target))
@@ -2873,7 +2989,7 @@ async fn handle_openai_embeddings(
         let mapped_model = resolve_group_channel_mapping(&acc, &model, target)
             .or(target)
             .unwrap_or(&model);
-        if acc.model_protocol_rejected(mapped_model, EMBEDDINGS_PROTOCOL) {
+        if acc.fingerprint_paused(mapped_model) || acc.model_protocol_rejected(mapped_model, EMBEDDINGS_PROTOCOL) {
             continue;
         }
         let runtime = acc.upstream_runtime();
@@ -3034,7 +3150,7 @@ async fn handle_openai_embeddings(
         let mut protocol_ready = 0usize;
         for account in guard.accounts.values().filter(|account| {
             account.enabled
-                && (account.owner_tenant_id.is_none() || account.owner_tenant_id == Some(key_snap.tenant_id))
+                && account.owner_tenant_id.is_none()
                 && (account.group_id == group_id || account.group_ids.contains(&group_id))
         }) {
             total += 1;
@@ -3079,20 +3195,32 @@ async fn handle_gemini_model_detail(
         .trim()
         .to_string();
     let query_key = query.get("key").or_else(|| query.get("api_key")).map(|key| key.trim());
-    match discover_models(&state, &headers, query_key, Protocol::GeminiGenAi, Some(&id)).await {
-        Ok(models) if models.get(&id).is_some_and(|entry| entry.category != Some("embedding")) => {}
-        Ok(_) => return model_not_visible(&id, Protocol::GeminiGenAi),
+    let methods = match discover_models(&state, &headers, query_key, Protocol::GeminiGenAi, Some(&id)).await {
+        Ok(models) => models.get(&id).map_or(&[][..], |entry| gemini_model_methods(&id, entry)),
         Err(response) => return response,
+    };
+    if methods.is_empty() {
+        return model_not_visible(&id, Protocol::GeminiGenAi);
     }
     Json(json!({
         "name": format!("models/{id}"),
         "version": "001",
         "displayName": id,
-        "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
-        "inputTokenLimit": 1048576,
-        "outputTokenLimit": 65536,
+        "supportedGenerationMethods": methods,
     }))
     .into_response()
+}
+
+fn gemini_model_methods(id: &str, entry: &ModelEntry) -> &'static [&'static str] {
+    if entry.protocols.iter().any(|protocol| protocol.protocol == Protocol::GeminiGenAi.id())
+        || (entry.protocols.is_empty() && !matches!(entry.category, Some("embedding" | "image")) && id.starts_with("gemini-"))
+    {
+        &["generateContent", "streamGenerateContent", "countTokens"]
+    } else if entry.protocols.iter().any(|protocol| protocol.protocol == Protocol::GeminiImage.id()) {
+        &["generateContent"]
+    } else {
+        &[]
+    }
 }
 
 async fn enqueue_async_image_task_inner(
@@ -4202,8 +4330,9 @@ async fn user_wallet_summary(State(state): State<AppState>, headers: HeaderMap) 
     } else {
         state.mem_logs.batches.lock().await.iter().flatten()
             .filter(|event| {
-                event.tenant_id == session.tenant_id && event.status_code < 400
-                    && event.error_kind.is_none() && (today..now).contains(&event_timestamp(event))
+                event.tenant_id == session.tenant_id
+                    && event.error_kind.as_deref() != Some(crate::pipeline::ROUTE_FAILOVER_KIND)
+                    && (today..now).contains(&event_timestamp(event))
             })
             .fold(0_i64, |sum, event| sum.saturating_add(event.cost.total_nano_cny))
     };
@@ -4424,14 +4553,26 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
     keys.sort_by_key(|key| std::cmp::Reverse((key.creation_time(), key.id)));
     let items: Vec<Value> = keys.into_iter()
         .map(|k| {
+            let group_id = if k.reward_key { guard.site_settings.rewards.group_id.unwrap_or(k.group_id) } else { k.group_id };
+            let id = group_id.to_string();
+            let group = guard.groups.iter().find(|group| group.id == id);
+            let deleted = guard.deleted_groups.get(&id);
+            let requires_group = !matches!(k.routing_mode.as_str(), "auto_best_value" | "self_only");
             json!({
                 "id": k.id,
                 "name": k.name,
                 "reward_key": k.reward_key,
                 "key_prefix": k.key_prefix,
                 "raw_key": k.raw_key,
-                "group_id": if k.reward_key { guard.site_settings.rewards.group_id.unwrap_or(k.group_id) } else { k.group_id },
-                "group_slug": if k.reward_key { guard.site_settings.rewards.group_id.and_then(|id| guard.groups.iter().find(|g| g.id == id.to_string())).map_or(k.group_slug.as_str(), |g| g.slug.as_str()) } else { k.group_slug.as_str() },
+                "group_id": group_id,
+                "group_slug": group.or(deleted).map_or(k.group_slug.as_str(), |group| group.slug.as_str()),
+                "group_name": group.or(deleted).map(|group| &group.name),
+                "group_status": requires_group.then(|| match group {
+                    Some(group) if !group.enabled => "disabled",
+                    Some(group) if k.reward_key || tenant.is_none_or(|tenant| user_can_access_group(tenant, group)) => "enabled",
+                    None if deleted.is_some() => "deleted",
+                    _ => "unavailable",
+                }),
                 "routing_mode": k.routing_mode,
                 "allowed_models": if k.reward_key { guard.site_settings.rewards.models() } else { k.allowed_models.as_slice() },
                 "created_at": k.creation_time(),
@@ -4667,7 +4808,7 @@ async fn user_create_key(
                 && guard
                     .accounts
                     .get(id)
-                    .is_some_and(|a| a.owner_tenant_id == Some(snap.tenant_id))
+                    .is_some_and(|a| a.usable_by_tenant(snap.tenant_id))
         })
         .collect();
     let target_slug = req.group_slug.as_deref().unwrap_or("openai");
@@ -4677,6 +4818,9 @@ async fn user_create_key(
         .filter(|g| tenant.as_ref().is_none_or(|t| user_can_access_group(t, g)))
         .find(|g| g.slug == target_slug)
         .or_else(|| {
+            if req.group_slug.is_some() && matches!(routing_mode.as_str(), "fixed_group" | "self_first") {
+                return None;
+            }
             guard
                 .groups
                 .iter()
@@ -4693,7 +4837,7 @@ async fn user_create_key(
         }
         None => {
             return error_to_http_response(
-                &CanonicalError::bad_request("管理员尚未创建可用路由分组"),
+                &CanonicalError::bad_request("请选择已启用且有权限访问的分组"),
                 Protocol::OpenAiChat,
             );
         }
@@ -4813,7 +4957,7 @@ async fn user_update_key(
     let own_acc_ids: HashSet<String> = guard
         .accounts
         .values()
-        .filter(|a| a.owner_tenant_id == Some(snap.tenant_id))
+        .filter(|a| a.usable_by_tenant(snap.tenant_id))
         .map(|a| a.id.clone())
         .collect();
     let mut updated_json: Option<Value> = None;
@@ -5423,6 +5567,7 @@ impl HeatmapRange {
 }
 
 const SELF_ACCOUNT_USAGE_GROUP: &str = "self_account";
+const REWARD_USAGE_GROUP: &str = "reward";
 
 struct UsageWindow {
     start: DateTime<Utc>,
@@ -5500,8 +5645,12 @@ impl UsageWindow {
 fn usage_group(
     group_id: &Uuid,
     is_self_account: bool,
+    is_reward: bool,
     group_names: &HashMap<String, String>,
 ) -> (String, String) {
+    if is_reward {
+        return (REWARD_USAGE_GROUP.into(), "签到奖励".into());
+    }
     if is_self_account {
         return (SELF_ACCOUNT_USAGE_GROUP.to_string(), "自建账号".to_string());
     }
@@ -5521,10 +5670,7 @@ fn serialize_usage_row(
     labels: &UsageLabels,
     include_all: bool,
 ) -> Value {
-    let (gid, mut gname) = usage_group(&ev.group_id, ev.is_self_account, &labels.groups);
-    if labels.reward_keys.contains(&ev.api_key_id) {
-        gname = "签到奖励".to_string();
-    }
+    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, labels.reward_keys.contains(&ev.api_key_id), &labels.groups);
     let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
     let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
         "image"
@@ -5551,14 +5697,14 @@ fn serialize_usage_row(
     };
     let cost = &ev.cost;
     let unit_price = |component: i64, tokens: u64| {
-        if is_err || ev.is_self_account || tokens == 0 {
+        if (is_err && ev.status_code != 499) || ev.is_self_account || tokens == 0 {
             return None;
         }
         cost.settled_component_nano(component as f64)
             .map(|charge| charge * 1_000_000.0 / tokens as f64)
     };
     let original_unit_price = |component: i64, tokens: u64| {
-        (!is_err && !ev.is_self_account && tokens > 0)
+        ((!is_err || ev.status_code == 499) && !ev.is_self_account && tokens > 0)
             .then(|| component as f64 * 1_000_000.0 / tokens as f64)
     };
     let mut obj = json!({
@@ -5603,6 +5749,8 @@ fn serialize_usage_row(
         "group_multiplier_bps": ev.cost.group_multiplier_bps,
         "user_multiplier_bps": ev.cost.user_multiplier_bps,
     });
+    obj["billing_service_tier"] = json!(cost.billing_service_tier);
+    obj["service_tier_multiplier_bps"] = json!(cost.service_tier_multiplier_bps);
     if is_err {
         let kind = ev.error_kind.as_deref();
         let message = ev.upstream_error_message.as_deref();
@@ -5653,7 +5801,7 @@ fn serialize_usage_row(
         }
         if is_err {
             map.insert("upstream_status_code".to_string(), json!(
-                if ev.account_id.is_some() { ev.upstream_status_code } else { None }
+                if ev.account_id.is_some() && ev.status_code != 499 { ev.upstream_status_code } else { None }
             ));
             map.insert(
                 "upstream_error_message".to_string(),
@@ -5791,7 +5939,9 @@ async fn postgres_usage_report(
             .filter_map(|(id, _)| Uuid::parse_str(id).ok())
             .collect::<Vec<_>>()
     });
-    let groups = group.map(|needle| {
+    let reward_group = matches!(group, Some(REWARD_USAGE_GROUP | "签到奖励"));
+    let reward_keys: Vec<_> = labels.reward_keys.iter().copied().collect();
+    let groups = group.filter(|_| !reward_group).map(|needle| {
         let mut groups: Vec<_> = labels
             .groups
             .iter()
@@ -5824,6 +5974,8 @@ async fn postgres_usage_report(
         accounts: accounts.as_deref(),
         groups: groups.as_deref(),
         self_account,
+        reward_filter: group.map(|_| reward_group),
+        reward_keys: &reward_keys,
         key_name: key.as_deref(),
         model: usage_filter(&q.model),
         success: usage_filter_kind(&q.status, "ok", "err"),
@@ -5874,6 +6026,7 @@ async fn postgres_usage_report(
             groups.insert(usage_group(
                 &option.group_id.unwrap_or(Uuid::nil()),
                 option.is_self_account == Some(true),
+                option.is_reward == Some(true),
                 &labels.groups,
             ));
         }
@@ -5934,6 +6087,7 @@ async fn postgres_usage_report(
                 let group = usage_group(
                     &row.group_id.unwrap_or(Uuid::nil()),
                     row.is_self_account == Some(true),
+                    row.is_reward == Some(true),
                     &labels.groups,
                 );
                 rollups.by_group.insert(group, dim);
@@ -6271,7 +6425,7 @@ async fn user_usage(
         ..
     } = &labels;
     let usage_group =
-        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, group_names);
+        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, labels.reward_keys.contains(&ev.api_key_id), group_names);
 
     let _report_slot = if state.pg.is_some() {
         USAGE_REPORT_READS.acquire().await.ok()
@@ -6481,16 +6635,15 @@ async fn user_usage(
         let ev_tokens = in_t + cr_t + cw_t + out_t;
         let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
 
-        if is_ok {
-            total_requests += 1;
+        if is_ok || ev.status_code == 499 {
             total_tokens += ev_tokens;
             sum_input += in_t;
             sum_output += out_t;
             sum_cache_read += cr_t;
             sum_cache_write += cw_t;
-
-            actual_cost_nano += ev.cost.total_nano_cny;
-            standard_cost_nano += ev.cost.base_nano_cny;
+        }
+        if is_ok {
+            total_requests += 1;
             dur_sum += ev.metrics.total_duration_ms;
             if let Some(ttft) = ev.metrics.ttft_ms {
                 ttft_sum += ttft;
@@ -6501,23 +6654,25 @@ async fn user_usage(
             error_requests += 1;
         }
 
-        if is_ok {
+        actual_cost_nano += ev.cost.total_nano_cny;
+        standard_cost_nano += ev.cost.base_nano_cny;
+        if is_ok || ev.status_code == 499 || ev.cost.total_nano_cny != 0 {
             let m = by_model_map.entry(ev.model.clone()).or_default();
-            m.requests += 1;
+            m.requests += u64::from(is_ok);
             m.tokens += ev_tokens;
             m.actual_nano += ev.cost.total_nano_cny;
             m.standard_nano += ev.cost.base_nano_cny;
 
             let (gid, gname) = usage_group(ev);
             let g = by_group_map.entry((gid, gname)).or_default();
-            g.requests += 1;
+            g.requests += u64::from(is_ok);
             g.tokens += ev_tokens;
             g.actual_nano += ev.cost.total_nano_cny;
             g.standard_nano += ev.cost.base_nano_cny;
 
             let (ep, _) = protocol_endpoint_and_type(ev.ingress_protocol);
             let e = by_endpoint_map.entry(ep.to_string()).or_default();
-            e.requests += 1;
+            e.requests += u64::from(is_ok);
             e.tokens += ev_tokens;
             e.actual_nano += ev.cost.total_nano_cny;
             e.standard_nano += ev.cost.base_nano_cny;
@@ -8441,9 +8596,10 @@ async fn admin_delete_group(
     };
     let removed = guard.groups.remove(pos);
     guard.deleted_groups.insert(id.clone(), removed);
-    drop(guard);
     state.router.remove_group(&id);
+    drop(guard);
     state.cache.invalidate_all().await;
+    state.persist_site_state().await;
     Json(json!({ "deleted": id })).into_response()
 }
 
@@ -8788,6 +8944,8 @@ struct UpsertAccountReq {
     responses_websocket: Option<bool>,
     #[serde(default)]
     codex_request_compression: Option<bool>,
+    #[serde(default)]
+    codex_service_tier: Option<String>,
     base_url: String,
     #[serde(default)]
     protocol_overrides: BTreeMap<Protocol, String>,
@@ -8890,6 +9048,143 @@ fn default_acc_enabled() -> bool {
     true
 }
 
+#[derive(Deserialize)]
+struct SelfAccountAssignment {
+    owner_tenant_id: Uuid,
+    #[serde(default)]
+    member_tenant_ids: Vec<Uuid>,
+    transfer_preview: Option<String>,
+}
+
+fn platform_transfer_impact(
+    records: &crate::state::LocalRuntimeRecords,
+    account: &AccountAdminRecord,
+) -> Value {
+    let mut groups = Vec::new();
+    for group in &records.groups {
+        let bound = account.group_id == group.id || account.group_ids.contains(&group.id);
+        let pinned: Vec<_> = group.model_routing.iter()
+            .filter(|(_, ids)| ids.contains(&account.id)).map(|(model, _)| model.as_str()).collect();
+        if !bound && pinned.is_empty() {
+            continue;
+        }
+        let other_channels: Vec<_> = records.accounts.values().filter(|other| {
+            other.id != account.id && other.enabled && other.owner_tenant_id.is_none()
+                && (other.group_id == group.id || other.group_ids.contains(&group.id))
+        }).collect();
+        let models: std::collections::BTreeSet<_> = group.supported_models.iter().chain(group.model_mapping.keys())
+            .filter(|model| !model.contains('*') && crate::state::account_supports_group_model(account, model, group.mapped_model(model)))
+            .filter(|model| !other_channels.iter().any(|other| {
+                crate::state::account_supports_group_model(other, model, group.mapped_model(model))
+            })).collect();
+        groups.push(json!({"id": group.id, "name": group.name, "bound": bound, "pinned_models": pinned,
+            "loses_all_channels": bound && other_channels.is_empty(), "loses_models": models}));
+    }
+    json!({
+        "groups": groups,
+        "has_monthly_cost": records.subscription_cost_plans.contains_key(&account.id),
+        "clears_balance_probe": account.balance_probe.is_some(),
+    })
+}
+
+async fn admin_account_assignment_preview(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    let records = state.records.read().await;
+    let Some(account) = records.accounts.get(&id).filter(|account| account.owner_tenant_id.is_none()) else {
+        return error_to_http_response(&CanonicalError::bad_request("未找到该平台渠道"), Protocol::OpenAiChat);
+    };
+    let mut impact = platform_transfer_impact(&records, account);
+    impact["revision"] = json!(hash_secret(&impact.to_string()));
+    Json(impact).into_response()
+}
+
+async fn admin_assign_self_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(mut assignment): Json<SelfAccountAssignment>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    let mut seen = HashSet::from([assignment.owner_tenant_id]);
+    assignment.member_tenant_ids.retain(|id| seen.insert(*id));
+    let mut guard = state.records.write().await;
+    if seen.iter().any(|id| !guard.tenants.get(id).is_some_and(|tenant| tenant.active && tenant.allow_self_accounts)) {
+        return error_to_http_response(
+            &CanonicalError::bad_request("请选择已启用且允许使用自建账号的用户"),
+            Protocol::OpenAiChat,
+        );
+    }
+    let Some(account) = guard.accounts.get(&id) else {
+        return error_to_http_response(
+            &CanonicalError::bad_request("未找到该渠道"),
+            Protocol::OpenAiChat,
+        );
+    };
+    let transferring = account.owner_tenant_id.is_none();
+    if transferring {
+        let revision = hash_secret(&platform_transfer_impact(&guard, account).to_string());
+        if assignment.transfer_preview.as_deref() != Some(revision.as_str()) {
+            return error_to_http_response(&CanonicalError::new(ErrorKind::BadRequest, 409,
+                "请重新查看转移影响并确认"), Protocol::OpenAiChat);
+        }
+        let endpoint = &account.runtime.endpoint;
+        let credential = state.creds.get(&id).await;
+        let token_url = match &credential {
+            Some(AccountCredential::OAuth { state, .. }) => Some(&state.token_url),
+            _ => None,
+        };
+        if std::iter::once(&endpoint.base_url).chain(endpoint.overrides.values()).chain(token_url)
+            .any(|url| refract_upstream::proxy::validate_public_url(url).is_err())
+        {
+            return error_to_http_response(&CanonicalError::bad_request("请先为渠道配置自建账号可访问的公网端点"), Protocol::OpenAiChat);
+        }
+        if account.proxy_id.is_some() || !matches!(account.runtime.proxy, AccountProxyConfig::Direct) {
+            return error_to_http_response(&CanonicalError::bad_request("此渠道依赖平台代理，请先改为公网直连并验证连接"), Protocol::OpenAiChat);
+        }
+        state.router.remove_account(&id);
+        for group in &mut guard.groups {
+            if group.model_routing.values().any(|ids| ids.contains(&id)) {
+                group.model_routing.retain(|_, ids| {
+                    ids.retain(|channel| channel != &id);
+                    !ids.is_empty()
+                });
+                state.router.register_group(group.clone());
+            }
+        }
+        let now = Utc::now();
+        for bill in guard.subscription_costs.iter_mut().filter(|bill| bill.account_id == id) {
+            bill.close(now);
+        }
+        if let Some(plan) = guard.subscription_cost_plans.get_mut(&id) {
+            plan.auto_renew = false;
+        }
+    } else if assignment.transfer_preview.is_some() {
+        return error_to_http_response(&CanonicalError::new(ErrorKind::BadRequest, 409,
+            "渠道归属已变更，请刷新后重试"), Protocol::OpenAiChat);
+    }
+    let account = guard.accounts.get_mut(&id).expect("account stays present under the write lock");
+    if transferring {
+        account.balance_probe = None;
+        account.last_balance = None;
+        account.last_balance_checked_at = None;
+        account.last_balance_error = None;
+        account.group_id.clear();
+        account.group_ids.clear();
+    }
+    account.owner_tenant_id = Some(assignment.owner_tenant_id);
+    account.member_tenant_ids = assignment.member_tenant_ids;
+    let runtime = account.upstream_runtime();
+    guard.runtimes.insert(id.clone(), runtime);
+    drop(guard);
+    state.cache.invalidate_all().await;
+    state.persist_site_state().await;
+    Json(json!({ "updated": id })).into_response()
+}
+
 async fn admin_upsert_account(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -8972,6 +9267,10 @@ async fn admin_upsert_account(
     endpoint.codex_request_compression = req.codex_request_compression.unwrap_or_else(|| {
         existing.as_ref().is_some_and(|account| account.runtime.endpoint.codex_request_compression)
     });
+    endpoint.codex_service_tier = match saved_codex_service_tier(req.codex_service_tier.as_deref(), existing.as_ref()) {
+        Ok(tier) => tier,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+    };
     let slot = AccountSlot {
         id: id.clone(),
         group_id: primary_group_id.clone(),
@@ -8990,9 +9289,6 @@ async fn admin_upsert_account(
             }
         },
     };
-    if owner_tenant_id.is_none() {
-        state.router.upsert_account(slot);
-    }
 
     let balance_probe = req
         .balance_probe
@@ -9008,7 +9304,7 @@ async fn admin_upsert_account(
         .oauth_quota
         .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone()));
     let upstream_models = saved_account_models(req.upstream_models, existing.as_ref());
-    let rec = AccountAdminRecord {
+    let mut rec = AccountAdminRecord {
         id: id.clone(),
         group_id: primary_group_id,
         group_ids,
@@ -9048,6 +9344,8 @@ async fn admin_upsert_account(
         oauth_quota,
         enabled: req.enabled,
         owner_tenant_id,
+        member_tenant_ids: Vec::new(),
+        fingerprint_monitor: None,
         pool_mode: req.pool_mode,
         pool_mode_retry_count: req.pool_mode_retry_count.max(1),
         pool_mode_retry_status_codes: if req.pool_mode_retry_status_codes.is_empty() {
@@ -9093,13 +9391,22 @@ async fn admin_upsert_account(
     let need_fetch_models = rec.upstream_models.is_empty();
 
     let mut guard = state.records.write().await;
+    if let Some(current) = guard.accounts.get(&id) {
+        rec.owner_tenant_id = current.owner_tenant_id;
+        rec.member_tenant_ids.clone_from(&current.member_tenant_ids);
+        rec.fingerprint_monitor.clone_from(&current.fingerprint_monitor);
+        if rec.owner_tenant_id.is_some() {
+            rec.group_id.clear();
+            rec.group_ids.clear();
+        }
+    }
     guard.runtimes.insert(id.clone(), rec.upstream_runtime());
     guard.accounts.insert(id.clone(), rec.clone());
-    drop(guard);
-    if owner_tenant_id.is_none() {
+    if rec.owner_tenant_id.is_none() {
+        state.router.upsert_account(slot);
         state.sync_account_constraints_to_router(&rec);
-
     }
+    drop(guard);
     state.persist_site_state().await;
 
     if refresh_metadata {
@@ -9214,6 +9521,8 @@ async fn admin_duplicate_account(
     copy.last_balance_error = None;
     copy.openai_403_strikes.clear();
 
+    copy.member_tenant_ids.clear();
+    copy.fingerprint_monitor = None;
     let runtime = copy.upstream_runtime();
     let (_, normalized_copy_groups) =
         normalize_account_groups(Some(copy.group_id.clone()), copy.group_ids.clone());
@@ -9320,6 +9629,7 @@ async fn admin_export_accounts(
             "concurrency_limit": acc.concurrency_limit,
             "responses_websocket": acc.responses_websocket,
             "codex_request_compression": acc.runtime.endpoint.codex_request_compression,
+            "codex_service_tier": acc.runtime.endpoint.codex_service_tier.map(|tier| tier.as_str()).unwrap_or(""),
             "base_url": acc.runtime.endpoint.base_url,
             "protocol_overrides": acc.runtime.endpoint.overrides,
             "enabled_protocols": acc.runtime.endpoint.enabled_protocols,
@@ -9361,6 +9671,9 @@ async fn admin_import_accounts(
         return r;
     }
     for item in &req.items {
+        if let Err(error) = saved_codex_service_tier(item.codex_service_tier.as_deref(), None) {
+            return error_to_http_response(&error, Protocol::OpenAiChat);
+        }
         if let Err(error) = validate_new_account_credential(item.credential.as_ref()) {
             return error_to_http_response(&error, Protocol::OpenAiChat);
         }
@@ -9372,6 +9685,7 @@ async fn admin_import_accounts(
         let base_url_non_empty = !item.base_url.trim().is_empty();
         let mut endpoint = ProtocolEndpointConfig::new(item.base_url);
         endpoint.codex_request_compression = item.codex_request_compression.unwrap_or(false);
+        endpoint.codex_service_tier = saved_codex_service_tier(item.codex_service_tier.as_deref(), None).unwrap_or(None);
         for (p, u) in item.protocol_overrides {
             endpoint = endpoint.with_override(p, u);
         }
@@ -9452,6 +9766,8 @@ async fn admin_import_accounts(
             oauth_quota: item.oauth_quota,
             enabled: item.enabled,
             owner_tenant_id: None,
+            member_tenant_ids: Vec::new(),
+            fingerprint_monitor: None,
             pool_mode: item.pool_mode,
             pool_mode_retry_count: item.pool_mode_retry_count.max(1),
             pool_mode_retry_status_codes: if item.pool_mode_retry_status_codes.is_empty() {
@@ -10756,6 +11072,160 @@ struct TestAccountConnectionReq {
     stream_sample: bool,
 }
 
+async fn fingerprint_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = resolve_console_snapshot(&state, &headers).await { return response; }
+    match state.fingerprint_bank.get(&state).await {
+        Ok(bank) => match crate::fingerprint::challenges() {
+            Ok(challenges) => Json(json!({
+                "models": bank.models(), "built_at": bank.built_at(), "challenges": challenges,
+            })).into_response(),
+            Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+        },
+        Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+    }
+}
+
+#[derive(Deserialize)]
+struct FingerprintScoreRequest {
+    expected: String,
+    outputs: Vec<lmfpd::Output>,
+}
+
+async fn fingerprint_score(
+    State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FingerprintScoreRequest>,
+) -> Response {
+    if let Err(response) = resolve_console_snapshot(&state, &headers).await { return response; }
+    if req.expected.len() > 256 || !crate::fingerprint::valid_outputs(&req.outputs) {
+        return error_to_http_response(&CanonicalError::bad_request("请提供有效的模型和样本回复"), Protocol::OpenAiChat);
+    }
+    match state.fingerprint_bank.get(&state).await {
+        Ok(bank) => Json(crate::fingerprint::score(bank, req.expected, req.outputs).await).into_response(),
+        Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+    }
+}
+
+#[derive(Deserialize)]
+struct FingerprintMonitorRequest {
+    action: String,
+    settings: Option<crate::fingerprint::Settings>,
+}
+
+async fn admin_fingerprint_monitor(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+    Json(req): Json<FingerprintMonitorRequest>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    save_fingerprint_monitor(&state, &id, None, req).await
+}
+
+async fn user_fingerprint_monitor(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+    Json(req): Json<FingerprintMonitorRequest>,
+) -> Response {
+    let (session, _) = match require_self_account_user(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    save_fingerprint_monitor(&state, &id, Some(session.tenant_id), req).await
+}
+
+async fn save_fingerprint_monitor(
+    state: &AppState, id: &str, owner: Option<Uuid>, req: FingerprintMonitorRequest,
+) -> Response {
+    let can_manage = |account: &AccountAdminRecord| owner.is_none_or(|owner| account.owner_tenant_id == Some(owner));
+    if !state.records.read().await.accounts.get(id).is_some_and(can_manage) {
+        return error_to_http_response(&CanonicalError::new(ErrorKind::Forbidden, 403, "无权管理该渠道"), Protocol::OpenAiChat);
+    }
+    let bad_request = |message| error_to_http_response(&CanonicalError::bad_request(message), Protocol::OpenAiChat);
+    let settings = if req.action == "enable" {
+        let Some(settings) = req.settings.filter(crate::fingerprint::valid_settings) else {
+            return bad_request("请选择模型、期望指纹、文本协议和 30–1440 分钟的间隔");
+        };
+        match state.fingerprint_bank.get(state).await {
+            Ok(bank) if bank.models().iter().any(|model| model.id == settings.reference_model) => Some(settings),
+            Ok(_) => return bad_request("所选指纹不在当前参考库中"),
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        }
+    } else { None };
+    let mut records = state.records.write().await;
+    let Some(account) = records.accounts.get_mut(id).filter(|account| can_manage(account)) else {
+        return error_to_http_response(&CanonicalError::new(ErrorKind::Forbidden, 403, "无权管理该渠道"), Protocol::OpenAiChat);
+    };
+    match (req.action.as_str(), settings) {
+        ("enable", Some(settings)) => {
+            let model = account.upstream_model_for_group(None, &settings.model, false);
+            if !account.runtime.endpoint.enabled_protocols.contains(&settings.protocol)
+                || !crate::state::account_supports_model(account, &settings.model)
+                    && !crate::state::account_supports_model(account, model)
+            {
+                return bad_request("该渠道未配置所选模型或协议");
+            }
+            if account.fingerprint_monitor.as_ref().is_none_or(|monitor| monitor.settings != settings) {
+                account.fingerprint_monitor = Some(crate::fingerprint::Monitor::new(settings));
+            }
+        }
+        ("disable", _) => account.fingerprint_monitor = None,
+        ("recover", _) => if let Some(monitor) = &mut account.fingerprint_monitor {
+            monitor.paused_model = None;
+            monitor.mismatch_streak = 0;
+            monitor.revision = Uuid::now_v7();
+        },
+        _ => return bad_request("无效的定时测试操作"),
+    }
+    let response = Json(json!({ "monitor": account.fingerprint_monitor }));
+    drop(records);
+    state.persist_site_state().await;
+    response.into_response()
+}
+
+pub(crate) async fn collect_fingerprint_samples(
+    state: &AppState, account: &AccountAdminRecord, settings: &crate::fingerprint::Settings,
+    model: &str, challenges: Vec<lmfpd::Challenge>,
+) -> Result<Vec<lmfpd::Output>, &'static str> {
+    let proto = settings.protocol;
+    if !account.runtime.endpoint.enabled_protocols.contains(&proto) {
+        return Err("该渠道已关闭所选协议");
+    }
+    let runtime = account.upstream_runtime();
+    let client = runtime.client(&state.clients).await.map_err(|_| "渠道连接配置不可用")?;
+    let headers = state.creds.resolve_auth_headers(&account.id, proto, false)
+        .await.map_err(|_| "账号认证不可用")?;
+    // Reserve a single slot and send three samples sequentially so monitoring cannot take the entire channel pool.
+    let Some(_slot) = AccountConcGuard::acquire(state, &account.id, account.concurrency_limit) else {
+        return Err("渠道繁忙，本轮跳过");
+    };
+    let credential = state.creds.get(&account.id).await;
+    let mut samples = Vec::new();
+    for challenge in challenges {
+        let records = state.records.read().await;
+        let current = records.accounts.get(&account.id);
+        let unchanged = current.is_some_and(|current| current.enabled
+            && current.owner_tenant_id == account.owner_tenant_id
+            && current.runtime.endpoint == account.runtime.endpoint
+            && current.runtime.proxy == account.runtime.proxy
+            && current.fingerprint_monitor.as_ref().map(|monitor| monitor.revision)
+                == account.fingerprint_monitor.as_ref().map(|monitor| monitor.revision));
+        drop(records);
+        if !unchanged || state.creds.get(&account.id).await != credential {
+            return Err("测试期间渠道配置已更新");
+        }
+        let result = tokio::time::timeout(Duration::from_secs(95), run_single_account_test(
+            &client, &runtime, &headers, proto, model,
+            AccountTestPrompt::new(&challenge.prompt, None), true,
+        )).await;
+        if let Ok(result) = result && result.ok
+            && let Some(text) = result.output_text.filter(|text| text.len() <= 64 * 1024)
+            && lmfpd::parse_numbers(&text).len() as u64 >= challenge.expected_count
+        {
+            samples.push(lmfpd::Output { text, expected_count: challenge.expected_count });
+        }
+    }
+    if state.creds.get(&account.id).await != credential {
+        return Err("测试期间认证信息已更新");
+    }
+    Ok(samples)
+}
+
 async fn test_account_connection_inner(
     state: AppState,
     id: String,
@@ -11233,6 +11703,9 @@ fn account_test_request(
         };
         if let Some(body) = payload.as_object_mut() {
             refract_upstream::apply_codex_instructions(body, ingress);
+            if let Some(tier) = runtime.endpoint.codex_service_tier {
+                body.insert("service_tier".into(), json!(tier.as_str()));
+            }
         }
     }
 
@@ -11913,7 +12386,7 @@ async fn account_stats_response(
     let account_name = {
         let guard = state.records.read().await;
         match guard.accounts.get(id) {
-            Some(a) if owner_id.is_none() || a.owner_tenant_id == owner_id => a.name.clone(),
+            Some(a) if owner_id.is_none_or(|id| a.usable_by_tenant(id)) => a.name.clone(),
             _ => {
                 return error_to_http_response(
                     &CanonicalError::bad_request("未找到该上游渠道"),
@@ -11945,17 +12418,19 @@ async fn account_stats_response(
     impl WinAgg {
         fn push(&mut self, ev: &RequestChargeEvent) {
             self.requests += 1;
+            self.cost_nano += ev.cost.total_nano_cny;
+            self.upstream_cost_nano += ev.upstream_cost_nano_cny;
             let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
-            if is_ok {
-                self.ok_requests += 1;
+            if is_ok || ev.status_code == 499 {
                 self.input_tokens += ev.usage.uncached_input_tokens;
                 self.cache_read_tokens += ev.usage.cache_read_tokens;
                 self.cache_write_tokens +=
                     ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens;
                 self.output_tokens += ev.usage.output_tokens;
                 self.image_count += u64::from(ev.usage.image_count);
-                self.cost_nano += ev.cost.total_nano_cny;
-                self.upstream_cost_nano += ev.upstream_cost_nano_cny;
+            }
+            if is_ok {
+                self.ok_requests += 1;
                 self.dur_sum += ev.metrics.total_duration_ms;
                 if let Some(t) = ev.metrics.ttft_ms {
                     self.ttft_sum += t;
@@ -12057,14 +12532,16 @@ async fn account_stats_response(
         let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
         let entry = models.entry(ev.model.clone()).or_default();
         entry.requests += 1;
-        if is_ok {
-            entry.ok_requests += 1;
+        entry.cost_nano += ev.cost.total_nano_cny;
+        if is_ok || ev.status_code == 499 {
             entry.tokens += ev.usage.uncached_input_tokens
                 + ev.usage.cache_read_tokens
                 + ev.usage.cache_write_5m_tokens
                 + ev.usage.cache_write_1h_tokens
                 + ev.usage.output_tokens;
-            entry.cost_nano += ev.cost.total_nano_cny;
+        }
+        if is_ok {
+            entry.ok_requests += 1;
         } else if (recent_errors.len() < recent_error_limit
             || recent_errors.last().is_some_and(|(last, _)| ts > *last))
             && !crate::pipeline::is_client_availability_ignored_error(
@@ -18191,8 +18668,24 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
     for acc in guard
         .accounts
         .values()
-        .filter(|a| a.owner_tenant_id == Some(snap.tenant_id))
+        .filter(|a| a.usable_by_tenant(snap.tenant_id))
     {
+        if acc.owner_tenant_id != Some(snap.tenant_id) {
+            items.push(json!({
+                "shared": true,
+                "account": {
+                    "id": acc.id,
+                    "name": acc.name,
+                    "platform": acc.platform,
+                    "enabled": acc.enabled,
+                    "priority": acc.priority,
+                    "allowed_models": acc.allowed_models,
+                    "upstream_models": acc.upstream_models,
+                    "model_mapping": acc.model_mapping.keys().map(|model| (model, model)).collect::<BTreeMap<_, _>>(),
+                },
+            }));
+            continue;
+        }
         let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
             match state.creds.get(&acc.id).await {
                 Some(AccountCredential::OAuth { state: st, provider }) => (
@@ -18207,6 +18700,8 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let now_utc = Utc::now();
         let mut acc_view = acc.clone();
+        acc_view.member_tenant_ids.clear();
+        redact_a6_balance_token(&mut acc_view);
         clear_expired_account_blocks_for_view(&mut acc_view, now_utc);
         if acc_view.proxy_id.is_some() {
             acc_view.runtime.proxy = AccountProxyConfig::Direct;
@@ -18279,6 +18774,10 @@ async fn user_upsert_account(
     endpoint.codex_request_compression = req.codex_request_compression.unwrap_or_else(|| {
         existing.as_ref().is_some_and(|account| account.runtime.endpoint.codex_request_compression)
     });
+    endpoint.codex_service_tier = match saved_codex_service_tier(req.codex_service_tier.as_deref(), existing.as_ref()) {
+        Ok(tier) => tier,
+        Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+    };
     for (p, u) in req.protocol_overrides {
         endpoint = endpoint.with_override(p, u);
     }
@@ -18345,7 +18844,7 @@ async fn user_upsert_account(
     };
 
     let upstream_models = saved_account_models(req.upstream_models, existing.as_ref());
-    let rec = AccountAdminRecord {
+    let mut rec = AccountAdminRecord {
         id: id.clone(),
         group_id: String::new(),
         group_ids: Vec::new(),
@@ -18391,6 +18890,8 @@ async fn user_upsert_account(
             .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone())),
         enabled: req.enabled,
         owner_tenant_id: Some(snap.tenant_id),
+        member_tenant_ids: Vec::new(),
+        fingerprint_monitor: None,
         pool_mode: req.pool_mode,
         pool_mode_retry_count: req.pool_mode_retry_count.max(1),
         pool_mode_retry_status_codes: if req.pool_mode_retry_status_codes.is_empty() {
@@ -18451,6 +18952,10 @@ async fn user_upsert_account(
         if let Some(credential) = credential {
             state.creds.upsert(id.clone(), credential).await;
         }
+        if let Some(current) = guard.accounts.get(&id) {
+            rec.member_tenant_ids.clone_from(&current.member_tenant_ids);
+            rec.fingerprint_monitor.clone_from(&current.fingerprint_monitor);
+        }
         guard.runtimes.insert(id.clone(), rec.upstream_runtime());
         guard.accounts.insert(id.clone(), rec.clone());
     }
@@ -18466,6 +18971,7 @@ async fn user_upsert_account(
     if view.proxy_id.is_some() {
         view.runtime.proxy = AccountProxyConfig::Direct;
     }
+    view.member_tenant_ids.clear();
     Json(view).into_response()
 }
 
@@ -18647,6 +19153,21 @@ mod tests {
     async fn console_auth(state: &crate::state::AppState) -> String {
         let (token, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
         format!("Bearer {token}")
+    }
+
+    #[test]
+    fn oauth_tier_settings_validate_and_old_endpoints_keep_following_requests() {
+        use refract_ir::{OpenAiServiceTier, ProtocolEndpointConfig};
+        assert_eq!(super::saved_codex_service_tier(None, None).unwrap(), None);
+        assert_eq!(super::saved_codex_service_tier(Some(""), None).unwrap(), None);
+        assert_eq!(super::saved_codex_service_tier(Some("priority"), None).unwrap(), Some(OpenAiServiceTier::Priority));
+        assert_eq!(super::saved_codex_service_tier(Some("ultrafast"), None).unwrap(), Some(OpenAiServiceTier::Ultrafast));
+        assert!(super::saved_codex_service_tier(Some("turbo"), None).is_err());
+        let legacy: ProtocolEndpointConfig = serde_json::from_value(serde_json::json!({"base_url":"https://example.com"})).unwrap();
+        assert_eq!(legacy.codex_service_tier, None);
+        let configured = ProtocolEndpointConfig { codex_service_tier: Some(OpenAiServiceTier::Ultrafast), ..legacy };
+        let restored: ProtocolEndpointConfig = serde_json::from_value(serde_json::to_value(configured).unwrap()).unwrap();
+        assert_eq!(restored.codex_service_tier, Some(OpenAiServiceTier::Ultrafast));
     }
 
     #[test]
@@ -19512,6 +20033,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_fixed_group_blocks_inference_but_remains_visible_on_the_key() {
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let raw_key = crate::state::DEFAULT_LOCAL_DEV_KEY;
+        let key = state.authenticate_api_key(raw_key).await.unwrap();
+        let session = console_auth(&state).await;
+        // Warm the authentication cache before disabling the group.
+        let mut records = state.records.write().await;
+        let group = records.groups.iter_mut().find(|group| group.id == key.group_id.to_string()).unwrap();
+        group.enabled = false;
+        state.router.register_group(group.clone());
+        drop(records);
+        let app = super::build_app(state);
+        let call = |method: &str, uri: &str, auth: String, body: &'static str| {
+            app.clone().oneshot(Request::builder().method(method).uri(uri).header("Authorization", auth)
+                .header("Content-Type", "application/json").body(Body::from(body)).unwrap())
+        };
+        for (uri, body) in [
+            ("/v1/responses", r#"{"model":"gpt-6.2-sol","input":"test"}"#),
+            ("/v1/chat/completions", r#"{"model":"gpt-6.2-sol","messages":[]}"#),
+            ("/v1/images/generations", r#"{"model":"gpt-image-1","prompt":"test"}"#),
+            ("/v1/embeddings", r#"{"model":"text-embedding-3-small","input":"test"}"#),
+        ] {
+            let response = call("POST", uri, format!("Bearer {raw_key}"), body).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN, "{uri}");
+        }
+        let response = call("GET", "/api/user/keys", session, "").await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["items"][0]["group_status"], "disabled");
+        let response = call("GET", "/v1/models", format!("Bearer {raw_key}"), "").await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["data"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
     async fn self_account_usage_is_owned_and_excluded_from_platform_group_stats() {
         use axum::{body::{Body, to_bytes}, http::Request};
         use tower::ServiceExt;
@@ -20086,5 +20646,18 @@ mod tests {
                 assert_eq!(entry["delta_nano_cny"], 1_000_000_000);
             }
         }
+    }
+}
+
+fn saved_codex_service_tier(
+    requested: Option<&str>,
+    existing: Option<&AccountAdminRecord>,
+) -> Result<Option<refract_ir::OpenAiServiceTier>, CanonicalError> {
+    match requested.map(str::trim) {
+        None => Ok(existing.and_then(|account| account.runtime.endpoint.codex_service_tier)),
+        Some("") => Ok(None),
+        Some(value) => refract_ir::OpenAiServiceTier::from_request(value)
+            .map(Some)
+            .ok_or_else(|| CanonicalError::bad_request("OAuth 服务档位须为跟随请求、Fast 或 Ultra Fast")),
     }
 }

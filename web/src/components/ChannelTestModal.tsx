@@ -8,10 +8,10 @@ import { SafeImage } from './ui/SafeImage';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { Select } from './ui/Select';
 import { Tooltip } from './ui/Tooltip';
-import { normalizeErrorMessage, testAccountConnection } from '../lib/api';
+import { getFingerprintCatalog, normalizeErrorMessage, scoreFingerprint, testAccountConnection, updateFingerprintMonitor } from '../lib/api';
 import { PROTOCOL_SHORT_LABELS } from '../lib/format';
 import { isImageModelId } from '../lib/imageCapabilities';
-import type { AccountTestResult, AccountWithHealth, Protocol } from '../lib/types';
+import type { AccountTestResult, AccountWithHealth, FingerprintCatalog, FingerprintMonitor, FingerprintReview, Protocol } from '../lib/types';
 import { FormInput } from './ui/FormField';
 
 interface ChannelTestModalProps {
@@ -23,11 +23,16 @@ interface ChannelTestModalProps {
   testConnection?: typeof testAccountConnection;
   fetchModels?: (id: string) => Promise<{ models: string[] }>;
   accountLabel?: string;
+  selfAccount?: boolean;
 }
 
 type TestTab = 'chat' | 'model' | 'image' | 'protocol';
 type ChatMode = 'chat' | 'responses' | 'responses_ws' | 'anthropic' | 'gemini';
 const SAMPLE_SLOTS = [0, 1, 2] as const;
+const FINGERPRINT_PROTOCOLS = {
+  chat: 'open_ai_chat', responses: 'open_ai_responses', anthropic: 'anthropic_messages', gemini: 'gemini_gen_ai',
+} as const;
+const fingerprintDate = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 type SampleResult = AccountTestResult | { pending: true; output_text?: string } | undefined;
 
 function defaultChatMode(account: NonNullable<ChannelTestModalProps['account']>): ChatMode {
@@ -53,6 +58,7 @@ export function ChannelTestModal({
   testConnection = testAccountConnection,
   fetchModels,
   accountLabel = '渠道',
+  selfAccount = false,
 }: ChannelTestModalProps) {
   const [tab, setTab] = useState<TestTab>('chat');
   const [chatProto, setChatProto] = useState<ChatMode>('chat');
@@ -66,6 +72,15 @@ export function ChannelTestModal({
   const [samplePrompts, setSamplePrompts] = useState(['', '', '']);
   const [sampleSystemPrompt, setSampleSystemPrompt] = useState('');
   const [sampleResults, setSampleResults] = useState<SampleResult[]>([]);
+  const [source, setSource] = useState<'manual' | 'lm'>('manual');
+  const [fingerprintCatalog, setFingerprintCatalog] = useState<FingerprintCatalog | null>(null);
+  const [fingerprintError, setFingerprintError] = useState('');
+  const [expectedModel, setExpectedModel] = useState('');
+  const [monitor, setMonitor] = useState<FingerprintMonitor | null>(null);
+  const [interval, setIntervalMinutes] = useState('60');
+  const [monitorBusy, setMonitorBusy] = useState(false);
+  const [fingerprintReview, setFingerprintReview] = useState<FingerprintReview | null>(null);
+  const collectedSamples = useRef<(AccountTestResult | undefined)[]>([]);
   const runVersion = useRef(0);
   const sampleAbort = useRef<AbortController | null>(null);
 
@@ -88,6 +103,14 @@ export function ChannelTestModal({
   useEffect(() => {
     if (!open || !account) return;
     setResult(null);
+    setSource('manual');
+    setFingerprintCatalog(null);
+    setFingerprintReview(null);
+    setFingerprintError('');
+    setExpectedModel(account.fingerprint_monitor?.settings.reference_model ?? '');
+    setMonitor(account.fingerprint_monitor ?? null);
+    setIntervalMinutes(String(account.fingerprint_monitor?.settings.interval_minutes ?? 60));
+    collectedSamples.current = [];
     setPrompt('');
     setSamplePrompts(['', '', '']);
     setSampleSystemPrompt('');
@@ -112,6 +135,57 @@ export function ChannelTestModal({
       ? 'responses'
       : tab === 'chat' || tab === 'model' ? chatProto : tab;
 
+  const testedModel = customModel.trim() || effectiveModel;
+  const actualExpected = expectedModel || (fingerprintCatalog?.models.some((model) => model.id === testedModel) ? testedModel : '');
+  const fingerprintProtocol = effectiveMode in FINGERPRINT_PROTOCOLS
+    ? FINGERPRINT_PROTOCOLS[effectiveMode as keyof typeof FINGERPRINT_PROTOCOLS] : null;
+
+  useEffect(() => {
+    if (!open || tab !== 'model' || source !== 'lm' || fingerprintCatalog) return;
+    const controller = new AbortController();
+    setFingerprintError('');
+    void getFingerprintCatalog(controller.signal).then((value) => {
+      if (!controller.signal.aborted) setFingerprintCatalog(value);
+    }).catch((error: Error) => {
+      if (!controller.signal.aborted) setFingerprintError(normalizeErrorMessage(error.message));
+    });
+    return () => controller.abort();
+  }, [open, tab, source, fingerprintCatalog]);
+
+  const changeSource = (next: 'manual' | 'lm') => {
+    if (running || next === source) return;
+    setSource(next);
+    setSampleResults([]);
+    setFingerprintReview(null);
+    collectedSamples.current = [];
+    if (next === 'lm' && monitor) {
+      setCustomModel(monitor.settings.model);
+      setChatProto((Object.keys(FINGERPRINT_PROTOCOLS) as (keyof typeof FINGERPRINT_PROTOCOLS)[])
+        .find((mode) => FINGERPRINT_PROTOCOLS[mode] === monitor.settings.protocol) ?? 'chat');
+    }
+  };
+
+  const saveMonitor = async (action: 'enable' | 'disable' | 'recover') => {
+    if (!account || monitorBusy) return;
+    if (action === 'enable' && (!testedModel || !actualExpected || !fingerprintProtocol)) return;
+    setMonitorBusy(true);
+    try {
+      const data = await updateFingerprintMonitor(account.id, selfAccount, action,
+        action === 'enable' && fingerprintProtocol ? {
+          model: testedModel, reference_model: actualExpected, protocol: fingerprintProtocol,
+          interval_minutes: Number(interval),
+        } : undefined,
+      );
+      setMonitor(data.monitor);
+      onProbed?.();
+      onNotify?.('定时指纹检测设置已更新', 'success');
+    } catch (error) {
+      onNotify?.(normalizeErrorMessage((error as Error).message), 'error');
+    } finally {
+      setMonitorBusy(false);
+    }
+  };
+
   const handleCopyOutput = async (text: string) => {
     if (await copyTextToClipboard(text, () => onNotify?.('复制失败，请选中文本后手动复制', 'error'))) {
       onNotify?.('已复制回复', 'success');
@@ -126,7 +200,16 @@ export function ChannelTestModal({
     setResult(null);
     try {
       if (tab === 'model') {
-        const prompts = samplePrompts.map((text) => text.trim() ? text : '');
+        let batch = fingerprintCatalog;
+        setFingerprintReview(null);
+        if (source === 'lm' && retrySlot === undefined) {
+          batch = await getFingerprintCatalog();
+          if (version !== runVersion.current) return;
+          setFingerprintCatalog(batch);
+        }
+        const prompts = source === 'lm' ? batch?.challenges.map((challenge) => challenge.prompt) ?? [] :
+          samplePrompts.map((text) => text.trim() ? text : '');
+        if (retrySlot === undefined) collectedSamples.current = [];
         const controller = new AbortController();
         sampleAbort.current = controller;
         const pending: SampleResult = { pending: true };
@@ -147,7 +230,7 @@ export function ChannelTestModal({
               mode: effectiveMode,
               model,
               prompt: text,
-              system_prompt: sampleSystemPrompt.trim() ? sampleSystemPrompt : undefined,
+              system_prompt: source === 'manual' && sampleSystemPrompt.trim() ? sampleSystemPrompt : undefined,
               model_sample: true,
             }, {
               signal: controller.signal,
@@ -165,8 +248,18 @@ export function ChannelTestModal({
               output_text: output || undefined,
             };
           }
+          if (version === runVersion.current) collectedSamples.current[index] = sample;
           update(sample);
         }));
+        if (source === 'lm' && batch && version === runVersion.current && actualExpected) {
+          const outputs = batch.challenges.flatMap((challenge, index) => {
+            const sample = collectedSamples.current[index];
+            return sample?.ok && sample.output_text
+              ? [{ text: sample.output_text, expected_count: challenge.expected_count }] : [];
+          });
+          const review = outputs.length > 0 ? await scoreFingerprint(actualExpected, outputs, controller.signal) : null;
+          if (version === runVersion.current) setFingerprintReview(review);
+        }
         if (sampleAbort.current === controller) sampleAbort.current = null;
         return;
       }
@@ -369,7 +462,46 @@ export function ChannelTestModal({
 
           {tab === 'model' && (
             <div className="space-y-3">
-              <label className="block space-y-1.5 text-xs text-neutral-600 dark:text-neutral-300">
+              <SegmentedControl layoutId="fingerprint-source" size="sm" value={source}
+                onChange={(value) => changeSource(value as typeof source)}
+                options={[{ value: 'manual', label: '手动样本' }, { value: 'lm', label: 'LM 自动取样' }]} />
+              {source === 'lm' && (
+                <div className="space-y-3 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="block text-neutral-500">期望指纹</label>
+                      <Select ariaLabel="期望指纹" size="sm" searchable value={actualExpected} onChange={setExpectedModel}
+                        disabled={running || !fingerprintCatalog}
+                        placeholder={fingerprintError ? '指纹库暂不可用' : fingerprintCatalog ? '选择期望模型' : '正在加载指纹库…'}
+                        options={(fingerprintCatalog?.models ?? []).map((model) => ({
+                          value: model.id, label: model.id, desc: model.display_name === model.id ? model.family : model.display_name,
+                        }))} />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="fingerprint-interval" className="block text-neutral-500">定时检测间隔（分钟）</label>
+                      <FormInput id="fingerprint-interval" type="number" min={30} max={1440} value={interval}
+                        onChange={(event) => setIntervalMinutes(event.target.value)} className="input-field h-8 w-full" />
+                    </div>
+                  </div>
+                  {fingerprintError && <p role="alert" className="text-rose-600 dark:text-rose-400">{fingerprintError}</p>}
+                  {fingerprintCatalog && <p className="text-neutral-500">指纹库 {fingerprintDate(fingerprintCatalog.built_at)} · {fingerprintCatalog.models.length} 个模型</p>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className="btn-secondary h-8 px-2.5"
+                      disabled={monitorBusy || !testedModel || !actualExpected || !fingerprintProtocol || !Number.isInteger(Number(interval)) || Number(interval) < 30 || Number(interval) > 1440}
+                      onClick={() => void saveMonitor('enable')}>{monitor ? '更新定时检测' : '启用定时检测'}</button>
+                    {monitor && <button type="button" disabled={monitorBusy} className="btn-secondary h-8 px-2.5" onClick={() => void saveMonitor('disable')}>关闭定时检测</button>}
+                    {monitor?.paused_model && <button type="button" disabled={monitorBusy} className="btn-secondary h-8 px-2.5" onClick={() => void saveMonitor('recover')}>恢复模型调度</button>}
+                  </div>
+                  {monitor && <p className="wrap-anywhere text-neutral-500">
+                    {monitor.settings.model} · 每 {monitor.settings.interval_minutes} 分钟 · 下次 {fingerprintDate(monitor.next_at)}
+                  </p>}
+                  {monitor?.last && <p className="wrap-anywhere text-neutral-500">
+                    上次 {fingerprintDate(monitor.last.tested_at)} · {monitor.last.reason}
+                    {monitor.paused_model && ` · 已暂停 ${monitor.paused_model}`}
+                  </p>}
+                </div>
+              )}
+              {source === 'manual' && <label className="block space-y-1.5 text-xs text-neutral-600 dark:text-neutral-300">
                 <span>系统提示词（可选，三个样本共用）</span>
                 <textarea
                   value={sampleSystemPrompt}
@@ -381,7 +513,7 @@ export function ChannelTestModal({
                   rows={2}
                   className="input-field w-full resize-y p-2.5 text-xs"
                 />
-              </label>
+              </label>}
               <div className="grid gap-3 md:grid-cols-3">
                 {SAMPLE_SLOTS.map((index) => {
                   const sample = sampleResults[index];
@@ -396,7 +528,7 @@ export function ChannelTestModal({
                           {pending ? '生成中…' : outcome ? (outcome.ok ? `${outcome.latency_ms} ms` : '失败') : '待测'}
                         </span>
                       </div>
-                      <textarea
+                      {source === 'manual' ? <textarea
                         aria-label={`样本 ${index + 1} 提示词`}
                         placeholder="粘贴样本提示词"
                         value={samplePrompts[index]}
@@ -407,7 +539,12 @@ export function ChannelTestModal({
                           setSampleResults((current) => current.map((value, slot) => slot === index ? undefined : value));
                         }}
                         className="input-field min-h-32 w-full resize-y p-2.5 text-xs"
-                      />
+                      /> : (
+                        <details className="text-neutral-500">
+                          <summary className="cursor-pointer">查看挑战题</summary>
+                          <p className="mt-2 whitespace-pre-wrap wrap-anywhere">{fingerprintCatalog?.challenges[index]?.prompt}</p>
+                        </details>
+                      )}
                       <div className="space-y-2 border-t border-neutral-200 pt-3 dark:border-white/10">
                         <div className="flex items-center justify-between gap-2 text-neutral-500 dark:text-neutral-400">
                           <span>回复</span>
@@ -433,6 +570,17 @@ export function ChannelTestModal({
                   );
                 })}
               </div>
+              {source === 'lm' && fingerprintReview && (
+                <div className="space-y-1 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
+                  <p className="font-medium">{fingerprintReview.reason} · 有效样本 {fingerprintReview.valid_samples}/3</p>
+                  {fingerprintReview.candidates.map((candidate, index) => (
+                    <div key={candidate.model} className="flex justify-between gap-3 text-neutral-500">
+                      <span className="wrap-anywhere">{index + 1}. {candidate.model}</span>
+                      {candidate.probability != null && <span>{(candidate.probability * 100).toFixed(1)}%</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -443,7 +591,9 @@ export function ChannelTestModal({
             </button>
             <button
               type="button"
-              disabled={running || (tab === 'model' && !samplePrompts.some((text) => text.trim()))}
+              disabled={running || (tab === 'model' && (source === 'lm'
+                ? !testedModel || !actualExpected || !fingerprintCatalog
+                : !samplePrompts.some((text) => text.trim())))}
               onClick={() => void handleRunTest()}
               className="btn-primary h-9 px-4 text-xs"
             >

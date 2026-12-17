@@ -1290,6 +1290,10 @@ impl PassthroughTap for OpenAiResponsesTap {
         self.consume(events);
     }
 
+    fn has_stop_reason(&self) -> bool {
+        self.summary.stop_reason.is_some()
+    }
+
     fn finish(mut self: Box<Self>) -> TapSummary {
         let events = self.sse.finish();
         self.consume(events);

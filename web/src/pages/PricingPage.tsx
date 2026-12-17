@@ -125,6 +125,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
   const [outputCny, setOutputCny] = useState('4.00');
   const [webSearchCny, setWebSearchCny] = useState('');
   const [priorityMul, setPriorityMul] = useState('');
+  const [ultrafastMul, setUltrafastMul] = useState('');
   const [flexMul, setFlexMul] = useState('');
 
   const [defaultImgCny, setDefaultImgCny] = useState('0.25');
@@ -229,6 +230,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
     setOutputCny('4.00');
     setWebSearchCny('');
     setPriorityMul('');
+    setUltrafastMul('');
     setFlexMul('');
     setDefaultImgCny('0.25');
     setTier1k('0.25');
@@ -287,6 +289,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         ? formatCnySmartNumber(nanoToCnyNumber(rule.web_search_price_per_call_nano))
         : '',
     );
+    setUltrafastMul(rule.ultrafast_tier_multiplier_bps != null ? String(rule.ultrafast_tier_multiplier_bps / 10000) : '');
     setPriorityMul(
       rule.priority_tier_multiplier_bps != null
         ? String(Number((rule.priority_tier_multiplier_bps / 10000).toFixed(4)))
@@ -346,6 +349,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         ? formatCnySmartNumber(nanoToCnyNumber(rule.web_search_price_per_call_nano))
         : '',
     );
+    setUltrafastMul(rule.ultrafast_tier_multiplier_bps != null ? String(rule.ultrafast_tier_multiplier_bps / 10000) : '');
     setPriorityMul(
       rule.priority_tier_multiplier_bps != null
         ? String(Number((rule.priority_tier_multiplier_bps / 10000).toFixed(4)))
@@ -451,7 +455,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
     const parsedWebSearchNano = webSearchCny.trim()
       ? cnyToNano(Math.max(0, Number(webSearchCny) || 0))
       : null;
-    for (const [label, value] of [['Fast', priorityMul], ['Flex', flexMul]]) {
+    for (const [label, value] of [['Fast', priorityMul], ['Ultra Fast', ultrafastMul], ['Flex', flexMul]]) {
       if (!value.trim()) continue;
       const multiplier = Number(value);
       if (!Number.isFinite(multiplier) || multiplier < 0 || Math.round(multiplier * 10000) > 0xffffffff) {
@@ -460,6 +464,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
       }
     }
     const parsedPriorityBps = priorityMul.trim() ? Math.round(Number(priorityMul) * 10000) : null;
+    const parsedUltrafastBps = ultrafastMul.trim() ? Math.round(Number(ultrafastMul) * 10000) : null;
     const parsedFlexBps = flexMul.trim() ? Math.round(Number(flexMul) * 10000) : null;
 
     let rule: ModelPriceRule;
@@ -477,6 +482,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         context_tiers: parsedContextTiers,
         web_search_price_per_call_nano: parsedWebSearchNano,
         priority_tier_multiplier_bps: parsedPriorityBps,
+        ultrafast_tier_multiplier_bps: parsedUltrafastBps,
         flex_tier_multiplier_bps: parsedFlexBps,
         mode: {
           mode: 'per_token',
@@ -531,6 +537,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         context_tiers: [],
         web_search_price_per_call_nano: parsedWebSearchNano,
         priority_tier_multiplier_bps: parsedPriorityBps,
+        ultrafast_tier_multiplier_bps: parsedUltrafastBps,
         flex_tier_multiplier_bps: parsedFlexBps,
         mode: {
           mode: 'per_image',
@@ -1341,6 +1348,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                 <PriceInput label="1h 缓存写 (元/1M)" value={write1hCny} onChange={setWrite1hCny} />
                 <PriceInput label="联网搜索 (元/次, 留空默认¥0.07)" value={webSearchCny} onChange={setWebSearchCny} />
                 <PriceInput label="Fast 倍率（留空按普通价）" value={priorityMul} onChange={setPriorityMul} />
+                <PriceInput label="Ultra Fast 倍率（留空按普通价）" value={ultrafastMul} onChange={setUltrafastMul} />
                 <PriceInput label="Flex 倍率（留空按普通价）" value={flexMul} onChange={setFlexMul} />
               </div>
 

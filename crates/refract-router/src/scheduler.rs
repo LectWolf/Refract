@@ -366,6 +366,9 @@ impl RouterEngine {
             )
         })?;
 
+        if !group.enabled {
+            return Err(CanonicalError::new(ErrorKind::Forbidden, 403, "此分组已停用"));
+        }
         if !group.supports_model(&req.requested_model) {
             return Err(CanonicalError::new(
                 ErrorKind::ModelNotFound,
@@ -503,7 +506,7 @@ impl RouterEngine {
     pub fn can_dispatch(&self, req: &RouteRequest, account_id: &str, now: Instant) -> bool {
         self.state.read().ok().is_some_and(|guard| {
             guard.groups.get(&req.group_id).is_some_and(|group| {
-                group.supports_model(&req.requested_model)
+                group.enabled && group.supports_model(&req.requested_model)
                     && guard.accounts.get(account_id).is_some_and(|slot| {
                         slot_is_ready(&guard, slot, req, now, current_epoch_secs(), true)
                             && slot.endpoint.select_model_upstream_protocol(

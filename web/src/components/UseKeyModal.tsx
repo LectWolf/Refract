@@ -1,4 +1,5 @@
 import { copyTextToClipboard } from '../lib/clipboard';
+import { ccSwitchImportUrl, claudeSettingsJson, codexConfigToml, magpieImportUrl, type ImportTarget } from '../lib/clientConfig';
 import { BookOpen, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { UserApiKeyItem } from '../lib/types';
@@ -41,59 +42,9 @@ export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }
     window.setTimeout(() => setCopiedId(''), 1800);
   };
 
-  const buildCcSwitchUrl = (app: 'claude' | 'codex' | 'gemini') => {
-    const endpoint = app === 'claude' ? origin : `${origin}/v1`;
-    const params = new URLSearchParams([
-      ['resource', 'provider'],
-      ['app', app],
-      ['name', `Refract-${keyItem?.group_slug || 'default'}`],
-      ['homepage', origin],
-      ['endpoint', endpoint],
-      ['apiKey', effectiveKey],
-      ['configFormat', 'json'],
-    ]);
-    return `ccswitch://v1/import?${params.toString()}`;
-  };
-
-  const buildMagpieUrl = () => {
-    const params = new URLSearchParams([
-      ['name', `Refract-${keyItem?.group_slug || 'default'}`],
-      ['chat', `${origin}/v1`],
-      ['responses', `${origin}/v1`],
-      ['anthropic', origin],
-      ['gemini', `${origin}/v1beta`],
-      ['key', effectiveKey],
-    ]);
-    return `magpie://import?${params.toString()}`;
-  };
-
-  const claudeSettingsJson = JSON.stringify(
-    {
-      env: {
-        ANTHROPIC_BASE_URL: origin,
-        ANTHROPIC_AUTH_TOKEN: effectiveKey,
-      },
-    },
-    null,
-    2,
-  );
-
-  const codexModelLine = codexModel
-    ? `model = ${JSON.stringify(codexModel)}\nreview_model = ${JSON.stringify(codexModel)}\n`
-    : '# 模型发现后，可用 /model 选择模型\n';
-  const codexConfigToml = `model_provider = "refract"
-${codexModelLine}
-[model_providers.refract]
-name = "Refract"
-base_url = ${JSON.stringify(codexBaseUrl)}
-model_catalog_url = ${JSON.stringify(`${codexBaseUrl}/codex/models`)}
-experimental_bearer_token = ${JSON.stringify(effectiveKey)}
-wire_api = "responses"
-requires_openai_auth = false
-supports_websockets = false
-
-[features]
-api_key_model_discovery = true`;
+  const providerName = `Refract-${keyItem?.group_slug || 'default'}`;
+  const buildCcSwitchUrl = (app: ImportTarget) => ccSwitchImportUrl(app, origin, providerName, effectiveKey, { codexBaseUrl });
+  const buildMagpieUrl = () => magpieImportUrl(origin, providerName, effectiveKey);
 
   const geminiEnvSnippet = `# macOS / Linux\nexport GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\nexport GEMINI_API_KEY="${effectiveKey}"\n\n# Windows PowerShell\n$env:GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\n$env:GEMINI_API_KEY="${effectiveKey}"`;
 
@@ -245,7 +196,7 @@ api_key_model_discovery = true`;
                 '终端环境变量（macOS / Linux bash & Windows PowerShell）',
                 `# macOS / Linux\nexport ANTHROPIC_BASE_URL="${origin}"\nexport ANTHROPIC_AUTH_TOKEN="${effectiveKey}"\n\n# Windows PowerShell\n$env:ANTHROPIC_BASE_URL="${origin}"\n$env:ANTHROPIC_AUTH_TOKEN="${effectiveKey}"`,
               )}
-              {renderCopyBlock('claude-json', '~/.claude/settings.json（持久化配置文件）', claudeSettingsJson)}
+              {renderCopyBlock('claude-json', '~/.claude/settings.json（持久化配置文件）', claudeSettingsJson(origin, effectiveKey))}
             </div>
           )}
 
@@ -255,7 +206,7 @@ api_key_model_discovery = true`;
                 '将配置合并到 ~/.codex/config.toml（Windows 为 %USERPROFILE%\\.codex\\config.toml）。已有同名设置时，请更新对应条目。',
                 '密钥直接写在此配置的 Refract 提供方中。保存后运行 codex，可通过 /model 切换发现的模型。',
               ])}
-              {renderCopyBlock('codex-toml', '~/.codex/config.toml', codexConfigToml)}
+              {renderCopyBlock('codex-toml', '~/.codex/config.toml', codexConfigToml(codexBaseUrl, codexModel, { bearerToken: effectiveKey }))}
             </div>
           )}
 

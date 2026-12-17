@@ -4,6 +4,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{ExecutionPath, Protocol};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenAiServiceTier {
+    Priority,
+    Ultrafast,
+}
+
+impl OpenAiServiceTier {
+    pub fn from_request(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" | "priority" => Some(Self::Priority),
+            "ultrafast" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Priority => "priority",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+}
+
 /// Per-protocol probe verification outcome for an upstream account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -25,6 +49,7 @@ pub struct ProtocolEndpointConfig {
     pub overrides: BTreeMap<Protocol, String>,
     pub enabled_protocols: BTreeSet<Protocol>,
     pub codex_request_compression: bool,
+    pub codex_service_tier: Option<OpenAiServiceTier>,
 }
 
 impl ProtocolEndpointConfig {
@@ -34,6 +59,7 @@ impl ProtocolEndpointConfig {
             overrides: BTreeMap::new(),
             enabled_protocols: BTreeSet::new(),
             codex_request_compression: false,
+            codex_service_tier: None,
         }
     }
 

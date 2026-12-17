@@ -297,6 +297,9 @@ pub struct ModelPriceRule {
     /// Fast (`priority`) service tier multiplier in basis points. `None` uses the standard rate.
     #[serde(default)]
     pub priority_tier_multiplier_bps: Option<u32>,
+    /// Ultra Fast multiplier. Unset keeps the standard rate.
+    #[serde(default)]
+    pub ultrafast_tier_multiplier_bps: Option<u32>,
     /// Flex service tier multiplier in basis points. `None` uses the standard rate.
     #[serde(default)]
     pub flex_tier_multiplier_bps: Option<u32>,
@@ -352,6 +355,10 @@ impl ModelPriceRule {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostBreakdown {
+    #[serde(default)]
+    pub billing_service_tier: Option<String>,
+    #[serde(default = "default_time_multiplier_bps")]
+    pub service_tier_multiplier_bps: u32,
     pub base_nano_cny: i64,
     #[serde(default = "default_time_multiplier_bps")]
     pub time_multiplier_bps: u32,
@@ -740,8 +747,11 @@ impl PricingCatalog {
 
         // Apply optional service tier multiplier (`priority` / `flex`) to token+image cost.
         let tier_bps: i128 = match usage.service_tier.as_deref().map(str::trim) {
-            Some(t) if t.eq_ignore_ascii_case("priority") => {
+            Some(t) if t.eq_ignore_ascii_case("priority") || t.eq_ignore_ascii_case("fast") => {
                 i128::from(rule.priority_tier_multiplier_bps.unwrap_or(10_000))
+            }
+            Some(t) if t.eq_ignore_ascii_case("ultrafast") => {
+                i128::from(rule.ultrafast_tier_multiplier_bps.unwrap_or(10_000))
             }
             Some(t) if t.eq_ignore_ascii_case("flex") => {
                 i128::from(rule.flex_tier_multiplier_bps.unwrap_or(10_000))
@@ -786,6 +796,8 @@ impl PricingCatalog {
         let scaled_total = (time_adjusted_base * gm * um + (denom / 2)) / denom;
 
         CostBreakdown {
+            billing_service_tier: usage.service_tier.clone(),
+            service_tier_multiplier_bps: tier_bps as u32,
             base_nano_cny: time_adjusted_base as i64,
             time_multiplier_bps,
             group_multiplier_bps,
@@ -926,6 +938,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
         let free_cost = catalog
@@ -955,6 +968,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
 
@@ -991,6 +1005,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
         let gem_usage = NormalizedUsage::from_gemini(1_000_000, 0, 250_000, 250_000);
@@ -1018,6 +1033,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
         let img_usage =
@@ -1051,6 +1067,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
         let cost_1k = catalog
@@ -1133,6 +1150,7 @@ mod tests {
             ],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
 
@@ -1205,6 +1223,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
         // Group-specific user rule for grp-vip: 2 CNY/M input, 4 CNY/M output
@@ -1225,6 +1244,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
         // Channel-specific upstream rule for acc-od: 1 CNY/M input, 4 CNY/M output
@@ -1245,6 +1265,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
 
@@ -1286,6 +1307,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: Some(cny_to_nano(0.05)),
             priority_tier_multiplier_bps: Some(20_000),
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: Some(5_000),
         });
         let mut usage = NormalizedUsage::from_openai(100_000, 0, 50_000, 0);
@@ -1298,6 +1320,28 @@ mod tests {
         assert_eq!(bd.web_search_calls, 2);
         assert_eq!(bd.web_search_nano_cny, cny_to_nano(0.10));
         assert_eq!(bd.total_nano_cny, cny_to_nano(6.10));
+        assert_eq!(bd.billing_service_tier.as_deref(), Some("priority"));
+        assert_eq!(bd.service_tier_multiplier_bps, 20_000);
+        usage.service_tier = Some("ultrafast".into());
+        let standard = catalog.calculate_cost_for_group("gpt-5.2", &usage, None, 10_000, 10_000).unwrap();
+        assert_eq!(standard.total_nano_cny, cny_to_nano(3.10));
+        let mut rule = catalog.rule_by_id("gpt-5.2").unwrap().clone();
+        rule.ultrafast_tier_multiplier_bps = Some(60_000);
+        catalog.upsert(rule);
+        let ultra = catalog.calculate_cost_for_group("gpt-5.2", &usage, None, 10_000, 10_000).unwrap();
+        assert_eq!(ultra.total_nano_cny, cny_to_nano(18.10));
+        assert_eq!(ultra.service_tier_multiplier_bps, 60_000);
+        assert_eq!(ultra.billing_service_tier.as_deref(), Some("ultrafast"));
+        assert_eq!(ultra.input_nano_cny, cny_to_nano(1.0));
+        assert_eq!(ultra.settled_component_nano(ultra.input_nano_cny as f64).unwrap().round() as i64, cny_to_nano(6.0));
+        let restored: super::CostBreakdown = serde_json::from_value(serde_json::json!({
+            "base_nano_cny":0,"group_multiplier_bps":10000,"user_multiplier_bps":10000,
+            "total_nano_cny":0,"input_nano_cny":0,"cache_read_nano_cny":0,
+            "cache_write_nano_cny":0,"output_nano_cny":0,"image_nano_cny":0
+        })).unwrap();
+        assert_eq!(restored.service_tier_multiplier_bps, 10_000);
+        assert_eq!(restored.billing_service_tier, None);
+
     }
 
     #[test]
@@ -1319,6 +1363,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         };
         assert!(rule.matches_model("gpt-5.2"));
@@ -1349,6 +1394,7 @@ mod tests {
             context_tiers: vec![],
             web_search_price_per_call_nano: None,
             priority_tier_multiplier_bps: None,
+            ultrafast_tier_multiplier_bps: None,
             flex_tier_multiplier_bps: None,
         });
 

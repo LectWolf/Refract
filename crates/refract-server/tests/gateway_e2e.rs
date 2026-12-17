@@ -21,6 +21,69 @@ async fn read_body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn gemini_conversion_preserves_stream_and_checks_protocol() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let upstream = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let calls = upstream_calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["messages"][0]["content"], "hello");
+            ([("Content-Type", "text/event-stream")], concat!(
+                "data: {\"id\":\"fixture\",\"model\":\"gpt-5.5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed\"}}]}\n\n",
+                "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"id\":\"fixture\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"prompt_cache_hit_tokens\":40,\"prompt_cache_miss_tokens\":2,\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n",
+            )).into_response()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let app = build_app(AppState::new_local("admin-secret"));
+    let group = "01930000-0000-7000-8000-000000000001";
+    for (path, payload) in [
+        ("/admin/groups", json!({"id":group,"slug":"gpt","name":"GPT", "category":"open_ai",
+            "rate_multiplier_bps":0,"supported_models":["gpt-5.5", "chat-only"],"fallback_protocols":["open_ai_chat"],
+            "model_endpoints":{"chat-only":["chat"]}})),
+        ("/admin/accounts", json!({"name":"chat", "group_id":group, "base_url":format!("http://{addr}"), "role":"primary", "priority":0,
+            "enabled_protocols":["open_ai_chat"],"upstream_models":["gpt-5.5", "chat-only"],"credential":{"kind":"api_key","key":"fixture"}})),
+        ("/admin/prices", json!({"model_id":"gpt-5.5","enabled":true,"mode":{"mode":"per_token","input_per_m_nano":0,"output_per_m_nano":0}})),
+        ("/admin/prices", json!({"model_id":"chat-only","enabled":true,"mode":{"mode":"per_token","input_per_m_nano":0,"output_per_m_nano":0}})),
+    ] {
+        let response = app.clone().oneshot(Request::post(path).header("Authorization", "Bearer admin-secret")
+            .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let request = |method: &str, path: &str, payload: Value| {
+        app.clone().oneshot(Request::builder().method(method).uri(format!("{path}?key={DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap())
+    };
+    let response = request("GET", "/v1beta/models", Value::Null).await.unwrap();
+    let models: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    assert!(models["models"].as_array().unwrap().iter().any(|model| model["name"] == "models/gpt-5.5"));
+    assert!(!models["models"].as_array().unwrap().iter().any(|model| model["name"] == "models/chat-only"));
+    let payload = json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]});
+    let counted = request("POST", "/v1beta/models/gpt-5.5:countTokens", payload.clone()).await.unwrap();
+    assert_eq!(counted.status(), StatusCode::OK);
+    assert_eq!(counted.headers()["x-refract-token-count"], "estimated");
+    let unknown = request("POST", "/v1beta/models/gpt-5.5:unknown", payload.clone()).await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let response = request("POST", "/v1beta/models/gpt-5.5:streamGenerateContent", payload).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-refract-path"], "ir_path");
+    let frames = read_body_string(response).await;
+    assert!(frames.contains("streamed"));
+    assert!(frames.contains("\"cachedContentTokenCount\":40"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    task.abort();
+}
+
+#[tokio::test]
 async fn multipart_image_edits_route_and_bill_the_requested_model() {
     use axum::{Json, Router, http::HeaderMap, routing::post};
     use bytes::{Bytes, BytesMut};

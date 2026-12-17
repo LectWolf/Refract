@@ -1,3 +1,5 @@
+import { FingerprintMonitorStatus } from '../components/FingerprintMonitorStatus';
+import { OAuthServiceTierSelect } from '../components/OAuthServiceTierSelect';
 import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
 import type { OAuthTokenExchangeResult } from '../lib/api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -42,7 +44,7 @@ import {
   upsertUserSelfAccount,
 } from '../lib/api';
 import { compareAccountNames, PROTOCOL_SHORT_LABELS } from '../lib/format';
-import type { AccountWithHealth, Protocol } from '../lib/types';
+import type { AccountWithHealth, Protocol, UserSelfAccount } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
 import { OAuthBrowserAuthorization } from '../components/OAuthBrowserAuthorization';
 
@@ -105,13 +107,14 @@ const SELF_PLATFORMS: {
 ];
 
 export function MyAccountsPage({ onNotify }: Props) {
-  const [loadedItems, setItems] = useState<AccountWithHealth[]>([]);
+  const [loadedItems, setItems] = useState<UserSelfAccount[]>([]);
   const pending = usePendingDeletions();
   const items = useMemo(
     () => loadedItems.filter(({ account }) => !pending.has(`account:${account.id}`)),
     [loadedItems, pending],
   );
-  const statusNow = useAccountStatusClock(items);
+  const managedItems = useMemo(() => items.filter((item) => !item.shared), [items]);
+  const statusNow = useAccountStatusClock(managedItems);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const loadRun = useRef(0);
@@ -155,6 +158,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [responsesWs, setResponsesWs] = useState(true);
   const [codexCompression, setCodexCompression] = useState(false);
+  const [codexServiceTier, setCodexServiceTier] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -193,11 +197,10 @@ export function MyAccountsPage({ onNotify }: Props) {
   }, [load]);
 
   const hasAccountUsage = items.some(
-    (item) =>
-      item.account.credential_kind?.startsWith('oauth') ||
-      item.account.account_type === 'oauth' || item.managed_command_code_balance || item.antigravity_usage,
+    (item) => !item.shared && (item.account.credential_kind?.startsWith('oauth') ||
+      item.account.account_type === 'oauth' || item.managed_command_code_balance || item.antigravity_usage || item.account.fingerprint_monitor),
   );
-  const pendingCommandCodeBalance = items.some((row) => row.managed_command_code_balance
+  const pendingCommandCodeBalance = items.some((row) => !row.shared && row.managed_command_code_balance
     && row.account.enabled && !row.account.last_balance_checked_at);
 
   useEffect(() => {
@@ -253,6 +256,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setUpstreamModels([]);
     setResponsesWs(true);
     setCodexCompression(false);
+    setCodexServiceTier('');
     setEnabled(true);
     setModalOpen(true);
   }
@@ -283,6 +287,7 @@ export function MyAccountsPage({ onNotify }: Props) {
     setUpstreamModels(acc.upstream_models || []);
     setResponsesWs(acc.responses_websocket ?? true);
     setCodexCompression(Boolean(acc.runtime.endpoint.codex_request_compression));
+    setCodexServiceTier(acc.runtime.endpoint.codex_service_tier ?? '');
     setEnabled(acc.enabled ?? true);
     setModalOpen(true);
   }
@@ -469,6 +474,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         upstream_models: upstreamModels,
         responses_websocket: responsesWs,
         codex_request_compression: codexCompression,
+        codex_service_tier: codexServiceTier,
         enabled,
         ...(credential ? { credential } : {}),
       });
@@ -568,6 +574,30 @@ export function MyAccountsPage({ onNotify }: Props) {
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {items.map((entry) => {
+            if (entry.shared) {
+              const { account } = entry;
+              return (
+                <div key={account.id} className="surface-card flex flex-col justify-between gap-4 rounded-2xl p-5">
+                  <div className="flex items-start gap-2.5">
+                    <PlatformIcon platform={account.platform || 'custom'} size={16} withBadge />
+                    <div className="min-w-0">
+                      <div className="wrap-anywhere text-sm font-semibold text-neutral-900 dark:text-neutral-50">{account.name}</div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                        <span className="rounded bg-cyan-500/12 px-1.5 py-0.5 text-cyan-700 dark:text-cyan-300">共享使用</span>
+                        {account.enabled === false && <span className="py-0.5 text-neutral-500 dark:text-neutral-400">已停用</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex justify-end border-t border-neutral-200/70 pt-3 dark:border-white/8">
+                    <button type="button" className="btn-secondary h-7.5 px-2.5 text-[11px]"
+                      onClick={() => setStatsTarget({ id: account.id, name: account.name })}>
+                      <Activity className="h-3 w-3" />
+                      查看我的用量
+                    </button>
+                  </div>
+                </div>
+              );
+            }
             const acc = entry.account;
             const enabledFlag = acc.enabled ?? true;
             const now = Date.now();
@@ -647,6 +677,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                     <span className="rounded bg-neutral-100 px-2 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                       P{acc.priority} · 权重 {Math.max(1, acc.weight ?? 100)} · 并发 {entry.active_concurrency ?? 0}/{acc.concurrency_limit || '∞'}
                     </span>
+                    <FingerprintMonitorStatus monitor={acc.fingerprint_monitor} />
                     {supportedProtos.length > 0 ? (
                       supportedProtos.map((label) => (
                         <span
@@ -1146,6 +1177,8 @@ export function MyAccountsPage({ onNotify }: Props) {
             <Switch size="sm" checked={responsesWs} onChange={setResponsesWs} />
           </div>
 
+          {platform === 'openai' && authType === 'oauth' && <OAuthServiceTierSelect value={codexServiceTier} onChange={setCodexServiceTier} />}
+
           {platform === 'openai' && authType === 'oauth' && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200/80 px-3.5 py-2.5 dark:border-white/10">
               <span>压缩 Codex HTTP 请求（zstd）</span>
@@ -1180,6 +1213,7 @@ export function MyAccountsPage({ onNotify }: Props) {
 
       {testTarget && (
         <ChannelTestModal
+          selfAccount
           account={testTarget}
           open
           accountLabel="自建账号"

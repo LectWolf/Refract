@@ -104,5 +104,6 @@ pub trait ImageCodec: Send + Sync {
 /// Side-channel observer for zero-copy same-protocol Fast-Path streaming.
 pub trait PassthroughTap: Send {
     fn on_chunk(&mut self, chunk: &[u8]);
+    fn has_stop_reason(&self) -> bool;
     fn finish(self: Box<Self>) -> TapSummary;
 }

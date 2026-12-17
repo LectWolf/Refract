@@ -298,6 +298,53 @@ fn append_url_suffix(url: String, suffix: Option<&str>) -> String {
     }
 }
 
+pub const NATIVE_SEARCH_SUFFIX: &str = "/tools/search";
+
+/// The native search endpoint belongs to these API origins, not to the Chat protocol.
+pub fn native_search_url(base: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(base).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("api.deepseek.com" | "kedaya.ai"))
+        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || !matches!(url.path().trim_end_matches('/'), "" | "/v1")
+    {
+        return None;
+    }
+    url.set_path("/v1/tools/search");
+    Some(url.into())
+}
+
+fn validate_converted_request(raw: &[u8], ingress: Protocol, upstream: Protocol) -> Result<(), CanonicalError> {
+    let value: Value = serde_json::from_slice(raw)
+        .map_err(|error| CanonicalError::bad_request(format!("invalid JSON body: {error}")))?;
+    let gemini_config = value.get("generationConfig").or_else(|| value.get("generation_config"));
+    let non_null = |key: &str| value.get(key).is_some_and(|value| !value.is_null());
+    let feature = match ingress {
+        Protocol::GeminiGenAi if upstream != Protocol::GeminiGenAi => {
+            if non_null("cachedContent") || non_null("cached_content") { Some("Gemini cachedContent") }
+            else if non_null("safetySettings") || non_null("safety_settings") { Some("Gemini safetySettings") }
+            else if gemini_config.is_some_and(|config| config.get("candidateCount")
+                .or_else(|| config.get("candidate_count")).and_then(Value::as_u64).is_some_and(|count| count > 1)) {
+                Some("Gemini candidateCount > 1")
+            } else if gemini_config.is_some_and(|config| config.get("responseLogprobs")
+                .or_else(|| config.get("response_logprobs")).and_then(Value::as_bool) == Some(true)) {
+                Some("Gemini responseLogprobs")
+            } else { None }
+        }
+        Protocol::OpenAiChat if upstream != Protocol::OpenAiChat => {
+            if value.get("logprobs").and_then(Value::as_bool) == Some(true) { Some("Chat logprobs") }
+            else if value.get("n").and_then(Value::as_u64).is_some_and(|n| n > 1) { Some("Chat n > 1") }
+            else { None }
+        }
+        Protocol::OpenAiResponses if upstream != Protocol::OpenAiResponses && non_null("conversation") => Some("Responses conversation"),
+        _ => None,
+    };
+    match feature {
+        Some(feature) => Err(CanonicalError::capability_unsupported(format!("{feature} 需要同协议直连渠道"))),
+        None => Ok(()),
+    }
+}
+
 /// Streaming `v1internal` SSE → plain Gemini SSE byte stream.
 fn unwrap_v1internal_stream(inner: ByteChunkStream) -> ByteChunkStream {
     let state = (inner, crate::antigravity::SseUnwrapper::new(), false);
@@ -337,6 +384,21 @@ pub struct UpstreamDriver {
 }
 
 impl UpstreamDriver {
+    async fn apply_codex_service_tier(
+        &self, account: &UpstreamAccountRuntime, protocol: Protocol, body: Bytes,
+    ) -> Bytes {
+        let Some(tier) = account.endpoint.codex_service_tier else { return body; };
+        if protocol != Protocol::OpenAiResponses
+            || self.creds.oauth_provider(&account.account_id).await != Some(crate::OAuthProvider::ChatGptCodex)
+        {
+            return body;
+        }
+        let Ok(mut value) = serde_json::from_slice::<Value>(&body) else { return body; };
+        let Some(object) = value.as_object_mut() else { return body; };
+        object.insert("service_tier".into(), Value::String(tier.as_str().into()));
+        serde_json::to_vec(&value).map(Bytes::from).unwrap_or(body)
+    }
+
     pub fn new(clients: Arc<HttpClientPool>, creds: Arc<CredentialManager>) -> Self {
         Self {
             clients,
@@ -414,13 +476,41 @@ impl UpstreamDriver {
         decode_ctx: &DecodeContext,
     ) -> Result<NonStreamOutcome, CanonicalError> {
         let started = Instant::now();
+        if call.path_suffix.as_deref() == Some(NATIVE_SEARCH_SUFFIX) {
+            let url = native_search_url(&account.endpoint.base_url)
+                .filter(|_| call.ingress == Protocol::OpenAiChat && call.upstream == Protocol::OpenAiChat
+                    && call.execution_path == ExecutionPath::FastPath)
+                .ok_or_else(|| CanonicalError::capability_unsupported("渠道未开放 DeepSeek 原生搜索"))?;
+            let resp = self.send_with_auth_retry_timeout(
+                account, (call.ingress, call.upstream), &url, call.raw_body, Vec::new(),
+                (Some(Duration::from_secs(30)), call.receipt_hook.as_ref()),
+            ).await?;
+            let rate_limits = parse_rate_limit_headers(resp.headers());
+            let body = resp.bytes().await.map_err(|_| CanonicalError::new(
+                ErrorKind::StreamInterrupted, 502, "读取上游搜索结果失败",
+            ))?;
+            let valid = serde_json::from_slice::<Value>(&body).ok()
+                .is_some_and(|value| value.get("results").is_some_and(Value::is_array));
+            if !valid {
+                return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "上游未返回有效的搜索结果"));
+            }
+            let elapsed = started.elapsed().as_millis() as u64;
+            return Ok(NonStreamOutcome {
+                body, usage: NormalizedUsage { web_search_calls: 1, ..Default::default() },
+                metrics: RequestMetrics { ttft_ms: Some(elapsed), total_duration_ms: elapsed },
+                warnings: Vec::new(), execution_path: call.execution_path,
+                upstream_protocol: call.upstream, rate_limits, codex_turn_state: None,
+            });
+        }
         let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
         let (outbound_body, warnings) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new()),
             ExecutionPath::IrPath => {
+                validate_converted_request(&call.raw_body, call.ingress, call.upstream)?;
                 let in_codec = inbound_codec(call.ingress)?;
                 let out_codec = outbound_codec(call.upstream)?;
-                let ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
+                let mut ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
+                ir.stream = false;
                 let enc = out_codec.encode_request(&ir, &account.capabilities)?;
                 (enc.body, enc.warnings)
             }
@@ -559,9 +649,11 @@ impl UpstreamDriver {
         let (outbound_body, warnings, mut extra_headers) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new(), Vec::new()),
             ExecutionPath::IrPath => {
+                validate_converted_request(&call.raw_body, call.ingress, call.upstream)?;
                 let in_codec = inbound_codec(call.ingress)?;
                 let out_codec = outbound_codec(call.upstream)?;
-                let ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
+                let mut ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
+                ir.stream = true;
                 let enc = out_codec.encode_request(&ir, &account.capabilities)?;
                 (enc.body, enc.warnings, enc.extra_headers)
             }
@@ -700,6 +792,7 @@ impl UpstreamDriver {
             self.clients.client_for_oauth(&account.proxy).await?
         };
         let protocol = Protocol::OpenAiResponses;
+        let body = self.apply_codex_service_tier(account, protocol, body).await;
         let (body, prompt_cache_key) = prepare_responses_body(url, ingress, protocol, body);
         for attempt in 0..2 {
             let mut headers = self.request_headers(
@@ -930,6 +1023,7 @@ impl UpstreamDriver {
             crate::proxy::validate_public_url(url)?;
         }
         let client = account.client(&self.clients).await?;
+        let body = self.apply_codex_service_tier(account, upstream_protocol, body).await;
         let (body, prompt_cache_key) = prepare_responses_body(url, ingress, upstream_protocol, body);
         let compress = account.endpoint.codex_request_compression
             && upstream_protocol == Protocol::OpenAiResponses
@@ -1144,6 +1238,25 @@ fn client_cancelled_stream() -> CanonicalError {
     CanonicalError::new(ErrorKind::StreamInterrupted, 499, "client cancelled the response stream")
 }
 
+// Keep reading final upstream usage after a downstream disconnect. The absolute
+// deadline also bounds providers that keep sending keepalives indefinitely.
+async fn next_audited_chunk(
+    upstream: &mut (impl Stream<Item = Result<Bytes, CanonicalError>> + Unpin),
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, CanonicalError>>,
+    cancelled_at: &mut Option<tokio::time::Instant>,
+) -> Option<Result<Bytes, CanonicalError>> {
+    if cancelled_at.is_none() {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => *cancelled_at = Some(tokio::time::Instant::now()),
+            item = upstream.next() => return item,
+        }
+    }
+    tokio::time::timeout_at(
+        cancelled_at.unwrap() + Duration::from_secs(180), upstream.next(),
+    ).await.ok().flatten()
+}
+
 fn async_stream_fast_path(
     started: Instant,
     mut upstream: impl Stream<Item = Result<Bytes, CanonicalError>> + Unpin + Send + 'static,
@@ -1157,9 +1270,10 @@ fn async_stream_fast_path(
         let mut barrier = FirstByteBarrier::PreFirstByte;
         let mut ttft_ms = None;
         let mut terminal_error = None;
-        let mut client_cancelled = false;
+        let mut cancelled_at = None;
+        let mut completed_delivery = false;
 
-        while let Some(item) = upstream.next().await {
+        while let Some(item) = next_audited_chunk(&mut upstream, &tx, &mut cancelled_at).await {
             match item {
                 Ok(chunk) if chunk.is_empty() => continue,
                 Ok(chunk) => {
@@ -1168,9 +1282,12 @@ fn async_stream_fast_path(
                     }
                     barrier.commit();
                     tap.on_chunk(&chunk);
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        client_cancelled = true;
-                        break;
+                    if cancelled_at.is_none() {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            cancelled_at = Some(tokio::time::Instant::now());
+                        } else {
+                            completed_delivery |= tap.has_stop_reason();
+                        }
                     }
                 }
                 Err(err) => {
@@ -1191,9 +1308,8 @@ fn async_stream_fast_path(
             },
             stop_reason: summary.stop_reason,
             warnings,
-            terminal_error: terminal_error.or(summary.error).or_else(|| {
-                (client_cancelled && summary.stop_reason.is_none()).then(client_cancelled_stream)
-            }),
+            terminal_error: (cancelled_at.is_some() && !completed_delivery).then(client_cancelled_stream)
+                .or(terminal_error).or(summary.error),
             barrier,
             rate_limits,
         });
@@ -1219,8 +1335,10 @@ fn async_stream_ir_path(
         let mut stop_reason = None;
         let mut terminal_error = None;
         let mut received_body = false;
+        let mut cancelled_at = None;
+        let mut completed_delivery = false;
 
-        while let Some(item) = upstream.next().await {
+        while let Some(item) = next_audited_chunk(&mut upstream, &tx, &mut cancelled_at).await {
             match item {
                 Ok(chunk) if chunk.is_empty() => continue,
                 Ok(chunk) => match decoder.feed(&chunk) {
@@ -1236,6 +1354,8 @@ fn async_stream_ir_path(
                             &mut usage,
                             &mut stop_reason,
                             &mut terminal_error,
+                            &mut cancelled_at,
+                            &mut completed_delivery,
                         )
                         .await
                         {
@@ -1269,6 +1389,8 @@ fn async_stream_ir_path(
                 &mut usage,
                 &mut stop_reason,
                 &mut terminal_error,
+                &mut cancelled_at,
+                &mut completed_delivery,
             )
             .await;
             if let Ok(done_bytes) = encoder.finish()
@@ -1287,7 +1409,7 @@ fn async_stream_ir_path(
             },
             stop_reason,
             warnings,
-            terminal_error,
+            terminal_error: (cancelled_at.is_some() && !completed_delivery).then(client_cancelled_stream).or(terminal_error),
             barrier,
             rate_limits,
         });
@@ -1307,6 +1429,8 @@ async fn emit_ir_events(
     usage: &mut NormalizedUsage,
     stop_reason: &mut Option<StopReason>,
     terminal_error: &mut Option<CanonicalError>,
+    cancelled_at: &mut Option<tokio::time::Instant>,
+    completed_delivery: &mut bool,
 ) -> bool {
     for ev in events {
         match ev {
@@ -1320,6 +1444,9 @@ async fn emit_ir_events(
             _ => {}
         }
 
+        if cancelled_at.is_some() {
+            continue;
+        }
         match encoder.encode_event(ev) {
             Ok(bytes) if !bytes.is_empty() => {
                 let is_keepalive = matches!(ev, IrStreamEvent::KeepAlive);
@@ -1330,10 +1457,9 @@ async fn emit_ir_events(
                     barrier.commit();
                 }
                 if tx.send(Ok(bytes)).await.is_err() {
-                    if stop_reason.is_none() && terminal_error.is_none() {
-                        *terminal_error = Some(client_cancelled_stream());
-                    }
-                    return false;
+                    *cancelled_at = Some(tokio::time::Instant::now());
+                } else if matches!(ev, IrStreamEvent::MessageStop { .. }) {
+                    *completed_delivery = true;
                 }
             }
             Ok(_) => {}
@@ -1421,6 +1547,105 @@ pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_after_terminal_response_is_not_a_cancellation() {
+        for converted in [false, true] {
+            let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(2);
+            let (audit_tx, audit_rx) = oneshot::channel();
+            let upstream = tokio_stream_from_mpsc(chunk_rx);
+            let mut response: ByteChunkStream = if converted {
+                Box::pin(async_stream_ir_path(
+                    Instant::now(), upstream,
+                    outbound_codec(Protocol::OpenAiResponses).unwrap().new_stream_decoder(),
+                    inbound_codec(Protocol::OpenAiChat).unwrap().new_stream_encoder(),
+                    Vec::new(), None, audit_tx,
+                ))
+            } else {
+                Box::pin(async_stream_fast_path(
+                    Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
+                    Vec::new(), None, audit_tx,
+                ))
+            };
+            chunk_tx.send(Ok(Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"model\":\"gpt-test\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}\n\n"))).await.unwrap();
+            loop {
+                let chunk = response.next().await.unwrap().unwrap();
+                let text = String::from_utf8_lossy(&chunk);
+                if text.contains(if converted { "finish_reason\":\"stop" } else { "response.completed" }) {
+                    break;
+                }
+            }
+            drop(response);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(chunk_tx);
+            let report = tokio::time::timeout(Duration::from_secs(2), audit_rx).await.unwrap().unwrap();
+            assert!(report.terminal_error.is_none(), "{:?}", report.terminal_error);
+            assert_eq!(report.usage.total_input_tokens(), 100);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_streams_drain_final_usage_for_passthrough_and_conversion() {
+        for converted in [false, true] {
+            let (send_chunk, receive_chunk) = oneshot::channel();
+            let (audit_tx, audit_rx) = oneshot::channel();
+            let upstream = Box::pin(futures_util::stream::once(async move {
+                Ok(receive_chunk.await.unwrap())
+            }));
+            let response: ByteChunkStream = if converted {
+                Box::pin(async_stream_ir_path(
+                    Instant::now(), upstream,
+                    outbound_codec(Protocol::OpenAiResponses).unwrap().new_stream_decoder(),
+                    inbound_codec(Protocol::OpenAiChat).unwrap().new_stream_encoder(),
+                    Vec::new(), None, audit_tx,
+                ))
+            } else {
+                Box::pin(async_stream_fast_path(
+                    Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
+                    Vec::new(), None, audit_tx,
+                ))
+            };
+            drop(response);
+            send_chunk.send(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"model\":\"gpt-test\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}\n\n")).unwrap();
+            let report = tokio::time::timeout(Duration::from_secs(2), audit_rx).await.unwrap().unwrap();
+            assert_eq!(report.usage.total_input_tokens(), 100);
+            assert_eq!(report.usage.billable_output_tokens(), 20);
+            assert!(report.stop_reason.is_some());
+            assert_eq!(report.terminal_error.unwrap().http_status, 499);
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_tier_override_is_applied_at_shared_http_and_websocket_boundary() {
+        let creds = Arc::new(CredentialManager::new(Arc::new(crate::auth::HttpOAuthRefresher::default())));
+        let driver = UpstreamDriver::new(Arc::new(HttpClientPool::new(None)), creds.clone());
+        let mut account = UpstreamAccountRuntime {
+            account_id: "oauth-tier-test".into(), public_only: false,
+            endpoint: ProtocolEndpointConfig::new("https://chatgpt.com/backend-api/codex"),
+            capabilities: CapabilityFlags::default(), proxy: AccountProxyConfig::Direct,
+            profile: ProfileKind::CodexCli, device: crate::transport::DeviceProfile::default(),
+        };
+        let state = serde_json::from_value(serde_json::json!({
+            "access_token": "fixture", "refresh_token": "fixture", "expires_at_epoch_secs": 4_000_000_000i64,
+            "token_url": "https://auth.openai.com/oauth/token"
+        })).unwrap();
+        creds.upsert(&account.account_id, crate::AccountCredential::OAuth {
+            provider: crate::OAuthProvider::ChatGptCodex, state,
+        }).await;
+        let body = Bytes::from_static(br#"{"model":"gpt-test","service_tier":"default","input":"hello"}"#);
+        for tier in [refract_ir::OpenAiServiceTier::Priority, refract_ir::OpenAiServiceTier::Ultrafast] {
+            account.endpoint.codex_service_tier = Some(tier);
+            let updated = driver.apply_codex_service_tier(&account, Protocol::OpenAiResponses, body.clone()).await;
+            let value: Value = serde_json::from_slice(&updated).unwrap();
+            assert_eq!(value["service_tier"], tier.as_str());
+            assert_eq!(value["input"], "hello");
+            assert_eq!(driver.apply_codex_service_tier(&account, Protocol::AnthropicMessages, body.clone()).await, body);
+        }
+        creds.upsert(&account.account_id, crate::AccountCredential::ApiKey {
+            key: "fixture".into(), header_style: None,
+        }).await;
+        assert_eq!(driver.apply_codex_service_tier(&account, Protocol::OpenAiResponses, body.clone()).await, body);
+    }
 
     #[tokio::test]
     async fn disconnected_responses_stream_is_not_logged_as_zero_usage_success() {

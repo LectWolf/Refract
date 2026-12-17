@@ -202,6 +202,7 @@ export interface ProtocolEndpointConfig {
   overrides: Partial<Record<Protocol, string>>;
   enabled_protocols: Protocol[];
   codex_request_compression?: boolean;
+  codex_service_tier?: 'priority' | 'ultrafast' | null;
 }
 
 export interface CapabilityFlags {
@@ -280,6 +281,51 @@ export interface ProxyPoolState {
   traffic?: Record<string, { today_bytes: number; total_bytes: number; active_connections: number; daily: { date: string; bytes: number }[] }>;
 }
 
+export interface FingerprintSettings {
+  model: string;
+  reference_model: string;
+  protocol: Protocol;
+  interval_minutes: number;
+}
+
+export interface FingerprintReview {
+  verdict: 'match' | 'mismatch' | 'inconclusive';
+  reason: string;
+  valid_samples: number;
+  candidates: { model: string; probability?: number | null }[];
+  reference_built_at?: string | null;
+  reference_version?: string | null;
+  tested_at: string;
+}
+
+export interface FingerprintMonitor {
+  settings: FingerprintSettings;
+  next_at: string;
+  last?: FingerprintReview | null;
+  paused_model?: string | null;
+  mismatch_streak: number;
+}
+
+export interface FingerprintCatalog {
+  models: { id: string; display_name: string; family: string }[];
+  built_at: string;
+  challenges: { id: string; prompt: string; expected_count: number }[];
+}
+
+export interface AccountTransferImpact {
+  revision: string;
+  groups: {
+    id: string;
+    name: string;
+    bound: boolean;
+    pinned_models: string[];
+    loses_all_channels: boolean;
+    loses_models: string[];
+  }[];
+  has_monthly_cost: boolean;
+  clears_balance_probe: boolean;
+}
+
 export interface AccountAdminRecord {
   id: string;
   group_id: string;
@@ -310,6 +356,8 @@ export interface AccountAdminRecord {
   oauth_quota?: OAuthQuotaSnapshot | null;
   enabled?: boolean;
   owner_tenant_id?: string | null;
+  member_tenant_ids?: string[];
+  fingerprint_monitor?: FingerprintMonitor | null;
   pool_mode?: boolean;
   pool_mode_retry_count?: number;
   pool_mode_retry_status_codes?: number[];
@@ -392,6 +440,12 @@ export interface AccountWithHealth {
   window_7d_stats?: AccountQuotaWindowStats | null;
   antigravity_usage?: AntigravityUsageSnapshot | null;
 }
+
+export type UserSelfAccount = (AccountWithHealth & { shared?: false }) | {
+  shared: true;
+  account: Pick<AccountAdminRecord,
+    'id' | 'name' | 'platform' | 'enabled' | 'priority' | 'allowed_models' | 'upstream_models' | 'model_mapping'>;
+};
 
 export interface AccountWindowStats {
   requests: number;
@@ -505,6 +559,7 @@ export interface ModelPriceRule {
   context_tiers?: ContextLengthTier[];
   web_search_price_per_call_nano?: number | null;
   priority_tier_multiplier_bps?: number | null;
+  ultrafast_tier_multiplier_bps?: number | null;
   flex_tier_multiplier_bps?: number | null;
 }
 
@@ -863,6 +918,7 @@ export interface RewardView {
   aff_code: string | null;
   primary_api_url: string;
   group_name: string | null;
+  group_status?: GroupRoutingStatus;
 }
 
 export interface SiteSettings {
@@ -1004,6 +1060,8 @@ export interface PublicCatalog {
   models: PublicCatalogModel[];
 }
 
+export type GroupRoutingStatus = 'enabled' | 'disabled' | 'deleted' | 'unavailable';
+
 export interface UserApiKeyItem {
   id: string;
   created_at?: string | null;
@@ -1013,6 +1071,8 @@ export interface UserApiKeyItem {
   raw_key?: string | null;
   group_id: string;
   group_slug: string;
+  group_name?: string | null;
+  group_status?: GroupRoutingStatus | null;
   routing_mode?: 'fixed_group' | 'auto_best_value' | 'self_only' | 'self_first' | string;
   allowed_models?: string[];
   expires_at?: string | null;
@@ -1174,6 +1234,8 @@ export interface UsageRecordItem {
   web_search_calls?: number;
   web_search_cost_nano_cny?: number;
   service_tier?: string | null;
+  billing_service_tier?: string | null;
+  service_tier_multiplier_bps?: number;
   is_self_account?: boolean;
   client_ip?: string | null;
   group_multiplier_bps: number;

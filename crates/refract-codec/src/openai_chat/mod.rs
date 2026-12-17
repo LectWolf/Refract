@@ -1199,6 +1199,10 @@ impl PassthroughTap for OpenAiChatTap {
         self.consume(events);
     }
 
+    fn has_stop_reason(&self) -> bool {
+        self.summary.stop_reason.is_some()
+    }
+
     fn finish(mut self: Box<Self>) -> TapSummary {
         let events = self.sse.finish();
         self.consume(events);
@@ -1621,6 +1625,13 @@ fn decode_chat_usage(val: &Value) -> NormalizedUsage {
             a.max(b)
         })
         .unwrap_or(0);
+    let cached_tokens = match (
+        val.get("prompt_cache_hit_tokens").and_then(Value::as_u64),
+        val.get("prompt_cache_miss_tokens").and_then(Value::as_u64),
+    ) {
+        (Some(hit), Some(miss)) if hit.checked_add(miss) == Some(prompt_tokens) => hit,
+        _ => cached_tokens,
+    };
     let completion_tokens = val
         .get("completion_tokens")
         .and_then(Value::as_u64)

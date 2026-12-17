@@ -376,6 +376,10 @@ pub struct AccountAdminRecord {
     /// When `Some(tenant_id)`, this account is a user's BYO self-added account (excluded from platform pools).
     #[serde(default)]
     pub owner_tenant_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_tenant_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fingerprint_monitor: Option<crate::fingerprint::Monitor>,
     #[serde(default)]
     pub pool_mode: bool,
     #[serde(default = "default_pool_retry_count")]
@@ -416,6 +420,22 @@ pub struct AccountAdminRecord {
 }
 
 impl AccountAdminRecord {
+    pub(crate) fn supports_native_search(&self, upstream_model: &str) -> bool {
+        upstream_model.rsplit('/').next().is_some_and(|model| model.starts_with("deepseek-"))
+            && self.credential_kind == "api_key"
+            && self.runtime.endpoint.enabled_protocols.contains(&Protocol::OpenAiChat)
+            && refract_upstream::native_search_url(&self.runtime.endpoint.base_url).is_some()
+    }
+
+    pub(crate) fn fingerprint_paused(&self, upstream_model: &str) -> bool {
+        self.fingerprint_monitor.as_ref().and_then(|monitor| monitor.paused_model.as_deref()) == Some(upstream_model)
+    }
+
+    pub(crate) fn usable_by_tenant(&self, tenant_id: Uuid) -> bool {
+        self.owner_tenant_id.is_some()
+            && (self.owner_tenant_id == Some(tenant_id) || self.member_tenant_ids.contains(&tenant_id))
+    }
+
     fn protocol_observation_needed(&self, model: &str, protocol: &str) -> bool {
         self.enabled
             && match self.model_protocol_status(model, protocol) {
@@ -1856,6 +1876,7 @@ pub struct AppState {
     pub mem_logs: Arc<InMemoryLedgerSink>,
     pub(crate) group_status_samples: Arc<tokio::sync::Mutex<HashMap<&'static str, Arc<crate::routes::GroupStatusSample>>>>,
     pub(crate) model_token_estimates: Arc<tokio::sync::Mutex<Option<crate::routes::ModelTokenEstimateSnapshot>>>,
+    pub(crate) fingerprint_bank: crate::fingerprint::Bank,
     pub(crate) public_performance: crate::public_performance::PerformanceCache,
     pub(crate) group_picker_cache: Arc<RwLock<HashMap<Uuid, crate::group_cache::CacheSnapshot>>>,
     pub records: Arc<RwLock<LocalRuntimeRecords>>,
@@ -1952,14 +1973,32 @@ impl AppState {
         excluded: &[String],
         now: Instant,
         sticky: Option<&str>,
-        compact: bool,
+        path_suffix: Option<&str>,
     ) -> Result<RouteDecision, CanonicalError> {
         let records = self.records.read().await;
         self.router.select_account_with_protocols(request, excluded, now, sticky, |slot, group| {
             let account = records.accounts.get(&slot.id)?;
-            let upstream_model = account.upstream_model_for_group(Some(group), &request.requested_model, compact);
+            let upstream_model = account.upstream_model_for_group(Some(group), &request.requested_model, path_suffix == Some("/compact"));
+            if account.owner_tenant_id.is_some() || account.fingerprint_paused(upstream_model) { return None; }
+            if path_suffix == Some(refract_upstream::NATIVE_SEARCH_SUFFIX) {
+                return account.supports_native_search(upstream_model)
+                    .then_some((Protocol::OpenAiChat, ExecutionPath::FastPath));
+            }
             account.select_model_protocol(request.ingress_protocol, &group.fallback_protocols, upstream_model)
         })
+    }
+
+    pub(crate) async fn require_platform_group(&self, tenant: Uuid, id: Uuid, reward_key: bool) -> Result<(), CanonicalError> {
+        let records = self.records.read().await;
+        let id = id.to_string();
+        let group = records.groups.iter().find(|group| group.id == id);
+        let message = match group {
+            Some(group) if !group.enabled => "此分组已停用，请在 API 密钥中选择启用的分组",
+            None if records.deleted_groups.contains_key(&id) => "此分组已删除，请在 API 密钥中选择其他分组",
+            Some(group) if reward_key || records.tenants.get(&tenant).is_some_and(|tenant| user_can_access_group(tenant, group)) => return Ok(()),
+            _ => "当前密钥无法访问绑定分组",
+        };
+        Err(CanonicalError::new(ErrorKind::Forbidden, 403, message))
     }
 
     /// Creates a self-contained local state (zero DB/Redis dependency) preloaded with
@@ -1996,6 +2035,7 @@ impl AppState {
             group_status_samples: Default::default(),
             model_token_estimates: Default::default(),
             public_performance: Default::default(),
+            fingerprint_bank: Default::default(),
             group_picker_cache: Default::default(),
             records: Arc::new(RwLock::new(records)),
             pg: None,
@@ -2308,6 +2348,7 @@ impl AppState {
             group_status_samples: Default::default(),
             model_token_estimates: Default::default(),
             public_performance: Default::default(),
+            fingerprint_bank: Default::default(),
             group_picker_cache: Default::default(),
             records: runtime_records,
             pg,
@@ -2567,13 +2608,13 @@ impl AppState {
             if rec.reward_key {
                 let settings = &guard.site_settings.rewards;
                 let wallet = guard.reward_wallets.get(&tenant.id);
-                let group = settings.group_id.and_then(|id| guard.groups.iter().find(|group| group.id == id.to_string() && group.enabled));
+                let group = crate::rewards::available_group(&guard)?;
                 let now = Utc::now();
                 let can_use = settings.active(now) || crate::rewards::has_daily_credit(wallet, now)
                     || crate::rewards::has_invite_credit(wallet);
-                let Some(group) = group.filter(|_| can_use && snap.active && !settings.models().is_empty()) else {
+                if !can_use || !snap.active || settings.models().is_empty() {
                     return Err(CanonicalError::new(ErrorKind::Forbidden, 403, "签到专用 Key 当前没有可用活动或邀请额度"));
-                };
+                }
                 snap.group_id = settings.group_id.expect("configured group");
                 snap.group_slug = group.slug.clone();
                 snap.group_multiplier_bps = 0;
@@ -3143,6 +3184,16 @@ impl AppState {
         model: &str,
         ingress: Protocol,
     ) -> Result<(Uuid, String, u32, u32), CanonicalError> {
+        self.select_best_value_group_for_request(tenant_id, model, ingress, false).await
+    }
+
+    pub(crate) async fn select_best_value_group_for_request(
+        &self,
+        tenant_id: Uuid,
+        model: &str,
+        ingress: Protocol,
+        native_search: bool,
+    ) -> Result<(Uuid, String, u32, u32), CanonicalError> {
         let catalog = self.cache.pricing_snapshot().await;
         let guard = self.records.read().await;
         let tenant = guard.tenants.get(&tenant_id).ok_or_else(|| {
@@ -3165,7 +3216,7 @@ impl AppState {
             if !g.enabled || !user_can_access_group(tenant, g) {
                 continue;
             }
-            if !g.supports_model(model) {
+            if !g.supports_model(model) || !g.allows_endpoint(model, refract_ir::EndpointKind::for_ingress(ingress)) {
                 continue;
             }
             let gid = Uuid::parse_str(&g.id).unwrap_or_else(|_| Uuid::nil());
@@ -3184,7 +3235,9 @@ impl AppState {
                 if !in_group {
                     continue;
                 }
-                if !account_supports_group_model(acc, model, mapped_model) {
+                let upstream_model = acc.upstream_model_for_group(Some(g), model, false);
+                if (native_search && !acc.supports_native_search(upstream_model)) || acc.fingerprint_paused(upstream_model)
+                    || !account_supports_group_model(acc, model, mapped_model) {
                     continue;
                 }
                 has_supporting_account = true;
@@ -3219,9 +3272,7 @@ impl AppState {
                 if !cap_ok {
                     continue;
                 }
-                if acc.select_model_protocol(
-                    ingress, &g.fallback_protocols, acc.upstream_model_for_group(Some(g), model, false),
-                ).is_some() {
+                if native_search || acc.select_model_protocol(ingress, &g.fallback_protocols, upstream_model).is_some() {
                     has_proto_healthy = true;
                 }
             }
@@ -4038,6 +4089,8 @@ mod tests {
                     oauth_quota: None,
                     enabled: true,
                     owner_tenant_id: None,
+                    member_tenant_ids: Vec::new(),
+                    fingerprint_monitor: None,
                     pool_mode: false,
                     pool_mode_retry_count: 3,
                     pool_mode_retry_status_codes: vec![401, 403, 429],
@@ -4099,6 +4152,8 @@ mod tests {
                     oauth_quota: None,
                     enabled: true,
                     owner_tenant_id: None,
+                    member_tenant_ids: Vec::new(),
+                    fingerprint_monitor: None,
                     pool_mode: false,
                     pool_mode_retry_count: 3,
                     pool_mode_retry_status_codes: vec![401, 403, 429],

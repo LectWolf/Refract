@@ -1718,17 +1718,14 @@ fn platform_request_upstream_cost(
 
 fn usage_for_customer_billing(
     usage: &NormalizedUsage,
-    requested_fast: bool,
+    requested_tier: Option<refract_ir::OpenAiServiceTier>,
 ) -> Cow<'_, NormalizedUsage> {
-    let upstream_priority = usage
-        .service_tier
-        .as_deref()
-        .is_some_and(|tier| tier.trim().eq_ignore_ascii_case("priority"));
-    if requested_fast == upstream_priority {
+    let tier = requested_tier.map(|tier| tier.as_str());
+    if usage.service_tier.as_deref() == tier {
         return Cow::Borrowed(usage);
     }
     let mut billing_usage = usage.clone();
-    billing_usage.service_tier = requested_fast.then(|| "priority".to_string());
+    billing_usage.service_tier = tier.map(str::to_owned);
     Cow::Owned(billing_usage)
 }
 
@@ -2139,6 +2136,9 @@ pub fn sanitize_user_error(
     error_kind: Option<&str>,
     upstream_msg: Option<&str>,
 ) -> (&'static str, String) {
+    if status_code == 499 || upstream_msg.is_some_and(|message| message.to_ascii_lowercase().contains("client cancel")) {
+        return ("client_cancelled", "客户端已断开连接或取消生成".to_string());
+    }
     if error_kind == Some(ROUTE_FAILOVER_KIND) {
         return ("route_failover", "主用渠道不可用，已尝试备用渠道".to_string());
     }
@@ -2326,7 +2326,7 @@ impl PlatformFailover {
 struct RequestFields {
     model: String,
     stream: bool,
-    requested_fast: bool,
+    requested_tier: Option<refract_ir::OpenAiServiceTier>,
 }
 
 pub fn extract_model_and_stream(
@@ -2350,11 +2350,12 @@ fn extract_request_fields(
         .ok_or_else(|| CanonicalError::bad_request("missing 'model' field"))?;
     let stream = stream_override
         .unwrap_or_else(|| val.get("stream").and_then(Value::as_bool).unwrap_or(false));
-    let requested_fast = val.get("service_tier").and_then(Value::as_str) == Some("priority");
+    let requested_tier = val.get("service_tier").and_then(Value::as_str)
+        .and_then(refract_ir::OpenAiServiceTier::from_request);
     Ok(RequestFields {
         model,
         stream,
-        requested_fast,
+        requested_tier,
     })
 }
 
@@ -2451,6 +2452,9 @@ fn self_account_unavailability(
     model: &str,
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
+    if account.fingerprint_paused(account.upstream_model_for_group(None, model, false)) {
+        return Some("model_fingerprint_paused");
+    }
     if account.auth_error.is_some() {
         return Some("auth_error");
     }
@@ -2496,7 +2500,7 @@ async fn self_account_candidates(
     let now = Utc::now();
     let guard = state.records.read().await;
     guard.accounts.values()
-        .filter(|a| a.owner_tenant_id == Some(key.tenant_id))
+        .filter(|a| a.usable_by_tenant(key.tenant_id))
         .filter_map(|a| {
             let reason = if !a.enabled {
                 Some("disabled")
@@ -2566,6 +2570,11 @@ fn sort_self_accounts(
     ranked.into_iter().map(|(_, _, _, candidate)| candidate).collect()
 }
 
+pub(crate) const SELF_CHAT_PROTOCOLS: [Protocol; 4] = [
+    Protocol::OpenAiChat, Protocol::OpenAiResponses, Protocol::AnthropicMessages, Protocol::GeminiGenAi,
+];
+pub(crate) const SELF_IMAGE_PROTOCOLS: [Protocol; 2] = [Protocol::OpenAiImage, Protocol::GeminiImage];
+
 #[allow(clippy::too_many_arguments)]
 async fn try_self_accounts_chat(
     state: &AppState,
@@ -2592,14 +2601,8 @@ async fn try_self_accounts_chat(
     store: bool,
     trace: &mut SelfRouteTrace,
 ) -> Result<Response, Option<SelfAccountFailure>> {
-    let fallback_protocols = [
-        Protocol::OpenAiChat,
-        Protocol::OpenAiResponses,
-        Protocol::AnthropicMessages,
-        Protocol::GeminiGenAi,
-    ];
     let candidates = self_account_candidates(
-        state, key_snap, model, ingress, &fallback_protocols, required_account_id, trace,
+        state, key_snap, model, ingress, &SELF_CHAT_PROTOCOLS, required_account_id, trace,
     ).await;
     let sticky_key = sticky_key.filter(|_| required_account_id.is_none());
     let sticky = self_sticky_account(state, sticky_key.as_deref()).await;
@@ -2620,15 +2623,12 @@ async fn try_self_accounts_chat(
             trace.skipped(&acc.id, "concurrency_unavailable");
             continue;
         };
-        if sticky_hit {
-            let guard = state.records.read().await;
-            if !guard.accounts.get(&acc.id).is_some_and(|account| {
-                account.enabled && account.owner_tenant_id == Some(key_snap.tenant_id)
-                    && self_account_available(account, model, Utc::now())
-            }) {
-                trace.skipped(&acc.id, "account_unavailable_after_sticky_wait");
-                continue;
-            }
+        if !state.records.read().await.accounts.get(&acc.id).is_some_and(|account| {
+            account.enabled && account.usable_by_tenant(key_snap.tenant_id)
+                && self_account_available(account, model, Utc::now())
+        }) {
+            trace.skipped(&acc.id, "account_no_longer_available");
+            continue;
         }
         let mut acc_conc_guard = Some(conc_guard);
 
@@ -3106,6 +3106,7 @@ async fn execute_chat_request_inner(
     websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
 ) -> Response {
     let req_started = Instant::now();
+    let native_search = path_suffix.as_deref() == Some(refract_upstream::NATIVE_SEARCH_SUFFIX);
     let mut parsed = match serde_json::from_slice::<Value>(&raw_body) {
         Ok(value) => value,
         Err(error) => return error_to_http_response(
@@ -3120,14 +3121,15 @@ async fn execute_chat_request_inner(
     let RequestFields {
         model,
         stream,
-        requested_fast,
+        requested_tier,
     } = match extract_request_fields(&parsed, model_override, stream_override) {
         Ok(fields) => fields,
         Err(e) => return error_to_http_response(&e, ingress),
     };
-    let requested_fast = requested_fast
-        && matches!(ingress, Protocol::OpenAiChat | Protocol::OpenAiResponses);
-    let request_mode = if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
+    let requested_tier = requested_tier.filter(|_| matches!(ingress, Protocol::OpenAiChat | Protocol::OpenAiResponses));
+    let request_mode = if native_search {
+        "native_search"
+    } else if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
         "compact"
     } else {
         request_mode_from_json(Some(&parsed), stream)
@@ -3407,7 +3409,7 @@ async fn execute_chat_request_inner(
         original
     } else if key_snap.routing_mode == "auto_best_value" {
         match state
-            .select_best_value_group(key_snap.tenant_id, &model, ingress)
+            .select_best_value_group_for_request(key_snap.tenant_id, &model, ingress, native_search)
             .await
         {
             Ok((gid, _slug, g_bps, u_bps)) => (gid, g_bps, u_bps),
@@ -3442,6 +3444,10 @@ async fn execute_chat_request_inner(
         )
     };
 
+    if let Err(error) = state.require_platform_group(key_snap.tenant_id, eff_group_id, key_snap.reward_key).await {
+        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+        return error_to_http_response(&error, ingress);
+    }
     let catalog = state.cache.pricing_snapshot().await;
     let billing_group = eff_group_id.to_string();
     let billing_model = match billing_model_for_group(&state, &catalog, &billing_group, &model).await {
@@ -3482,9 +3488,17 @@ async fn execute_chat_request_inner(
         );
     }
 
-    let is_zero_price = eff_group_bps == 0 || eff_user_bps == 0
-        || catalog.resolve_user_rule(&billing_model, Some(&billing_group))
-            .is_ok_and(|rule| is_explicit_zero_price(&rule.mode));
+    let is_zero_price = if native_search {
+        let configured_price = state.router.group(&billing_group).and_then(|group| group.web_search_price_per_call_nano);
+        catalog.calculate_cost_for_group_with_search(
+            &billing_model, &NormalizedUsage { web_search_calls: 1, ..Default::default() },
+            Some(&billing_group), configured_price, eff_group_bps, eff_user_bps,
+        ).is_ok_and(|cost| cost.total_nano_cny == 0)
+    } else {
+        eff_group_bps == 0 || eff_user_bps == 0
+            || catalog.resolve_user_rule(&billing_model, Some(&billing_group))
+                .is_ok_and(|rule| is_explicit_zero_price(&rule.mode))
+    };
     if !is_zero_price {
         if key_snap.balance_nano_cny <= 0 {
             RedisConcurrencyGuard::release(&mut redis_concurrency).await;
@@ -3569,12 +3583,14 @@ async fn execute_chat_request_inner(
         let previous_binding = session_key.and_then(|key| state.router.session_account(key, now));
         let decision = match state.select_route_account(
             &route_req, &failover.excluded, now, redis_sticky_account.as_deref(),
-            path_suffix.as_deref() == Some("/compact"),
+            path_suffix.as_deref(),
         ).await {
             Ok(d) => d,
             Err(_) if failover.last_upstream_failure.is_some() => break,
             Err(e) => {
-                let final_err = if saw_model_unsupported {
+                let final_err = if native_search && e.kind == ErrorKind::UpstreamUnavailable {
+                    CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "当前分组暂无支持 DeepSeek 原生搜索的可用渠道")
+                } else if saw_model_unsupported {
                     CanonicalError::bad_request(format!(
                         "当前分组暂无支持模型 \"{model}\" 的可用渠道，请切换支持该模型的分组或密钥"
                     ))
@@ -3670,7 +3686,7 @@ async fn execute_chat_request_inner(
             });
             (
                 rt,
-                acc_rec.is_none_or(|a| a.enabled),
+                acc_rec.is_some_and(|a| a.enabled && a.owner_tenant_id.is_none() && !a.fingerprint_paused(upstream)),
                 effective_cost_bps,
                 guard.subscription_cost_plans.contains_key(&decision.account_id),
                 mapped,
@@ -3742,22 +3758,25 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "渠道并发已满或排队等待超时");
             continue;
         };
-        if state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
-            !account.enabled || !self_account_available(account, &model, Utc::now())
-        }) || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
+        if !state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
+            account.enabled && account.owner_tenant_id.is_none()
+                && self_account_available(account, &model, Utc::now())
+                && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
+        }) || state.router.group(&route_req.group_id).is_none_or(|group| !group.enabled)
+            || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
             failover.skip(&decision, "渠道在派发前已不可调度");
             continue;
         };
         let mut acc_conc_guard = Some(conc_guard);
 
-        if required_account.is_none() && acc_intercept_warmup && is_warmup_request(&raw_body) {
+        if !native_search && required_account.is_none() && acc_intercept_warmup && is_warmup_request(&raw_body) {
             drop(acc_conc_guard.take());
             RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             return synthetic_warmup_response(ingress, &model, stream, request_id);
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
-        let mut effective_body = if upstream_model != model {
+        let mut effective_body = if !native_search && upstream_model != model {
             rewrite_body_model(&raw_body, &upstream_model)
         } else {
             raw_body.clone()
@@ -3769,7 +3788,7 @@ async fn execute_chat_request_inner(
             effective_body =
                 refract_codec::gemini::clean_gemini_thought_signatures(&effective_body);
         }
-        if let Some(sys_prompt) = &grp_sys_prompt {
+        if !native_search && let Some(sys_prompt) = &grp_sys_prompt {
             effective_body = inject_system_prompt(&effective_body, ingress, sys_prompt);
         }
         let stateless_responses = decision.upstream_protocol == Protocol::OpenAiResponses
@@ -3824,7 +3843,7 @@ async fn execute_chat_request_inner(
                 model: upstream_model.clone(),
                 raw_body: effective_body.clone(),
                 extra_headers: account_forwarded_headers.clone(),
-                path_suffix: if decision.upstream_protocol == Protocol::OpenAiResponses {
+                path_suffix: if native_search || decision.upstream_protocol == Protocol::OpenAiResponses {
                     path_suffix.clone()
                 } else {
                     None
@@ -3901,7 +3920,10 @@ async fn execute_chat_request_inner(
                                     .to_string()
                                 });
 
-                                let cost = if has_err {
+                                let billable = !has_err || err_ref.is_some_and(|error| error.http_status == 499)
+                                    && (report.usage.total_input_tokens() > 0 || report.usage.billable_output_tokens() > 0
+                                        || report.usage.image_count > 0 || report.usage.web_search_calls > 0);
+                                let cost = if !billable {
                                     CostBreakdown::default()
                                 } else {
                                     catalog_c
@@ -3909,7 +3931,7 @@ async fn execute_chat_request_inner(
                                             &billing_model_c,
                                             &usage_for_customer_billing(
                                                 &report.usage,
-                                                requested_fast,
+                                                requested_tier,
                                             ),
                                             Some(&eff_group_str),
                                             grp_search_price_nano,
@@ -3918,7 +3940,7 @@ async fn execute_chat_request_inner(
                                         )
                                         .unwrap_or_else(|_| CostBreakdown::default())
                                 };
-                                let upstream_cost_nano = if has_err || monthly_cost || use_a6_cost {
+                                let upstream_cost_nano = if !billable || monthly_cost || use_a6_cost {
                                     0
                                 } else {
                                     platform_request_upstream_cost(
@@ -3960,7 +3982,7 @@ async fn execute_chat_request_inner(
                                         error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
-                                        upstream_status_code: has_err.then_some(err_status),
+                                        upstream_status_code: err_ref.filter(|error| error.http_status != 499).map(|error| error.http_status),
                                         upstream_error_message: redacted_upstream_msg,
                                         upstream_error_detail: redacted_upstream_detail,
                                         is_self_account: false,
@@ -4023,7 +4045,7 @@ async fn execute_chat_request_inner(
                         let cost = catalog
                             .calculate_cost_for_group_with_search(
                                 &billing_model,
-                                &usage_for_customer_billing(&outcome.usage, requested_fast),
+                                &usage_for_customer_billing(&outcome.usage, requested_tier),
                                 Some(&eff_group_str),
                                 grp_search_price_nano,
                                 eff_group_bps,
@@ -4205,6 +4227,12 @@ async fn execute_chat_request_inner(
                         continue;
                     }
 
+                    if native_search && matches!(err.http_status, 404 | 405 | 501) {
+                        let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "渠道未提供 DeepSeek 原生搜索");
+                        failover.last_upstream_failure = Some((decision.clone(), unavailable, call_started.elapsed().as_millis() as u64));
+                        failover.skip(&decision, format!("HTTP {} · 渠道未提供原生搜索", err.http_status));
+                        break;
+                    }
                     if upstream_model_unsupported(&err)
                         || (path_suffix.is_none() && upstream_websocket.is_none() && is_explicit_endpoint_rejection(&err))
                         || (path_suffix.as_deref() == Some("/compact")
@@ -4526,9 +4554,8 @@ async fn try_self_accounts_image(
     trace: &mut SelfRouteTrace,
 ) -> Result<(Bytes, &'static str), Option<SelfAccountFailure>> {
     let model = request.model.as_str();
-    let fallback_protocols = [Protocol::OpenAiImage, Protocol::GeminiImage];
     let candidates = self_account_candidates(
-        state, key_snap, model, ingress, &fallback_protocols, None, trace,
+        state, key_snap, model, ingress, &SELF_IMAGE_PROTOCOLS, None, trace,
     ).await;
     let sticky_key = self_sticky_key(key_snap, request.session_signal.as_deref());
     let sticky = self_sticky_account(state, sticky_key.as_deref()).await;
@@ -4547,13 +4574,12 @@ async fn try_self_accounts_image(
             trace.skipped(&acc.id, "concurrency_unavailable");
             continue;
         };
-        if sticky_hit
-            && !state.records.read().await.accounts.get(&acc.id).is_some_and(|account| {
-                account.enabled && account.owner_tenant_id == Some(key_snap.tenant_id)
+        if !state.records.read().await.accounts.get(&acc.id).is_some_and(|account| {
+                account.enabled && account.usable_by_tenant(key_snap.tenant_id)
                     && self_account_available(account, model, Utc::now())
             })
         {
-            trace.skipped(&acc.id, "account_unavailable_after_sticky_wait");
+            trace.skipped(&acc.id, "account_no_longer_available");
             continue;
         }
         let runtime = acc.upstream_runtime();
@@ -4747,6 +4773,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         )
     };
 
+    state.require_platform_group(key_snap.tenant_id, eff_group_id, key_snap.reward_key).await?;
     let catalog = state.cache.pricing_snapshot().await;
     let billing_group = eff_group_id.to_string();
     let billing_model = billing_model_for_group(&state, &catalog, &billing_group, &model).await?;
@@ -4791,7 +4818,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         let now = Instant::now();
         let previous_binding = sticky_key.as_deref().and_then(|key| state.router.session_account(key, now));
         let decision = match state.select_route_account(
-            &route_req, &excluded, now, persisted_sticky.as_deref(), false,
+            &route_req, &excluded, now, persisted_sticky.as_deref(), None,
         ).await {
             Ok(d) => d,
             Err(e) if last_upstream_failure.is_none()
@@ -4832,7 +4859,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 .unwrap_or_else(|| acc_rec.map(|a| a.cost_multiplier_bps).unwrap_or(10000));
             (
                 rt,
-                acc_rec.is_none_or(|a| a.enabled),
+                acc_rec.is_some_and(|a| a.enabled && a.owner_tenant_id.is_none() && !a.fingerprint_paused(upstream)),
                 effective_cost_bps,
                 guard.subscription_cost_plans.contains_key(&decision.account_id),
                 mapped,
@@ -4878,9 +4905,12 @@ pub(crate) async fn execute_prepared_image_with_ip(
             excluded.push(decision.account_id);
             continue;
         };
-        if state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
-            !account.enabled || !self_account_available(account, &model, Utc::now())
-        }) || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
+        if !state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
+            account.enabled && account.owner_tenant_id.is_none()
+                && self_account_available(account, &model, Utc::now())
+                && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
+        }) || state.router.group(&route_req.group_id).is_none_or(|group| !group.enabled)
+            || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
             excluded.push(decision.account_id);
             continue;
         }
@@ -5310,6 +5340,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn billing_uses_callers_tier_independently_of_upstream_fast() {
+        use refract_ir::OpenAiServiceTier;
+        let usage = NormalizedUsage { service_tier: Some("ultrafast".into()), ..Default::default() };
+        assert_eq!(usage_for_customer_billing(&usage, None).service_tier, None);
+        assert_eq!(usage_for_customer_billing(&usage, Some(OpenAiServiceTier::Priority)).service_tier.as_deref(), Some("priority"));
+        assert_eq!(usage_for_customer_billing(&usage, Some(OpenAiServiceTier::Ultrafast)).service_tier.as_deref(), Some("ultrafast"));
+        for (name, expected) in [("fast", OpenAiServiceTier::Priority), ("PRIORITY", OpenAiServiceTier::Priority), ("ultrafast", OpenAiServiceTier::Ultrafast)] {
+            let fields = extract_request_fields(&json!({"model":"gpt-test", "service_tier":name}), None, None).unwrap();
+            assert_eq!(fields.requested_tier, Some(expected));
+        }
+    }
+
+    #[test]
+    fn client_disconnect_is_request_attributed_and_does_not_degrade_channel() {
+        let error = CanonicalError::new(ErrorKind::StreamInterrupted, 499, "client cancelled the response stream");
+        assert!(!counts_for_upstream_availability(&error));
+        assert_eq!(sanitize_user_error(499, Some("StreamInterrupted"), Some(&error.message)).0, "client_cancelled");
+        assert_eq!(request_error_source(Some(Uuid::now_v7()), 499, Some("StreamInterrupted"), Some(&error.message)), "request");
+    }
+
+    #[test]
     fn long_transcript_fingerprint_preserves_existing_json_prefix_and_hash() {
         let input = json!({"role":"user","content":"测试🧪\n\"".repeat(2048)});
         let serialized = input.to_string();
@@ -5496,6 +5547,8 @@ mod tests {
             oauth_quota: None,
             enabled: true,
             owner_tenant_id: None,
+            member_tenant_ids: Vec::new(),
+            fingerprint_monitor: None,
             pool_mode,
             pool_mode_retry_count: 3,
             pool_mode_retry_status_codes: vec![401, 403, 429],

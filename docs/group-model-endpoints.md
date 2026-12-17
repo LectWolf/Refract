@@ -61,3 +61,10 @@
 - 验证发送小样本请求并检查返回结果，按渠道、实际模型和上游协议保存结果。同一模型共享同一个上游路径的对外协议共用一次请求。测试结果供管理员查看，正常路由使用原有配置。
 - 保存、导入、启动和打开模型目录均不会触发推理协议检测。新增账号仍可同步模型元数据，限额刷新及故障恢复检查独立运行。
 - 模型或分组映射目标命中 `embed`、`embedding`、`embeddings` 等完整名称段，或以 `bge-`、`gte-`、`voyage-` 开头时，默认开放 Embeddings。`model_endpoints` 显式配置优先，能覆盖推断结果。`/v1/embeddings` 采用直传线路，缺少独立价格规则时按 0 计费。
+
+## 跨协议调用
+
+- Chat、Responses、Messages 和 Gemini `generateContent` 共享对话中间格式。入口与上游一致时保留原生请求和响应，协议不同时先转换请求，再把响应或 SSE 事件转回入口格式。分组的模型端点白名单决定允许哪些入口，`fallback_protocols` 决定可以转换到哪些上游协议。
+- 模型广场的「转换」说明该分组有这条调用路径。原生 Logprobs、指纹、缓存字段、SSE 分帧、推理签名和提供方会话状态需要各自的原生协议或原会话。自定义函数、常见输入参数和用量可转换，图片、文档、结构化输出、内置工具及推理档位受目标模型和协议限制。
+- `GET /v1beta/models` 和模型详情按 Gemini 路径展示可用模型。`POST /v1beta/models/{model}:countTokens` 返回网关估算，通过 `x-refract-token-count: estimated` 标识。Gemini `generateContent` 和 `streamGenerateContent` 可用 `x-goog-api-key` 或 `?key=` 鉴权。
+- DeepSeek 原生搜索通过 `POST /v1/tools/search` 提供。请求可传 `query`、`count`、`need_content` 和用于路由的 `model`（默认 `deepseek-flash`）。目前选择使用 API Key、已经开启 Chat 的 DeepSeek 官方或可达鸭渠道。固定分组或智能路由仍受密钥和分组权限约束。成功返回原生 `results`，按现有联网搜索费计一次。

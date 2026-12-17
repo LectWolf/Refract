@@ -1,3 +1,6 @@
+import { FingerprintMonitorStatus } from '../components/FingerprintMonitorStatus';
+import { AccountAssignmentDialog } from '../components/AccountAssignmentDialog';
+import { OAuthServiceTierSelect } from '../components/OAuthServiceTierSelect';
 import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
 import type { OAuthTokenExchangeResult } from '../lib/api';
 import { paginate } from '../lib/pagination';
@@ -186,6 +189,36 @@ function ChannelBalance({ account }: { account: AccountAdminRecord }) {
         <Wallet aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />{display}
       </span>
     </Tooltip>
+  );
+}
+
+function ChannelIdentity({ row, onAssign }: { row: AccountWithHealth; onAssign: () => void }) {
+  const { account } = row;
+  const platform = getPlatformSpec(account.platform || 'custom');
+  const memberCount = account.member_tenant_ids?.length ?? 0;
+  return (
+    <div className="min-w-0 flex-1">
+      <Tooltip content={account.name} truncate className="font-semibold text-neutral-900 dark:text-neutral-50">
+        {account.name}
+      </Tooltip>
+      <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] font-medium">
+        <span className={`rounded px-1.5 py-0.5 ${platform.badgeCls}`}>{platformDisplayName(platform.id)}</span>
+        {isUserOwnedChannel(row) && (
+          <button type="button" onClick={onAssign} aria-label={`设置账号归属 · ${account.name}`}
+            className="max-w-full wrap-anywhere rounded bg-cyan-500/12 px-1.5 py-0.5 text-left text-cyan-700 transition hover:bg-cyan-500/20 dark:text-cyan-300">
+            自建{row.owner_username ? ` · ${row.owner_username}` : ''}{memberCount > 0 ? ` +${memberCount}` : ''}
+          </button>
+        )}
+        <span className={`rounded px-1.5 py-0.5 ${account.role === 'primary'
+          ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+          : 'bg-sky-500/10 text-sky-600 dark:text-sky-400'}`}>
+          {account.role === 'primary' ? '主' : '备'}·P{account.priority}
+        </span>
+      </div>
+      {account.note && <Tooltip content={account.note} truncate className="mt-0.5 text-[11px] text-neutral-400">{account.note}</Tooltip>}
+      <ChannelSubscription account={row} />
+      <FingerprintMonitorStatus monitor={account.fingerprint_monitor} />
+    </div>
   );
 }
 
@@ -467,6 +500,7 @@ export function ChannelsPage({
   const [query, setQuery] = useState('');
   const [platformFilter, setPlatformFilter] = useState('all');
   const [groupFilter, setGroupFilter] = useState(initialGroupFilter || 'all');
+  const [assignmentTarget, setAssignmentTarget] = useState<AccountWithHealth | null>(null);
   const [ownerFilter, setOwnerFilter] = useState<'all' | 'platform' | 'self'>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'unhealthy'>('all');
 
@@ -551,6 +585,7 @@ export function ChannelsPage({
   const [aProxyId, setAProxyId] = useState('');
   const [aResponsesWs, setAResponsesWs] = useState(false);
   const [codexCompression, setCodexCompression] = useState(false);
+  const [codexServiceTier, setCodexServiceTier] = useState('');
 
   // Models: fetched upstream + whitelist + mapping
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -965,6 +1000,7 @@ export function ChannelsPage({
     setAProxyId('');
     setAResponsesWs(false);
     setCodexCompression(false);
+    setCodexServiceTier('');
     setAUpstreamModels([]);
     setARestrictModels(false);
     setAAllowedModels([]);
@@ -1034,6 +1070,7 @@ export function ChannelsPage({
     setAProxyId(acc.proxy_id || '');
     setAResponsesWs(Boolean(acc.responses_websocket));
     setCodexCompression(Boolean(acc.runtime.endpoint.codex_request_compression));
+    setCodexServiceTier(acc.runtime.endpoint.codex_service_tier ?? '');
     setAUpstreamModels(acc.upstream_models ?? []);
     const allowed = acc.allowed_models ?? [];
     setARestrictModels(allowed.length > 0 && !allowed.includes('*'));
@@ -1317,6 +1354,7 @@ export function ChannelsPage({
       concurrency_limit: aConcurrency.trim() ? Math.max(1, Number(aConcurrency) || 1) : null,
       responses_websocket: aResponsesWs,
       codex_request_compression: codexCompression,
+      codex_service_tier: codexServiceTier,
       base_url: aBaseUrl.trim(),
       protocol_overrides: overrides,
       enabled_protocols: prevAcc?.runtime.endpoint.enabled_protocols ?? [],
@@ -2088,16 +2126,13 @@ export function ChannelsPage({
                   const {
                     account: acc,
                     active_concurrency,
-                    owner_username,
                   } = row;
                   const gids = (acc.group_ids?.length ? acc.group_ids : acc.group_id ? [acc.group_id] : []).filter(Boolean);
-                  const isUserOwned = isUserOwnedChannel(row);
                   const boundGroups = gids.map((id) => groupMap[id]).filter(Boolean);
                   const isEnabled = acc.enabled ?? true;
                   const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
                   const isProbing = probingId === acc.id;
                   const checked = selectedIds.includes(acc.id);
-                  const spec = getPlatformSpec(acc.platform || 'custom');
 
 
                   return (
@@ -2120,35 +2155,10 @@ export function ChannelsPage({
                           }}
                         />
                       </td>
-                      <td className="max-w-[300px] px-3 py-3 align-middle">
+                      <td className="min-w-[235px] max-w-[300px] px-3 py-3 align-middle">
                         <div className="flex items-center gap-2.5">
                           <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <Tooltip content={acc.name} truncate className="font-semibold text-neutral-900 dark:text-neutral-50">
-                                {acc.name}
-                              </Tooltip>
-                              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
-                                {platformDisplayName(spec.id)}
-                              </span>
-                              {isUserOwned && (
-                                <span className="shrink-0 rounded bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
-                                  自建{owner_username ? ` · ${owner_username}` : ''}
-                                </span>
-                              )}
-                              <span
-                                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                  acc.role === 'primary'
-                                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                                    : 'bg-sky-500/10 text-sky-600 dark:text-sky-400'
-                                }`}
-                              >
-                                {acc.role === 'primary' ? '主' : '备'}·P{acc.priority}
-                              </span>
-                            </div>
-                            {acc.note && <div className="mt-0.5 truncate text-[11px] text-neutral-400" title={acc.note}>{acc.note}</div>}
-                            <ChannelSubscription account={row} />
-                          </div>
+                          <ChannelIdentity row={row} onAssign={() => setAssignmentTarget(row)} />
                         </div>
                       </td>
                       <td className="max-w-[180px] px-3 py-3 align-middle">
@@ -2282,7 +2292,6 @@ export function ChannelsPage({
               const isEnabled = acc.enabled ?? true;
               const isProbing = probingId === acc.id;
               const checked = selectedIds.includes(acc.id);
-              const spec = getPlatformSpec(acc.platform || 'custom');
               const boundProxy = acc.proxy_id ? proxyMap[acc.proxy_id] : null;
               return (
                 <div key={acc.id} className={`space-y-2.5 p-3.5 text-xs ${!isEnabled ? 'opacity-65' : ''}`}>
@@ -2302,21 +2311,7 @@ export function ChannelsPage({
                         />
                       </div>
                       <PlatformIcon platform={acc.platform || 'custom'} size={15} withBadge />
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="min-w-0 font-semibold text-neutral-900 [overflow-wrap:anywhere] dark:text-neutral-50">{acc.name}</span>
-                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${spec.badgeCls}`}>
-                            {platformDisplayName(spec.id)}
-                          </span>
-                        </div>
-                        {isUserOwnedChannel(row) && (
-                          <div className="mt-0.5 text-[10px] text-cyan-700 [overflow-wrap:anywhere] dark:text-cyan-300">
-                            自建{row.owner_username ? ` · ${row.owner_username}` : ''}
-                          </div>
-                        )}
-                        {acc.note && <div className="mt-0.5 text-[10px] text-neutral-500 [overflow-wrap:anywhere] dark:text-neutral-400">{acc.note}</div>}
-                        <ChannelSubscription account={row} />
-                      </div>
+                      <ChannelIdentity row={row} onAssign={() => setAssignmentTarget(row)} />
                     </div>
                     <div className="shrink-0">
                       <Switch size="sm" checked={isEnabled} onChange={() => handleToggleEnabled(acc)} />
@@ -2324,9 +2319,6 @@ export function ChannelsPage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                    <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
-                      {acc.role === 'primary' ? '主用' : '备用'} · P{acc.priority}
-                    </span>
                     <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 dark:bg-white/8">
                       并发 {active_concurrency ?? 0}/{acc.concurrency_limit ?? '∞'}
                     </span>
@@ -2401,6 +2393,14 @@ export function ChannelsPage({
         </div>
       )}
 
+      {assignmentTarget && (
+        <AccountAssignmentDialog row={assignmentTarget} onClose={() => setAssignmentTarget(null)} onSaved={() => {
+          setAssignmentTarget(null);
+          onNotify('账号归属已更新', 'success');
+          onRefresh();
+        }} />
+      )}
+
       {/* Portal More Menu (zero clipping inside scrollable table) */}
       {typeof document !== 'undefined' &&
         moreMenuState &&
@@ -2449,6 +2449,12 @@ export function ChannelsPage({
                 <Eye className="h-3.5 w-3.5 text-neutral-400" />
                 渠道详情
               </button>
+              {!isUserOwnedChannel(item) && (
+                <button type="button" onClick={() => { setMoreMenuState(null); setAssignmentTarget(item); }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8">
+                  <ArrowRight className="h-3.5 w-3.5 text-cyan-500" />转为自建账号
+                </button>
+              )}
               {isOAuth && (
                 <>
                   {oauthActions.map(({ label, icon: Icon, action }) => (
@@ -3034,6 +3040,9 @@ export function ChannelsPage({
               </div>
 
               <div>
+                {selectedTypeSpec.oauthProvider === 'chat_gpt_codex' && (
+                  <div className="mb-3"><OAuthServiceTierSelect value={codexServiceTier} onChange={setCodexServiceTier} /></div>
+                )}
                 <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                   长连接与传输特性
                 </label>

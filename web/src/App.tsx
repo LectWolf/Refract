@@ -4,6 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import {
   Activity,
   Bell,
+  BookOpen,
   ChartNoAxesCombined,
   ChevronDown,
   ChevronsUpDown,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
+import { HoverCard } from './components/HoverCard';
 import { PrismLogo } from './components/PrismLogo';
 import { VersionDialog } from './components/VersionDialog';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
@@ -913,6 +915,14 @@ export function App() {
     return [
       ...pageActions,
       {
+        id: 'act-docs',
+        label: 'API 文档',
+        group: '页面导航',
+        keywords: 'docs 接入文档 指南 Agent',
+        icon: <BookOpen className="h-4 w-4" />,
+        onSelect: () => navigate('/docs'),
+      },
+      {
         id: 'act-models',
         label: '前往模型与定价广场',
         group: '页面导航',
@@ -1154,14 +1164,14 @@ export function App() {
             <nav aria-label="控制台导航" className="mt-4 space-y-4">
               {visibleNavGroups.map((grp) => (
                 <div key={grp.group}>
-                  <div className="mb-1.5 px-2.5 text-[10px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400">{grp.group}</div>
+                  <div className="mb-1.5 px-2.5 text-xs font-semibold text-neutral-500 dark:text-neutral-400">{grp.group}</div>
                   <div className="space-y-0.5">
                     {grp.items.map((item) => {
                       const active = item.key === viewKey && !operationsPage;
                       return (
                         <button key={item.path} type="button" onClick={() => openSidebarPage(item.path)}
                           aria-current={active ? 'page' : undefined}
-                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors ${active
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition-colors ${active
                             ? 'bg-neutral-200/75 text-neutral-900 dark:bg-white/9 dark:text-white'
                             : 'text-neutral-600 hover:bg-neutral-200/50 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/5 dark:hover:text-neutral-100'}`}>
                           {item.icon}
@@ -1176,17 +1186,24 @@ export function App() {
             </nav>
           </div>
 
-          <div className="relative z-10 shrink-0 border-t border-neutral-200/80 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] dark:border-white/8">
+          <div className="relative z-10 flex shrink-0 items-center gap-2 border-t border-neutral-200/80 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] dark:border-white/8">
             <button ref={avatarBtnRef} type="button" aria-label={`用户菜单 · ${displayName}`}
               aria-expanded={avatarOpen} aria-controls={avatarOpen ? 'console-user-menu' : undefined}
               onClick={() => setAvatarOpen((open) => !open)}
-              className="flex w-full items-center gap-2.5 rounded-xl px-1.5 py-1.5 text-left transition hover:bg-neutral-200/55 dark:hover:bg-white/7">
+              className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 py-1.5 text-left transition hover:bg-neutral-200/55 dark:hover:bg-white/7">
               <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-emerald-500/12 text-xs font-bold text-emerald-700 dark:text-emerald-300">
                 {avatarInitial}
               </span>
-              <span className="min-w-0 flex-1 truncate text-xs font-semibold text-neutral-900 dark:text-neutral-100">{displayName}</span>
+              <span className="min-w-0 flex-1 truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">{displayName}</span>
               <ChevronsUpDown className="mr-0.5 size-3.5 shrink-0 text-neutral-400" />
             </button>
+            <HoverCard align="right" side="top" widthClass="w-56" trigger={
+              <button type="button" aria-label="API 文档" onClick={() => openSidebarPage('/docs')}
+                className="btn-secondary h-8 gap-1.5 px-2 text-xs"><BookOpen className="size-4" /><span className="whitespace-nowrap">文档</span></button>
+            }>
+              <p className="font-semibold">API 文档</p>
+              <p className="mt-1 leading-relaxed text-neutral-500 dark:text-neutral-400">首次调用、端点参数和 Agent 一键接入。</p>
+            </HoverCard>
             {avatarOpen && (
               <div ref={avatarMenuRef} id="console-user-menu"
                 className="hide-scrollbar surface-card absolute inset-x-2 bottom-full mb-2 max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl border border-neutral-200/90 p-2 shadow-xl dark:border-white/12">
