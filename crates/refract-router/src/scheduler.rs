@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -64,7 +64,26 @@ struct RouterState {
 pub struct RouterEngine {
     state: RwLock<RouterState>,
     sticky: Arc<dyn StickyStore>,
+    pending_sessions: Mutex<HashMap<String, (String, usize)>>,
     rr_counter: AtomicU64,
+}
+
+pub struct PendingSession {
+    router: Arc<RouterEngine>,
+    key: String,
+}
+
+impl Drop for PendingSession {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.router.pending_sessions.lock()
+            && let Some((_, active)) = sessions.get_mut(&self.key)
+        {
+            *active -= 1;
+            if *active == 0 {
+                sessions.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Default for RouterEngine {
@@ -78,6 +97,7 @@ impl RouterEngine {
         Self {
             state: RwLock::new(RouterState::default()),
             sticky,
+            pending_sessions: Mutex::new(HashMap::new()),
             rr_counter: AtomicU64::new(0),
         }
     }
@@ -139,6 +159,20 @@ impl RouterEngine {
 
     pub fn session_account(&self, key: &str, now: Instant) -> Option<String> {
         self.sticky.get(key, now)
+    }
+
+    pub fn pending_session_account(&self, key: &str) -> Option<String> {
+        self.pending_sessions.lock().ok()?.get(key).map(|(id, _)| id.clone())
+    }
+
+    pub fn hold_pending_session(self: &Arc<Self>, key: &str, id: &str) -> Option<PendingSession> {
+        let mut sessions = self.pending_sessions.lock().ok()?;
+        let (account, active) = sessions.entry(key.to_owned()).or_insert_with(|| (id.to_owned(), 0));
+        if account != id {
+            return None;
+        }
+        *active += 1;
+        Some(PendingSession { router: self.clone(), key: key.into() })
     }
 
     pub fn remember_session(&self, key: String, id: String, now: Instant) {
@@ -449,7 +483,9 @@ impl RouterEngine {
         let pinned = resolve_wildcard_map(&group.model_routing, &req.requested_model);
         let pinned_slots = || pinned.into_iter().flatten().filter_map(|id| guard.accounts.get(id));
         let sticky_slot = req.sticky_key.as_deref()
-            .and_then(|key| self.sticky.get(key, now).or_else(|| persisted_sticky.map(str::to_owned)))
+            .and_then(|key| self.sticky.get(key, now)
+                .or_else(|| persisted_sticky.map(str::to_owned))
+                .or_else(|| self.pending_session_account(key)))
             .and_then(|id| guard.accounts.get(&id))
             .filter(|slot| is_slot_ready(slot, true));
         let sticky_decision = |slot: &AccountSlot| {
@@ -712,7 +748,7 @@ mod tests {
 
     #[test]
     fn primary_backup_priority_and_5m_10m_auto_failback_cycle() {
-        let router = RouterEngine::default();
+        let router = Arc::new(RouterEngine::default());
         router.register_group(GroupConfig {
             id: "grp_openai".into(),
             slug: "openai".into(),
@@ -776,6 +812,16 @@ mod tests {
         let d1 = router.select_account(&req, &[], t0).unwrap();
         assert_eq!(d1.account_id, "pri_fast");
         assert_eq!(d1.execution_path, ExecutionPath::FastPath);
+        let pending = router.hold_pending_session("sess_1", "pri_fast").unwrap();
+        let concurrent = router.hold_pending_session("sess_1", "pri_fast").unwrap();
+        assert!(router.hold_pending_session("sess_1", "pri_1").is_none());
+        assert!(router.session_account("sess_1", t0).is_none());
+        drop(pending);
+        let while_streaming = router.select_account(&req, &[], t0).unwrap();
+        assert!(while_streaming.sticky_hit);
+        assert_eq!(while_streaming.account_id, "pri_fast");
+        drop(concurrent);
+        assert!(router.pending_session_account("sess_1").is_none());
         router.remember_session("sess_1".into(), d1.account_id, t0);
 
         // Sticky hit returns `pri_fast` again.

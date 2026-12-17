@@ -12,6 +12,8 @@ use crate::{
 };
 
 const SUCCESS: &str = "(status_code < 400 AND error_kind IS NULL)";
+const USAGE_DETAILS: &str = "((status_code < 400 AND error_kind IS NULL) OR status_code = 499)";
+const USAGE_ERRORS: &str = "(status_code <> 499 AND (status_code >= 400 OR error_kind IS NOT NULL))";
 const FAILOVER: &str = "(error_kind IS NOT DISTINCT FROM 'RouteFailover')";
 const IMAGE_BILLING: &str =
     "(image_count > 0 OR coalesce((cost_breakdown->>'image_nano_cny')::bigint, 0) > 0)";
@@ -184,7 +186,12 @@ impl UsageLogFilter<'_> {
         if let Some(tenant) = self.tenant {
             query.push(" AND tenant_id = ").push_bind(tenant);
         }
-        query.push(" AND NOT ").push(FAILOVER);
+        query.push(" AND NOT ").push(FAILOVER).push(
+            " AND (status_code <> 499 OR uncached_input_tokens > 0 OR cache_read_tokens > 0
+                OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0 OR output_tokens > 0
+                OR reasoning_tokens > 0 OR image_count > 0 OR web_search_calls > 0
+                OR cost_nano_cny <> 0 OR upstream_cost_nano_cny <> 0 OR a6_cost_pending)",
+        );
     }
 
     fn push_group_filter(&self, query: &mut QueryBuilder<'_, Postgres>) {
@@ -237,11 +244,7 @@ impl UsageLogFilter<'_> {
             query.push(" AND model = ").push_bind(model.to_owned());
         }
         if let Some(success) = self.success {
-            query
-                .push(" AND ")
-                .push(SUCCESS)
-                .push(" = ")
-                .push_bind(success);
+            query.push(" AND ").push(if success { USAGE_DETAILS } else { USAGE_ERRORS });
         }
         if let Some(image) = self.image_request {
             query.push(" AND (image_count > 0 OR ingress_protocol IN ('OpenAiImage', 'GeminiImage')) = ")
@@ -357,11 +360,7 @@ fn usage_page_query(
     filter.push_range(&mut query);
     filter.push_filters(&mut query);
     // Filter first and use the log's indexed insertion timestamp for stable ordering.
-    query
-        .push(" AND ")
-        .push(SUCCESS)
-        .push(" = ")
-        .push_bind(success);
+    query.push(" AND ").push(if success { USAGE_DETAILS } else { USAGE_ERRORS });
     query
         .push(" ORDER BY created_at DESC, id DESC LIMIT ")
         .push_bind(limit);
@@ -460,7 +459,7 @@ fn usage_rollup_query(
             " AS tenant_id, trend_bucket, heatmap_bucket,
                 count(*) AS matching,
                 count(*) FILTER (WHERE ok) AS successes,
-                count(*) FILTER (WHERE NOT ok AND NOT failover) AS errors,
+                count(*) FILTER (WHERE NOT ok AND NOT client_cancelled AND NOT failover) AS errors,
                 count(*) FILTER (WHERE failover) AS failovers, ",
         );
     for column in [

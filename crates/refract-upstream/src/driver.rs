@@ -691,7 +691,14 @@ impl UpstreamDriver {
         let started = Instant::now();
         let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
         let (outbound_body, warnings, mut extra_headers) = match call.execution_path {
-            ExecutionPath::FastPath => (call.raw_body, Vec::new(), Vec::new()),
+            ExecutionPath::FastPath => {
+                let body = if call.upstream == Protocol::OpenAiChat {
+                    request_chat_stream_usage(call.raw_body)
+                } else {
+                    call.raw_body
+                };
+                (body, Vec::new(), Vec::new())
+            }
             ExecutionPath::IrPath => {
                 validate_converted_request(&call.raw_body, call.ingress, call.upstream)?;
                 let in_codec = inbound_codec(call.ingress)?;
@@ -1201,6 +1208,21 @@ fn read_codex_turn_state(url: &str, headers: &reqwest::header::HeaderMap) -> Opt
     headers.get("x-codex-turn-state").and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim().is_empty() && value.len() <= 8192)
         .map(str::to_owned)
+}
+
+fn request_chat_stream_usage(body: Bytes) -> Bytes {
+    let Ok(mut payload) = serde_json::from_slice::<Value>(&body) else { return body; };
+    let Some(request) = payload.as_object_mut() else { return body; };
+    let options = request.entry("stream_options").or_insert_with(|| Value::Object(Default::default()));
+    if options.is_null() {
+        *options = Value::Object(Default::default());
+    }
+    let Some(options) = options.as_object_mut() else { return body; };
+    if options.get("include_usage").and_then(Value::as_bool) == Some(true) {
+        return body;
+    }
+    options.insert("include_usage".into(), Value::Bool(true));
+    serde_json::to_vec(&payload).map(Bytes::from).unwrap_or(body)
 }
 
 fn prepare_responses_body(

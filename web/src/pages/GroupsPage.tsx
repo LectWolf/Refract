@@ -1065,10 +1065,10 @@ export function GroupsPage({
                 min="0"
                 value={gSearchPriceCny}
                 onChange={(e) => setGSearchPriceCny(e.target.value)}
-                placeholder="未设置时 ¥0.07/次"
+                placeholder="留空沿用模型定价"
                 className="input-field font-mono-num h-9 text-xs"
               />
-              <p className="mt-1 text-[11px] text-neutral-500">模型已设搜索费时优先使用模型价格。</p>
+              <p className="mt-1 text-[11px] text-neutral-500">模型已设搜索费时优先使用模型价格。均未设置时，独立搜索和网页读取的基础单价为 ¥0.01/次，对话内搜索按 Token 计费。</p>
             </div>
             <div>
               <label htmlFor="group-fetch-price" className="mb-1.5 block text-[11px] font-medium text-neutral-500">

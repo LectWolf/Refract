@@ -291,7 +291,7 @@ pub struct ModelPriceRule {
     pub time_windows: Vec<TimeWindowMultiplier>,
     #[serde(default)]
     pub context_tiers: Vec<ContextLengthTier>,
-    /// Per-call web search fee in nano-CNY (`Some(0)` = free, `None` = group/default ¥0.07/call).
+    /// Per-call web search fee in nano-CNY. `Some(0)` is free. `None` uses the applicable fallback.
     #[serde(default)]
     pub web_search_price_per_call_nano: Option<i64>,
     /// Fast (`priority`) service tier multiplier in basis points. `None` uses the standard rate.
@@ -431,6 +431,8 @@ pub enum WebCallPrice {
     Fallback(i64),
     Override(i64),
 }
+
+pub const DEFAULT_NATIVE_WEB_CALL_PRICE_NANO: i64 = 10_000_000;
 
 impl PricingCatalog {
     pub fn rule_by_id(&self, id: &str) -> Option<&ModelPriceRule> {
@@ -688,13 +690,19 @@ impl PricingCatalog {
         account_id: Option<&str>,
         group_id: Option<&str>,
         account_cost_mult_bps: u32,
+        native_web_tool: bool,
     ) -> Option<i64> {
         let rule = self.resolve_upstream_rule(model, account_id, group_id)?;
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let bd = Self::calculate_cost_for_rule(rule, usage, 10_000, 10_000, now_secs);
+        let default_rule = (native_web_tool && rule.web_search_price_per_call_nano.is_none()).then(|| {
+            let mut rule = rule.clone();
+            rule.web_search_price_per_call_nano = Some(DEFAULT_NATIVE_WEB_CALL_PRICE_NANO);
+            rule
+        });
+        let bd = Self::calculate_cost_for_rule(default_rule.as_ref().unwrap_or(rule), usage, 10_000, 10_000, now_secs);
         let scaled =
             (i128::from(bd.base_nano_cny) * i128::from(account_cost_mult_bps) + 5_000) / 10_000;
         Some(scaled as i64)
@@ -790,8 +798,7 @@ impl PricingCatalog {
             (raw_token_and_image * tier_bps + (BPS_DENOMINATOR / 2)) / BPS_DENOMINATOR
         };
 
-        // Per-call web search fee (default 0.07 CNY = 70_000_000 nano-CNY when calls > 0; explicit 0 = free).
-        let search_unit_nano = rule.web_search_price_per_call_nano.unwrap_or(70_000_000);
+        let search_unit_nano = rule.web_search_price_per_call_nano.unwrap_or(0);
         let web_search_nano = if usage.web_search_calls > 0 && search_unit_nano > 0 {
             i128::from(usage.web_search_calls) * i128::from(search_unit_nano)
         } else {
@@ -1308,7 +1315,7 @@ mod tests {
 
         // Upstream cost for acc-od with 0.2x (2000 bps): (1.0 + 2.0) * 0.2 = 0.60 CNY
         let up_od = catalog
-            .calculate_upstream_cost("deepseek-v4.1-flash", &usage, Some("acc-od"), Some("grp-vip"), 2000)
+            .calculate_upstream_cost("deepseek-v4.1-flash", &usage, Some("acc-od"), Some("grp-vip"), 2000, false)
             .unwrap();
         assert_eq!(up_od, cny_to_nano(0.60));
     }
@@ -1362,9 +1369,24 @@ mod tests {
         usage.service_tier = Some("ultrafast".into());
         let standard = catalog.calculate_cost_for_group("gpt-5.2", &usage, None, 10_000, 10_000).unwrap();
         assert_eq!(standard.total_nano_cny, cny_to_nano(3.10));
+        let mut token_only_rule = catalog.rule_by_id("gpt-5.2").unwrap().clone();
+        token_only_rule.web_search_price_per_call_nano = None;
+        catalog.upsert(token_only_rule);
+        let normal_search = catalog.calculate_cost_for_group("gpt-5.2", &usage, None, 10_000, 10_000).unwrap();
+        assert_eq!(normal_search.web_search_calls, 2);
+        assert_eq!(normal_search.web_search_nano_cny, 0);
+        assert_eq!(normal_search.total_nano_cny, cny_to_nano(3.0));
+        let native_search = catalog.calculate_cost_for_group_with_web_price(
+            "gpt-5.2", &web_call, None, WebCallPrice::Fallback(super::DEFAULT_NATIVE_WEB_CALL_PRICE_NANO), 3500, 10_000,
+        ).unwrap();
+        assert_eq!(native_search.total_nano_cny, 3_500_000);
+        assert_eq!(catalog.calculate_upstream_cost("gpt-5.2", &web_call, None, None, 3000, true), Some(3_000_000));
+        assert_eq!(catalog.calculate_upstream_cost("gpt-5.2", &web_call, None, None, 3000, false), Some(0));
         let mut rule = catalog.rule_by_id("gpt-5.2").unwrap().clone();
+        rule.web_search_price_per_call_nano = Some(cny_to_nano(0.05));
         rule.ultrafast_tier_multiplier_bps = Some(60_000);
         catalog.upsert(rule);
+        assert_eq!(catalog.calculate_upstream_cost("gpt-5.2", &web_call, None, None, 3000, true), Some(15_000_000));
         let ultra = catalog.calculate_cost_for_group("gpt-5.2", &usage, None, 10_000, 10_000).unwrap();
         assert_eq!(ultra.total_nano_cny, cny_to_nano(18.10));
         assert_eq!(ultra.service_tier_multiplier_bps, 60_000);

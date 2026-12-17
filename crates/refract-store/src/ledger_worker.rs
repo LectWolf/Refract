@@ -60,6 +60,14 @@ pub struct RequestChargeEvent {
     pub client_ip: Option<String>,
 }
 
+impl RequestChargeEvent {
+    pub fn has_recorded_usage(&self) -> bool {
+        self.usage.total_input_tokens() > 0 || self.usage.billable_output_tokens() > 0
+            || self.usage.image_count > 0 || self.usage.web_search_calls > 0
+            || self.cost.total_nano_cny != 0 || self.upstream_cost_nano_cny != 0 || self.a6_cost_pending
+    }
+}
+
 #[async_trait]
 pub trait LedgerSink: Send + Sync {
     async fn flush_batch(&self, batch: Vec<RequestChargeEvent>) -> Result<(), CanonicalError>;

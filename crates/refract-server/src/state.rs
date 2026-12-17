@@ -468,12 +468,23 @@ impl AccountAdminRecord {
         fallback: &[Protocol],
         upstream_model: &str,
     ) -> Option<(Protocol, ExecutionPath)> {
+        self.select_available_model_protocol(ingress, fallback, upstream_model, &[])
+    }
+
+    fn select_available_model_protocol(
+        &self,
+        ingress: Protocol,
+        fallback: &[Protocol],
+        upstream_model: &str,
+        rejected_protocols: &[Protocol],
+    ) -> Option<(Protocol, ExecutionPath)> {
         let endpoint = &self.runtime.endpoint;
         let status = |protocol: Protocol| self.model_protocol_status(upstream_model, protocol.id());
         let convertible = |protocol: Protocol| {
             protocol.is_image() == ingress.is_image()
                 && (ingress != Protocol::GeminiImage || protocol == Protocol::GeminiImage)
                 && endpoint.enabled_protocols.contains(&protocol)
+                && !rejected_protocols.contains(&protocol)
                 && !self.model_protocol_rejected(upstream_model, protocol.id())
         };
         if let Some((preferred, path)) = endpoint.select_model_upstream_protocol(ingress, fallback, upstream_model)
@@ -1982,6 +1993,7 @@ impl AppState {
         now: Instant,
         sticky: Option<&str>,
         path_suffix: Option<&str>,
+        rejected_protocols: Option<&HashMap<String, Vec<Protocol>>>,
     ) -> Result<RouteDecision, CanonicalError> {
         let records = self.records.read().await;
         self.router.select_account_with_protocols(request, excluded, now, sticky, |slot, group| {
@@ -1992,7 +2004,9 @@ impl AppState {
                 return account.supports_native_web_tool(tool, upstream_model)
                     .then_some((Protocol::OpenAiChat, ExecutionPath::FastPath));
             }
-            account.select_model_protocol(request.ingress_protocol, &group.fallback_protocols, upstream_model)
+            let rejected = rejected_protocols.and_then(|protocols| protocols.get(&slot.id))
+                .map_or(&[][..], Vec::as_slice);
+            account.select_available_model_protocol(request.ingress_protocol, &group.fallback_protocols, upstream_model, rejected)
         })
     }
 
@@ -2660,8 +2674,15 @@ impl AppState {
         ))
     }
 
-    pub async fn enqueue_charge(&self, event: RequestChargeEvent) {
+    pub async fn enqueue_charge(&self, mut event: RequestChargeEvent) {
         crate::rewards::settle(self, &event).await;
+        if event.status_code == 499 {
+            if !event.has_recorded_usage() { return; }
+            event.error_kind = None;
+            event.upstream_status_code = None;
+            event.upstream_error_message = None;
+            event.upstream_error_detail = None;
+        }
         if !event.is_self_account && event.cost.total_nano_cny != 0 {
             let mut guard = self.records.write().await;
             if let Some(t) = guard.tenants.get_mut(&event.tenant_id) {

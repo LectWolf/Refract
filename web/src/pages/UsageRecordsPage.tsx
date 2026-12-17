@@ -1368,7 +1368,9 @@ export function UsageRecordsPage({
                                       {webCallLabel}费
                                     </span>
                                     <span className="font-mono-num text-emerald-500">
-                                      {formatCny(webSearchCostNano / webSearchCalls, 6)} × {webSearchCalls} 次
+                                      {!nativeWebRequest && webSearchCostNano === 0
+                                        ? "无额外按次费用"
+                                        : `${formatCny(webSearchCostNano / webSearchCalls, 6)} × ${webSearchCalls} 次`}
                                     </span>
                                   </div>
                                 )}

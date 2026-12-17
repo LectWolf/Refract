@@ -294,7 +294,7 @@ impl PgStore {
                         + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0)), 0) AS cache_hit_rate,
                     count(*) FILTER (WHERE execution_path = 'FastPath') AS fast_paths,
                     count(*) FILTER (WHERE execution_path = 'IrPath') AS ir_paths,
-                    count(*) FILTER (WHERE status_code >= 400 OR error_kind IS NOT NULL) AS errors
+                    count(*) FILTER (WHERE status_code <> 499 AND (status_code >= 400 OR error_kind IS NOT NULL)) AS errors
              FROM (
                  SELECT *, status_code < 400 AND error_kind IS NULL AS ok,
                      uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens

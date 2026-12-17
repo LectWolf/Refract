@@ -5306,7 +5306,7 @@ fn aggregate_events(events: &[&RequestChargeEvent]) -> (Value, Vec<Value>, Vec<V
             ExecutionPath::FastPath => fast_path_count += 1,
             ExecutionPath::IrPath => ir_path_count += 1,
         }
-        if ev.error_kind.is_some() || ev.status_code >= 400 {
+        if ev.status_code != 499 && (ev.error_kind.is_some() || ev.status_code >= 400) {
             error_count += 1;
         }
 
@@ -5716,7 +5716,7 @@ fn serialize_usage_row(
         "native_fetch" => "/v1/tools/fetch",
         _ => ep,
     };
-    let is_err = ev.status_code >= 400 || ev.error_kind.is_some();
+    let is_err = ev.status_code != 499 && (ev.status_code >= 400 || ev.error_kind.is_some());
     let (err_cat, user_err_msg) = if is_err {
         let (cat, msg) = crate::pipeline::sanitize_user_error(
             ev.status_code,
@@ -5729,14 +5729,14 @@ fn serialize_usage_row(
     };
     let cost = &ev.cost;
     let unit_price = |component: i64, tokens: u64| {
-        if (is_err && ev.status_code != 499) || ev.is_self_account || tokens == 0 {
+        if is_err || ev.is_self_account || tokens == 0 {
             return None;
         }
         cost.settled_component_nano(component as f64)
             .map(|charge| charge * 1_000_000.0 / tokens as f64)
     };
     let original_unit_price = |component: i64, tokens: u64| {
-        ((!is_err || ev.status_code == 499) && !ev.is_self_account && tokens > 0)
+        (!is_err && !ev.is_self_account && tokens > 0)
             .then(|| component as f64 * 1_000_000.0 / tokens as f64)
     };
     let mut obj = json!({
@@ -5755,7 +5755,7 @@ fn serialize_usage_row(
         "execution_path": execution_path_slug(ev.execution_path),
         "billing_type": billing_type,
         "status_code": ev.status_code,
-        "error_kind": ev.error_kind,
+        "error_kind": ev.error_kind.as_ref().filter(|_| ev.status_code != 499),
         "error_category": err_cat,
         "user_error_message": user_err_msg,
         "uncached_input_tokens": ev.usage.uncached_input_tokens,
@@ -6077,7 +6077,7 @@ async fn postgres_usage_report(
     let summary = json!({
         "total_requests": total.successes,
         "error_requests": total.errors,
-        "detail_count": total.successes,
+        "detail_count": total.matching - total.errors,
         "error_count": total.errors,
         "total_tokens": total_tokens(total),
         "input_tokens": total.input_tokens,
@@ -6510,7 +6510,10 @@ async fn user_usage(
     let mut avail_models = std::collections::BTreeSet::new();
     let mut avail_group_entries = HashSet::new();
     let group_filter = usage_filter(&q.group_id);
-    for &ev in &range_scoped {
+    let visible = |event: &RequestChargeEvent| event.status_code != 499 || event.has_recorded_usage();
+    let usage_detail = |event: &RequestChargeEvent| event.status_code == 499
+        || (event.status_code < 400 && event.error_kind.is_none());
+    for &ev in range_scoped.iter().filter(|event| visible(event)) {
         let group = usage_group(ev);
         if ev.status_code < 400 && ev.error_kind.is_none() && !ev.model.trim().is_empty()
             && group_filter.is_none_or(|filter| filter == group.0 || filter == group.1)
@@ -6532,6 +6535,7 @@ async fn user_usage(
     let filtered: Vec<&RequestChargeEvent> = range_scoped
         .into_iter()
         .filter(|ev| {
+            if !visible(ev) { return false; }
             if include_all && let Some(ref uq) = user_q {
                 let tid = ev.tenant_id.to_string();
                 let (uname, email) = tenant_meta
@@ -6568,11 +6572,8 @@ async fn user_usage(
                     return false;
                 }
             }
-            if let Some(sf) = status_filter {
-                let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
-                if sf != is_ok {
-                    return false;
-                }
+            if let Some(sf) = status_filter && sf != usage_detail(ev) {
+                return false;
             }
             if let Some(rf) = request_type_filter {
                 let is_img = matches!(
@@ -6607,13 +6608,12 @@ async fn user_usage(
     let serialize_row = |ev: &&RequestChargeEvent| {
         serialize_usage_row(ev, &labels, include_all)
     };
-    let successful = |ev: &&RequestChargeEvent| ev.status_code < 400 && ev.error_kind.is_none();
     if let Some(view @ (UsageView::Details | UsageView::Errors)) = q.view {
         let (page, size) = q.pagination();
         let mut records = filtered
             .iter()
             .copied()
-            .filter(|event| successful(event) == matches!(view, UsageView::Details))
+            .filter(|event| usage_detail(event) == matches!(view, UsageView::Details))
             .collect::<Vec<_>>();
         records.sort_unstable_by_key(|event| {
             std::cmp::Reverse((event_timestamp(event), event.request_id))
@@ -6684,7 +6684,7 @@ async fn user_usage(
                 ttft_cnt += 1;
             }
             hit_sum += ev.usage.cache_hit_rate();
-        } else {
+        } else if ev.status_code != 499 {
             error_requests += 1;
         }
 
@@ -6777,7 +6777,7 @@ async fn user_usage(
                 .iter()
                 .copied()
                 .rev()
-                .filter(successful)
+                .filter(|event| usage_detail(event))
                 .take(limit)
                 .map(|event| serialize_row(&event))
                 .collect::<Vec<_>>()
@@ -6787,15 +6787,15 @@ async fn user_usage(
                 .iter()
                 .copied()
                 .rev()
-                .filter(|event| !successful(event))
+                .filter(|event| !usage_detail(event))
                 .take(limit)
                 .map(|event| serialize_row(&event))
                 .collect::<Vec<_>>()
         );
     } else {
-        report["summary"]["detail_count"] = json!(total_requests);
+        report["summary"]["detail_count"] = json!(filtered.iter().filter(|event| usage_detail(event)).count());
         report["summary"]["error_count"] =
-            json!(filtered.iter().filter(|ev| !successful(ev)).count());
+            json!(filtered.iter().filter(|event| !usage_detail(event)).count());
     }
     Json(report).into_response()
 }
@@ -12493,7 +12493,7 @@ async fn account_stats_response(
                     self.tps_cnt += 1;
                 }
                 self.hit_sum += ev.usage.cache_hit_rate();
-            } else {
+            } else if ev.status_code != 499 {
                 self.error_requests += 1;
             }
         }
@@ -12502,8 +12502,9 @@ async fn account_stats_response(
                 + self.cache_read_tokens
                 + self.cache_write_tokens
                 + self.output_tokens;
-            let success_rate = if self.requests > 0 {
-                ((self.ok_requests as f64 / self.requests as f64) * 1000.0).round() / 10.0
+            let completed = self.ok_requests + self.error_requests;
+            let success_rate = if completed > 0 {
+                ((self.ok_requests as f64 / completed as f64) * 1000.0).round() / 10.0
             } else {
                 100.0
             };
@@ -20345,6 +20346,29 @@ mod tests {
         assert_eq!(stats["windows"]["90m"]["requests"], 1);
         assert_eq!(stats["windows"]["90m"]["avg_ttft_ms"], 200);
         assert_eq!(stats["buckets"].as_array().unwrap().len(), 18);
+
+        let mut cancelled = state.mem_logs.batches.lock().await[0][1].clone();
+        cancelled.request_id = uuid::Uuid::now_v7();
+        cancelled.status_code = 499;
+        cancelled.error_kind = Some("StreamInterrupted".to_string());
+        let mut empty = cancelled.clone();
+        empty.request_id = uuid::Uuid::now_v7();
+        empty.usage = Default::default();
+        state.enqueue_charge(empty).await;
+        cancelled.upstream_error_message = Some("client cancelled".to_string());
+        state.enqueue_charge(cancelled).await;
+        state.shutdown_ledger().await;
+        let details = read(app.clone().oneshot(request(
+            "GET", "/api/user/usage?view=details", Body::empty(),
+        )).await.unwrap()).await;
+        let cancelled: Vec<_> = details["items"].as_array().unwrap().iter()
+            .filter(|row| row["status_code"] == 499).collect();
+        assert_eq!(cancelled.len(), 1);
+        assert!(cancelled[0]["error_kind"].is_null());
+        let errors = read(app.clone().oneshot(request(
+            "GET", "/api/user/usage?view=errors", Body::empty(),
+        )).await.unwrap()).await;
+        assert!(errors["items"].as_array().unwrap().is_empty());
 
         for uri in ["/api/channel-monitor", "/admin/channel-monitor?scope=self_accounts"] {
             let response = app.clone().oneshot(request("GET", uri, Body::empty())).await.unwrap();

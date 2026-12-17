@@ -537,6 +537,9 @@ impl OutboundCodec for OpenAiChatCodec {
         if let Some(key) = &req.cache.prompt_cache_key {
             root.insert("prompt_cache_key".to_string(), json!(key));
         }
+        if let Some(retention) = req.extra.get("prompt_cache_retention").and_then(Value::as_str) {
+            root.insert("prompt_cache_retention".to_string(), json!(retention));
+        }
 
         Ok(EncodedRequest {
             body: to_json_bytes(&Value::Object(root))?,

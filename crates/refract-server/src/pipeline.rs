@@ -17,7 +17,7 @@ use refract_ir::{
 use refract_router::{AccountRole, GroupConfig, RouteDecision, RouteRequest};
 use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
-    pricing::{WebCallPrice, classify_image_resolution_tier},
+    pricing::{DEFAULT_NATIVE_WEB_CALL_PRICE_NANO, WebCallPrice, classify_image_resolution_tier},
 };
 use refract_upstream::{NativeWebTool, StreamAuditReport, UpstreamCall, UpstreamRateLimitSnapshot};
 use serde_json::{Value, json};
@@ -30,11 +30,12 @@ use crate::{
 };
 
 fn group_web_call_price(group: Option<&GroupConfig>, tool: Option<NativeWebTool>) -> WebCallPrice {
-    let Some(group) = group else { return WebCallPrice::ModelDefault };
-    if tool == Some(NativeWebTool::Fetch) && let Some(price) = group.web_fetch_price_per_call_nano {
+    if tool == Some(NativeWebTool::Fetch) && let Some(price) = group.and_then(|group| group.web_fetch_price_per_call_nano) {
         return WebCallPrice::Override(price);
     }
-    group.web_search_price_per_call_nano.map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback)
+    group.and_then(|group| group.web_search_price_per_call_nano)
+        .or_else(|| tool.map(|_| DEFAULT_NATIVE_WEB_CALL_PRICE_NANO))
+        .map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback)
 }
 
 async fn finish_stream_protocol_observation(
@@ -916,12 +917,7 @@ impl Drop for AccountConcGuard {
     }
 }
 
-/// LinkSyncx 8-tier prompt-cache-preserving sticky session key extractor:
-/// 1) Explicit headers (`x-refract-session`, `session_id`, `x-session-id`, `x-conversation-id`, `conversation_id`, `x-anthropic-session-id`)
-/// 2) Body OpenAI keys (`prompt_cache_key`, `previous_response_id`, `conversation` / `conversation.id`)
-/// 3) Body user metadata (`metadata.user_id` extracting `session_...`, or `user`)
-/// 4) Claude cache-control prefix hash (`system` + `cache_control` blocks)
-/// 5) Transcript prefix hash (first user turn + `system` + `model`)
+/// Derives account affinity from explicit client session signals or a stable prompt prefix.
 pub fn extract_sticky_key_8_tier(
     api_key_id: Uuid,
     group_id: Uuid,
@@ -956,6 +952,9 @@ fn sticky_signal(
             "x-conversation-id",
             "conversation_id",
             "x-anthropic-session-id",
+            "session-id",
+            "x-session-affinity",
+            "x-opencode-session",
         ] {
             if let Some(val) = hdrs.get(name).and_then(|v| v.to_str().ok())
                 && !val.trim().is_empty()
@@ -1003,12 +1002,6 @@ fn sticky_signal(
                 .unwrap_or(trimmed);
             raw_signal = Some(format!("meta_uid:{sid}"));
         }
-        if raw_signal.is_none()
-            && let Some(u) = val.get("user").and_then(Value::as_str)
-            && !u.trim().is_empty()
-        {
-            raw_signal = Some(format!("user:{}", u.trim()));
-        }
         if raw_signal.is_none() {
             let mut hasher = Sha256::new();
             let mut has_cache_prefix = false;
@@ -1033,25 +1026,58 @@ fn sticky_signal(
             }
         }
         if raw_signal.is_none() {
-            let first_turn = val
-                .get("messages")
-                .or_else(|| val.get("input"))
-                .or_else(|| val.get("contents"))
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first());
-            if let Some(turn) = first_turn {
-                let mut hasher = Sha256::new();
-                hasher.update(model.as_bytes());
-                if let Some(sys) = val.get("system").or_else(|| val.get("instructions")) {
-                    hash_json(&mut hasher, sys);
-                }
-                hash_json(&mut hasher, turn);
-                raw_signal = Some(format!("turn:{:x}", hasher.finalize()));
-            }
+            raw_signal = prompt_prefix_signal(val, model);
+        }
+        if raw_signal.is_none()
+            && let Some(u) = val.get("user").and_then(Value::as_str)
+            && !u.trim().is_empty()
+        {
+            raw_signal = Some(format!("user:{}", u.trim()));
         }
     }
 
     raw_signal
+}
+
+fn prompt_prefix_signal(body: &Value, model: &str) -> Option<String> {
+    let mut hasher = Sha256::new();
+    if let Some(transcript) = body.get("messages").or_else(|| body.get("input")) {
+        let turns = transcript.as_array()?;
+        let first_user = turns.iter().find_map(|turn| {
+            if turn["type"] == "input_text" {
+                return turn.get("text");
+            }
+            if turn["role"] == "user" {
+                return turn.get("content");
+            }
+            None
+        })?;
+        if first_user.is_null() {
+            return None;
+        }
+        hasher.update(b"openai-prompt-prefix:v1:");
+        hasher.update(model.as_bytes());
+        for key in ["system", "instructions", "tools", "functions", "tool_choice"] {
+            if let Some(value) = body.get(key) {
+                hasher.update(key.as_bytes());
+                hash_json(&mut hasher, value);
+            }
+        }
+        hasher.update(b"prefix-messages:");
+        for turn in turns.iter().take_while(|turn| matches!(turn["role"].as_str(), Some("system" | "developer"))) {
+            hash_json(&mut hasher, turn);
+        }
+        hasher.update(b"first-user:");
+        hash_json(&mut hasher, first_user);
+    } else {
+        let first_turn = body.get("contents")?.as_array()?.first()?;
+        hasher.update(model.as_bytes());
+        if let Some(system) = body.get("system").or_else(|| body.get("instructions")) {
+            hash_json(&mut hasher, system);
+        }
+        hash_json(&mut hasher, first_turn);
+    }
+    Some(format!("turn:{:x}", hasher.finalize()))
 }
 
 fn hash_json(hasher: &mut Sha256, value: &Value) {
@@ -1091,8 +1117,12 @@ async fn self_sticky_account(state: &AppState, key: Option<&str>) -> Option<Stri
     if let Some(account) = state.router.session_account(key, Instant::now()) {
         return Some(account);
     }
-    let redis = state.redis.as_ref()?;
-    redis.get_ephemeral(key).await.ok().flatten()
+    if let Some(redis) = &state.redis
+        && let Some(account) = redis.get_ephemeral(key).await.ok().flatten()
+    {
+        return Some(account);
+    }
+    state.router.pending_session_account(key)
 }
 
 async fn clear_account_transient_strikes(state: &AppState, account_id: &str) {
@@ -1707,7 +1737,7 @@ pub fn apply_error_passthrough_rules(
 
 fn platform_request_upstream_cost(
     catalog: &refract_store::PricingCatalog,
-    models: (&str, &str),
+    (upstream_model, requested_model, native_web_tool): (&str, &str, bool),
     account_id: &str,
     group_id: &str,
     usage: &NormalizedUsage,
@@ -1715,10 +1745,10 @@ fn platform_request_upstream_cost(
     multiplier_bps: u32,
 ) -> i64 {
     let calculate = |model: &str| {
-        catalog.calculate_upstream_cost(model, usage, Some(account_id), Some(group_id), multiplier_bps)
+        catalog.calculate_upstream_cost(model, usage, Some(account_id), Some(group_id), multiplier_bps, native_web_tool)
     };
-    calculate(models.0)
-        .or_else(|| calculate(models.1))
+    calculate(upstream_model)
+        .or_else(|| calculate(requested_model))
         .unwrap_or_else(|| {
             ((i128::from(cost.base_nano_cny) * i128::from(multiplier_bps) + 5_000) / 10_000) as i64
         })
@@ -2316,6 +2346,7 @@ fn failed_charge_event(
 #[derive(Default)]
 struct PlatformFailover {
     excluded: Vec<String>,
+    rejected_protocols: HashMap<String, Vec<Protocol>>,
     primary_failures: HashMap<String, String>,
     last_upstream_failure: Option<(RouteDecision, CanonicalError, u64)>,
     keep_existing_sticky: bool,
@@ -2619,6 +2650,7 @@ async fn try_self_accounts_chat(
 
     let mut last_err = None;
     let mut saw_pool_overload = false;
+    let mut sticky_spillover = false;
     for (acc, upstream_protocol, execution_path) in candidates {
         let mapped = refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned();
         let sticky_hit = bound_account == Some(acc.id.as_str());
@@ -2628,6 +2660,7 @@ async fn try_self_accounts_chat(
             AccountConcGuard::acquire(state, &acc.id, acc.concurrency_limit)
         };
         let Some(conc_guard) = conc_guard else {
+            sticky_spillover |= sticky_hit;
             trace.skipped(&acc.id, "concurrency_unavailable");
             continue;
         };
@@ -2692,9 +2725,12 @@ async fn try_self_accounts_chat(
                 None
             };
             let call_res: Result<Response, CanonicalError> = if stream {
+                let session = sticky_key.clone().filter(|_| !saw_pool_overload && !sticky_spillover);
+                let pending = session.as_deref().and_then(|key| state.router.hold_pending_session(key, &acc.id));
                 let websocket = upstream_websocket;
                 match state.driver.send_chat_stream_with_transport(&runtime, call, &decode_ctx, websocket).await {
                     Ok(outcome) => {
+                        let previous_binding = sticky.clone();
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
                             ExecutionPath::IrPath => "ir_path",
@@ -2713,11 +2749,10 @@ async fn try_self_accounts_chat(
                         let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
-                        let sticky_key_c = sticky_key.clone().filter(|_| !saw_pool_overload);
-                        let previous_binding = sticky.clone();
                         let observation = observation.take();
 
                         tokio::spawn(async move {
+                            let _pending = pending;
                             let _keep_acc_conc = taken_conc_guard;
                             if let Ok(mut report) = audit_rx.await {
                                 finish_stream_protocol_observation(observation, &state_c, &report).await;
@@ -2726,6 +2761,10 @@ async fn try_self_accounts_chat(
                                     &req_img_meta_c,
                                 );
                                 let err_ref = report.terminal_error.as_ref();
+                                if err_ref.is_none() && report.barrier == FirstByteBarrier::Committed {
+                                    remember_routed_session(&state_c, session.as_deref(), session.as_deref(),
+                                        previous_binding.as_deref(), &acc_id_str).await;
+                                }
                                 if let Some(error) = err_ref {
                                     tracing::info!(
                                         target: "refract::self_routing",
@@ -2738,10 +2777,6 @@ async fn try_self_accounts_chat(
                                         first_byte_committed = report.barrier == FirstByteBarrier::Committed,
                                         "自建账号流式请求终止",
                                     );
-                                }
-                                if err_ref.is_none() && report.barrier == FirstByteBarrier::Committed {
-                                    remember_routed_session(&state_c, sticky_key_c.as_deref(),
-                                        sticky_key_c.as_deref(), previous_binding.as_deref(), &acc_id_str).await;
                                 }
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
                                 let redacted_upstream_msg =
@@ -2906,7 +2941,7 @@ async fn try_self_accounts_chat(
                 Ok(resp) => {
                     trace.record(&acc.id, if sticky_hit { "selected_sticky" } else { "selected" },
                         Some(upstream_protocol), None);
-                    if !stream && !saw_pool_overload {
+                    if !stream && !saw_pool_overload && !sticky_spillover {
                         remember_routed_session(state, sticky_key.as_deref(),
                             sticky_key.as_deref(), sticky.as_deref(), &acc.id).await;
                     }
@@ -3588,10 +3623,11 @@ async fn execute_chat_request_inner(
 
     for attempt in 0..8 {
         let now = Instant::now();
-        let previous_binding = session_key.and_then(|key| state.router.session_account(key, now));
+        let previous_binding = session_key.and_then(|key| state.router.session_account(key, now)
+            .or_else(|| redis_sticky_account.clone()));
         let decision = match state.select_route_account(
             &route_req, &failover.excluded, now, redis_sticky_account.as_deref(),
-            path_suffix.as_deref(),
+            path_suffix.as_deref(), Some(&failover.rejected_protocols),
         ).await {
             Ok(d) => d,
             Err(_) if failover.last_upstream_failure.is_some() => break,
@@ -3765,6 +3801,7 @@ async fn execute_chat_request_inner(
             AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
         };
         let Some(conc_guard) = conc_guard_opt else {
+            failover.keep_existing_sticky |= decision.sticky_hit;
             failover.skip(&decision, "渠道并发已满或排队等待超时");
             continue;
         };
@@ -3836,6 +3873,11 @@ async fn execute_chat_request_inner(
         }
 
         let call_started = Instant::now();
+        tracing::debug!(target: "refract::routing", %request_id, account_id = %decision.account_id,
+            %model, %upstream_model, ingress = ingress.id(), upstream = decision.upstream_protocol.id(),
+            path = ?decision.execution_path, sticky_hit = decision.sticky_hit,
+            session_source = ?signal.as_deref().and_then(|value| value.split_once(':').map(|(source, _)| source)),
+            attempt, "派发上游请求");
         let max_passes = if acc_pool_mode {
             1 + acc_pool_retry_count
         } else {
@@ -3868,9 +3910,13 @@ async fn execute_chat_request_inner(
                 None
             };
             let call_res: Result<Response, CanonicalError> = if stream && !is_compact_stream_bridge {
+                let session = session_key.filter(|_| !failover.keep_existing_sticky).map(str::to_owned);
+                let pending = session.as_deref().and_then(|key| state.router.hold_pending_session(key, &decision.account_id));
                 let websocket = upstream_websocket;
                 match state.driver.send_chat_stream_with_transport(&runtime, call, &decode_ctx, websocket).await {
                     Ok(outcome) => {
+                        let previous_binding = previous_binding.clone();
+                        let redis_key = redis_sticky_key.clone();
                         let path_label = match outcome.execution_path {
                             ExecutionPath::FastPath => "fast_path",
                             ExecutionPath::IrPath => "ir_path",
@@ -3895,13 +3941,11 @@ async fn execute_chat_request_inner(
                         let req_img_meta_c = req_img_meta.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
-                        let session_key_c = session_key.filter(|_| !failover.keep_existing_sticky).map(str::to_owned);
-                        let redis_sticky_key_c = redis_sticky_key.clone();
-                        let previous_binding_c = previous_binding.clone();
                         let observation = observation.take();
                         let reward_hold = reward_hold.take();
 
                         tokio::spawn(async move {
+                            let _pending = pending;
                             let _reward_hold = reward_hold;
                             let _keep_acc_conc = taken_conc_guard;
                             if let Ok(mut report) = audit_rx.await {
@@ -3912,9 +3956,9 @@ async fn execute_chat_request_inner(
                                 );
                                 let has_err = report.terminal_error.is_some();
                                 let err_ref = report.terminal_error.as_ref();
-                                if !has_err && report.barrier == FirstByteBarrier::Committed {
-                                    remember_routed_session(&state_c, session_key_c.as_deref(),
-                                        redis_sticky_key_c.as_deref(), previous_binding_c.as_deref(), &acc_id_str).await;
+                                if err_ref.is_none() && report.barrier == FirstByteBarrier::Committed {
+                                    remember_routed_session(&state_c, session.as_deref(), redis_key.as_deref(),
+                                        previous_binding.as_deref(), &acc_id_str).await;
                                 }
                                 let err_status = err_ref.map(|e| e.http_status).unwrap_or(200);
                                 let redacted_upstream_msg =
@@ -3955,7 +3999,7 @@ async fn execute_chat_request_inner(
                                 } else {
                                     platform_request_upstream_cost(
                                         &catalog_c,
-                                        (&upstream_model_c, &model_c),
+                                        (&upstream_model_c, &model_c, native_web_tool.is_some()),
                                         &acc_id_str,
                                         &eff_group_str,
                                         &report.usage,
@@ -4067,7 +4111,7 @@ async fn execute_chat_request_inner(
                         } else {
                             platform_request_upstream_cost(
                                 &catalog,
-                                (&upstream_model, &model),
+                                (&upstream_model, &model, native_web_tool.is_some()),
                                 &decision.account_id,
                                 &eff_group_str,
                                 &outcome.usage,
@@ -4244,8 +4288,15 @@ async fn execute_chat_request_inner(
                         continue;
                     }
 
+                    if path_suffix.is_none() && upstream_websocket.is_none()
+                        && required_account.is_none() && is_explicit_endpoint_rejection(&err)
+                    {
+                        failover.rejected_protocols.entry(decision.account_id.clone()).or_default()
+                            .push(decision.upstream_protocol);
+                        failover.last_upstream_failure = Some((decision.clone(), err, call_started.elapsed().as_millis() as u64));
+                        break;
+                    }
                     if upstream_model_unsupported(&err)
-                        || (path_suffix.is_none() && upstream_websocket.is_none() && is_explicit_endpoint_rejection(&err))
                         || (path_suffix.as_deref() == Some("/compact")
                             && matches!(err.http_status, 404 | 405 | 501))
                     {
@@ -4829,7 +4880,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         let now = Instant::now();
         let previous_binding = sticky_key.as_deref().and_then(|key| state.router.session_account(key, now));
         let decision = match state.select_route_account(
-            &route_req, &excluded, now, persisted_sticky.as_deref(), None,
+            &route_req, &excluded, now, persisted_sticky.as_deref(), None, None,
         ).await {
             Ok(d) => d,
             Err(e) if last_upstream_failure.is_none()
@@ -4971,7 +5022,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 } else {
                     platform_request_upstream_cost(
                         &catalog,
-                        (&upstream_model_c, &model),
+                        (&upstream_model_c, &model, false),
                         &decision.account_id,
                         &eff_group_str,
                         &outcome.usage,
@@ -5704,3 +5755,23 @@ mod tests {
         assert_eq!(extract_reference_image_count(&responses, None), 2);
     }
 }
+    #[test]
+    fn chat_affinity_tracks_the_first_user_turn_and_explicit_client_headers() {
+        let first = json!({"user":"shared", "messages":[
+            {"role":"developer","content":"Always be concise"},
+            {"role":"user","content":"Conversation one"}
+        ]});
+        let mut later = first.clone();
+        later["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"Okay"}),
+            json!({"role":"user","content":"Follow-up"}),
+        ]);
+        let model = "gpt-6.3-astra";
+        let signal = sticky_signal(None, Some(&first), model, None);
+        assert_eq!(signal, sticky_signal(None, Some(&later), model, None));
+        later["messages"][1]["content"] = json!("Conversation two");
+        assert_ne!(signal, sticky_signal(None, Some(&later), model, None));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-opencode-session", "stable-session".parse().unwrap());
+        assert_eq!(sticky_signal(Some(&headers), Some(&later), model, None).as_deref(), Some("hdr:stable-session"));
+    }

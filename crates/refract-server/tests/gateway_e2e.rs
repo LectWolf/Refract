@@ -931,10 +931,14 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
     })).route("/v1/chat/completions", post(move |Json(request): Json<Value>| async move {
         assert_eq!(request["model"], upstream_model);
         assert_eq!(request["stream"], true);
+        assert_eq!(request["stream_options"]["include_usage"], true);
+        assert_eq!(request["prompt_cache_key"], "test-session");
+        assert_eq!(request["prompt_cache_retention"], "24h");
         (
             [("content-type", "text/event-stream")],
             "data: {\"id\":\"chat-fixture\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"converted-chat\"}}]}\n\n\
              data: {\"id\":\"chat-fixture\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"id\":\"chat-fixture\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"prompt_tokens_details\":{\"cached_tokens\":40},\"completion_tokens\":2}}\n\n\
              data: [DONE]\n\n",
         )
     }));
@@ -997,18 +1001,29 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
     }
     state.records.write().await.accounts.get_mut("command-code-fixture").unwrap()
         .model_protocol_checks.get_mut(upstream_model).unwrap().remove(Protocol::OpenAiResponses.id());
-    let rejected = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
-        "model": model, "input": "reject-endpoint", "stream": true
+    let recovered = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
+        "model": model, "input": "reject-endpoint", "stream": true,
+        "prompt_cache_key": "test-session", "prompt_cache_retention": "24h"
     }))).await.unwrap();
-    assert!(!rejected.status().is_success());
+    assert_eq!(recovered.headers()["x-refract-path"], "ir_path");
+    let frames = read_body_string(recovered).await;
+    assert!(frames.contains("converted-chat"));
+    assert!(frames.contains("\"cached_tokens\":40"));
     assert!(matches!(state.records.read().await.accounts["command-code-fixture"]
         .model_protocol_checks[upstream_model].get(Protocol::OpenAiResponses.id()),
         Some(ProtocolProbeStatus::Unsupported { .. })));
     let converted = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
-        "model": model, "input": "fixture", "stream": true
+        "model": model, "input": "fixture", "stream": true,
+        "prompt_cache_key": "test-session", "prompt_cache_retention": "24h"
     }))).await.unwrap();
     assert_eq!(converted.headers()["x-refract-path"], "ir_path");
     assert!(read_body_string(converted).await.contains("converted-chat"));
+    let direct = app.clone().oneshot(request("/v1/chat/completions", DEFAULT_LOCAL_DEV_KEY, json!({
+        "model": model, "messages": [{"role":"user", "content":"fixture"}], "stream": true,
+        "prompt_cache_key": "test-session", "prompt_cache_retention": "24h"
+    }))).await.unwrap();
+    assert_eq!(direct.headers()["x-refract-path"], "fast_path");
+    assert!(read_body_string(direct).await.contains("\"cached_tokens\":40"));
     let group_id = "01930000-0000-7000-8000-000000000001";
     let result = app.oneshot(Request::get("/api/public/catalog").body(Body::empty()).unwrap()).await.unwrap();
     let catalog: Value = serde_json::from_str(&read_body_string(result).await).unwrap();

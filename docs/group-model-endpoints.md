@@ -69,4 +69,4 @@
 - `GET /v1beta/models` 和模型详情按 Gemini 路径展示可用模型。`POST /v1beta/models/{model}:countTokens` 返回网关估算，通过 `x-refract-token-count: estimated` 标识。Gemini `generateContent` 和 `streamGenerateContent` 可用 `x-goog-api-key` 或 `?key=` 鉴权。
 - DeepSeek 原生搜索通过 `POST /v1/tools/search` 提供。请求可传 `query`、`count`、`need_content` 和用于路由的 `model`（默认 `deepseek-flash`）。目前选择使用 API Key、已经开启 Chat 的 DeepSeek 官方或可达鸭渠道。固定分组或智能路由仍受密钥和分组权限约束。成功返回原生 `results`，按现有联网搜索费计一次。
 - DeepSeek 网页读取通过 `POST /v1/tools/fetch` 提供。使用与搜索相同的 Bearer 密钥。请求传入 `url` 和可选的路由 `model`（默认 `deepseek-flash`）。当前由支持 Chat 的可达鸭渠道处理，例如 `{"url":"https://example.com/"}`，成功返回原生 `content` 和上游提供的 `title`。没有可用渠道时返回 `503`。
-- 在分组编辑中分别填写联网搜索费和网页读取费，单位为元/次。模型指定搜索费时优先使用模型价格，否则使用分组搜索费，均未填写时为 ¥0.07。网页读取费留空则沿用生效的搜索单价，填 `0` 免费。成功请求各计一次，基础费用乘以生效倍率，失败不扣费。
+- 在分组编辑中分别填写联网搜索费和网页读取费，单位为元/次。模型指定搜索费时优先使用模型价格，否则使用分组搜索费。均未填写时，独立 Search / Fetch 以 ¥0.01 为基础单价，对话内搜索按 Token 计费。网页读取费留空则沿用生效的搜索单价，填 `0` 免费。成功的独立 Search / Fetch 请求各计一次，扣费按生效的销售倍率计算，成本按渠道成本倍率计算。失败不扣费。
