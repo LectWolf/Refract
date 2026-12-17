@@ -5,6 +5,8 @@ interface Props {
   className?: string;
 }
 
+const announcementImage = /^!\[([^\]]*)\]\((\/announcements\/[a-z0-9][a-z0-9_-]*\.(?:png|webp|jpe?g))\)$/i;
+
 function isSafeUrl(raw: string): boolean {
   const trimmed = raw.trim().toLowerCase();
   return (
@@ -170,6 +172,22 @@ export function MarkdownRenderer({ content, className = '' }: Props) {
       continue;
     }
 
+    const image = announcementImage.exec(trimmed);
+    if (image) {
+      const [, alt, src] = image;
+      blocks.push(
+        <img
+          key={`img-${blockKey++}`}
+          src={src}
+          alt={alt}
+          decoding="async"
+          className="my-2 block h-auto w-full max-w-[520px] rounded-lg"
+        />,
+      );
+      idx += 1;
+      continue;
+    }
+
     // Fenced code block ```
     if (trimmed.startsWith('```')) {
       const lang = trimmed.slice(3).trim();
@@ -292,6 +310,7 @@ export function MarkdownRenderer({ content, className = '' }: Props) {
       const cur = lines[idx].trim();
       if (
         !cur ||
+        announcementImage.test(cur) ||
         cur.startsWith('```') ||
         cur.startsWith('>') ||
         /^(#{1,4})\s+/.test(cur) ||
