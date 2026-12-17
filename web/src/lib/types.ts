@@ -100,6 +100,7 @@ export interface GroupConfig {
   enabled?: boolean;
   sort_order?: number;
   web_search_price_per_call_nano?: number | null;
+  web_fetch_price_per_call_nano?: number | null;
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
   /** Per-model endpoint allowlist (`model pattern -> allowed endpoints`). */
@@ -324,6 +325,7 @@ export interface AccountTransferImpact {
   }[];
   has_monthly_cost: boolean;
   clears_balance_probe: boolean;
+  keeps_proxy?: boolean;
 }
 
 export interface AccountAdminRecord {
@@ -353,6 +355,7 @@ export interface AccountAdminRecord {
   upstream_models?: string[];
   model_mapping?: Record<string, string>;
   proxy_id?: string | null;
+  admin_managed_proxy?: boolean;
   oauth_quota?: OAuthQuotaSnapshot | null;
   enabled?: boolean;
   owner_tenant_id?: string | null;

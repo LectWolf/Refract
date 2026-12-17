@@ -17,7 +17,7 @@ use refract_store::{
 };
 use refract_upstream::{
     AccountCredential, BalanceProbeConfig, BalanceProbeResult, CODEX_UPSTREAM_MIN_VERSION,
-    CredentialManager, DEFAULT_CODEX_CLIENT_VERSION, HttpClientPool, HttpOAuthRefresher,
+    CredentialManager, DEFAULT_CODEX_CLIENT_VERSION, HttpClientPool, HttpOAuthRefresher, NativeWebTool,
     MihomoController, OAuthProvider, OAuthRefresher, OAuthTokenState, UpstreamAccountRuntime, UpstreamDriver, compare_codex_versions,
     normalize_codex_client_version, set_codex_client_version,
 };
@@ -367,6 +367,9 @@ pub struct AccountAdminRecord {
     pub model_mapping: BTreeMap<String, String>,
     #[serde(default)]
     pub proxy_id: Option<String>,
+    /// Private accounts may use a proxy explicitly assigned by an administrator.
+    #[serde(default)]
+    pub admin_managed_proxy: bool,
     #[serde(default)]
     pub oauth_quota: Option<OAuthQuotaSnapshot>,
     #[serde(default = "default_true")]
@@ -420,11 +423,11 @@ pub struct AccountAdminRecord {
 }
 
 impl AccountAdminRecord {
-    pub(crate) fn supports_native_search(&self, upstream_model: &str) -> bool {
+    pub(crate) fn supports_native_web_tool(&self, tool: NativeWebTool, upstream_model: &str) -> bool {
         upstream_model.rsplit('/').next().is_some_and(|model| model.starts_with("deepseek-"))
             && self.credential_kind == "api_key"
             && self.runtime.endpoint.enabled_protocols.contains(&Protocol::OpenAiChat)
-            && refract_upstream::native_search_url(&self.runtime.endpoint.base_url).is_some()
+            && tool.upstream_url(&self.runtime.endpoint.base_url).is_some()
     }
 
     pub(crate) fn fingerprint_paused(&self, upstream_model: &str) -> bool {
@@ -503,13 +506,20 @@ impl AccountAdminRecord {
             .or(group_target).unwrap_or(requested)
     }
 
+    fn effective_proxy(&self) -> refract_upstream::AccountProxyConfig {
+        if self.owner_tenant_id.is_some() && !self.admin_managed_proxy {
+            return refract_upstream::AccountProxyConfig::Direct;
+        }
+        self.runtime.proxy.clone()
+    }
+
     pub fn upstream_runtime(&self) -> UpstreamAccountRuntime {
         UpstreamAccountRuntime {
             account_id: self.id.clone(),
             public_only: self.owner_tenant_id.is_some(),
             endpoint: self.runtime.endpoint.clone(),
             capabilities: self.runtime.capabilities.clone(),
-            proxy: self.runtime.proxy.clone(),
+            proxy: self.effective_proxy(),
             profile: self.runtime.profile,
             device: self.runtime.device_for(&self.id),
         }
@@ -1928,12 +1938,10 @@ impl OAuthRefresher for AccountOAuthRefresher {
     ) -> Result<OAuthTokenState, CanonicalError> {
         let runtime = self.records.read().await.runtimes.get(account_id).cloned()
             .ok_or_else(|| CanonicalError::bad_request("OAuth 渠道配置已移除"))?;
-        let client = if runtime.public_only {
+        if runtime.public_only {
             refract_upstream::proxy::validate_public_url(&current.token_url)?;
-            self.clients.client_for_public().await?
-        } else {
-            self.clients.client_for_oauth(&runtime.proxy).await?
-        };
+        }
+        let client = runtime.oauth_client(&self.clients).await?;
         HttpOAuthRefresher::with_client(client).refresh(provider, current).await
     }
 }
@@ -1980,8 +1988,8 @@ impl AppState {
             let account = records.accounts.get(&slot.id)?;
             let upstream_model = account.upstream_model_for_group(Some(group), &request.requested_model, path_suffix == Some("/compact"));
             if account.owner_tenant_id.is_some() || account.fingerprint_paused(upstream_model) { return None; }
-            if path_suffix == Some(refract_upstream::NATIVE_SEARCH_SUFFIX) {
-                return account.supports_native_search(upstream_model)
+            if let Some(tool) = path_suffix.and_then(NativeWebTool::from_suffix) {
+                return account.supports_native_web_tool(tool, upstream_model)
                     .then_some((Protocol::OpenAiChat, ExecutionPath::FastPath));
             }
             account.select_model_protocol(request.ingress_protocol, &group.fallback_protocols, upstream_model)
@@ -2239,15 +2247,7 @@ impl AppState {
                         acc.temp_unschedulable_until = None;
                         acc.temp_unschedulable_reason = None;
                     }
-                    let rt = UpstreamAccountRuntime {
-                        public_only: acc.owner_tenant_id.is_some(),
-                        account_id: acc.id.clone(),
-                        endpoint: acc.runtime.endpoint.clone(),
-                        capabilities: acc.runtime.capabilities.clone(),
-                        proxy: acc.runtime.proxy.clone(),
-                        profile: acc.runtime.profile,
-                        device: acc.runtime.device_for(&acc.id),
-                    };
+                    let rt = acc.upstream_runtime();
                     records.runtimes.insert(acc.id.clone(), rt);
                     if acc.owner_tenant_id.is_none() {
                         let (_, gids) = if acc.group_ids.is_empty() {
@@ -2330,7 +2330,7 @@ impl AppState {
             if let Some(proxy) = account.proxy_id.as_ref().and_then(|id| records.managed_proxies.iter().find(|p| &p.id == id)) {
                 account.runtime.proxy = crate::routes::resolve_proxy_config_for_record(proxy);
                 if let Some(runtime) = records.runtimes.get_mut(&account.id) {
-                    runtime.proxy = account.runtime.proxy.clone();
+                    runtime.proxy = account.effective_proxy();
                 }
             }
         }
@@ -3184,7 +3184,7 @@ impl AppState {
         model: &str,
         ingress: Protocol,
     ) -> Result<(Uuid, String, u32, u32), CanonicalError> {
-        self.select_best_value_group_for_request(tenant_id, model, ingress, false).await
+        self.select_best_value_group_for_request(tenant_id, model, ingress, None).await
     }
 
     pub(crate) async fn select_best_value_group_for_request(
@@ -3192,7 +3192,7 @@ impl AppState {
         tenant_id: Uuid,
         model: &str,
         ingress: Protocol,
-        native_search: bool,
+        native_web_tool: Option<NativeWebTool>,
     ) -> Result<(Uuid, String, u32, u32), CanonicalError> {
         let catalog = self.cache.pricing_snapshot().await;
         let guard = self.records.read().await;
@@ -3236,7 +3236,7 @@ impl AppState {
                     continue;
                 }
                 let upstream_model = acc.upstream_model_for_group(Some(g), model, false);
-                if (native_search && !acc.supports_native_search(upstream_model)) || acc.fingerprint_paused(upstream_model)
+                if native_web_tool.is_some_and(|tool| !acc.supports_native_web_tool(tool, upstream_model)) || acc.fingerprint_paused(upstream_model)
                     || !account_supports_group_model(acc, model, mapped_model) {
                     continue;
                 }
@@ -3272,7 +3272,7 @@ impl AppState {
                 if !cap_ok {
                     continue;
                 }
-                if native_search || acc.select_model_protocol(ingress, &g.fallback_protocols, upstream_model).is_some() {
+                if native_web_tool.is_some() || acc.select_model_protocol(ingress, &g.fallback_protocols, upstream_model).is_some() {
                     has_proto_healthy = true;
                 }
             }
@@ -3297,6 +3297,9 @@ impl AppState {
         candidates.sort_by_key(|c| (c.unpriced, c.no_proto_healthy, c.no_explicit_model, c.no_healthy, c.eff_bps));
         if let Some(best) = candidates.into_iter().next() {
             Ok((best.gid, best.slug, best.rate_bps, best.user_bps))
+        } else if let Some(tool) = native_web_tool {
+            Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 503,
+                format!("当前授权分组中暂无支持{}的可用渠道", tool.label())))
         } else {
             Err(CanonicalError::new(
                 ErrorKind::BadRequest,
@@ -3741,6 +3744,7 @@ fn seed_default_groups(router: &RouterEngine, records: &mut LocalRuntimeRecords)
             enabled: true,
             sort_order: idx as i32,
             web_search_price_per_call_nano: None,
+            web_fetch_price_per_call_nano: None,
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
         };
@@ -4086,6 +4090,7 @@ mod tests {
                     upstream_models: vec!["gpt-4o".to_string()],
                     model_mapping: BTreeMap::new(),
                     proxy_id: None,
+                    admin_managed_proxy: false,
                     oauth_quota: None,
                     enabled: true,
                     owner_tenant_id: None,
@@ -4149,6 +4154,7 @@ mod tests {
                     upstream_models: vec!["gpt-image-2.6-sunburst".to_string()],
                     model_mapping: BTreeMap::new(),
                     proxy_id: None,
+                    admin_managed_proxy: false,
                     oauth_quota: None,
                     enabled: true,
                     owner_tenant_id: None,
@@ -4213,6 +4219,7 @@ mod tests {
             sort_order: 1,
             enabled: true,
             web_search_price_per_call_nano: None,
+            web_fetch_price_per_call_nano: None,
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
             model_endpoints: Default::default(),

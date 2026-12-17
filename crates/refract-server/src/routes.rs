@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{
         ConnectInfo, DefaultBodyLimit, OriginalUri, Path, Query, Request, State,
@@ -35,7 +35,7 @@ use refract_store::{
 use refract_store::usage_report::{UsageBucketBounds, UsageLogFilter};
 use refract_upstream::{
     AccountCredential, AccountProxyConfig, BalanceProbeConfig, BalanceProbeResult,
-    CODEX_ORIGINATOR, CODEX_UPSTREAM_MIN_VERSION, OAuthProvider, ProfileKind,
+    CODEX_ORIGINATOR, CODEX_UPSTREAM_MIN_VERSION, NativeWebTool, OAuthProvider, ProfileKind,
     UpstreamAccountRuntime, balance_probe_preset, compare_codex_versions,
     current_codex_client_version, current_codex_user_agent, execute_balance_probe,
     extract_openai_jwt_claims, extract_openai_jwt_org_id, is_codex_backend_url,
@@ -145,7 +145,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/images/batches/{batch_id}", get(handle_get_image_batch))
         .route("/v1/alpha/search", post(handle_alpha_search))
         .route("/alpha/search", post(handle_alpha_search))
-        .route("/v1/tools/search", post(handle_native_search))
+        .route("/v1/tools/search", post(handle_native_web_tool).layer(Extension(NativeWebTool::Search)))
+        .route("/v1/tools/fetch", post(handle_native_web_tool).layer(Extension(NativeWebTool::Fetch)))
         .route("/v1/usage", get(handle_api_key_usage))
         .route("/usage", get(handle_api_key_usage))
         .route("/v1/sub2api/billing", get(handle_api_key_sub2api_billing))
@@ -990,6 +991,7 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
             { "id": "open_ai_chat", "name": "OpenAI Chat", "endpoint": "/v1/chat/completions" },
             { "id": "open_ai_responses", "name": "OpenAI Responses", "endpoint": "/v1/responses" },
             { "id": "deepseek_native_search", "name": "DeepSeek 原生搜索", "endpoint": "/v1/tools/search" },
+            { "id": "deepseek_native_fetch", "name": "DeepSeek 网页读取", "endpoint": "/v1/tools/fetch" },
             { "id": "anthropic_messages", "name": "Anthropic Messages", "endpoint": "/v1/messages" },
             { "id": "gemini_gen_ai", "name": "Gemini GenAI", "endpoint": "/v1beta/models/{model}:generateContent" },
             { "id": "open_ai_image", "name": "OpenAI / GPT Image", "endpoint": "/v1/images/generations" },
@@ -1930,8 +1932,41 @@ struct NativeSearchRequest {
     model: Option<String>,
 }
 
-async fn handle_native_search(
+#[derive(Deserialize)]
+struct NativeFetchRequest {
+    url: String,
+    model: Option<String>,
+}
+
+fn prepare_native_web_request(tool: NativeWebTool, body: &[u8]) -> Result<(Bytes, String), CanonicalError> {
+    let invalid_request = |error| CanonicalError::bad_request(format!("无效的{}请求：{error}", tool.label()));
+    let (upstream, model) = match tool {
+        NativeWebTool::Search => {
+            let request: NativeSearchRequest = serde_json::from_slice(body).map_err(invalid_request)?;
+            if request.query.trim().is_empty() || request.count == Some(0) {
+                return Err(CanonicalError::bad_request("query 不能为空，count 必须大于 0"));
+            }
+            let mut upstream = json!({ "query": request.query });
+            if let Some(count) = request.count { upstream["count"] = json!(count); }
+            if let Some(need_content) = request.need_content { upstream["need_content"] = json!(need_content); }
+            (upstream, request.model)
+        }
+        NativeWebTool::Fetch => {
+            let request: NativeFetchRequest = serde_json::from_slice(body).map_err(invalid_request)?;
+            let url = request.url.trim();
+            refract_upstream::proxy::validate_public_url(url)
+                .map_err(|_| CanonicalError::bad_request("url 须为公开的 HTTP 或 HTTPS 网页地址"))?;
+            (json!({ "url": url }), request.model)
+        }
+    };
+    let model = model.as_deref().map(str::trim).filter(|model| !model.is_empty())
+        .unwrap_or("deepseek-flash").to_owned();
+    Ok((Bytes::from(upstream.to_string()), model))
+}
+
+async fn handle_native_web_tool(
     State(state): State<AppState>,
+    Extension(tool): Extension<NativeWebTool>,
     OptionalPeerIp(peer): OptionalPeerIp,
     headers: HeaderMap,
     body: Bytes,
@@ -1943,25 +1978,17 @@ async fn handle_native_search(
     };
     if key.reward_key || matches!(key.routing_mode.as_str(), "self_only" | "self_first") {
         return error_to_http_response(&CanonicalError::new(
-            ErrorKind::Forbidden, 403, "DeepSeek 原生搜索需要固定分组或智能路由密钥",
+            ErrorKind::Forbidden, 403, format!("{}需要固定分组或智能路由密钥", tool.label()),
         ), ingress);
     }
-    let request: NativeSearchRequest = match serde_json::from_slice(&body) {
+    let (upstream, model) = match prepare_native_web_request(tool, &body) {
         Ok(request) => request,
-        Err(error) => return error_to_http_response(&CanonicalError::bad_request(format!("无效的搜索请求：{error}")), ingress),
+        Err(error) => return error_to_http_response(&error, ingress),
     };
-    if request.query.trim().is_empty() || request.count == Some(0) {
-        return error_to_http_response(&CanonicalError::bad_request("query 不能为空，count 必须大于 0"), ingress);
-    }
-    let model = request.model.as_deref().map(str::trim).filter(|model| !model.is_empty())
-        .unwrap_or("deepseek-flash").to_owned();
-    let mut upstream = json!({ "query": request.query });
-    if let Some(count) = request.count { upstream["count"] = json!(count); }
-    if let Some(need_content) = request.need_content { upstream["need_content"] = json!(need_content); }
     let client_ip = extract_client_ip(&headers, peer);
     execute_chat_request_full(
-        state, key, ingress, Bytes::from(upstream.to_string()), Some(model), Some(false),
-        None, Some(client_ip), None, Some(refract_upstream::NATIVE_SEARCH_SUFFIX.to_owned()),
+        state, key, ingress, upstream, Some(model), Some(false),
+        None, Some(client_ip), None, Some(tool.suffix().to_owned()),
     ).await
 }
 
@@ -5671,7 +5698,7 @@ fn serialize_usage_row(
     include_all: bool,
 ) -> Value {
     let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, labels.reward_keys.contains(&ev.api_key_id), &labels.groups);
-    let (ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
+    let (mut ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
     let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
         "image"
     } else {
@@ -5684,6 +5711,11 @@ fn serialize_usage_row(
             "stream".to_string()
         }
     });
+    ep = match request_mode.as_str() {
+        "native_search" => "/v1/tools/search",
+        "native_fetch" => "/v1/tools/fetch",
+        _ => ep,
+    };
     let is_err = ev.status_code >= 400 || ev.error_kind.is_some();
     let (err_cat, user_err_msg) = if is_err {
         let (cat, msg) = crate::pipeline::sanitize_user_error(
@@ -5751,6 +5783,8 @@ fn serialize_usage_row(
     });
     obj["billing_service_tier"] = json!(cost.billing_service_tier);
     obj["service_tier_multiplier_bps"] = json!(cost.service_tier_multiplier_bps);
+    obj["web_search_calls"] = json!(ev.usage.web_search_calls);
+    obj["web_search_cost_nano_cny"] = json!(cost.web_search_nano_cny);
     if is_err {
         let kind = ev.error_kind.as_deref();
         let message = ev.upstream_error_message.as_deref();
@@ -8126,6 +8160,8 @@ struct UpsertGroupReq {
     fallback_group_id: Option<String>,
     #[serde(default)]
     web_search_price_per_call_nano: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_web_fetch_price")]
+    web_fetch_price_per_call_nano: Option<Option<i64>>,
     /// Per-model endpoint allowlist (`model pattern -> [chat, embeddings, …]`).
     /// Omitted from a request keeps the stored value; `{}` clears it.
     #[serde(default)]
@@ -8469,6 +8505,10 @@ async fn verify_group_model_upstream(
     account_test_reply_text(response).map(|_| ()).ok_or_else(invalid_response)
 }
 
+fn deserialize_web_fetch_price<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
 async fn admin_upsert_group(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -8476,6 +8516,9 @@ async fn admin_upsert_group(
 ) -> Response {
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
+    }
+    if req.web_fetch_price_per_call_nano.flatten().is_some_and(|price| price < 0) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "网页读取费不能为负数"}))).into_response();
     }
     let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let mut guard = state.records.write().await;
@@ -8523,6 +8566,9 @@ async fn admin_upsert_group(
         enabled: req.enabled,
         sort_order: resolved_sort_order,
         web_search_price_per_call_nano: req.web_search_price_per_call_nano,
+        web_fetch_price_per_call_nano: req.web_fetch_price_per_call_nano.unwrap_or_else(|| {
+            guard.groups.iter().find(|group| group.id == id).and_then(|group| group.web_fetch_price_per_call_nano)
+        }),
         model_routing: req.model_routing,
         fallback_group_id: req.fallback_group_id.filter(|s| !s.trim().is_empty()),
     };
@@ -9084,6 +9130,7 @@ fn platform_transfer_impact(
         "groups": groups,
         "has_monthly_cost": records.subscription_cost_plans.contains_key(&account.id),
         "clears_balance_probe": account.balance_probe.is_some(),
+        "keeps_proxy": !matches!(account.runtime.proxy, AccountProxyConfig::Direct),
     })
 }
 
@@ -9142,9 +9189,6 @@ async fn admin_assign_self_account(
         {
             return error_to_http_response(&CanonicalError::bad_request("请先为渠道配置自建账号可访问的公网端点"), Protocol::OpenAiChat);
         }
-        if account.proxy_id.is_some() || !matches!(account.runtime.proxy, AccountProxyConfig::Direct) {
-            return error_to_http_response(&CanonicalError::bad_request("此渠道依赖平台代理，请先改为公网直连并验证连接"), Protocol::OpenAiChat);
-        }
         state.router.remove_account(&id);
         for group in &mut guard.groups {
             if group.model_routing.values().any(|ids| ids.contains(&id)) {
@@ -9174,6 +9218,7 @@ async fn admin_assign_self_account(
         account.last_balance_error = None;
         account.group_id.clear();
         account.group_ids.clear();
+        account.admin_managed_proxy = !matches!(account.runtime.proxy, AccountProxyConfig::Direct);
     }
     account.owner_tenant_id = Some(assignment.owner_tenant_id);
     account.member_tenant_ids = assignment.member_tenant_ids;
@@ -9341,6 +9386,7 @@ async fn admin_upsert_account(
         upstream_models,
         model_mapping: req.model_mapping,
         proxy_id: clean_proxy_id,
+        admin_managed_proxy: false,
         oauth_quota,
         enabled: req.enabled,
         owner_tenant_id,
@@ -9400,6 +9446,7 @@ async fn admin_upsert_account(
             rec.group_ids.clear();
         }
     }
+    rec.admin_managed_proxy = rec.owner_tenant_id.is_some() && !matches!(rec.runtime.proxy, AccountProxyConfig::Direct);
     guard.runtimes.insert(id.clone(), rec.upstream_runtime());
     guard.accounts.insert(id.clone(), rec.clone());
     if rec.owner_tenant_id.is_none() {
@@ -9763,6 +9810,7 @@ async fn admin_import_accounts(
             upstream_models: item.upstream_models,
             model_mapping: item.model_mapping,
             proxy_id: item.proxy_id,
+            admin_managed_proxy: false,
             oauth_quota: item.oauth_quota,
             enabled: item.enabled,
             owner_tenant_id: None,
@@ -12243,7 +12291,10 @@ async fn fetch_account_models_inner(
         None => None,
     };
     let client = match if public_only {
-        state.clients.client_for_public().await
+        match stored_runtime.as_ref().filter(|runtime| runtime.public_only && runtime.endpoint.base_url == base_url) {
+            Some(runtime) => runtime.oauth_client(&state.clients).await,
+            None => state.clients.client_for_public().await,
+        }
     } else if antigravity_context.is_some() {
         // The catalogue call carries a bearer token, so redirects are pinned to
         // Antigravity's own hosts (LinkSyncx does the same for this endpoint).
@@ -12904,6 +12955,8 @@ pub async fn probe_single_account_balance(
     let client = if raw_cfg.template.as_deref() == Some("a6api") {
         validate_a6_balance_channel(&runtime.endpoint.base_url, self_account, monthly)?;
         state.clients.client_for_oauth(&runtime.proxy).await?
+    } else if runtime.public_only && !matches!(raw_cfg.template.as_deref(), Some("command_code" | "open_design")) {
+        state.clients.client_for_public().await?
     } else {
         runtime.client(&state.clients).await?
     };
@@ -13160,11 +13213,20 @@ async fn admin_update_account_proxy(
             Protocol::OpenAiChat,
         );
     };
+    let admin_managed = acc.owner_tenant_id.is_some() && !matches!(resolved_proxy, AccountProxyConfig::Direct);
+    if admin_managed {
+        let endpoint = &acc.runtime.endpoint;
+        if let Some(error) = std::iter::once(&endpoint.base_url).chain(endpoint.overrides.values())
+            .find_map(|url| refract_upstream::proxy::validate_public_url(url).err())
+        {
+            return error_to_http_response(&error, Protocol::OpenAiChat);
+        }
+    }
     acc.proxy_id = clean_pid.clone();
     acc.runtime.proxy = resolved_proxy.clone();
-    if let Some(rt) = guard.runtimes.get_mut(&id) {
-        rt.proxy = resolved_proxy.clone();
-    }
+    acc.admin_managed_proxy = admin_managed;
+    let runtime = acc.upstream_runtime();
+    guard.runtimes.insert(id.clone(), runtime);
     drop(guard);
     state.persist_site_state().await;
     Json(json!({
@@ -16627,6 +16689,7 @@ fn detach_deleted_proxies(records: &mut crate::state::LocalRuntimeRecords, remov
             && removed_ids.contains(pid)
         {
             acc.proxy_id = None;
+            acc.admin_managed_proxy = false;
             acc.runtime.proxy = AccountProxyConfig::Direct;
             if let Some(runtime) = records.runtimes.get_mut(account_id) {
                 runtime.proxy = AccountProxyConfig::Direct;
@@ -18703,9 +18766,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
         acc_view.member_tenant_ids.clear();
         redact_a6_balance_token(&mut acc_view);
         clear_expired_account_blocks_for_view(&mut acc_view, now_utc);
-        if acc_view.proxy_id.is_some() {
-            acc_view.runtime.proxy = AccountProxyConfig::Direct;
-        }
+        acc_view.runtime.proxy = AccountProxyConfig::Direct;
         acc_view.balance_probe = acc.balance_probe_config();
         acc_view.oauth_quota = acc_view
             .oauth_quota
@@ -18795,32 +18856,6 @@ async fn user_upsert_account(
             return error_to_http_response(&error, Protocol::OpenAiChat);
         }
     }
-    let (resolved_proxy, resolved_proxy_id) = {
-        let guard = state.records.read().await;
-        let requested_pid = req
-            .proxy_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(ref p_id) = requested_pid {
-            let rp = guard
-                .managed_proxies
-                .iter()
-                .find(|p| &p.id == p_id)
-                .map(resolve_proxy_config_for_record)
-                .unwrap_or_else(|| req.proxy.clone());
-            (rp, Some(p_id.clone()))
-        } else if let Some(ref prev) = existing
-            && matches!(req.proxy, AccountProxyConfig::Direct)
-            && (prev.proxy_id.is_some() || !matches!(prev.runtime.proxy, AccountProxyConfig::Direct))
-        {
-            (prev.runtime.proxy.clone(), prev.proxy_id.clone())
-        } else {
-            (req.proxy.clone(), None)
-        }
-    };
-
     let mut credential = req.credential;
     if let Err(error) = validate_new_account_credential(credential.as_ref()) {
         return error_to_http_response(&error, Protocol::OpenAiChat);
@@ -18876,7 +18911,7 @@ async fn user_upsert_account(
             .map(|account| account.protocol_probe_models.clone()).unwrap_or_default(),
         model_protocol_checks: existing.as_ref()
             .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
-                && account.runtime.proxy == resolved_proxy && account.runtime.profile == req.profile)
+                && account.runtime.profile == req.profile)
             .map(|account| account.model_protocol_checks.clone()).unwrap_or_default(),
         cost_multiplier_bps: 10000,
         declared_multiplier_bps: None,
@@ -18884,7 +18919,8 @@ async fn user_upsert_account(
         allowed_models: req.allowed_models,
         upstream_models,
         model_mapping: req.model_mapping,
-        proxy_id: resolved_proxy_id,
+        proxy_id: None,
+        admin_managed_proxy: false,
         oauth_quota: req
             .oauth_quota
             .or_else(|| existing.as_ref().and_then(|e| e.oauth_quota.clone())),
@@ -18926,7 +18962,7 @@ async fn user_upsert_account(
         runtime: AccountRuntimeDto {
             endpoint,
             capabilities: req.capabilities,
-            proxy: resolved_proxy,
+            proxy: AccountProxyConfig::Direct,
             profile: req.profile,
             device: req.device,
         },
@@ -18949,12 +18985,25 @@ async fn user_upsert_account(
                 Protocol::OpenAiChat,
             );
         }
-        if let Some(credential) = credential {
-            state.creds.upsert(id.clone(), credential).await;
-        }
         if let Some(current) = guard.accounts.get(&id) {
+            if current.admin_managed_proxy {
+                let saved = &current.runtime.endpoint;
+                let submitted = &mut rec.runtime.endpoint;
+                if submitted.base_url != saved.base_url
+                    || (!submitted.overrides.is_empty() && submitted.overrides != saved.overrides)
+                {
+                    return error_to_http_response(&CanonicalError::bad_request("此账号的上游地址由管理员管理"), Protocol::OpenAiChat);
+                }
+                submitted.overrides.clone_from(&saved.overrides);
+                rec.proxy_id.clone_from(&current.proxy_id);
+                rec.runtime.proxy.clone_from(&current.runtime.proxy);
+                rec.admin_managed_proxy = true;
+            }
             rec.member_tenant_ids.clone_from(&current.member_tenant_ids);
             rec.fingerprint_monitor.clone_from(&current.fingerprint_monitor);
+        }
+        if let Some(credential) = credential {
+            state.creds.upsert(id.clone(), credential).await;
         }
         guard.runtimes.insert(id.clone(), rec.upstream_runtime());
         guard.accounts.insert(id.clone(), rec.clone());
@@ -18968,9 +19017,7 @@ async fn user_upsert_account(
         });
     }
     let mut view = rec;
-    if view.proxy_id.is_some() {
-        view.runtime.proxy = AccountProxyConfig::Direct;
-    }
+    view.runtime.proxy = AccountProxyConfig::Direct;
     view.member_tenant_ids.clear();
     Json(view).into_response()
 }
@@ -19817,6 +19864,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_fetch_requires_auth_and_a_public_url() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let app = super::build_app(crate::state::AppState::new_local("adm-secret"));
+        for (body, key, expected) in [
+            (r#"{"url":"https://example.com/"}"#, None, StatusCode::UNAUTHORIZED),
+            (r#"{"url":"http://127.0.0.1/"}"#, Some(crate::state::DEFAULT_LOCAL_DEV_KEY), StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = Request::post("/v1/tools/fetch");
+            if let Some(key) = key { request = request.header("Authorization", format!("Bearer {key}")); }
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let (body, model) = super::prepare_native_web_request(
+            super::NativeWebTool::Fetch, br#"{"url":"https://example.com/","model":" deepseek-flash "}"#,
+        ).unwrap();
+        assert_eq!(model, "deepseek-flash");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({"url": "https://example.com/"}));
+    }
+
+    #[tokio::test]
     async fn async_and_batch_image_routes_and_token_count_routes_work() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
@@ -19917,6 +19986,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transferred_account_uses_the_admin_proxy_and_keeps_its_approved_endpoint() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tower::ServiceExt;
+
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET http://upstream.example.com/v1/models HTTP/1.1\r\n"));
+                let body = r#"{"data":[{"id":"fixture-model"}]}"#;
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let state = crate::state::AppState::new_local("adm-secret");
+        let owner = uuid::Uuid::parse_str("01930000-0000-7000-8000-000000000101").unwrap();
+        state.records.write().await.tenants.get_mut(&owner).unwrap().allow_self_accounts = true;
+        let session = console_auth(&state).await;
+        let app = super::build_app(state.clone());
+        let call = |method, uri: String, auth: String, payload: Option<serde_json::Value>| {
+            let request = Request::builder().method(method).uri(uri)
+                .header("Authorization", auth).header("Content-Type", "application/json")
+                .body(payload.map_or_else(Body::empty, |value| Body::from(value.to_string()))).unwrap();
+            app.clone().oneshot(request)
+        };
+        let json_response = |response: axum::response::Response| async {
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 16_384).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let admin = "Bearer adm-secret".to_string();
+        let group = "01930000-0000-7000-8000-000000000001";
+        let account = json_response(call("POST", "/admin/accounts".into(), admin.clone(), Some(serde_json::json!({
+            "name":"Proxy transfer fixture", "enabled":false, "group_id":group,
+            "role":"primary", "priority":5, "base_url":"http://upstream.example.com/v1",
+            "credential":{"kind":"api_key","key":"fixture-key"},
+            "proxy":{"mode":"static_proxy","url":proxy_url},
+        }))).await.unwrap()).await;
+        let id = account["id"].as_str().unwrap();
+        let assignment_path = format!("/admin/accounts/{id}/assignment");
+        let preview = json_response(call("GET", assignment_path.clone(), admin.clone(), None).await.unwrap()).await;
+        assert_eq!(preview["keeps_proxy"], true);
+        json_response(call("PUT", assignment_path, admin, Some(serde_json::json!({
+            "owner_tenant_id":owner,"transfer_preview":preview["revision"],
+        }))).await.unwrap()).await;
+        assert!(state.router.get_account(id).is_none());
+        let runtime = state.records.read().await.runtimes.get(id).unwrap().clone();
+        assert!(runtime.public_only && matches!(runtime.proxy, refract_upstream::AccountProxyConfig::StaticProxy { .. }));
+        let proxied = runtime.client(&state.clients).await.unwrap()
+            .get("http://upstream.example.com/v1/models").timeout(std::time::Duration::from_secs(3))
+            .send().await.unwrap();
+        assert_eq!(proxied.status(), StatusCode::OK);
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(3), call(
+            "POST", "/api/user/accounts/fetch-models".into(), session.clone(),
+            Some(serde_json::json!({"account_id":id})),
+        )).await.unwrap().unwrap();
+        assert_eq!(json_response(fetched).await["models"], serde_json::json!(["fixture-model"]));
+        proxy_task.await.unwrap();
+
+        let retargeted = call("POST", "/api/user/accounts".into(), session, Some(serde_json::json!({
+            "id":id, "name":"Changed endpoint", "role":"primary", "priority":5,
+            "base_url":"https://different.example.com",
+        }))).await.unwrap();
+        assert_eq!(retargeted.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn self_account_edit_preserves_admin_assigned_proxy_and_note() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
@@ -19958,7 +20100,7 @@ mod tests {
             .header("Authorization", console_auth(&state).await)
             .header("Content-Type", "application/json")
             .body(Body::from(
-                r#"{"name":"MyBYO","note":"  Team subscription  ","platform":"openai","role":"primary","priority":1,"base_url":"https://api.openai.com","credential":{"kind":"api_key","key":"sk-byo-1"}}"#,
+                r#"{"name":"MyBYO","note":"  Team subscription  ","platform":"openai","role":"primary","priority":1,"proxy_id":"proxy-jp-1","base_url":"https://api.openai.com","credential":{"kind":"api_key","key":"sk-byo-1"}}"#,
             ))
             .unwrap();
         let create_resp = app.clone().oneshot(create_req).await.unwrap();
@@ -19967,6 +20109,8 @@ mod tests {
             serde_json::from_slice(&axum::body::to_bytes(create_resp.into_body(), 16384).await.unwrap())
                 .unwrap();
         assert_eq!(acc_val["concurrency_limit"], 5);
+        assert_eq!(acc_val["admin_managed_proxy"], false);
+        assert!(acc_val["proxy_id"].is_null());
         let acc_id = acc_val["id"].as_str().unwrap().to_string();
 
         // Admin assigns proxy-jp-1 to the user's self-added account
@@ -19999,6 +20143,7 @@ mod tests {
         assert_eq!(saved.priority, 2);
         assert_eq!(saved.concurrency_limit, Some(3));
         assert_eq!(saved.proxy_id.as_deref(), Some("proxy-jp-1"));
+        assert!(saved.admin_managed_proxy);
         assert!(matches!(
             saved.runtime.proxy,
             refract_upstream::AccountProxyConfig::StaticProxy { .. }

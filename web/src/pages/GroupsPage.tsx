@@ -111,6 +111,7 @@ export function GroupsPage({
   const [gVisibility, setGVisibility] = useState<'public' | 'exclusive'>('public');
   const [gMinMarginPct, setGMinMarginPct] = useState('0');
   const [gSearchPriceCny, setGSearchPriceCny] = useState('');
+  const [gFetchPriceCny, setGFetchPriceCny] = useState('');
   const [gEnabled, setGEnabled] = useState(true);
   const [gSysPromptEnabled, setGSysPromptEnabled] = useState(false);
   const [gSysPrompt, setGSysPrompt] = useState('');
@@ -367,6 +368,7 @@ export function GroupsPage({
     setGVisibility('public');
     setGMinMarginPct('0');
     setGSearchPriceCny('');
+    setGFetchPriceCny('');
     setGEnabled(true);
     setGSysPromptEnabled(false);
     setGSysPrompt('');
@@ -402,6 +404,7 @@ export function GroupsPage({
         ? String(Number((grp.web_search_price_per_call_nano / 1_000_000_000).toFixed(4)))
         : '',
     );
+    setGFetchPriceCny(grp.web_fetch_price_per_call_nano == null ? '' : String(grp.web_fetch_price_per_call_nano / 1_000_000_000));
     setGEnabled(grp.enabled ?? true);
     setGSysPromptEnabled(grp.system_prompt_enabled ?? false);
     setGSysPrompt(grp.system_prompt ?? '');
@@ -505,6 +508,11 @@ export function GroupsPage({
       return;
     }
 
+    const fetchPriceNano = gFetchPriceCny.trim() ? Math.round(Number(gFetchPriceCny) * 1_000_000_000) : null;
+    if (fetchPriceNano !== null && (!Number.isSafeInteger(fetchPriceNano) || fetchPriceNano < 0)) {
+      onNotify('请输入有效的网页读取费，免费请填 0', 'error');
+      return;
+    }
     try {
       await upsertGroup({
         id: editingGroupId ?? undefined,
@@ -529,6 +537,7 @@ export function GroupsPage({
         web_search_price_per_call_nano: gSearchPriceCny.trim()
           ? Math.max(0, Math.round((Number(gSearchPriceCny) || 0) * 1_000_000_000))
           : null,
+        web_fetch_price_per_call_nano: fetchPriceNano,
         model_mapping: modelMapping,
         model_endpoints: Object.fromEntries(
           gEndpointRows
@@ -1048,7 +1057,7 @@ export function GroupsPage({
 
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
-                分组联网搜索费 (元/次, 留空沿用模型默认 ¥0.07)
+                联网搜索费（元/次）
               </label>
               <FormInput
                 type="number"
@@ -1056,9 +1065,26 @@ export function GroupsPage({
                 min="0"
                 value={gSearchPriceCny}
                 onChange={(e) => setGSearchPriceCny(e.target.value)}
-                placeholder="留空按模型定价或 ¥0.07/次"
+                placeholder="未设置时 ¥0.07/次"
                 className="input-field font-mono-num h-9 text-xs"
               />
+              <p className="mt-1 text-[11px] text-neutral-500">模型已设搜索费时优先使用模型价格。</p>
+            </div>
+            <div>
+              <label htmlFor="group-fetch-price" className="mb-1.5 block text-[11px] font-medium text-neutral-500">
+                网页读取费（元/次）
+              </label>
+              <FormInput
+                id="group-fetch-price"
+                type="number"
+                step="any"
+                min="0"
+                value={gFetchPriceCny}
+                onChange={(e) => setGFetchPriceCny(e.target.value)}
+                placeholder="留空沿用联网搜索费"
+                className="input-field font-mono-num h-9 text-xs"
+              />
+              <p className="mt-1 text-[11px] text-neutral-500">填 0 免费，最终费用应用生效倍率。</p>
             </div>
           </div>
 

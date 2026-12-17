@@ -133,6 +133,7 @@ export function MyAccountsPage({ onNotify }: Props) {
   const [platform, setPlatform] = useState('openai');
   const [authType, setAuthType] = useState<'api_key' | 'oauth'>('api_key');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com');
+  const managesOutbound = items.some((row) => !row.shared && row.account.id === editingId && row.account.admin_managed_proxy);
   const [apiKey, setApiKey] = useState('');
   const [oauthMode, setOauthMode] = useState<'browser' | 'refresh_token' | 'manual'>('browser');
   const {
@@ -351,7 +352,7 @@ export function MyAccountsPage({ onNotify }: Props) {
       applyOAuthLink(res);
       setOauthTokenUrl(res.token_url);
       setOauthClientId(res.client_id);
-      if (res.default_base_url && (!editingId || baseUrl === 'https://api.openai.com' || baseUrl === 'https://api.anthropic.com')) {
+      if (!managesOutbound && res.default_base_url && (!editingId || baseUrl === 'https://api.openai.com' || baseUrl === 'https://api.anthropic.com')) {
         setBaseUrl(res.default_base_url);
       }
       onNotify('授权链接已生成，请在浏览器中完成授权后粘贴回调链接或 Code', 'info');
@@ -368,7 +369,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         callback_input: oauthCallbackInput.trim(),
       }), (tok) => {
       applyOAuthToken(tok);
-      if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
+      if (!managesOutbound && tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
       onNotify('OAuth 授权交换成功', 'success');
@@ -385,7 +386,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         refresh_token: oauthRefresh.trim(),
       }), (tok) => {
       applyOAuthToken(tok);
-      if (tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
+      if (!managesOutbound && tok.default_base_url && (!editingId || baseUrl === 'https://api.openai.com')) {
         setBaseUrl(tok.default_base_url);
       }
       onNotify('Refresh Token 兑换登录成功', 'success');
@@ -883,10 +884,12 @@ export function MyAccountsPage({ onNotify }: Props) {
             </label>
             <FormInput
               value={baseUrl}
+              readOnly={managesOutbound}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder="https://api.openai.com"
               className="input-field font-mono-num h-9.5 px-3 text-xs"
             />
+            {managesOutbound && <p className="mt-1 text-[11px] text-neutral-500">上游地址和出站代理由管理员维护。</p>}
           </div>
 
           {authType === 'api_key' ? (

@@ -425,6 +425,13 @@ pub struct PricingCatalog {
     rules: HashMap<String, ModelPriceRule>,
 }
 
+#[derive(Clone, Copy)]
+pub enum WebCallPrice {
+    ModelDefault,
+    Fallback(i64),
+    Override(i64),
+}
+
 impl PricingCatalog {
     pub fn rule_by_id(&self, id: &str) -> Option<&ModelPriceRule> {
         self.rules.get(id)
@@ -628,14 +635,33 @@ impl PricingCatalog {
         group_multiplier_bps: u32,
         user_multiplier_bps: u32,
     ) -> Result<CostBreakdown, CanonicalError> {
+        self.calculate_cost_for_group_with_web_price(
+            model, usage, group_id,
+            group_search_price_nano.map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback),
+            group_multiplier_bps, user_multiplier_bps,
+        )
+    }
+
+    pub fn calculate_cost_for_group_with_web_price(
+        &self,
+        model: &str,
+        usage: &NormalizedUsage,
+        group_id: Option<&str>,
+        web_price: WebCallPrice,
+        group_multiplier_bps: u32,
+        user_multiplier_bps: u32,
+    ) -> Result<CostBreakdown, CanonicalError> {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let rule = self.resolve_user_rule(model, group_id)?;
-        if rule.web_search_price_per_call_nano.is_none()
-            && let Some(override_price) = group_search_price_nano
-        {
+        let override_price = match web_price {
+            WebCallPrice::Override(price) => Some(price),
+            WebCallPrice::Fallback(price) if rule.web_search_price_per_call_nano.is_none() => Some(price),
+            _ => None,
+        };
+        if let Some(override_price) = override_price {
             let mut effective_rule = rule.clone();
             effective_rule.web_search_price_per_call_nano = Some(override_price);
             return Ok(Self::calculate_cost_for_rule(
@@ -1322,6 +1348,17 @@ mod tests {
         assert_eq!(bd.total_nano_cny, cny_to_nano(6.10));
         assert_eq!(bd.billing_service_tier.as_deref(), Some("priority"));
         assert_eq!(bd.service_tier_multiplier_bps, 20_000);
+        let web_call = NormalizedUsage { web_search_calls: 1, ..Default::default() };
+        for (price, expected_base, expected_total) in [
+            (WebCallPrice::Fallback(cny_to_nano(0.07)), 50_000_000, 17_500_000),
+            (WebCallPrice::Override(cny_to_nano(0.07)), 70_000_000, 24_500_000),
+            (WebCallPrice::Override(0), 0, 0),
+        ] {
+            let cost = catalog.calculate_cost_for_group_with_web_price(
+                "gpt-5.2", &web_call, None, price, 3500, 10_000,
+            ).unwrap();
+            assert_eq!((cost.base_nano_cny, cost.total_nano_cny), (expected_base, expected_total));
+        }
         usage.service_tier = Some("ultrafast".into());
         let standard = catalog.calculate_cost_for_group("gpt-5.2", &usage, None, 10_000, 10_000).unwrap();
         assert_eq!(standard.total_nano_cny, cny_to_nano(3.10));

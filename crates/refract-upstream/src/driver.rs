@@ -56,9 +56,17 @@ impl UpstreamAccountRuntime {
             for url in std::iter::once(&self.endpoint.base_url).chain(self.endpoint.overrides.values()) {
                 crate::proxy::validate_public_url(url)?;
             }
-            clients.client_for_public_network(&identity).await
+            clients.client_for_public_network(&self.proxy, &identity).await
         } else {
             clients.client_for_network(&self.proxy, &identity).await
+        }
+    }
+
+    pub async fn oauth_client(&self, clients: &HttpClientPool) -> Result<reqwest::Client, CanonicalError> {
+        if self.public_only && matches!(self.proxy, AccountProxyConfig::Direct) {
+            clients.client_for_public().await
+        } else {
+            clients.client_for_oauth(&self.proxy).await
         }
     }
 }
@@ -298,20 +306,56 @@ fn append_url_suffix(url: String, suffix: Option<&str>) -> String {
     }
 }
 
-pub const NATIVE_SEARCH_SUFFIX: &str = "/tools/search";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWebTool {
+    Search,
+    Fetch,
+}
 
-/// The native search endpoint belongs to these API origins, not to the Chat protocol.
-pub fn native_search_url(base: &str) -> Option<String> {
-    let mut url = reqwest::Url::parse(base).ok()?;
-    if url.scheme() != "https" || !matches!(url.host_str(), Some("api.deepseek.com" | "kedaya.ai"))
-        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
-        || url.query().is_some() || url.fragment().is_some()
-        || !matches!(url.path().trim_end_matches('/'), "" | "/v1")
-    {
-        return None;
+impl NativeWebTool {
+    pub fn from_suffix(suffix: &str) -> Option<Self> {
+        match suffix {
+            "/tools/search" => Some(Self::Search),
+            "/tools/fetch" => Some(Self::Fetch),
+            _ => None,
+        }
     }
-    url.set_path("/v1/tools/search");
-    Some(url.into())
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Search => "/tools/search",
+            Self::Fetch => "/tools/fetch",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Search => "DeepSeek 原生搜索",
+            Self::Fetch => "DeepSeek 网页读取",
+        }
+    }
+
+    pub fn upstream_url(self, base: &str) -> Option<String> {
+        let mut url = reqwest::Url::parse(base).ok()?;
+        let supported_origin = matches!((self, url.host_str()),
+            (_, Some("kedaya.ai")) | (Self::Search, Some("api.deepseek.com")));
+        if url.scheme() != "https" || !supported_origin
+            || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+            || url.query().is_some() || url.fragment().is_some()
+            || !matches!(url.path().trim_end_matches('/'), "" | "/v1")
+        {
+            return None;
+        }
+        url.set_path(&format!("/v1{}", self.suffix()));
+        Some(url.into())
+    }
+
+    fn accepts_response(self, value: &Value) -> bool {
+        match self {
+            Self::Search => value.get("results").is_some_and(Value::is_array),
+            Self::Fetch => value.get("content").is_some_and(Value::is_string),
+        }
+    }
 }
 
 fn validate_converted_request(raw: &[u8], ingress: Protocol, upstream: Protocol) -> Result<(), CanonicalError> {
@@ -476,23 +520,23 @@ impl UpstreamDriver {
         decode_ctx: &DecodeContext,
     ) -> Result<NonStreamOutcome, CanonicalError> {
         let started = Instant::now();
-        if call.path_suffix.as_deref() == Some(NATIVE_SEARCH_SUFFIX) {
-            let url = native_search_url(&account.endpoint.base_url)
+        if let Some(tool) = call.path_suffix.as_deref().and_then(NativeWebTool::from_suffix) {
+            let url = tool.upstream_url(&account.endpoint.base_url)
                 .filter(|_| call.ingress == Protocol::OpenAiChat && call.upstream == Protocol::OpenAiChat
                     && call.execution_path == ExecutionPath::FastPath)
-                .ok_or_else(|| CanonicalError::capability_unsupported("渠道未开放 DeepSeek 原生搜索"))?;
+                .ok_or_else(|| CanonicalError::capability_unsupported(format!("渠道未开放{}", tool.label())))?;
             let resp = self.send_with_auth_retry_timeout(
                 account, (call.ingress, call.upstream), &url, call.raw_body, Vec::new(),
                 (Some(Duration::from_secs(30)), call.receipt_hook.as_ref()),
             ).await?;
             let rate_limits = parse_rate_limit_headers(resp.headers());
             let body = resp.bytes().await.map_err(|_| CanonicalError::new(
-                ErrorKind::StreamInterrupted, 502, "读取上游搜索结果失败",
+                ErrorKind::StreamInterrupted, 502, format!("读取上游{}结果失败", tool.label()),
             ))?;
             let valid = serde_json::from_slice::<Value>(&body).ok()
-                .is_some_and(|value| value.get("results").is_some_and(Value::is_array));
+                .is_some_and(|value| tool.accepts_response(&value));
             if !valid {
-                return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "上游未返回有效的搜索结果"));
+                return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, format!("上游未返回有效的{}结果", tool.label())));
             }
             let elapsed = started.elapsed().as_millis() as u64;
             return Ok(NonStreamOutcome {
@@ -786,11 +830,7 @@ impl UpstreamDriver {
         if account.public_only {
             crate::proxy::validate_public_url(url)?;
         }
-        let client = if account.public_only {
-            self.clients.client_for_public().await?
-        } else {
-            self.clients.client_for_oauth(&account.proxy).await?
-        };
+        let client = account.oauth_client(&self.clients).await?;
         let protocol = Protocol::OpenAiResponses;
         let body = self.apply_codex_service_tier(account, protocol, body).await;
         let (body, prompt_cache_key) = prepare_responses_body(url, ingress, protocol, body);

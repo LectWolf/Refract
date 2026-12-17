@@ -226,6 +226,7 @@ impl NetworkIdentity {
         &self,
         builder: reqwest::ClientBuilder,
         public_only: bool,
+        proxy: Option<reqwest::Proxy>,
     ) -> Result<reqwest::Client, CanonicalError> {
         let mut builder = builder
             .connect_timeout(Duration::from_secs(15))
@@ -257,6 +258,9 @@ impl NetworkIdentity {
                 .redirect(reqwest::redirect::Policy::none())
                 .dns_resolver(std::sync::Arc::new(crate::proxy::PublicDns));
         }
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy);
+        }
         builder.build().map_err(|error| {
             CanonicalError::new(
                 ErrorKind::Internal,
@@ -275,40 +279,39 @@ impl HttpClientPool {
         cfg: &AccountProxyConfig,
         identity: &NetworkIdentity,
     ) -> Result<reqwest::Client, CanonicalError> {
+        self.client_for_network_with_policy(cfg, identity, false).await
+    }
+
+    async fn client_for_network_with_policy(
+        &self,
+        cfg: &AccountProxyConfig,
+        identity: &NetworkIdentity,
+        public_only: bool,
+    ) -> Result<reqwest::Client, CanonicalError> {
         let proxy_url = self.resolve_proxy_url(cfg)?;
         let cache_key = format!(
-            "network:{}:{}",
+            "network:{public_only}:{}:{}",
             identity.cache_key(),
             proxy_url.as_deref().unwrap_or("__direct__"),
         );
         if let Some(existing) = self.cached_client(&cache_key).await {
             return Ok(existing);
         }
-        let mut builder = reqwest::Client::builder();
-        if let Some(url) = proxy_url {
-            let proxy = reqwest::Proxy::all(&url).map_err(|error| {
-                CanonicalError::bad_request(format!("invalid proxy URL '{url}': {error}"))
-            })?;
-            builder = builder.proxy(proxy);
-        }
-        let built = identity.build(builder, false)?;
+        let proxy = proxy_url.as_deref().map(reqwest::Proxy::all).transpose()
+            .map_err(|_| CanonicalError::bad_request("出站代理地址无效"))?;
+        let built = identity.build(reqwest::Client::builder(), public_only, proxy)?;
         self.store_client(cache_key, built.clone()).await;
         Ok(built)
     }
 
-    /// Same as [`Self::client_for_network`] but restricted to public addresses
-    /// (self-hosted accounts must not reach infrastructure over a customer proxy).
+    /// Direct self-account traffic uses public DNS. A proxy here must come from
+    /// an administrator-approved account configuration; redirects stay disabled.
     pub async fn client_for_public_network(
         &self,
+        cfg: &AccountProxyConfig,
         identity: &NetworkIdentity,
     ) -> Result<reqwest::Client, CanonicalError> {
-        let cache_key = format!("public:{}", identity.cache_key());
-        if let Some(existing) = self.cached_client(&cache_key).await {
-            return Ok(existing);
-        }
-        let built = identity.build(reqwest::Client::builder(), true)?;
-        self.store_client(cache_key, built.clone()).await;
-        Ok(built)
+        self.client_for_network_with_policy(cfg, identity, true).await
     }
 }
 

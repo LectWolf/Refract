@@ -375,7 +375,7 @@ impl RouterEngine {
                 404,
                 format!(
                     "分组「{}」未启用模型「{}」",
-                    group.slug, req.requested_model
+                    group.name, req.requested_model
                 ),
             ));
         }
@@ -386,7 +386,7 @@ impl RouterEngine {
                 404,
                 format!(
                     "分组「{}」未为模型「{}」开放 {} 端点",
-                    group.slug, req.requested_model, endpoint_kind.label()
+                    group.name, req.requested_model, endpoint_kind.label()
                 ),
             ));
         }
@@ -498,7 +498,7 @@ impl RouterEngine {
             503,
             format!(
                 "分组「{}」暂无可用的健康上游渠道，请检查渠道配置或状态",
-                group.slug
+                group.name
             ),
         ))
     }
@@ -732,6 +732,7 @@ mod tests {
             enabled: true,
             sort_order: 0,
             web_search_price_per_call_nano: None,
+            web_fetch_price_per_call_nano: None,
             model_routing: Default::default(),
             fallback_group_id: None,
             model_endpoints: Default::default(),

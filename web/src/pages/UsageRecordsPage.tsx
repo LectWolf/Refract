@@ -1,6 +1,6 @@
 import { PriceComparison } from '../components/PriceComparison';
 import { pageBounds } from '../lib/pagination';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, XAxis, YAxis } from 'recharts';
 import { ChartTooltip, ChartTooltipPanel } from '../components/ui/ChartTooltip';
@@ -24,6 +24,7 @@ import {
   Image as ImageIcon,
   Info,
   Layers,
+  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -149,6 +150,7 @@ function formatRequestModeLabel(item: UsageRecordItem): string {
   if (mode === 'image' || item.image_count > 0 || item.billing_type === 'image') return '生图';
   if (mode === 'compact') return '压缩';
   if (mode === 'native_search') return '原生搜索';
+  if (mode === 'native_fetch') return '网页读取';
   if (mode === 'sync') return '同步';
   return '流式';
 }
@@ -264,6 +266,7 @@ export function UsageRecordsPage({
   const [reportResult, setReportResult] = useState<{ group: string; report: UsageReportData } | null>(null);
   const report = reportResult?.group === groupFilter ? reportResult.report : null;
   const [loading, setLoading] = useState(true);
+  const [loadingRows, setLoadingRows] = useState(false);
   const [pageRows, setPageRows] = useState<{ key: string; items: UsageRecordItem[] } | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'errors' | 'ranking'>('details');
   const [selectedError, setSelectedError] = useState<UsageRecordItem | null>(null);
@@ -341,6 +344,23 @@ export function UsageRecordsPage({
     filters: typeof requestedFilters;
     params: Parameters<typeof getUsageReport>[0];
   } | null>(null);
+  const prepareQuery = useCallback(() => {
+    const { preset, appliedCustom, ...filters } = requestedFilters;
+    const bounds = preset === 'custom' && appliedCustom
+      ? {
+          start: new Date(`${appliedCustom.startDate}T00:00:00+08:00`),
+          end: new Date(`${appliedCustom.endDate}T23:59:59.999+08:00`),
+        }
+      : computePresetBounds(preset === 'custom' ? '24h' : preset);
+    setLoading(true);
+    setReadyQuery({ filters: requestedFilters, params: {
+      ...filters,
+      start: bounds.start.toISOString(),
+      end: bounds.end.toISOString(),
+      timezone_offset_minutes: USAGE_OFFSET_MINUTES,
+    } });
+  }, [requestedFilters]);
+
   useEffect(() => {
     setPage(1);
     setReportResult(null);
@@ -350,28 +370,13 @@ export function UsageRecordsPage({
     const typing = previous.userQuery !== userQuery
       || previous.apiKeyQuery !== apiKeyQuery || previous.accountQuery !== accountQuery;
     textFilters.current = { userQuery, apiKeyQuery, accountQuery };
-    const { preset, appliedCustom, ...filters } = requestedFilters;
-    const prepare = () => {
-      const bounds = preset === 'custom' && appliedCustom
-        ? {
-            start: new Date(`${appliedCustom.startDate}T00:00:00+08:00`),
-            end: new Date(`${appliedCustom.endDate}T23:59:59.999+08:00`),
-          }
-        : computePresetBounds(preset === 'custom' ? '24h' : preset);
-      setReadyQuery({ filters: requestedFilters, params: {
-        ...filters,
-        start: bounds.start.toISOString(),
-        end: bounds.end.toISOString(),
-        timezone_offset_minutes: USAGE_OFFSET_MINUTES,
-      } });
-    };
     if (!typing) {
-      prepare();
+      prepareQuery();
       return;
     }
-    const timer = window.setTimeout(prepare, 180);
+    const timer = window.setTimeout(prepareQuery, 180);
     return () => window.clearTimeout(timer);
-  }, [requestedFilters, userQuery, apiKeyQuery, accountQuery]);
+  }, [prepareQuery, userQuery, apiKeyQuery, accountQuery]);
 
   const currentQuery = readyQuery?.filters === requestedFilters ? readyQuery : null;
   useEffect(() => {
@@ -387,20 +392,23 @@ export function UsageRecordsPage({
   }, [currentQuery, onNotify]);
 
   const rowView = activeTab === 'ranking' ? null : activeTab;
-  const rowKey = currentQuery && rowView ? JSON.stringify([currentQuery.params, rowView, page, pageSize]) : null;
+  const rowKey = currentQuery && rowView ? JSON.stringify([currentQuery.filters, rowView, page, pageSize]) : null;
   useEffect(() => {
-    if (!currentQuery || !rowView || !rowKey) return;
+    if (!currentQuery || !rowView || !rowKey) {
+      setLoadingRows(false);
+      return;
+    }
     const controller = new AbortController();
-    setPageRows(null);
-    setSelectedError(null);
+    setLoadingRows(true);
     void getUsagePage(currentQuery.params, rowView, page, pageSize, controller.signal)
       .then((result) => { if (!controller.signal.aborted) setPageRows({ key: rowKey, items: result.items }); })
       .catch((error: Error) => {
         if (!controller.signal.aborted) {
-          setPageRows({ key: rowKey, items: [] });
+          setPageRows((previous) => previous?.key === rowKey ? previous : { key: rowKey, items: [] });
           onNotify(normalizeErrorMessage(error.message), 'error');
         }
-      });
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoadingRows(false); });
     return () => controller.abort();
   }, [currentQuery, rowView, rowKey, page, pageSize, onNotify]);
 
@@ -490,7 +498,8 @@ export function UsageRecordsPage({
   const totalRecords = activeTab === 'details' ? (summary?.detail_count ?? 0) : (summary?.error_count ?? 0);
   const { totalPages, safePage } = pageBounds(totalRecords, page, pageSize);
   const rowReady = rowKey !== null && pageRows?.key === rowKey;
-  const activeLoading = activeTab === 'ranking' ? loading : !rowReady;
+  const activeLoading = activeTab === 'ranking' ? loading && !report : !rowReady;
+  const refreshBusy = loading || loadingRows || !currentQuery;
   const pagedItems = rowReady ? pageRows.items : [];
 
   useEffect(() => {
@@ -555,18 +564,30 @@ export function UsageRecordsPage({
           </p>
         </div>
 
-        {isAdmin && (
-          <SegmentedControl
-            layoutId="usage-scope-seg"
-            size="sm"
-            value={scope}
-            onChange={(v) => setScope(v as 'self' | 'all')}
-            options={[
-              { value: 'all', label: '全站记录' },
-              { value: 'self', label: '仅自己' },
-            ]}
-          />
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <SegmentedControl
+              layoutId="usage-scope-seg"
+              size="sm"
+              value={scope}
+              onChange={(v) => setScope(v as 'self' | 'all')}
+              options={[
+                { value: 'all', label: '全站记录' },
+                { value: 'self', label: '仅自己' },
+              ]}
+            />
+          )}
+          <button
+            type="button"
+            onClick={prepareQuery}
+            disabled={refreshBusy}
+            aria-busy={refreshBusy}
+            className="btn-secondary inline-flex h-9 items-center px-3.5 text-xs leading-none"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshBusy ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
+            <span>刷新</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter Console Card matching Ref Images 2 & 3 */}
@@ -1070,6 +1091,8 @@ export function UsageRecordsPage({
                       const totalCache = item.cache_read_tokens + cacheWriteTotal;
                       const webSearchCalls = item.web_search_calls ?? 0;
                       const webSearchCostNano = item.web_search_cost_nano_cny ?? 0;
+                      const nativeWebRequest = item.request_mode === 'native_search' || item.request_mode === 'native_fetch';
+                      const webCallLabel = item.request_mode === 'native_fetch' ? '网页读取' : '联网搜索';
                       const hasUserOverride = item.user_multiplier_bps !== 10000;
                       const effectiveMulBps = hasUserOverride
                         ? item.user_multiplier_bps
@@ -1209,7 +1232,7 @@ export function UsageRecordsPage({
                                     {webSearchCalls > 0 && (
                                       <div className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400">
                                         <Globe className="h-3 w-3" />
-                                        <span>联网检索 {webSearchCalls} 次</span>
+                                        <span>{webCallLabel} {webSearchCalls} 次</span>
                                       </div>
                                     )}
                                   </div>
@@ -1265,7 +1288,7 @@ export function UsageRecordsPage({
                                 )}
                                 {webSearchCalls > 0 && (
                                   <div className="flex justify-between">
-                                    <span className="text-neutral-400">联网检索</span>
+                                    <span className="text-neutral-400">{webCallLabel}</span>
                                     <span className="font-mono-num text-emerald-500">
                                       {webSearchCalls} 次
                                     </span>
@@ -1308,7 +1331,7 @@ export function UsageRecordsPage({
                                 <div className="border-b border-neutral-200/80 pb-1 font-semibold dark:border-white/10">
                                   {item.is_self_account ? '自建账号直连免计费' : '计费计算方式'}
                                 </div>
-                                {!item.is_self_account && item.billing_type !== 'image' && (
+                                {!item.is_self_account && item.billing_type !== 'image' && !nativeWebRequest && (
                                   <div className="space-y-1 rounded-lg bg-neutral-100 px-2.5 py-1.5 dark:bg-white/5">
                                     {[
                                       { label: '输入单价', original: item.input_original_unit_price_per_m_nano_cny, actual: item.input_unit_price_per_m_nano_cny },
@@ -1321,32 +1344,31 @@ export function UsageRecordsPage({
                                     ))}
                                   </div>
                                 )}
-                                <div className="flex justify-between">
-                                  <span className="text-neutral-400">标准输入费</span>
-                                  <span className="font-mono-num">
-                                    {formatCny(item.input_cost_nano_cny, 6)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-neutral-400">缓存读 / 写费</span>
-                                  <span className="font-mono-num">
-                                    {formatCny(item.cache_read_cost_nano_cny, 6)} /{' '}
-                                    {formatCny(item.cache_write_cost_nano_cny, 6)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-neutral-400">输出 / 生图费</span>
-                                  <span className="font-mono-num">
-                                    {formatCny(item.output_cost_nano_cny + item.image_cost_nano_cny, 6)}
-                                  </span>
-                                </div>
+                                {!nativeWebRequest && (
+                                  <>
+                                    <div className="flex justify-between">
+                                      <span className="text-neutral-400">标准输入费</span>
+                                      <span className="font-mono-num">{formatCny(item.input_cost_nano_cny, 6)}</span>
+                                    </div>
+                                    <div className="flex justify-between">
+                                      <span className="text-neutral-400">缓存读 / 写费</span>
+                                      <span className="font-mono-num">
+                                        {formatCny(item.cache_read_cost_nano_cny, 6)} / {formatCny(item.cache_write_cost_nano_cny, 6)}
+                                      </span>
+                                    </div>
+                                    <div className="flex justify-between">
+                                      <span className="text-neutral-400">输出 / 生图费</span>
+                                      <span className="font-mono-num">{formatCny(item.output_cost_nano_cny + item.image_cost_nano_cny, 6)}</span>
+                                    </div>
+                                  </>
+                                )}
                                 {webSearchCalls > 0 && (
-                                  <div className="flex justify-between">
+                                  <div className="flex justify-between gap-3">
                                     <span className="text-neutral-400">
-                                      联网检索费 ({webSearchCalls} 次)
+                                      {webCallLabel}费
                                     </span>
                                     <span className="font-mono-num text-emerald-500">
-                                      {formatCny(webSearchCostNano, 6)}
+                                      {formatCny(webSearchCostNano / webSearchCalls, 6)} × {webSearchCalls} 次
                                     </span>
                                   </div>
                                 )}
@@ -1458,6 +1480,8 @@ export function UsageRecordsPage({
                     item.cache_read_tokens +
                     item.cache_write_5m_tokens +
                     item.cache_write_1h_tokens;
+                  const webCalls = item.web_search_calls ?? 0;
+                  const nativeWebRequest = item.request_mode === 'native_search' || item.request_mode === 'native_fetch';
                   return (
                     <div key={item.id} className="space-y-1.5 p-3.5 text-xs">
                       <div className="flex items-start justify-between gap-2">
@@ -1499,7 +1523,9 @@ export function UsageRecordsPage({
                             <span className="font-mono-num text-neutral-500 dark:text-neutral-400">
                               {item.image_count > 0
                                 ? `${item.image_count} 张图像`
-                                : `↓${item.uncached_input_tokens} ↑${item.output_tokens} · 缓存${formatCompactTokens(totalCache)}`}
+                                : nativeWebRequest && webCalls > 0
+                                  ? `${formatCny((item.web_search_cost_nano_cny ?? 0) / webCalls, 6)} × ${webCalls} 次`
+                                  : `↓${item.uncached_input_tokens} ↑${item.output_tokens} · 缓存${formatCompactTokens(totalCache)}`}
                             </span>
                           </div>
                         </div>

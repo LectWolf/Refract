@@ -14,12 +14,12 @@ use refract_ir::{
     CanonicalError, ErrorKind, ExecutionPath, FirstByteBarrier, ImageBillingDetail, ImageOperation, NormalizedUsage,
     Protocol, RequestMetrics, RetryDisposition,
 };
-use refract_router::{AccountRole, RouteDecision, RouteRequest};
+use refract_router::{AccountRole, GroupConfig, RouteDecision, RouteRequest};
 use refract_store::{
     ApiKeySnapshot, CostBreakdown, PricingMode, RequestChargeEvent, nano_to_cny_string,
-    pricing::classify_image_resolution_tier,
+    pricing::{WebCallPrice, classify_image_resolution_tier},
 };
-use refract_upstream::{StreamAuditReport, UpstreamCall, UpstreamRateLimitSnapshot};
+use refract_upstream::{NativeWebTool, StreamAuditReport, UpstreamCall, UpstreamRateLimitSnapshot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -28,6 +28,14 @@ use crate::{
     image_form::ImageForm,
     state::{AppState, ProtocolObservation, account_supports_group_model, group_billing_model, is_explicit_endpoint_rejection, resolve_group_channel_mapping},
 };
+
+fn group_web_call_price(group: Option<&GroupConfig>, tool: Option<NativeWebTool>) -> WebCallPrice {
+    let Some(group) = group else { return WebCallPrice::ModelDefault };
+    if tool == Some(NativeWebTool::Fetch) && let Some(price) = group.web_fetch_price_per_call_nano {
+        return WebCallPrice::Override(price);
+    }
+    group.web_search_price_per_call_nano.map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback)
+}
 
 async fn finish_stream_protocol_observation(
     observation: Option<ProtocolObservation>,
@@ -3106,7 +3114,7 @@ async fn execute_chat_request_inner(
     websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
 ) -> Response {
     let req_started = Instant::now();
-    let native_search = path_suffix.as_deref() == Some(refract_upstream::NATIVE_SEARCH_SUFFIX);
+    let native_web_tool = path_suffix.as_deref().and_then(NativeWebTool::from_suffix);
     let mut parsed = match serde_json::from_slice::<Value>(&raw_body) {
         Ok(value) => value,
         Err(error) => return error_to_http_response(
@@ -3127,12 +3135,11 @@ async fn execute_chat_request_inner(
         Err(e) => return error_to_http_response(&e, ingress),
     };
     let requested_tier = requested_tier.filter(|_| matches!(ingress, Protocol::OpenAiChat | Protocol::OpenAiResponses));
-    let request_mode = if native_search {
-        "native_search"
-    } else if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger {
-        "compact"
-    } else {
-        request_mode_from_json(Some(&parsed), stream)
+    let request_mode = match native_web_tool {
+        Some(NativeWebTool::Search) => "native_search",
+        Some(NativeWebTool::Fetch) => "native_fetch",
+        None if path_suffix.as_deref() == Some("/compact") || has_compaction_trigger => "compact",
+        None => request_mode_from_json(Some(&parsed), stream),
     }.to_owned();
     let reasoning_effort = reasoning_effort_from_json(&parsed);
     let signal = sticky_signal(client_headers, Some(&parsed), &model, sticky_key.as_deref());
@@ -3409,7 +3416,7 @@ async fn execute_chat_request_inner(
         original
     } else if key_snap.routing_mode == "auto_best_value" {
         match state
-            .select_best_value_group_for_request(key_snap.tenant_id, &model, ingress, native_search)
+            .select_best_value_group_for_request(key_snap.tenant_id, &model, ingress, native_web_tool)
             .await
         {
             Ok((gid, _slug, g_bps, u_bps)) => (gid, g_bps, u_bps),
@@ -3488,9 +3495,10 @@ async fn execute_chat_request_inner(
         );
     }
 
-    let is_zero_price = if native_search {
-        let configured_price = state.router.group(&billing_group).and_then(|group| group.web_search_price_per_call_nano);
-        catalog.calculate_cost_for_group_with_search(
+    let is_zero_price = if native_web_tool.is_some() {
+        let group = state.router.group(&billing_group);
+        let configured_price = group_web_call_price(group.as_ref(), native_web_tool);
+        catalog.calculate_cost_for_group_with_web_price(
             &billing_model, &NormalizedUsage { web_search_calls: 1, ..Default::default() },
             Some(&billing_group), configured_price, eff_group_bps, eff_user_bps,
         ).is_ok_and(|cost| cost.total_nano_cny == 0)
@@ -3588,8 +3596,10 @@ async fn execute_chat_request_inner(
             Ok(d) => d,
             Err(_) if failover.last_upstream_failure.is_some() => break,
             Err(e) => {
-                let final_err = if native_search && e.kind == ErrorKind::UpstreamUnavailable {
-                    CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "当前分组暂无支持 DeepSeek 原生搜索的可用渠道")
+                let final_err = if let Some(tool) = native_web_tool && e.kind == ErrorKind::UpstreamUnavailable {
+                    let group = state.router.group(&route_req.group_id);
+                    let name = group.map_or_else(|| "当前分组".to_string(), |group| format!("分组「{}」", group.name));
+                    CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, format!("{name}暂无支持{}的可用渠道", tool.label()))
                 } else if saw_model_unsupported {
                     CanonicalError::bad_request(format!(
                         "当前分组暂无支持模型 \"{model}\" 的可用渠道，请切换支持该模型的分组或密钥"
@@ -3633,7 +3643,7 @@ async fn execute_chat_request_inner(
             acc_conc_limit,
             grp_sys_prompt,
             acc_platform,
-            grp_search_price_nano,
+            grp_web_call_price,
             acc_pool_mode,
             acc_pool_retry_count,
             acc_pool_retry_codes,
@@ -3697,7 +3707,7 @@ async fn execute_chat_request_inner(
                 acc_rec.and_then(|a| a.concurrency_limit),
                 sys_prompt,
                 acc_rec.map(|a| a.platform.clone()).unwrap_or_default(),
-                grp_rec.and_then(|g| g.web_search_price_per_call_nano),
+                group_web_call_price(grp_rec, native_web_tool),
                 acc_rec.is_some_and(|a| a.pool_mode),
                 acc_rec.map(|a| a.pool_mode_retry_count).unwrap_or(3),
                 acc_rec
@@ -3769,14 +3779,14 @@ async fn execute_chat_request_inner(
         };
         let mut acc_conc_guard = Some(conc_guard);
 
-        if !native_search && required_account.is_none() && acc_intercept_warmup && is_warmup_request(&raw_body) {
+        if native_web_tool.is_none() && required_account.is_none() && acc_intercept_warmup && is_warmup_request(&raw_body) {
             drop(acc_conc_guard.take());
             RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             return synthetic_warmup_response(ingress, &model, stream, request_id);
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
-        let mut effective_body = if !native_search && upstream_model != model {
+        let mut effective_body = if native_web_tool.is_none() && upstream_model != model {
             rewrite_body_model(&raw_body, &upstream_model)
         } else {
             raw_body.clone()
@@ -3788,7 +3798,7 @@ async fn execute_chat_request_inner(
             effective_body =
                 refract_codec::gemini::clean_gemini_thought_signatures(&effective_body);
         }
-        if !native_search && let Some(sys_prompt) = &grp_sys_prompt {
+        if native_web_tool.is_none() && let Some(sys_prompt) = &grp_sys_prompt {
             effective_body = inject_system_prompt(&effective_body, ingress, sys_prompt);
         }
         let stateless_responses = decision.upstream_protocol == Protocol::OpenAiResponses
@@ -3843,7 +3853,7 @@ async fn execute_chat_request_inner(
                 model: upstream_model.clone(),
                 raw_body: effective_body.clone(),
                 extra_headers: account_forwarded_headers.clone(),
-                path_suffix: if native_search || decision.upstream_protocol == Protocol::OpenAiResponses {
+                path_suffix: if native_web_tool.is_some() || decision.upstream_protocol == Protocol::OpenAiResponses {
                     path_suffix.clone()
                 } else {
                     None
@@ -3927,14 +3937,14 @@ async fn execute_chat_request_inner(
                                     CostBreakdown::default()
                                 } else {
                                     catalog_c
-                                        .calculate_cost_for_group_with_search(
+                                        .calculate_cost_for_group_with_web_price(
                                             &billing_model_c,
                                             &usage_for_customer_billing(
                                                 &report.usage,
                                                 requested_tier,
                                             ),
                                             Some(&eff_group_str),
-                                            grp_search_price_nano,
+                                            grp_web_call_price,
                                             eff_group_bps,
                                             eff_user_bps,
                                         )
@@ -4043,11 +4053,11 @@ async fn execute_chat_request_inner(
                         };
                         let eff_group_str = eff_group_id.to_string();
                         let cost = catalog
-                            .calculate_cost_for_group_with_search(
+                            .calculate_cost_for_group_with_web_price(
                                 &billing_model,
                                 &usage_for_customer_billing(&outcome.usage, requested_tier),
                                 Some(&eff_group_str),
-                                grp_search_price_nano,
+                                grp_web_call_price,
                                 eff_group_bps,
                                 eff_user_bps,
                             )
@@ -4218,6 +4228,13 @@ async fn execute_chat_request_inner(
                         }
                     }
 
+                    if let Some(tool) = native_web_tool && matches!(err.http_status, 404 | 405 | 501) {
+                        let message = format!("渠道未提供{}", tool.label());
+                        failover.skip(&decision, format!("HTTP {} · {message}", err.http_status));
+                        let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
+                        failover.last_upstream_failure = Some((decision.clone(), unavailable, call_started.elapsed().as_millis() as u64));
+                        break;
+                    }
                     if acc_pool_mode && let Some(delay) = pool_retry_delay(
                         &err, &acc_pool_retry_codes, pool_retries_done, acc_pool_retry_count,
                     )
@@ -4227,12 +4244,6 @@ async fn execute_chat_request_inner(
                         continue;
                     }
 
-                    if native_search && matches!(err.http_status, 404 | 405 | 501) {
-                        let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "渠道未提供 DeepSeek 原生搜索");
-                        failover.last_upstream_failure = Some((decision.clone(), unavailable, call_started.elapsed().as_millis() as u64));
-                        failover.skip(&decision, format!("HTTP {} · 渠道未提供原生搜索", err.http_status));
-                        break;
-                    }
                     if upstream_model_unsupported(&err)
                         || (path_suffix.is_none() && upstream_websocket.is_none() && is_explicit_endpoint_rejection(&err))
                         || (path_suffix.as_deref() == Some("/compact")
@@ -5544,6 +5555,7 @@ mod tests {
             upstream_models: vec![],
             model_mapping: std::collections::BTreeMap::new(),
             proxy_id: None,
+            admin_managed_proxy: false,
             oauth_quota: None,
             enabled: true,
             owner_tenant_id: None,

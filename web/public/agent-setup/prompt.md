@@ -12,6 +12,7 @@
 
 - 请求 `GET BASE/v1/models`，使用 `Authorization: Bearer <API_KEY>`。从返回的 `data[].id` 读取这个密钥可用的模型 ID。这个操作只读取目录。
 - 对照本站 `/models` 的协议和价格。Codex 使用 Responses，Claude Code 使用 Messages，OpenCode 的 OpenAI 兼容配置通常使用 Chat Completions，Gemini CLI 使用 Gemini 原生接口。模型和分组必须开放相应协议。
+- DeepSeek 联网工具使用独立端点。搜索发送 `POST BASE/v1/tools/search` 和 `{"query":"DeepSeek","count":1}`，网页读取发送 `POST BASE/v1/tools/fetch` 和 `{"url":"https://example.com/"}`。使用同一 Bearer 密钥，确认当前分组有对应渠道并查看按次费用。详细字段见本站 `/docs?page=reference-native-search` 和 `/docs?page=reference-native-fetch`。
 - 遇到 `401`，检查密钥是否正确、已启用和未过期。遇到 `403` 或 `404`，检查分组、模型权限和路径。不要为排查问题自动更换密钥或切换到会产生不同费用的分组。
 
 ## 3. 配置所选客户端

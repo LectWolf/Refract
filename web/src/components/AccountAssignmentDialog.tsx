@@ -84,6 +84,7 @@ export function AccountAssignmentDialog({ row, onClose, onSaved }: Props) {
           <div className="space-y-2 rounded-xl border border-amber-500/25 bg-amber-500/6 p-3 text-xs">
             <p className="font-medium">转移影响</p>
             <p className="text-neutral-500 dark:text-neutral-400">渠道会移出平台调度池，渠道 ID、凭据和历史用量保留。</p>
+            {impact.keeps_proxy && <p>转移后继续使用当前出站代理，由管理员维护上游地址和代理。</p>}
             {impact.groups.map(group => (
               <div key={group.id} className="wrap-anywhere border-t border-amber-500/15 pt-2">
                 <p>{group.name}{group.bound ? ' · 解除绑定' : ''}</p>

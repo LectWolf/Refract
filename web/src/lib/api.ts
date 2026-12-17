@@ -686,6 +686,7 @@ export async function upsertGroup(payload: {
   visibility?: 'public' | 'exclusive';
   min_profit_margin_bps?: number;
   web_search_price_per_call_nano?: number | null;
+  web_fetch_price_per_call_nano?: number | null;
   model_mapping?: Record<string, string>;
   system_prompt_enabled?: boolean;
   system_prompt?: string;

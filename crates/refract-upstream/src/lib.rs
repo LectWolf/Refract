@@ -18,7 +18,7 @@ pub use auth::{
 pub use driver::{
     ByteChunkStream, NonStreamOutcome, StreamAuditReport, UpstreamAccountRuntime, UpstreamCall,
     UpstreamDriver, UpstreamRateLimitSnapshot, UpstreamStreamOutcome, map_http_error,
-    NATIVE_SEARCH_SUFFIX, native_search_url,
+    NativeWebTool,
 };
 pub use command_code::is_command_code_endpoint;
 pub use antigravity::{AntigravityContext, DeviceIdentity};

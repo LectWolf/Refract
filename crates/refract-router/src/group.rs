@@ -137,6 +137,9 @@ pub struct GroupConfig {
     /// Optional per-call web_search price override in nano-CNY (`Some(0)` = free, `None` = model/default).
     #[serde(default)]
     pub web_search_price_per_call_nano: Option<i64>,
+    /// Flat Fetch base price. Unset uses the effective search base price.
+    #[serde(default)]
+    pub web_fetch_price_per_call_nano: Option<i64>,
     /// Group-level model pattern -> ordered preferred account IDs (Layer 1 pinning).
     #[serde(default)]
     pub model_routing: BTreeMap<String, Vec<String>>,
@@ -176,6 +179,7 @@ mod tests {
             enabled: true,
             sort_order: 0,
             web_search_price_per_call_nano: None,
+            web_fetch_price_per_call_nano: None,
             model_routing: Default::default(),
             fallback_group_id: None,
             model_endpoints: policy
