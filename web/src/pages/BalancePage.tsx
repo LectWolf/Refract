@@ -42,7 +42,7 @@ import {
   redeemUserCode,
   updateUserBalanceAlert,
 } from '../lib/api';
-import { formatCnyShort, formatPercent } from '../lib/format';
+import { formatCny, formatCnyShort, formatPercent } from '../lib/format';
 import type {
   PaymentOrderRecord,
   UserAnalyticsData,
@@ -143,6 +143,11 @@ function ProviderBrandIcon({ type, size = 20 }: { type: string; size?: number })
 
 function billingKindMeta(kind: UserBillingRecord['kind']) {
   switch (kind) {
+    case 'compensation':
+      return {
+        label: '余额补偿',
+        cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+      };
     case 'redeem':
       return {
         label: '卡密兑换',
@@ -757,7 +762,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                         }`}
                       >
                         {positive ? '+' : ''}
-                        {formatCnyShort(rec.delta_nano_cny)}
+                        {rec.kind === 'compensation' ? formatCny(rec.delta_nano_cny, 6) : formatCnyShort(rec.delta_nano_cny)}
                       </td>
                       <td className="font-mono-num text-neutral-700 md:px-4 md:py-3 md:text-right dark:text-neutral-200">
                         <span className="mr-1 text-[11px] text-neutral-500 md:hidden">变动后余额</span>

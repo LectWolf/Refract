@@ -13916,6 +13916,8 @@ struct AdjustBalanceReq {
     delta_nano_cny: i64,
     reason: Option<String>,
     ref_id: Option<String>,
+    #[serde(default)]
+    compensation: bool,
 }
 
 async fn admin_adjust_tenant_balance(
@@ -13927,16 +13929,36 @@ async fn admin_adjust_tenant_balance(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
+    if req.compensation && (req.delta_nano_cny <= 0
+        || !req.ref_id.as_deref().is_some_and(|id| id.starts_with("compensation:") && id.len() <= 160)
+        || !req.reason.as_deref().is_some_and(|reason| !reason.trim().is_empty()))
+    {
+        return error_to_http_response(&CanonicalError::bad_request("补偿需要正数金额、说明和唯一编号"), Protocol::OpenAiChat);
+    }
     let ref_id = req
         .ref_id
         .unwrap_or_else(|| format!("admin:{}", Uuid::now_v7()));
     let reason = req.reason.unwrap_or_else(|| "admin_adjust".to_string());
 
-    let (bal, kind, tenant_email, tenant_username) = {
+    let bal = {
         let mut guard = state.records.write().await;
+        if req.compensation
+            && let Some(entry) = guard.balance_ledger.iter().find(|entry| entry.ref_id == ref_id)
+        {
+            if entry.tenant_id != id || entry.delta_nano_cny != req.delta_nano_cny
+                || entry.kind != "compensation" || entry.reason != reason
+            {
+                let error = CanonicalError::new(ErrorKind::BadRequest, 409, "补偿编号已被其他入账记录使用");
+                return error_to_http_response(&error, Protocol::OpenAiChat);
+            }
+            return Json(json!({
+                "tenant_id": id, "delta_nano_cny": entry.delta_nano_cny,
+                "balance_after_nano_cny": entry.balance_after_nano_cny, "ref_id": ref_id,
+            })).into_response();
+        }
         let Some(t) = guard.tenants.get_mut(&id) else {
             drop(guard);
-            if let Some(pg) = &state.pg {
+            if !req.compensation && let Some(pg) = &state.pg {
                 return match pg
                     .admin_adjust_balance(id, req.delta_nano_cny, &ref_id, &reason)
                     .await
@@ -13955,9 +13977,9 @@ async fn admin_adjust_tenant_balance(
         };
         t.adjust_balance(req.delta_nano_cny);
         let bal = t.balance_nano_cny;
-        let tenant_email = t.email.clone();
-        let tenant_username = t.username.clone();
-        let kind = if req.delta_nano_cny >= 0 {
+        let kind = if req.compensation {
+            "compensation".to_string()
+        } else if req.delta_nano_cny >= 0 {
             "recharge".to_string()
         } else {
             "refund".to_string()
@@ -13972,37 +13994,18 @@ async fn admin_adjust_tenant_balance(
             ref_id: ref_id.clone(),
             created_at: chrono::Utc::now(),
         });
-        if req.delta_nano_cny > 0 {
+        if !req.compensation && req.delta_nano_cny > 0 {
             credit_aff_commission_if_applicable(&mut guard, id, req.delta_nano_cny, &kind);
         }
-        (bal, kind, tenant_email, tenant_username)
+        bal
     };
-    if let Some(pg) = &state.pg {
+    if !req.compensation && let Some(pg) = &state.pg {
         let _ = pg
             .admin_adjust_balance(id, req.delta_nano_cny, &ref_id, &reason)
             .await;
     }
-    let site_for_mail = state.records.read().await.site_settings.clone();
     state.persist_site_state().await;
     state.cache.invalidate_all().await;
-    if req.delta_nano_cny > 0
-        && let Some(email) = tenant_email
-    {
-        let method = if kind == "recharge" {
-            "管理员充值"
-        } else {
-            "余额调整"
-        };
-        spawn_recharge_email_notification(
-            site_for_mail,
-            email,
-            tenant_username,
-            req.delta_nano_cny,
-            bal,
-            method,
-            ref_id.clone(),
-        );
-    }
     Json(json!({
         "tenant_id": id,
         "delta_nano_cny": req.delta_nano_cny,
@@ -20657,6 +20660,34 @@ mod tests {
                 assert!(tenant.balance_alert.pending_since.is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn balance_compensation_is_idempotent_and_separate_from_recharge() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let (tenant, record) = state.records.read().await.tenants.iter()
+            .next().map(|(id, record)| (*id, record.clone())).unwrap();
+        let before = record.balance_nano_cny;
+        let app = super::build_app(state.clone());
+        let request = |amount| Request::post(format!("/admin/tenants/{tenant}/adjust-balance"))
+            .header("Authorization", "Bearer adm-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::json!({
+                "compensation": true, "delta_nano_cny": amount, "reason": "缓存差额补偿",
+                "ref_id": "compensation:cache-fixture",
+            }).to_string())).unwrap();
+        for (amount, expected) in [(12345, StatusCode::OK), (12345, StatusCode::OK), (54321, StatusCode::CONFLICT)] {
+            let response = app.clone().oneshot(request(amount)).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let records = state.records.read().await;
+        assert_eq!(records.tenants[&tenant].balance_nano_cny, before + 12345);
+        assert_eq!(records.balance_ledger.len(), 1);
+        assert_eq!(records.balance_ledger[0].kind, "compensation");
+        assert!(records.aff_commissions.is_empty());
     }
 
     #[tokio::test]
