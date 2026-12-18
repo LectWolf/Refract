@@ -558,7 +558,7 @@ pub(crate) async fn create_account(State(state): State<AppState>, headers: Heade
         .api(
             "/v1/accounts",
             Method::POST,
-            Some(json!({"alias":"Refract 收款"})),
+            Some(json!({"alias":"Refract"})),
         )
         .await
     {
