@@ -2601,7 +2601,7 @@ pub async fn execute_chat_request(
 }
 
 struct SelfAccountFailure {
-    error: CanonicalError,
+    error: Box<CanonicalError>,
     account_id: Option<Uuid>,
     protocol: Protocol,
     path: ExecutionPath,
@@ -3207,7 +3207,7 @@ async fn try_self_accounts_chat(
                             call_started.elapsed().as_millis() as u64, Some(err.message.clone())).await;
                     }
                     last_err = Some(SelfAccountFailure {
-                        error: err,
+                        error: Box::new(err),
                         account_id: Uuid::parse_str(&acc.id).ok(),
                         protocol: upstream_protocol,
                         path: execution_path,
@@ -3573,11 +3573,11 @@ async fn execute_chat_request_inner(
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 let received_account_error = maybe_err.is_some();
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
-                    error: CanonicalError::new(
+                    error: Box::new(CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
                         503,
                         format!("未匹配到支持模型 \"{model}\" 的可用自建账号，请检查「我的账号」配置"),
-                    ),
+                    )),
                     account_id: None,
                     protocol: ingress,
                     path: ExecutionPath::FastPath,
@@ -3600,7 +3600,7 @@ async fn execute_chat_request_inner(
                     client_ip.as_deref(),
                 )
                 .await;
-                let visible = if received_account_error { upstream_client_error(&failure.error) } else { failure.error };
+                let visible = if received_account_error { upstream_client_error(&failure.error) } else { *failure.error };
                 return error_to_http_response(&visible, ingress);
             }
             Err(_) => {
@@ -4905,7 +4905,7 @@ async fn try_self_accounts_image(
                         call_started.elapsed().as_millis() as u64, Some(err.message.clone())).await;
                 }
                 last_err = Some(SelfAccountFailure {
-                    error: err,
+                    error: Box::new(err),
                     account_id: Uuid::parse_str(&acc.id).ok(),
                     protocol: upstream_protocol,
                     path: execution_path,
@@ -4970,11 +4970,11 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 trace.log(request_id, &key_snap, &model, ingress, "request_failed");
                 let received_account_error = maybe_err.is_some();
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
-                    error: CanonicalError::new(
+                    error: Box::new(CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
                         503,
                         format!("未匹配到支持生图模型 \"{model}\" 的可用自建账号"),
-                    ),
+                    )),
                     account_id: None,
                     protocol: ingress,
                     path: ExecutionPath::FastPath,
@@ -4997,7 +4997,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                     client_ip.as_deref(),
                 )
                 .await;
-                return Err(if received_account_error { upstream_client_error(&failure.error) } else { failure.error });
+                return Err(if received_account_error { upstream_client_error(&failure.error) } else { *failure.error });
             }
             Err(_) => trace.log(request_id, &key_snap, &model, ingress, "platform_fallback"),
         }
