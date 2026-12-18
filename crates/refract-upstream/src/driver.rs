@@ -1124,6 +1124,16 @@ impl UpstreamDriver {
                 hook.observe(&resp).await;
             }
             if resp.status().is_success() {
+                if resp.headers().get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|media| {
+                        let media = media.trim();
+                        media.eq_ignore_ascii_case("text/html") || media.eq_ignore_ascii_case("application/xhtml+xml")
+                    })
+                {
+                    return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "上游返回了异常响应，请稍后重试"));
+                }
                 if let Some(rl) = parse_rate_limit_headers(resp.headers())
                     && let Ok(mut guard) = self.last_rate_limits.lock()
                 {

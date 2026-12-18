@@ -20584,6 +20584,13 @@ mod tests {
         assert!(rejected.get("upstream_error_detail").is_none());
         let blocked = rows.iter().find(|row| row["status_code"] == 502).unwrap();
         assert!(blocked.get("user_error_original").is_none());
+        let html = super::RequestChargeEvent {
+            request_id: uuid::Uuid::now_v7(), status_code: 422,
+            upstream_error_message: Some("HTTP 422: &lt;html&gt;private origin&lt;/html&gt;".into()),
+            ..state.mem_logs.batches.lock().await.last().unwrap()[0].clone()
+        };
+        assert!(crate::pipeline::user_error_original(&html).is_none());
+        assert_eq!(crate::pipeline::sanitize_user_error(html.status_code, html.error_kind.as_deref(), html.upstream_error_message.as_deref()).0, "upstream");
 
         for uri in ["/api/channel-monitor", "/admin/channel-monitor?scope=self_accounts"] {
             let response = app.clone().oneshot(request("GET", uri, Body::empty())).await.unwrap();

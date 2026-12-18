@@ -1508,6 +1508,22 @@ fn is_proxy_block(lower: &str) -> bool {
     lower.contains("<html") || lower.contains("<!doctype html") || lower.contains("error code: 1010")
 }
 
+fn contains_html_error(text: &str) -> bool {
+    static HTML: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    HTML.get_or_init(|| regex::Regex::new(concat!(
+        r"(?i)(?:<|&lt;|&#0*60;|&#x0*3c;|\\u003c)\s*/?\s*",
+        r"(?:!doctype\s+html|html|head|body|title|meta|script|style|iframe|base|h[1-6]|div|p|pre|table|br)",
+        r"(?:\s|/|>|&gt;|&#0*62;|&#x0*3e;|\\u003e|$)",
+    )).expect("HTML error markers")).is_match(text)
+}
+
+const HTML_ERROR_MESSAGE: &str = "上游返回了异常响应，请稍后重试";
+
+fn filtered_html_error(error: &CanonicalError) -> CanonicalError {
+    CanonicalError::new(ErrorKind::UpstreamUnavailable, error.http_status, HTML_ERROR_MESSAGE)
+        .with_upstream_meta(None, None, error.retry_after_ms)
+}
+
 fn is_upstream_account_error(error: &CanonicalError) -> bool {
     if matches!(error.http_status, 401 | 402) {
         return true;
@@ -2153,6 +2169,9 @@ pub(crate) fn is_final_caller_error(error: &CanonicalError) -> bool {
 }
 
 fn sanitized_upstream_error(error: &CanonicalError) -> CanonicalError {
+    if contains_html_error(&error.message) {
+        return filtered_html_error(error);
+    }
     let mut visible = error.clone();
     let message = error.message.trim();
     visible.message = if message.is_empty() || message.starts_with('<') {
@@ -2171,6 +2190,9 @@ fn sanitized_upstream_error(error: &CanonicalError) -> CanonicalError {
 }
 
 pub(crate) fn upstream_client_error(error: &CanonicalError) -> CanonicalError {
+    if contains_html_error(&error.message) {
+        return filtered_html_error(error);
+    }
     if is_request_body_buffer_capacity_error(error) {
         return error.clone();
     }
@@ -2289,6 +2311,9 @@ pub(crate) fn user_error_original(event: &RequestChargeEvent) -> Option<Value> {
     let status = event.status_code;
     let kind = event.error_kind.as_deref();
     let message = event.upstream_error_message.as_deref()?.trim();
+    if contains_html_error(message) || event.upstream_error_detail.as_deref().is_some_and(contains_html_error) {
+        return None;
+    }
     let category = classify_channel_error(status, kind, Some(message));
     let parameter_error = message.to_ascii_lowercase().starts_with("unsupported value:");
     let actionable = ((matches!(status, 400 | 413 | 422)
@@ -2346,6 +2371,9 @@ pub fn sanitize_user_error(
     error_kind: Option<&str>,
     upstream_msg: Option<&str>,
 ) -> (&'static str, String) {
+    if upstream_msg.is_some_and(contains_html_error) {
+        return ("upstream", HTML_ERROR_MESSAGE.to_owned());
+    }
     if status_code == 499 || upstream_msg.is_some_and(|message| message.to_ascii_lowercase().contains("client cancel")) {
         return ("client_cancelled", "客户端已断开连接或取消生成".to_string());
     }
@@ -5488,6 +5516,8 @@ fn openai_error_fields(err: &CanonicalError, default_type: &str) -> Value {
 }
 
 pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Response {
+    let filtered = contains_html_error(&err.message).then(|| filtered_html_error(err));
+    let err = filtered.as_ref().unwrap_or(err);
     let status = StatusCode::from_u16(err.http_status).unwrap_or(StatusCode::BAD_GATEWAY);
     let code_snake = format!("{:?}", err.kind);
     let body = match ingress {
@@ -5797,6 +5827,26 @@ mod tests {
         let failure = std::str::from_utf8(frames[1].as_ref().unwrap()).unwrap();
         assert!(failure.contains("server_is_overloaded") && failure.contains("resp_1"));
         assert!(!failure.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn html_errors_are_filtered_from_direct_passthrough_and_streaming_replies() {
+        let wrapped = refract_upstream::map_http_error(400, r#"{"error":{"message":"proxy said: <HtMl><body>private origin</body></html>","type":"invalid_request_error"}}"#, None);
+        let page = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "HTTP 503: <!DOCTYPE html><title>private origin</title>");
+        for error in [upstream_client_error(&wrapped), sanitized_upstream_error(&wrapped), page] {
+            let status = error.http_status;
+            let response = error_to_http_response(&error, Protocol::OpenAiChat);
+            assert_eq!(response.status().as_u16(), status);
+            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["message"], HTML_ERROR_MESSAGE);
+        }
+        let stream = sanitize_sse_failure(Bytes::from_static(
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"prefix &lt;html&gt;private origin&lt;/html&gt;\"}}\n\n",
+        ), Protocol::OpenAiChat);
+        assert!(std::str::from_utf8(&stream).unwrap().contains(HTML_ERROR_MESSAGE));
+        assert!(!std::str::from_utf8(&stream).unwrap().contains("private origin"));
+        assert!(!contains_html_error("max_tokens must be < 4096"));
     }
 
     #[tokio::test]
