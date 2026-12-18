@@ -46,12 +46,13 @@ pub struct UpstreamErrorFields {
     pub message: Option<String>,
     pub code: Option<String>,
     pub error_type: Option<String>,
+    pub param: Option<String>,
 }
 
 pub fn upstream_error_fields(value: &Value) -> Option<UpstreamErrorFields> {
-    let error = value.get("error")?;
+    let error = value.get("error").or_else(|| (value["type"] == "error").then_some(value))?;
     if let Some(message) = error.as_str().map(str::trim).filter(|message| !message.is_empty()) {
-        return Some(UpstreamErrorFields { message: Some(message.to_owned()), code: None, error_type: None });
+        return Some(UpstreamErrorFields { message: Some(message.to_owned()), code: None, error_type: None, param: None });
     }
     let fields = error.as_object()?;
     Some(UpstreamErrorFields {
@@ -59,7 +60,8 @@ pub fn upstream_error_fields(value: &Value) -> Option<UpstreamErrorFields> {
         code: fields.get("code").and_then(|value| {
             value.as_str().map(str::to_owned).or_else(|| value.as_number().map(ToString::to_string))
         }),
-        error_type: fields.get("type").and_then(Value::as_str).map(str::to_owned),
+        error_type: fields.get("type").and_then(Value::as_str).filter(|value| *value != "error").map(str::to_owned),
+        param: fields.get("param").and_then(Value::as_str).map(str::to_owned),
     })
 }
 
@@ -74,8 +76,8 @@ pub fn is_context_limit_error(message: &str, code: Option<&str>) -> bool {
 }
 
 /// Parses an upstream JSON `{"error": {...}}` or non-standard gateway error payload if present.
-pub(crate) fn parse_json_error_payload(val: &Value) -> Option<CanonicalError> {
-    if let Some(UpstreamErrorFields { message, code, error_type: err_type }) = upstream_error_fields(val) {
+pub fn parse_json_error_payload(val: &Value) -> Option<CanonicalError> {
+    if let Some(UpstreamErrorFields { message, code, error_type: err_type, param }) = upstream_error_fields(val) {
         let message = message.unwrap_or_else(|| "upstream error".to_string());
         let msg_l = message.to_ascii_lowercase();
         let code_l = code.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -91,7 +93,7 @@ pub(crate) fn parse_json_error_payload(val: &Value) -> Option<CanonicalError> {
                 ErrorKind::UpstreamUnavailable
             }
             (Some("invalid_request_error"), _, _)
-            | (_, "context_length_exceeded" | "string_above_max_length" | "content_policy_violation" | "model_not_found" | "invalid_request_error", _) => {
+            | (_, "context_length_exceeded" | "string_above_max_length" | "content_policy_violation" | "model_not_found" | "invalid_request_error" | "unsupported_value", _) => {
                 ErrorKind::BadRequest
             }
             _ if is_context_limit_error(&message, code.as_deref()) => ErrorKind::BadRequest,
@@ -106,7 +108,7 @@ pub(crate) fn parse_json_error_payload(val: &Value) -> Option<CanonicalError> {
         };
 
         return Some(
-            CanonicalError::new(kind, status, message).with_upstream_meta(code, err_type, None),
+            CanonicalError::new(kind, status, message).with_upstream_meta(code, err_type, None).with_upstream_param(param),
         );
     }
 

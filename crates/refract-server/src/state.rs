@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
@@ -417,6 +417,8 @@ pub struct AccountAdminRecord {
     pub last_balance_checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_balance_error: Option<String>,
+    #[serde(default, skip_serializing_if = "BalanceAlertCycle::is_idle")]
+    pub(crate) balance_alert_cycle: BalanceAlertCycle,
     #[serde(skip)]
     pub openai_403_strikes: Vec<DateTime<Utc>>,
     pub runtime: AccountRuntimeDto,
@@ -580,6 +582,9 @@ pub(crate) fn is_explicit_endpoint_rejection(error: &CanonicalError) -> bool {
             "unsupported_endpoint" | "endpoint_not_supported" | "unsupported_protocol" | "protocol_not_supported")
     }) {
         return true;
+    }
+    if error.upstream_param.is_some() || error.upstream_code.as_deref().is_some_and(|code| code.eq_ignore_ascii_case("unsupported_value")) {
+        return false;
     }
     let message = error.message.to_ascii_lowercase();
     [
@@ -859,6 +864,8 @@ pub struct PaymentProviderInstance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentSettings {
     #[serde(default)]
+    pub(crate) wechat_listener: crate::wechat_payment::Settings,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub alipay_enabled: bool,
@@ -907,6 +914,7 @@ pub struct PaymentSettings {
 impl Default for PaymentSettings {
     fn default() -> Self {
         Self {
+            wechat_listener: Default::default(),
             enabled: false,
             alipay_enabled: false,
             alipay_app_id: String::new(),
@@ -1083,6 +1091,10 @@ pub struct SiteSettings {
     pub risk_control: RiskControlSettings,
     #[serde(default)]
     pub upstream_rate_probe: UpstreamRateProbeSettings,
+    #[serde(default)]
+    pub(crate) channel_balance_alert: ChannelBalanceAlertSettings,
+    #[serde(default)]
+    pub(crate) notification_admin_ids: BTreeSet<Uuid>,
     #[serde(default = "default_channel_cache_min_hit_pct")]
     pub channel_cache_min_hit_pct: u8,
     #[serde(default)]
@@ -1124,6 +1136,8 @@ impl Default for SiteSettings {
             rectifier: RectifierSettings::default(),
             risk_control: RiskControlSettings::default(),
             upstream_rate_probe: UpstreamRateProbeSettings::default(),
+            channel_balance_alert: ChannelBalanceAlertSettings::default(),
+            notification_admin_ids: BTreeSet::new(),
             channel_cache_min_hit_pct: default_channel_cache_min_hit_pct(),
             openai_codex_client_version: String::new(),
             openai_codex_client_version_synced: String::new(),
@@ -1246,6 +1260,8 @@ pub struct AdminSiteSettingsView {
     pub rectifier: RectifierSettings,
     pub risk_control: RiskControlSettings,
     pub upstream_rate_probe: UpstreamRateProbeSettings,
+    pub(crate) channel_balance_alert: ChannelBalanceAlertSettings,
+    pub(crate) notification_admin_ids: BTreeSet<Uuid>,
     pub channel_cache_min_hit_pct: u8,
     pub openai_codex_client_version: String,
     pub openai_codex_client_version_synced: String,
@@ -1314,6 +1330,8 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
             rectifier: s.rectifier.clone(),
             risk_control: s.risk_control.clone(),
             upstream_rate_probe: s.upstream_rate_probe.clone(),
+            channel_balance_alert: s.channel_balance_alert.clone(),
+            notification_admin_ids: s.notification_admin_ids.clone(),
             channel_cache_min_hit_pct: s.channel_cache_min_hit_pct,
             openai_codex_client_version: s.openai_codex_client_version.clone(),
             openai_codex_client_version_synced: s.openai_codex_client_version_synced.clone(),
@@ -1482,6 +1500,8 @@ pub struct PaymentOrderRecord {
     pub provider_type: String,
     pub amount_nano_cny: i64,
     pub amount_cny: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wechat_collection: Option<crate::wechat_payment::Collection>,
     /// "pending" | "paid" | "cancelled" | "expired" | "refunding" | "refunded" | "refund_failed"
     pub status: String,
     #[serde(default)]
@@ -1522,6 +1542,8 @@ struct SitePersistBlob {
     tenant_aff: HashMap<Uuid, (String, Option<Uuid>, i64, i64)>,
     #[serde(default)]
     payment_orders: Vec<PaymentOrderRecord>,
+    #[serde(default)]
+    wechat_payment: crate::wechat_payment::Journal,
     #[serde(default)]
     reward_wallets: HashMap<Uuid, crate::rewards::RewardWallet>,
     #[serde(default)]
@@ -1618,10 +1640,100 @@ pub struct TenantRecord {
 pub struct BalanceAlertSettings {
     pub enabled: bool,
     pub threshold_nano_cny: i64,
+    #[serde(flatten)]
+    pub(crate) cycle: BalanceAlertCycle,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct BalanceAlertCycle {
     #[serde(default)]
     pub(crate) pending_since: Option<DateTime<Utc>>,
     #[serde(default)]
     pub(crate) notified: bool,
+}
+
+impl BalanceAlertCycle {
+    fn is_idle(&self) -> bool {
+        self.pending_since.is_none() && !self.notified
+    }
+
+    pub(crate) fn observe(&mut self, below_threshold: bool, queue_if_low: bool) {
+        if !below_threshold {
+            *self = Self::default();
+        } else if queue_if_low && self.is_idle() {
+            self.pending_since = Some(Utc::now());
+        }
+    }
+
+    pub(crate) fn due(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.pending_since.filter(|since| !self.notified && *since <= now)
+    }
+
+    pub(crate) fn complete(&mut self, since: DateTime<Utc>, sent: bool) -> bool {
+        if self.pending_since != Some(since) {
+            return false;
+        }
+        self.notified = sent;
+        self.pending_since = (!sent).then(|| Utc::now() + chrono::Duration::minutes(5));
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ChannelBalanceAlertSettings {
+    pub enabled: bool,
+    pub threshold_nano_cny: i64,
+    pub usd_to_cny: f64,
+}
+
+impl Default for ChannelBalanceAlertSettings {
+    fn default() -> Self {
+        Self { enabled: true, threshold_nano_cny: 10 * NANO_PER_CNY, usd_to_cny: 6.7 }
+    }
+}
+
+impl ChannelBalanceAlertSettings {
+    pub(crate) fn balance_nano_cny(&self, account: &AccountAdminRecord) -> Option<i64> {
+        if account.owner_tenant_id.is_some() || !account.enabled || account.last_balance_error.is_some() {
+            return None;
+        }
+        let result = account.last_balance.as_ref().filter(|result| !result.unlimited)?;
+        let probe = account.balance_probe.as_ref();
+        let template = probe.and_then(|probe| probe.template.as_deref());
+        let remaining = if matches!(template, Some("sub2api" | "linksyncx"))
+            && (result.raw["mode"] == "quota_limited" || result.raw["subscription"].is_object())
+        {
+            // A wallet balance, when returned, is independent of Key and subscription limits.
+            let divisor = probe.map(|probe| probe.unit_divisor).filter(|divisor| *divisor != 0.0).unwrap_or(1.0);
+            refract_upstream::probe::extract_json_number(&result.raw, "balance").map(|balance| balance / divisor)
+        } else {
+            result.remaining
+        }.filter(|amount| amount.is_finite())?;
+        let currency = result.currency.as_deref()
+            .or_else(|| result.raw["currency"].as_str())
+            .or_else(|| result.raw["unit"].as_str())
+            .or_else(|| match template {
+                Some("deepseek") => result.raw["balance_infos"][0]["currency"].as_str(),
+                Some("kimi") => result.raw["data"]["currency"].as_str(),
+                _ => None,
+            })?;
+        let rate = match currency.trim().to_ascii_uppercase().as_str() {
+            "CNY" | "RMB" => 1.0,
+            "USD" => self.usd_to_cny,
+            _ => return None,
+        };
+        Some((remaining * rate * NANO_PER_CNY as f64).round() as i64)
+    }
+
+    pub(crate) fn observe(&self, account: &mut AccountAdminRecord) {
+        if !self.enabled {
+            account.balance_alert_cycle.pending_since = None;
+        }
+        if let Some(balance) = self.balance_nano_cny(account) {
+            account.balance_alert_cycle.observe(balance < self.threshold_nano_cny, self.enabled);
+        }
+    }
 }
 
 impl Default for BalanceAlertSettings {
@@ -1629,13 +1741,18 @@ impl Default for BalanceAlertSettings {
         Self {
             enabled: true,
             threshold_nano_cny: 5 * NANO_PER_CNY,
-            pending_since: None,
-            notified: false,
+            cycle: BalanceAlertCycle::default(),
         }
     }
 }
 
 impl TenantRecord {
+    pub(crate) fn admin_notification_email(&self) -> Option<&str> {
+        self.email.as_deref().map(str::trim).filter(|email| {
+            self.active && self.role == "admin" && crate::smtp::valid_smtp_recipient(email)
+        })
+    }
+
     pub(crate) fn adjust_balance(&mut self, delta: i64) {
         self.balance_nano_cny += delta;
         self.update_balance_alert(delta < 0);
@@ -1643,12 +1760,7 @@ impl TenantRecord {
 
     pub(crate) fn update_balance_alert(&mut self, queue_if_low: bool) {
         let alert = &mut self.balance_alert;
-        if !alert.enabled || self.balance_nano_cny >= alert.threshold_nano_cny {
-            alert.pending_since = None;
-            alert.notified = false;
-        } else if queue_if_low && !alert.notified && alert.pending_since.is_none() {
-            alert.pending_since = Some(Utc::now());
-        }
+        alert.cycle.observe(alert.enabled && self.balance_nano_cny < alert.threshold_nano_cny, queue_if_low);
     }
 }
 
@@ -1846,10 +1958,19 @@ pub struct LocalRuntimeRecords {
     pub aff_commissions: Vec<AffCommissionRecord>,
     pub aff_transfers: Vec<AffTransferRecord>,
     pub payment_orders: Vec<PaymentOrderRecord>,
+    pub(crate) wechat_payment: crate::wechat_payment::Journal,
     pub(crate) reward_wallets: HashMap<Uuid, crate::rewards::RewardWallet>,
     pub(crate) subscription_costs: Vec<crate::subscription_cost::SubscriptionCost>,
     pub(crate) subscription_cost_plans: HashMap<String, crate::subscription_cost::SubscriptionCostPlan>,
     pub error_passthrough_rules: Vec<ErrorPassthroughRule>,
+}
+
+impl LocalRuntimeRecords {
+    pub(crate) fn admin_notification_recipients(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.site_settings.notification_admin_ids.iter().filter_map(|id| {
+            Some((*id, self.tenants.get(id)?.admin_notification_email()?))
+        })
+    }
 }
 
 impl Default for LocalRuntimeRecords {
@@ -1878,6 +1999,7 @@ impl Default for LocalRuntimeRecords {
             aff_commissions: Vec::new(),
             aff_transfers: Vec::new(),
             payment_orders: Vec::new(),
+            wechat_payment: Default::default(),
             reward_wallets: HashMap::new(),
             subscription_costs: Vec::new(),
             subscription_cost_plans: HashMap::new(),
@@ -1918,6 +2040,7 @@ pub struct AppState {
     pub email_verify_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
     pub password_reset_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
     pub cancel_rate_windows: Arc<RwLock<HashMap<Uuid, VecDeque<Instant>>>>,
+    pub(crate) wechat: Arc<crate::wechat_payment::Runtime>,
     pub payment_rr_counter: Arc<std::sync::atomic::AtomicUsize>,
     pub panel_rate_windows: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
     pub cyber_blocked_sessions: Arc<RwLock<HashMap<String, CyberBlockedSession>>>,
@@ -2077,6 +2200,7 @@ impl AppState {
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
             password_reset_codes: Arc::new(RwLock::new(HashMap::new())),
             cancel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
+            wechat: Arc::new(crate::wechat_payment::Runtime::new(None)),
             payment_rr_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             panel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
             cyber_blocked_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -2210,12 +2334,17 @@ impl AppState {
 
         if let Some(blob) = loaded_blob {
             records.site_settings = blob.site_settings;
+            let legacy_recipients = std::mem::take(&mut records.site_settings.payment.wechat_listener.legacy_offline_alert_admin_ids);
+            if records.site_settings.notification_admin_ids.is_empty() {
+                records.site_settings.notification_admin_ids = legacy_recipients;
+            }
             records.site_settings.rewards.normalize();
             records.announcements = blob.announcements;
             records.aff_invites = blob.aff_invites;
             records.aff_commissions = blob.aff_commissions;
             records.aff_transfers = blob.aff_transfers;
             records.payment_orders = blob.payment_orders;
+            records.wechat_payment = blob.wechat_payment;
             records.reward_wallets = blob.reward_wallets;
             records.subscription_costs = blob.subscription_costs;
             records.subscription_cost_plans = blob.subscription_cost_plans;
@@ -2371,6 +2500,7 @@ impl AppState {
             managed_clash,
             admin_token: cfg.admin_token.clone(),
             web_dir: cfg.web_dir.clone(),
+            wechat: Arc::new(crate::wechat_payment::Runtime::new(site_state_path.as_deref())),
             site_state_path,
             site_persist_lock: Arc::new(Mutex::new(())),
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),
@@ -2396,8 +2526,12 @@ impl AppState {
     }
 
     pub async fn persist_site_state(&self) {
+        let _ = self.persist_site_state_checked().await;
+    }
+
+    pub(crate) async fn persist_site_state_checked(&self) -> bool {
         if self.pg.is_none() && self.site_state_path.is_none() {
-            return;
+            return true;
         }
         let _persist = self.site_persist_lock.lock().await;
         let account_credentials = self.creds.snapshot_all().await;
@@ -2437,6 +2571,7 @@ impl AppState {
             aff_transfers: guard.aff_transfers.clone(),
             tenant_aff,
             payment_orders: guard.payment_orders.clone(),
+            wechat_payment: guard.wechat_payment.clone(),
             reward_wallets: guard.reward_wallets.clone(),
             subscription_costs: guard.subscription_costs.clone(),
             subscription_cost_plans: guard.subscription_cost_plans.clone(),
@@ -2461,26 +2596,23 @@ impl AppState {
         };
         drop(guard);
 
-        if let Some(ref pg) = self.pg
-            && let Ok(val) = serde_json::to_value(&blob)
-        {
-            let _ = pg.save_runtime_state_json("runtime_v1", &val).await;
-        }
-        if let Some(ref path) = self.site_state_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        let pg_saved = if let Some(pg) = &self.pg {
+            match serde_json::to_value(&blob) {
+                Ok(value) => pg.save_runtime_state_json("runtime_v1", &value).await.is_ok(),
+                Err(_) => false,
             }
-            if let Ok(json_str) = serde_json::to_string_pretty(&blob) {
-                if path.is_file() {
-                    let bak_path = path.with_extension("json.bak");
-                    let _ = std::fs::copy(path, bak_path);
-                }
-                let tmp_path = path.with_extension("json.tmp");
-                if std::fs::write(&tmp_path, json_str).is_ok() {
-                    let _ = std::fs::rename(&tmp_path, path);
-                }
+        } else { true };
+        let file_saved = self.site_state_path.as_deref().is_none_or(|path| {
+            if let Some(parent) = path.parent()
+                && std::fs::create_dir_all(parent).is_err() { return false; }
+            let Ok(contents) = serde_json::to_string_pretty(&blob) else { return false; };
+            if path.is_file() {
+                let _ = std::fs::copy(path, path.with_extension("json.bak"));
             }
-        }
+            let temporary = path.with_extension("json.tmp");
+            std::fs::write(&temporary, contents).is_ok() && std::fs::rename(&temporary, path).is_ok()
+        });
+        if self.pg.is_some() { pg_saved } else { file_saved }
     }
 
     pub fn try_acquire_account_conc(&self, account_id: &str, limit: Option<u32>) -> bool {
@@ -4134,6 +4266,7 @@ mod tests {
                     blocked_betas: Vec::new(),
                     last_balance_checked_at: None,
                     last_balance_error: None,
+                    balance_alert_cycle: Default::default(),
                     openai_403_strikes: Vec::new(),
 
                     runtime: AccountRuntimeDto {
@@ -4198,6 +4331,7 @@ mod tests {
                     blocked_betas: Vec::new(),
                     last_balance_checked_at: None,
                     last_balance_error: None,
+                    balance_alert_cycle: Default::default(),
                     openai_403_strikes: Vec::new(),
 
                     runtime: AccountRuntimeDto {
@@ -4503,9 +4637,40 @@ mod tests {
         assert!(blob.site_settings.openai_codex_version_auto_sync_enabled);
         assert!(blob.site_settings.openai_codex_client_version.is_empty());
         assert!(blob.site_settings.openai_codex_client_version_synced.is_empty());
+        assert!(blob.site_settings.notification_admin_ids.is_empty());
         assert_eq!(
             effective_codex_client_version(&blob.site_settings),
             DEFAULT_CODEX_CLIENT_VERSION
         );
+    }
+
+    #[tokio::test]
+    async fn existing_wechat_recipients_become_shared_admin_recipients() {
+        let dir = std::env::temp_dir().join(format!("refract_notice_test_{}", Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let admin_id = Uuid::now_v7();
+        let legacy = serde_json::json!({"site_settings": {"payment": {"wechat_listener": {
+            "offline_alert_enabled": true, "offline_alert_admin_ids": [admin_id]
+        }}}});
+        let path = dir.join("site_state.json");
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let cfg = crate::ServerConfig {
+            database_url: None,
+            redis_url: None,
+            local_logs_path: Some(dir.join("usage_logs.json")),
+            ..crate::ServerConfig::from_env()
+        };
+        let state = AppState::from_config(&cfg).await.unwrap();
+        assert_eq!(state.records.read().await.site_settings.notification_admin_ids, BTreeSet::from([admin_id]));
+        state.records.write().await.site_settings.notification_admin_ids.clear();
+        assert!(state.persist_site_state_checked().await);
+        let reloaded = AppState::from_config(&cfg).await.unwrap();
+        assert!(reloaded.records.read().await.site_settings.notification_admin_ids.is_empty());
+        reloaded.shutdown_ledger().await;
+        state.shutdown_ledger().await;
+        let _ = std::fs::remove_file(dir.join("site_state.json"));
+        let _ = std::fs::remove_file(dir.join("site_state.json.bak"));
+        let _ = std::fs::remove_file(dir.join("usage_logs.json"));
+        let _ = std::fs::remove_dir(dir);
     }
 }

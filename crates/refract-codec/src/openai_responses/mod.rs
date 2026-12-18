@@ -1154,6 +1154,16 @@ impl StreamEncoder for OpenAiResponsesStreamEncoder {
                 } else {
                     self.response_id.clone()
                 };
+                let mut error = json!({
+                    "code": err.upstream_code.as_deref().unwrap_or("api_error"),
+                    "message": err.message,
+                });
+                if let Some(error_type) = &err.upstream_type {
+                    error["type"] = json!(error_type);
+                }
+                if let Some(param) = &err.upstream_param {
+                    error["param"] = json!(param);
+                }
                 let mut payload = Map::new();
                 payload.insert(
                     "response".to_string(),
@@ -1163,10 +1173,7 @@ impl StreamEncoder for OpenAiResponsesStreamEncoder {
                         "created_at": created_at,
                         "status": "failed",
                         "model": self.model,
-                        "error": {
-                            "code": err.upstream_code.clone().unwrap_or_else(|| "api_error".to_string()),
-                            "message": err.message,
-                        },
+                        "error": error,
                         "output": [],
                     }),
                 );

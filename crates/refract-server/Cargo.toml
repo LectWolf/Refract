@@ -23,6 +23,7 @@ refract-ir.workspace = true
 refract-router.workspace = true
 refract-store.workspace = true
 refract-upstream.workspace = true
+regex = "1"
 reqwest = { workspace = true, features = ["multipart"] }
 ring = "0.17"
 rsa.workspace = true

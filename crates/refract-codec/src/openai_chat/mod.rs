@@ -1118,13 +1118,16 @@ impl StreamEncoder for OpenAiChatStreamEncoder {
             }
             IrStreamEvent::KeepAlive => Ok(Bytes::from_static(b": ping\n\n")),
             IrStreamEvent::Error(err) => {
-                let payload = json!({
+                let mut payload = json!({
                     "error": {
                         "message": err.message,
                         "type": err.upstream_type.clone().unwrap_or_else(|| "api_error".to_string()),
                         "code": err.upstream_code,
                     }
                 });
+                if let Some(param) = &err.upstream_param {
+                    payload["error"]["param"] = json!(param);
+                }
                 let s = serde_json::to_string(&payload).unwrap_or_default();
                 Ok(Bytes::from(format!("data: {s}\n\n")))
             }

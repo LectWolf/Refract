@@ -1,6 +1,6 @@
 pub mod anthropic;
 pub(crate) mod common;
-pub use common::{UpstreamErrorFields, is_context_limit_error, upstream_error_fields};
+pub use common::{UpstreamErrorFields, is_context_limit_error, parse_json_error_payload, upstream_error_fields};
 pub mod gemini;
 pub mod image;
 pub mod openai_chat;

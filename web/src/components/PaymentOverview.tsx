@@ -20,7 +20,7 @@ export function paymentStatusLabel(status: string) {
 
 export function paymentMethodLabel(type: string) {
   if (type === 'alipay' || type === 'epay') return '支付宝';
-  if (type === 'wxpay' || type === 'wechat') return '微信支付';
+  if (type === 'wxpay' || type === 'wechat' || type === 'wechat_listener') return '微信支付';
   return type || '其他';
 }
 

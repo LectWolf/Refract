@@ -20,84 +20,46 @@ pub fn spawn_group_picker_cache_loop(state: AppState) {
     crate::group_cache::spawn_refresh(state);
 }
 
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BalanceAlertTarget {
+    Tenant(uuid::Uuid),
+    Channel(String),
+}
+
 pub fn spawn_low_balance_email_loop(state: AppState) {
     use futures_util::StreamExt;
-    use crate::smtp::{LOW_BALANCE_TEMPLATE, balance_email_amount};
 
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let (smtp, site_name, contact_text, mut pending) = {
+            let mut pending = {
                 let guard = state.records.read().await;
                 if guard.site_settings.smtp.host.trim().is_empty() {
                     continue;
                 }
-                let pending = guard.tenants.values().filter_map(|tenant| {
+                let now = Utc::now();
+                let users = guard.tenants.values().filter_map(|tenant| {
                     let alert = &tenant.balance_alert;
-                    let since = alert.pending_since?;
-                    let email = tenant.email.as_ref().filter(|email| email.contains('@'))?;
-                    (since <= Utc::now() && tenant.active && alert.enabled && !alert.notified
-                        && tenant.balance_nano_cny < alert.threshold_nano_cny)
-                        .then(|| (since, tenant.id, email.clone(), tenant.username.clone(),
-                            alert.threshold_nano_cny))
-                }).collect::<Vec<_>>();
-                if pending.is_empty() {
-                    continue;
-                }
-                (guard.site_settings.smtp.clone(), guard.site_settings.site_name.clone(),
-                    guard.site_settings.contact_text.clone(), pending)
+                    let since = alert.cycle.due(now)?;
+                    (tenant.active && tenant.email.as_deref().is_some_and(crate::smtp::valid_smtp_recipient)
+                        && alert.enabled && tenant.balance_nano_cny < alert.threshold_nano_cny)
+                        .then_some((since, BalanceAlertTarget::Tenant(tenant.id)))
+                });
+                let alert = &guard.site_settings.channel_balance_alert;
+                let has_admin_recipient = guard.admin_notification_recipients().next().is_some();
+                let channels = guard.accounts.values().filter_map(|account| {
+                    let since = account.balance_alert_cycle.due(now)?;
+                    (alert.enabled && has_admin_recipient
+                        && alert.balance_nano_cny(account).is_some_and(|balance| balance < alert.threshold_nano_cny))
+                        .then(|| (since, BalanceAlertTarget::Channel(account.id.clone())))
+                });
+                users.chain(channels).collect::<Vec<_>>()
             };
-            pending.sort_unstable_by_key(|(since, id, ..)| (*since, *id));
+            pending.sort_unstable();
             let results = futures_util::stream::iter(pending.into_iter().take(24))
-                .map(|(since, id, email, username, threshold)| {
-                    let state = &state;
-                    let smtp = &smtp;
-                    let site_name = &site_name;
-                    let contact_text = &contact_text;
-                    async move {
-                        let balance = {
-                            let guard = state.records.read().await;
-                            let Some(tenant) = guard.tenants.get(&id).filter(|tenant| {
-                                tenant.active && tenant.email.as_ref() == Some(&email)
-                                    && tenant.balance_alert.enabled
-                                    && tenant.balance_alert.pending_since == Some(since)
-                                    && tenant.balance_alert.threshold_nano_cny == threshold
-                                    && tenant.balance_nano_cny < threshold
-                            }) else {
-                                return false;
-                            };
-                            tenant.balance_nano_cny
-                        };
-                        let balance = balance_email_amount(balance);
-                        let threshold_cny = balance_email_amount(threshold);
-                        let vars = [
-                            ("site_name", site_name.as_str()),
-                            ("username", username.as_str()),
-                            ("balance", balance.as_str()),
-                            ("threshold", threshold_cny.as_str()),
-                            ("contact_text", contact_text.as_str()),
-                        ];
-                        let (subject, html) = crate::smtp::render_configured_email(smtp, LOW_BALANCE_TEMPLATE, None, &vars);
-                        let sent = crate::smtp::send_smtp_html_email(smtp, &email, &subject, &html).await.is_ok();
-                        if !sent {
-                            warn!(tenant_id = %id, "Failed to send low balance reminder");
-                        }
-                        let mut guard = state.records.write().await;
-                        if let Some(tenant) = guard.tenants.get_mut(&id)
-                            && tenant.balance_alert.pending_since == Some(since)
-                            && tenant.balance_alert.threshold_nano_cny == threshold
-                            && tenant.email.as_ref() == Some(&email)
-                        {
-                            tenant.balance_alert.notified = sent;
-                            tenant.balance_alert.pending_since =
-                                (!sent).then(|| Utc::now() + chrono::Duration::minutes(5));
-                            return true;
-                        }
-                        false
-                    }
-                })
+                .map(|(since, target)| send_balance_alert(&state, since, target))
                 .buffer_unordered(4)
                 .collect::<Vec<_>>()
                 .await;
@@ -106,6 +68,73 @@ pub fn spawn_low_balance_email_loop(state: AppState) {
             }
         }
     });
+}
+
+async fn send_balance_alert(state: &AppState, since: DateTime<Utc>, target: BalanceAlertTarget) -> bool {
+    use crate::smtp::{CHANNEL_LOW_BALANCE_TEMPLATE, LOW_BALANCE_TEMPLATE, balance_email_amount};
+
+    let (smtp, recipients, subject, html, threshold) = {
+        let guard = state.records.read().await;
+        let site = &guard.site_settings;
+        if site.smtp.host.trim().is_empty() {
+            return false;
+        }
+        let (template, label, balance, threshold, recipients) = match &target {
+            BalanceAlertTarget::Tenant(id) => {
+                let Some(tenant) = guard.tenants.get(id).filter(|tenant| tenant.active) else {
+                    return false;
+                };
+                let alert = &tenant.balance_alert;
+                if !alert.enabled || alert.cycle.due(Utc::now()) != Some(since) || tenant.balance_nano_cny >= alert.threshold_nano_cny {
+                    return false;
+                }
+                let Some(email) = tenant.email.as_deref().filter(|email| crate::smtp::valid_smtp_recipient(email)) else {
+                    return false;
+                };
+                (LOW_BALANCE_TEMPLATE, ("username", tenant.username.as_str()), tenant.balance_nano_cny,
+                    alert.threshold_nano_cny, vec![email.to_owned()])
+            }
+            BalanceAlertTarget::Channel(id) => {
+                let alert = &site.channel_balance_alert;
+                let Some(account) = guard.accounts.get(id).filter(|account| account.balance_alert_cycle.due(Utc::now()) == Some(since)) else {
+                    return false;
+                };
+                let Some(balance) = alert.balance_nano_cny(account).filter(|balance| alert.enabled && *balance < alert.threshold_nano_cny) else {
+                    return false;
+                };
+                let mut emails: Vec<_> = guard.admin_notification_recipients().map(|(_, email)| email.to_owned()).collect();
+                emails.sort_unstable();
+                emails.dedup();
+                if emails.is_empty() {
+                    return false;
+                }
+                (CHANNEL_LOW_BALANCE_TEMPLATE, ("channel_name", account.name.as_str()), balance,
+                    alert.threshold_nano_cny, emails)
+            }
+        };
+        let (subject, html) = crate::smtp::render_configured_email(&site.smtp, template, None, &[
+            ("site_name", site.site_name.as_str()),
+            ("contact_text", site.contact_text.as_str()),
+            ("balance", &balance_email_amount(balance)),
+            ("threshold", &balance_email_amount(threshold)),
+            label,
+        ]);
+        (site.smtp.clone(), recipients, subject, html, threshold)
+    };
+    let emails: Vec<_> = recipients.iter().map(String::as_str).collect();
+    let sent = crate::smtp::send_smtp_html_email_to_recipients(&smtp, &emails, &subject, &html).await.is_ok();
+    if !sent {
+        warn!(?target, "Failed to send low balance reminder");
+    }
+    let mut guard = state.records.write().await;
+    let cycle = match &target {
+        BalanceAlertTarget::Tenant(id) => guard.tenants.get_mut(id)
+            .filter(|tenant| tenant.balance_alert.threshold_nano_cny == threshold
+                && tenant.email.as_ref() == recipients.first())
+            .map(|tenant| &mut tenant.balance_alert.cycle),
+        BalanceAlertTarget::Channel(id) => guard.accounts.get_mut(id).map(|account| &mut account.balance_alert_cycle),
+    };
+    cycle.is_some_and(|cycle| cycle.complete(since, sent))
 }
 
 /// Refreshes OAuth tokens ahead of expiry so a request never starts inside the
@@ -610,46 +639,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    async fn receive_test_balance_email(listener: tokio::net::TcpListener, recipients: &[&str]) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut smtp = BufReader::new(socket);
+        smtp.get_mut().write_all(b"220 local SMTP\r\n").await.unwrap();
+        let mut commands = vec![
+            ("EHLO ".to_string(), "250 local SMTP\r\n"),
+            ("MAIL FROM:<sender@example.com>".to_string(), "250 OK\r\n"),
+        ];
+        commands.extend(recipients.iter().map(|email| (format!("RCPT TO:<{email}>"), "250 OK\r\n")));
+        commands.push(("DATA".to_string(), "354 Send data\r\n"));
+        for (prefix, response) in commands {
+            let mut line = String::new();
+            smtp.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&prefix), "{line}");
+            smtp.get_mut().write_all(response.as_bytes()).await.unwrap();
+        }
+        let mut message = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(smtp.read_line(&mut line).await.unwrap(), 0);
+            if line == ".\r\n" {
+                break;
+            }
+            message.push_str(&line);
+        }
+        smtp.get_mut().write_all(b"250 Message queued\r\n").await.unwrap();
+        let mut quit = String::new();
+        smtp.read_line(&mut quit).await.unwrap();
+        smtp.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+        let (_, body) = message.split_once("\r\n\r\n").unwrap();
+        let decoded = STANDARD.decode(body.lines().collect::<String>()).unwrap();
+        String::from_utf8(decoded).unwrap()
+    }
+
     #[tokio::test]
     async fn low_balance_reminder_sends_to_account_email() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         use refract_store::NANO_PER_CNY;
-        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::TcpListener};
+        use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mail = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut smtp = BufReader::new(socket);
-            smtp.get_mut().write_all(b"220 local SMTP\r\n").await.unwrap();
-            for (prefix, response) in [
-                ("EHLO ", "250 local SMTP\r\n"),
-                ("MAIL FROM:<sender@example.com>", "250 OK\r\n"),
-                ("RCPT TO:<recipient@example.com>", "250 OK\r\n"),
-                ("DATA", "354 Send data\r\n"),
-            ] {
-                let mut line = String::new();
-                smtp.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with(prefix), "{line}");
-                smtp.get_mut().write_all(response.as_bytes()).await.unwrap();
-            }
-            let mut message = String::new();
-            loop {
-                let mut line = String::new();
-                assert_ne!(smtp.read_line(&mut line).await.unwrap(), 0);
-                if line == ".\r\n" {
-                    break;
-                }
-                message.push_str(&line);
-            }
-            smtp.get_mut().write_all(b"250 Message queued\r\n").await.unwrap();
-            let mut quit = String::new();
-            smtp.read_line(&mut quit).await.unwrap();
-            smtp.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
-            let (_, body) = message.split_once("\r\n\r\n").unwrap();
-            let decoded = STANDARD.decode(body.lines().collect::<String>()).unwrap();
-            String::from_utf8(decoded).unwrap()
-        });
+        let mail = tokio::spawn(receive_test_balance_email(listener, &["recipient@example.com"]));
 
         let state = AppState::new_local("adm");
         let tenant_id = {
@@ -671,12 +705,99 @@ mod tests {
         assert!(body.contains("提醒金额") && body.contains("¥5.00</td>"), "{body}");
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if state.records.read().await.tenants[&tenant_id].balance_alert.notified {
+                if state.records.read().await.tenants[&tenant_id].balance_alert.cycle.notified {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn channel_balance_alert_uses_probe_and_sends_once_per_low_balance_period() {
+        use axum::{Json, Router, body::Body, http::{Request, StatusCode}, routing::get};
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", upstream.local_addr().unwrap());
+        let probe_server = tokio::spawn(async move {
+            axum::serve(upstream, Router::new().route("/v1/usage", get(|| async {
+                Json(json!({"mode": "unrestricted", "remaining": 0.5, "unit": "USD"}))
+            }))).await.unwrap();
+        });
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = AppState::new_local("adm");
+        let (group_id, admin_id, user_id) = {
+            let mut guard = state.records.write().await;
+            let smtp = &mut guard.site_settings.smtp;
+            smtp.host = "127.0.0.1".into();
+            smtp.port = smtp_listener.local_addr().unwrap().port();
+            smtp.from_email = "sender@example.com".into();
+            smtp.tls_mode = "none".into();
+            let admin = guard.tenants.values_mut().next().unwrap();
+            admin.email = Some("admin@example.com".into());
+            let admin_id = admin.id;
+            let mut user_id = None;
+            for (email, role) in [("second@example.com", "admin"), ("user@example.com", "user")] {
+                let mut tenant = guard.tenants.values().next().unwrap().clone();
+                tenant.id = uuid::Uuid::now_v7();
+                tenant.email = Some(email.into());
+                tenant.role = role.into();
+                if role == "user" {
+                    user_id = Some(tenant.id);
+                }
+                guard.tenants.insert(tenant.id, tenant);
+            }
+            (guard.groups[0].id.clone(), admin_id, user_id.unwrap())
+        };
+        let app = crate::routes::build_app(state.clone());
+        let request_settings = |id| Request::put("/admin/settings/general")
+            .header("Authorization", "Bearer adm")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"notification_admin_ids": [id],
+                "channel_balance_alert": {"enabled": true, "threshold_nano_cny": 5 * refract_store::NANO_PER_CNY, "usd_to_cny": 6.7}
+            }).to_string())).unwrap();
+        assert_eq!(app.clone().oneshot(request_settings(user_id)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let response = app.clone().oneshot(Request::post("/admin/accounts")
+            .header("Authorization", "Bearer adm")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "group_id": group_id, "name": "A < B", "role": "primary", "priority": 10,
+                "base_url": url, "credential": {"kind": "api_key", "key": "fixture"},
+                "balance_probe": refract_upstream::probe::balance_probe_preset("sub2api"),
+            }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = state.records.read().await.accounts.values().find(|account| account.name == "A < B").unwrap().id.clone();
+        crate::routes::probe_single_account_balance(&state, &id, None).await.unwrap();
+        probe_server.abort();
+        let since = state.records.read().await.accounts[&id].balance_alert_cycle.due(Utc::now()).unwrap();
+
+        assert!(!send_balance_alert(&state, since, BalanceAlertTarget::Channel(id.clone())).await);
+        assert_eq!(app.oneshot(request_settings(admin_id)).await.unwrap().status(), StatusCode::OK);
+        let mail = tokio::spawn(receive_test_balance_email(smtp_listener, &["admin@example.com"]));
+        assert!(send_balance_alert(&state, since, BalanceAlertTarget::Channel(id.clone())).await);
+        let html = tokio::time::timeout(Duration::from_secs(3), mail).await.unwrap().unwrap();
+        assert!(html.contains("A &lt; B") && html.contains("¥3.35") && html.contains("¥5.00"));
+
+        let mut guard = state.records.write().await;
+        let settings = guard.site_settings.channel_balance_alert.clone();
+        let account = guard.accounts.get_mut(&id).unwrap();
+        assert!(account.balance_alert_cycle.notified);
+        account.last_balance.as_mut().unwrap().remaining = None;
+        settings.observe(account);
+        assert!(account.balance_alert_cycle.notified);
+        account.last_balance.as_mut().unwrap().remaining = Some(0.0);
+        settings.observe(account);
+        assert!(account.balance_alert_cycle.due(Utc::now()).is_none());
+        let balance = account.last_balance.as_mut().unwrap();
+        balance.currency = Some("CNY".into());
+        balance.remaining = Some(5.0);
+        settings.observe(account);
+        assert!(!account.balance_alert_cycle.notified);
+        account.last_balance.as_mut().unwrap().remaining = Some(0.0);
+        settings.observe(account);
+        assert!(account.balance_alert_cycle.due(Utc::now()).is_some());
     }
 
     #[test]
@@ -693,5 +814,42 @@ mod tests {
             latest_codex_stable_release_version(&releases).as_deref(),
             Some("0.176.1")
         );
+    }
+
+    #[tokio::test]
+    async fn wechat_offline_reminder_only_reaches_selected_admin_once() {
+        use crate::wechat_payment::notify_offline;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = AppState::new_local("adm");
+        let (settings, selected_id) = {
+            let mut guard = state.records.write().await;
+            let mut other = guard.tenants.values().next().unwrap().clone();
+            other.id = uuid::Uuid::now_v7();
+            other.email = Some("other@example.com".into());
+            let selected = guard.tenants.values_mut().next().unwrap();
+            selected.email = Some("recipient@example.com".into());
+            let selected_id = selected.id;
+            guard.tenants.insert(other.id, other);
+            let site = &mut guard.site_settings;
+            site.smtp.host = "127.0.0.1".into();
+            site.smtp.port = listener.local_addr().unwrap().port();
+            site.smtp.from_email = "sender@example.com".into();
+            site.smtp.tls_mode = "none".into();
+            site.payment.enabled = true;
+            site.notification_admin_ids.insert(selected_id);
+            let settings = &mut site.payment.wechat_listener;
+            settings.enabled = true;
+            settings.account_id = "account".into();
+            settings.offline_alert_enabled = true;
+            (settings.clone(), selected_id)
+        };
+        let mail = tokio::spawn(receive_test_balance_email(listener, &["recipient@example.com"]));
+        notify_offline(&state, &settings).await;
+        let html = tokio::time::timeout(Duration::from_secs(3), mail).await.unwrap().unwrap();
+        assert!(html.contains("微信收款监听不可用") && html.contains("重新扫码登录"));
+        notify_offline(&state, &settings).await;
+        assert_eq!(state.records.read().await.wechat_payment.offline_notified["account"], [selected_id].into_iter().collect());
     }
 }

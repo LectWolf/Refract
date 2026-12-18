@@ -1413,6 +1413,40 @@ export interface EmailPreviewInput {
   contact_text?: string;
 }
 
+const WECHAT_PAYMENT_SETTINGS = '/admin/settings/wechat-payment';
+
+export function getWechatPaymentSettings() {
+  return apiFetch<import('./types').WechatPaymentStatus>(WECHAT_PAYMENT_SETTINGS);
+}
+
+export function saveWechatPaymentSettings(settings: import('./types').WechatPaymentSettings) {
+  return apiFetch<import('./types').WechatPaymentSettings>(WECHAT_PAYMENT_SETTINGS, { method: 'PUT', body: JSON.stringify(settings) });
+}
+
+export function installWechatPaymentRuntime() {
+  return apiFetch<{ installed: boolean }>(WECHAT_PAYMENT_SETTINGS + '/install', { method: 'POST' });
+}
+
+export function createWechatPaymentAccount() {
+  return apiFetch<{ id: string }>(WECHAT_PAYMENT_SETTINGS + '/accounts', { method: 'POST' });
+}
+
+function wechatPaymentLoginPath(account: string) {
+  return WECHAT_PAYMENT_SETTINGS + '/accounts/' + encodeURIComponent(account) + '/login';
+}
+
+export function startWechatPaymentLogin(account: string) {
+  return apiFetch<{ id: string }>(wechatPaymentLoginPath(account), { method: 'POST' });
+}
+
+export function getWechatPaymentLogin(account: string, attempt: string, signal?: AbortSignal) {
+  return apiFetch<{ state: string; image: string | null; pending: boolean }>(wechatPaymentLoginPath(account) + '/' + encodeURIComponent(attempt), { signal });
+}
+
+export function getWechatPaymentAvailability(signal?: AbortSignal) {
+  return apiFetch<{ available: boolean }>('/api/payments/wechat-status', { signal }, 'user');
+}
+
 export function previewEmail(payload: EmailPreviewInput, signal: AbortSignal) {
   return apiFetch<{ subject: string; html: string }>('/admin/settings/preview-email', {
     method: 'POST', body: JSON.stringify(payload), signal,

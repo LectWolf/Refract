@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -235,6 +235,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/channel-monitor", get(legacy_channel_monitor))
         .route("/api/monitor/groups", get(user_group_status_monitor))
         .route("/api/payments/orders", post(user_create_payment_order))
+        .route("/api/payments/wechat-status", get(user_wechat_payment_status))
         .route(
             "/api/payments/orders/{out_trade_no}",
             get(user_get_payment_order),
@@ -374,6 +375,11 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/admin/settings/test-email", post(admin_test_smtp_email))
         .route("/admin/settings/preview-email", post(admin_preview_smtp_email))
+        .route("/admin/settings/wechat-payment", get(crate::wechat_payment::status).put(crate::wechat_payment::save))
+        .route("/admin/settings/wechat-payment/install", post(crate::wechat_payment::install))
+        .route("/admin/settings/wechat-payment/accounts", post(crate::wechat_payment::create_account))
+        .route("/admin/settings/wechat-payment/accounts/{account}/login", post(crate::wechat_payment::start_login))
+        .route("/admin/settings/wechat-payment/accounts/{account}/login/{attempt}", get(crate::wechat_payment::login_status))
         .route(
             "/admin/settings/upstream-probe-status",
             get(admin_get_upstream_probe_status),
@@ -3009,7 +3015,7 @@ async fn handle_openai_embeddings(
 
     let req_id = Uuid::now_v7();
     let started = std::time::Instant::now();
-    let mut last_failure: Option<(u16, String)> = None;
+    let mut last_failure = None;
     for acc in candidates.into_iter().take(4) {
         let monthly = state.records.read().await.subscription_cost_plans.contains_key(&acc.id);
         let a6_receipt = crate::a6_reconciliation::receipt_hook(&state, Some(&acc), req_id, monthly);
@@ -3061,30 +3067,25 @@ async fn handle_openai_embeddings(
             hook.observe(&resp).await;
         }
         let status = resp.status();
+        let retry_after = (status == StatusCode::TOO_MANY_REQUESTS).then(|| resp.headers().clone());
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let error = refract_upstream::map_http_error(status.as_u16(), &text, None);
+            let retry_after_ms = retry_after.as_ref().and_then(|headers| {
+                refract_upstream::driver::compute_rate_limit_retry_after_ms(headers, &text, None)
+            });
+            let error = refract_upstream::map_http_error(status.as_u16(), &text, retry_after_ms);
             if let Some(observation) = observation {
                 observation.finish(&state, Err(&error)).await;
             }
-            if crate::state::is_explicit_endpoint_rejection(&error) {
-                last_failure = Some((status.as_u16(), text));
+            if !crate::pipeline::is_final_caller_error(&error) && (
+                crate::state::is_explicit_endpoint_rejection(&error)
+                    || crate::pipeline::upstream_model_unsupported(&error)
+                    || crate::pipeline::should_fail_over(&error)
+            ) {
+                last_failure = Some(error);
                 continue;
             }
-            // 429/5xx are worth trying on another account; a 4xx is the caller's
-            // problem, so the upstream's own error object is returned verbatim.
-            if status.as_u16() == 429 || status.is_server_error() {
-                last_failure = Some((status.as_u16(), text));
-                continue;
-            }
-            return Response::builder()
-                .status(status.as_u16())
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(text))
-                .unwrap_or_else(|_| error_to_http_response(
-                    &CanonicalError::new(ErrorKind::UpstreamUnavailable, status.as_u16(), "embedding 上游返回不可解析的响应"),
-                    Protocol::OpenAiChat,
-                ));
+            return error_to_http_response(&crate::pipeline::upstream_client_error(&error), Protocol::OpenAiChat);
         }
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
             if val.pointer("/data/0/embedding").and_then(Value::as_array).is_some_and(|values| !values.is_empty())
@@ -3150,20 +3151,11 @@ async fn handle_openai_embeddings(
                 .await;
             return Json(val).into_response();
         }
-        last_failure = Some((status.as_u16(), text));
+        last_failure = Some(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "Embedding 上游返回不可解析的响应"));
     }
 
-    if let Some((status, body_text)) = last_failure {
-        return Response::builder()
-            .status(status)
-            .header("Content-Type", "application/json")
-            .body(axum::body::Body::from(body_text))
-            .unwrap_or_else(|_| {
-                error_to_http_response(
-                    &CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "embedding 上游返回不可解析的响应"),
-                    Protocol::OpenAiChat,
-                )
-            });
+    if let Some(error) = last_failure {
+        return error_to_http_response(&crate::pipeline::upstream_client_error(&error), Protocol::OpenAiChat);
     }
 
     // Distinguish "no channel at all" from "no channel carries this model" and
@@ -4408,7 +4400,7 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
     });
 
     let pay = &guard.site_settings.payment;
-    let active_providers: Vec<Value> = pay
+    let mut active_providers: Vec<Value> = pay
         .providers
         .iter()
         .filter(|p| p.enabled && pay.enabled_provider_types.iter().any(|t| t == &p.provider_type))
@@ -4421,6 +4413,14 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
             })
         })
         .collect();
+    if pay.wechat_listener.enabled {
+        active_providers.push(json!({
+            "id": crate::wechat_payment::METHOD,
+            "provider_type": crate::wechat_payment::METHOD,
+            "name": "微信扫码支付",
+            "available": pay.enabled && state.wechat.available(&pay.wechat_listener.account_id).await,
+        }));
+    }
     let payment_enabled =
         pay.enabled && (!active_providers.is_empty() || (pay.alipay_enabled && !pay.alipay_app_id.trim().is_empty()));
 
@@ -4499,8 +4499,8 @@ async fn user_update_balance_alert(
         let old_threshold = tenant.balance_alert.threshold_nano_cny;
         tenant.balance_alert.enabled = req.enabled;
         tenant.balance_alert.threshold_nano_cny = req.threshold_nano_cny;
-        if old_threshold != req.threshold_nano_cny && tenant.balance_alert.pending_since.is_some() {
-            tenant.balance_alert.pending_since = None;
+        if old_threshold != req.threshold_nano_cny {
+            tenant.balance_alert.cycle.pending_since = None;
         }
         tenant.update_balance_alert(!was_enabled || old_threshold != req.threshold_nano_cny);
     }
@@ -5790,6 +5790,9 @@ fn serialize_usage_row(
         let message = ev.upstream_error_message.as_deref();
         obj["error_source"] = json!(crate::pipeline::request_error_source(ev.account_id, ev.status_code, kind, message));
         obj["affects_channel_availability"] = json!(crate::pipeline::logged_failure_affects_availability(ev.account_id, ev.status_code, kind, message));
+        if let Some(original) = crate::pipeline::user_error_original(ev) {
+            obj["user_error_original"] = original;
+        }
     }
     obj["input_original_unit_price_per_m_nano_cny"] = json!(original_unit_price(
         cost.input_nano_cny,
@@ -7006,26 +7009,67 @@ async fn settle_payment_order_paid(
     out_trade_no: &str,
     trade_no: Option<&str>,
 ) -> Result<PaymentOrderRecord, CanonicalError> {
+    settle_payment_order(state, Some(out_trade_no), trade_no, None).await?
+        .ok_or_else(|| CanonicalError::bad_request("未找到对应充值订单"))
+}
+
+pub(crate) async fn settle_wechat_receipt(state: &AppState, receipt: &crate::wechat_payment::Receipt) -> bool {
+    match settle_payment_order(state, None, Some(&receipt.id), Some(receipt)).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!("微信收款入账失败: {}", error.message);
+            false
+        }
+    }
+}
+
+async fn settle_payment_order(
+    state: &AppState,
+    out_trade_no: Option<&str>,
+    trade_no: Option<&str>,
+    receipt: Option<&crate::wechat_payment::Receipt>,
+) -> Result<Option<PaymentOrderRecord>, CanonicalError> {
     let mut mail_info: Option<(crate::state::SiteSettings, String, String, i64, i64, String, String)> =
         None;
     let settled = {
         let mut guard = state.records.write().await;
-        let idx = guard
-            .payment_orders
-            .iter()
-            .position(|o| o.out_trade_no == out_trade_no)
-            .ok_or_else(|| CanonicalError::bad_request("未找到对应充值订单"))?;
+        let idx = if let Some(receipt) = receipt {
+            if guard.payment_orders.iter().any(|order| order.trade_no.as_deref() == Some(&receipt.id))
+                || guard.wechat_payment.unmatched.iter().any(|previous| previous.id == receipt.id)
+            {
+                drop(guard);
+                persist_wechat_payment(state).await?;
+                return Ok(None);
+            }
+            let mut candidates = guard.payment_orders.iter().enumerate().filter(|(_, order)| receipt.matches(order)
+                && guard.tenants.contains_key(&order.tenant_id));
+            match (candidates.next(), candidates.next()) {
+                (Some((idx, _)), None) => idx,
+                _ => {
+                    let unmatched = &mut guard.wechat_payment.unmatched;
+                    if unmatched.len() >= 5000 { unmatched.drain(..1000); }
+                    unmatched.push(receipt.clone());
+                    drop(guard);
+                    persist_wechat_payment(state).await?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            guard.payment_orders.iter().position(|o| Some(o.out_trade_no.as_str()) == out_trade_no)
+                .ok_or_else(|| CanonicalError::bad_request("未找到对应充值订单"))?
+        };
         let cur_status = guard.payment_orders[idx].status.clone();
         if matches!(cur_status.as_str(), "paid" | "refunded" | "refunding") {
-            return Ok(guard.payment_orders[idx].clone());
+            return Ok(Some(guard.payment_orders[idx].clone()));
         }
-        if cur_status != "pending" {
+        if cur_status != "pending" && !(receipt.is_some() && cur_status == "expired") {
             return Err(CanonicalError::bad_request(format!(
                 "订单当前状态为 {cur_status}，无法完成入账"
             )));
         }
 
         let tenant_id = guard.payment_orders[idx].tenant_id;
+        let out_trade_no = guard.payment_orders[idx].out_trade_no.clone();
         let amount_nano = guard.payment_orders[idx].amount_nano_cny;
         let provider_name = guard.payment_orders[idx].provider_name.clone();
         let now = Utc::now();
@@ -7033,7 +7077,11 @@ async fn settle_payment_order_paid(
         if let Some(tn) = trade_no.filter(|s| !s.trim().is_empty()) {
             guard.payment_orders[idx].trade_no = Some(tn.trim().to_string());
         }
-        guard.payment_orders[idx].paid_at = Some(now);
+        guard.payment_orders[idx].paid_at = Some(receipt.map_or(now, |receipt| receipt.at));
+        if let Some(collection) = &mut guard.payment_orders[idx].wechat_collection {
+            collection.released_at = Some(now);
+            guard.payment_orders[idx].qr_code = None;
+        }
         let order_snapshot = guard.payment_orders[idx].clone();
 
         if let Some(t) = guard.tenants.get_mut(&tenant_id) {
@@ -7060,24 +7108,36 @@ async fn settle_payment_order_paid(
                     amount_nano,
                     bal_after,
                     provider_name,
-                    out_trade_no.to_string(),
+                    out_trade_no,
                 ));
             }
         }
         order_snapshot
     };
 
-    if let Some(pg) = &state.pg
+    if receipt.is_none() && let Some(pg) = &state.pg
         && let Some(tn) = trade_no
     {
-        let _ = pg.mark_alipay_order_paid(out_trade_no, tn).await;
+        let _ = pg.mark_alipay_order_paid(&settled.out_trade_no, tn).await;
+    }
+    state.cache.invalidate_all().await;
+    if receipt.is_some() {
+        persist_wechat_payment(state).await?;
+    } else {
+        state.persist_site_state().await;
     }
     if let Some((site, em, uname, delta, bal, method, order_no)) = mail_info {
         spawn_recharge_email_notification(site, em, uname, delta, bal, &method, order_no);
     }
-    state.cache.invalidate_all().await;
-    state.persist_site_state().await;
-    Ok(settled)
+    Ok(Some(settled))
+}
+
+async fn persist_wechat_payment(state: &AppState) -> Result<(), CanonicalError> {
+    if state.persist_site_state_checked().await {
+        Ok(())
+    } else {
+        Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "微信订单暂时无法保存"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -7104,6 +7164,9 @@ async fn user_create_payment_order(
     let rounded_cny = (req.amount_cny * 100.0).round() / 100.0;
     let amount_nano = (rounded_cny * NANO_PER_CNY as f64).round() as i64;
     let amount_str = format!("{rounded_cny:.2}");
+    if req.provider_type.as_deref() == Some(crate::wechat_payment::METHOD) {
+        return create_wechat_payment_order(&state, snap.tenant_id, rounded_cny).await;
+    }
 
     let (site, provider, username, email, pending_count) = {
         let mut guard = state.records.write().await;
@@ -7111,6 +7174,7 @@ async fn user_create_payment_order(
         for o in guard.payment_orders.iter_mut() {
             if o.status == "pending" && o.expires_at <= now {
                 o.status = "expired".to_string();
+                if o.wechat_collection.is_some() { o.qr_code = None; }
             }
         }
         let pay = &guard.site_settings.payment;
@@ -7225,6 +7289,7 @@ async fn user_create_payment_order(
         provider_type: provider.provider_type,
         amount_nano_cny: amount_nano,
         amount_cny: amount_str,
+        wechat_collection: None,
         status: "pending".to_string(),
         qr_code: res.qr_code.clone(),
         pay_url: res.pay_url.clone(),
@@ -7247,6 +7312,62 @@ async fn user_create_payment_order(
         "pay_url": order.pay_url,
     }))
     .into_response()
+}
+
+async fn user_wechat_payment_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = resolve_console_snapshot(&state, &headers).await { return response; }
+    let guard = state.records.read().await;
+    let pay = &guard.site_settings.payment;
+    let configured = pay.enabled && pay.wechat_listener.enabled;
+    ([(CACHE_CONTROL, "no-store")], Json(json!({"available": configured && state.wechat.available(&pay.wechat_listener.account_id).await}))).into_response()
+}
+
+async fn create_wechat_payment_order(state: &AppState, tenant_id: Uuid, amount: f64) -> Response {
+    use crate::wechat_payment::{Collection, METHOD, allocate};
+    let result = async {
+        let mut guard = state.records.write().await;
+        let pay = &guard.site_settings.payment;
+        let settings = &pay.wechat_listener;
+        if !pay.enabled || !settings.enabled || !state.wechat.available(&settings.account_id).await {
+            return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "微信支付暂不可用，请选择其他支付方式"));
+        }
+        if amount < pay.alipay_min_amount_cny || amount > pay.alipay_max_amount_cny || !(0.01..=1_000_000.0).contains(&amount) {
+            return Err(CanonicalError::bad_request("充值金额超出单笔充值范围"));
+        }
+        let now = Utc::now();
+        let unpaid = guard.payment_orders.iter().filter(|order| order.tenant_id == tenant_id && order.status == "pending" && order.expires_at > now).count();
+        if unpaid >= pay.max_pending_orders as usize {
+            return Err(CanonicalError::bad_request("待支付订单已达上限，请先支付或取消现有订单"));
+        }
+        let tenant = guard.tenants.get(&tenant_id).filter(|tenant| tenant.active)
+            .ok_or_else(|| CanonicalError::bad_request("未找到可充值的账户"))?;
+        let requested = (amount * 100.0).round() as i64;
+        let max_cents = (pay.alipay_max_amount_cny.min(1_000_000.0) * 100.0).round() as i64;
+        let (cents, qr, fixed_qr) = allocate(settings, &guard.payment_orders, requested, max_cents, now)
+            .ok_or_else(|| CanonicalError::bad_request("该金额暂时没有可用的微信收款码，请更换金额或支付方式"))?;
+        let order = PaymentOrderRecord {
+            id: Uuid::now_v7(), out_trade_no: format!("RF{}", Uuid::now_v7().simple()), trade_no: None,
+            tenant_id, username: tenant.username.clone(), email: tenant.email.clone(),
+            provider_id: METHOD.into(), provider_name: "微信扫码支付".into(), provider_type: METHOD.into(),
+            amount_nano_cny: cents * (NANO_PER_CNY / 100), amount_cny: format!("{}.{:02}", cents / 100, cents % 100),
+            wechat_collection: Some(Collection { account_id: settings.account_id.clone(), requested_nano_cny: requested * (NANO_PER_CNY/100), fixed_qr, released_at: None }),
+            status: "pending".into(), qr_code: Some(qr.into()), pay_url: None, notify_url: String::new(),
+            refund_amount_nano_cny: 0, refund_reason: None, refunded_at: None, force_refund: false, refund_error: None,
+            created_at: now, paid_at: None, expires_at: now + chrono::Duration::minutes(i64::from(settings.timeout_minutes)),
+        };
+        guard.payment_orders.insert(0, order.clone());
+        Ok(order)
+    }.await;
+    match result {
+        Ok(order) => {
+            if let Err(error) = persist_wechat_payment(state).await {
+                state.records.write().await.payment_orders.retain(|pending| pending.id != order.id);
+                return error_to_http_response(&error, Protocol::OpenAiChat);
+            }
+            Json(json!({"order": order, "qr_code": order.qr_code})).into_response()
+        }
+        Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+    }
 }
 
 async fn user_get_payment_order(
@@ -7279,7 +7400,10 @@ async fn user_get_payment_order(
     if order.status == "pending" && Utc::now() > order.expires_at {
         let mut guard = state.records.write().await;
         if let Some(o) = guard.payment_orders.iter_mut().find(|o| o.out_trade_no == out_trade_no) {
-            o.status = "expired".to_string();
+            if o.status == "pending" && o.expires_at <= Utc::now() {
+                o.status = "expired".to_string();
+                if o.wechat_collection.is_some() { o.qr_code = None; }
+            }
             order = o.clone();
         }
         drop(guard);
@@ -7359,6 +7483,10 @@ async fn user_cancel_payment_order(
             );
         }
         o.status = "cancelled".to_string();
+        if let Some(collection) = &mut o.wechat_collection {
+            collection.released_at = Some(Utc::now());
+            o.qr_code = None;
+        }
         o.clone()
     };
     state.persist_site_state().await;
@@ -7904,7 +8032,7 @@ async fn admin_refund_payment_order(
 
 // ---------- Admin Console Handlers ----------
 
-async fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) async fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     let token = extract_bearer_or_api_key(headers);
     if let Some(tok) = token.as_deref()
         && state.is_admin_token(tok).await
@@ -9418,6 +9546,7 @@ async fn admin_upsert_account(
         blocked_betas: req.blocked_betas,
         last_balance_checked_at: existing.as_ref().and_then(|e| e.last_balance_checked_at),
         last_balance_error: existing.as_ref().and_then(|e| e.last_balance_error.clone()),
+        balance_alert_cycle: existing.as_ref().map(|account| account.balance_alert_cycle.clone()).unwrap_or_default(),
         openai_403_strikes: existing
             .as_ref()
             .map(|e| e.openai_403_strikes.clone())
@@ -9559,6 +9688,7 @@ async fn admin_duplicate_account(
     copy.name = format!("{} (副本)", copy.name);
     copy.enabled = false;
     copy.last_balance = None;
+    copy.balance_alert_cycle = Default::default();
     copy.temp_unschedulable_until = None;
     copy.temp_unschedulable_reason = None;
     copy.rate_limit_reset_at = None;
@@ -9837,6 +9967,7 @@ async fn admin_import_accounts(
             blocked_betas: item.blocked_betas,
             last_balance_checked_at: None,
             last_balance_error: None,
+            balance_alert_cycle: Default::default(),
             openai_403_strikes: Vec::new(),
 
             runtime: AccountRuntimeDto {
@@ -13007,8 +13138,10 @@ pub async fn probe_single_account_balance(
             let mut updated_acc = None;
             {
                 let mut guard = state.records.write().await;
+                let alert = guard.site_settings.channel_balance_alert.clone();
                 if let Some(rec) = guard.accounts.get_mut(id)
                     && rec.balance_probe == saved_cfg
+                    && rec.last_balance_checked_at.is_none_or(|at| at <= now)
                 {
                     if res.window_error.is_some()
                         && let Some(previous) = rec.last_balance.as_ref()
@@ -13037,6 +13170,7 @@ pub async fn probe_single_account_balance(
                     rec.last_balance = Some(res.clone());
                     rec.last_balance_checked_at = Some(now);
                     rec.last_balance_error = None;
+                    alert.observe(rec);
                     updated_acc = Some(rec.clone());
                     let name = rec.name.clone();
                     let plan = guard.subscription_cost_plans.get(id).cloned();
@@ -13056,6 +13190,7 @@ pub async fn probe_single_account_balance(
                 let mut guard = state.records.write().await;
                 if let Some(rec) = guard.accounts.get_mut(id)
                     && rec.balance_probe == saved_cfg
+                    && rec.last_balance_checked_at.is_none_or(|at| at <= now)
                 {
                     rec.last_balance_checked_at = Some(now);
                     rec.last_balance_error = Some(e.message.clone());
@@ -13976,7 +14111,8 @@ async fn admin_adjust_tenant_balance(
                 Protocol::OpenAiChat,
             );
         };
-        t.adjust_balance(req.delta_nano_cny);
+        t.balance_nano_cny += req.delta_nano_cny;
+        t.update_balance_alert(false);
         let bal = t.balance_nano_cny;
         let kind = if req.compensation {
             "compensation".to_string()
@@ -14266,6 +14402,13 @@ async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -
     let has_pg = state.pg.is_some();
     let has_redis = state.redis.is_some();
     let site_view = AdminSiteSettingsView::from(&guard.site_settings);
+    let mut notification_admins: Vec<_> = guard.tenants.values()
+        .filter_map(|tenant| Some((tenant.id, tenant.username.as_str(), tenant.admin_notification_email()?)))
+        .collect();
+    notification_admins.sort_unstable_by_key(|(id, name, _)| (*name, *id));
+    let notification_admins: Vec<_> = notification_admins.into_iter()
+        .map(|(id, username, email)| json!({"id": id, "username": username, "email": email}))
+        .collect();
     let log_retention_days = guard.log_retention_days;
     drop(guard);
     let pg_connected = if let Some(ref pg) = state.pg {
@@ -14289,6 +14432,7 @@ async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -
         "repo_url": crate::REPO_URL,
         "has_mihomo": state.mihomo.is_some(),
         "site": site_view,
+        "notification_admins": notification_admins,
         "upstream_probe_status": probe_status,
     }))
     .into_response()
@@ -14393,6 +14537,8 @@ struct UpdateGeneralSettingsReq {
     rectifier: Option<RectifierSettings>,
     risk_control: Option<RiskControlSettings>,
     upstream_rate_probe: Option<UpstreamRateProbeSettings>,
+    channel_balance_alert: Option<crate::state::ChannelBalanceAlertSettings>,
+    notification_admin_ids: Option<BTreeSet<Uuid>>,
     channel_cache_min_hit_pct: Option<u8>,
     openai_codex_client_version: Option<String>,
     openai_codex_version_auto_sync_enabled: Option<bool>,
@@ -14462,6 +14608,15 @@ async fn admin_set_general_settings(
     if req.channel_cache_min_hit_pct.is_some_and(|pct| pct > 100) {
         return error_to_http_response(&CanonicalError::bad_request("缓存率门槛需在 0% 到 100% 之间"), Protocol::OpenAiChat);
     }
+    if let Some(alert) = &req.channel_balance_alert
+        && (!(NANO_PER_CNY / 100..=100_000 * NANO_PER_CNY).contains(&alert.threshold_nano_cny)
+            || !(0.01..=100.0).contains(&alert.usd_to_cny))
+    {
+        return error_to_http_response(
+            &CanonicalError::bad_request("渠道余额提醒金额须在 ¥0.01 至 ¥100,000 之间，美元折算汇率须在 0.01 至 100 之间"),
+            Protocol::OpenAiChat,
+        );
+    }
     if req.status_page_url.as_deref().is_some_and(|url| !valid_optional_public_url(url)) {
         return error_to_http_response(&CanonicalError::bad_request("备用公告链接须为有效的 HTTP 或 HTTPS 地址"), Protocol::OpenAiChat);
     }
@@ -14472,6 +14627,14 @@ async fn admin_set_general_settings(
     }
     let updated = {
         let mut guard = state.records.write().await;
+        if req.notification_admin_ids.as_ref().is_some_and(|ids| ids.iter().any(|id| {
+            guard.tenants.get(id).and_then(TenantRecord::admin_notification_email).is_none()
+        })) {
+            return error_to_http_response(
+                &CanonicalError::bad_request("提醒收件人须为已启用且绑定有效邮箱的管理员"),
+                Protocol::OpenAiChat,
+            );
+        }
         let s = &mut guard.site_settings;
         if let Some(pct) = req.channel_cache_min_hit_pct {
             s.channel_cache_min_hit_pct = pct;
@@ -14794,7 +14957,18 @@ async fn admin_set_general_settings(
             s.openai_codex_version_auto_sync_enabled = auto_sync;
         }
         crate::state::sync_runtime_codex_version(s);
-        AdminSiteSettingsView::from(&*s)
+        if let Some(ids) = req.notification_admin_ids {
+            s.notification_admin_ids = ids;
+        }
+        if let Some(alert) = req.channel_balance_alert
+            && guard.site_settings.channel_balance_alert != alert
+        {
+            for account in guard.accounts.values_mut() {
+                alert.observe(account);
+            }
+            guard.site_settings.channel_balance_alert = alert;
+        }
+        AdminSiteSettingsView::from(&guard.site_settings)
     };
     state.persist_site_state().await;
     Json(json!({ "site": updated })).into_response()
@@ -14928,14 +15102,20 @@ fn render_sample_email(
     let site_name = req.site_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(site_name);
     let contact_text = req.contact_text.as_deref().unwrap_or(contact_text);
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let (balance, threshold) = match tpl_key {
+        crate::smtp::LOW_BALANCE_TEMPLATE => ("4.37", "5.00"),
+        crate::smtp::CHANNEL_LOW_BALANCE_TEMPLATE => ("8.42", "10.00"),
+        _ => ("188.50", "5.00"),
+    };
     let vars = [
         ("site_name", site_name),
         ("code", "884210"),
         ("expires_minutes", "15"),
         ("username", "示例用户"),
         ("amount", "100.00"),
-        ("balance", if tpl_key == crate::smtp::LOW_BALANCE_TEMPLATE { "4.37" } else { "188.50" }),
-        ("threshold", "5.00"),
+        ("balance", balance),
+        ("threshold", threshold),
+        ("channel_name", "示例渠道"),
         ("method", "支付宝扫码"),
         ("order_no", "PAY202612080001"),
         ("ip", "203.0.113.88"),
@@ -18958,6 +19138,7 @@ async fn user_upsert_account(
         blocked_betas: req.blocked_betas,
         last_balance_checked_at: existing.as_ref().and_then(|e| e.last_balance_checked_at),
         last_balance_error: existing.as_ref().and_then(|e| e.last_balance_error.clone()),
+        balance_alert_cycle: existing.as_ref().map(|account| account.balance_alert_cycle.clone()).unwrap_or_default(),
         openai_403_strikes: existing
             .as_ref()
             .map(|e| e.openai_403_strikes.clone())
@@ -20370,6 +20551,40 @@ mod tests {
         )).await.unwrap()).await;
         assert!(errors["items"].as_array().unwrap().is_empty());
 
+        let rejected = super::RequestChargeEvent {
+            request_id: uuid::Uuid::now_v7(),
+            status_code: 400,
+            error_kind: Some("ModelNotFound".into()),
+            upstream_status_code: Some(400),
+            upstream_error_message: Some("Unsupported value: 'none' for reasoning.effort at (https://upstream.example.com/v1?key=secret), origin api.internal and 192.0.2.4".into()),
+            upstream_error_detail: Some(r#"{"kind":"BadRequest","upstream_type":"invalid_request_error","internal":"admin-only"}"#.into()),
+            ..state.mem_logs.batches.lock().await[0][0].clone()
+        };
+        let blocked = super::RequestChargeEvent {
+            request_id: uuid::Uuid::now_v7(), status_code: 502,
+            error_kind: Some("UpstreamUnavailable".into()),
+            upstream_error_message: Some("private provider diagnostics".into()),
+            ..rejected.clone()
+        };
+        state.mem_logs.batches.lock().await.push(vec![rejected, blocked]);
+        let errors = read(app.clone().oneshot(request(
+            "GET", "/api/user/usage?group_id=self_account&view=errors", Body::empty(),
+        )).await.unwrap()).await;
+        let rows = errors["items"].as_array().unwrap();
+        let rejected = rows.iter().find(|row| row["status_code"] == 400).unwrap();
+        let original = &rejected["user_error_original"];
+        let message = original["message"].as_str().unwrap();
+        assert_eq!(original["kind"], "BadRequest");
+        assert_eq!(original["http_status"], 400);
+        assert_eq!(original["upstream_type"], "invalid_request_error");
+        assert!(original["upstream_code"].is_null());
+        assert!(original.get("internal").is_none());
+        assert!(message.contains("reasoning.effort") && message.contains("***"));
+        assert!(!["upstream.example.com", "secret", "api.internal", "192.0.2.4"].iter().any(|value| message.contains(value)));
+        assert!(rejected.get("upstream_error_detail").is_none());
+        let blocked = rows.iter().find(|row| row["status_code"] == 502).unwrap();
+        assert!(blocked.get("user_error_original").is_none());
+
         for uri in ["/api/channel-monitor", "/admin/channel-monitor?scope=self_accounts"] {
             let response = app.clone().oneshot(request("GET", uri, Body::empty())).await.unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
@@ -20613,23 +20828,26 @@ mod tests {
 
         let state = AppState::new_local("preview-test-admin");
         let app = build_app(state);
-        let request = |authorized: bool| {
+        let request = |authorized: bool, template_key: &str| {
             let mut builder = Request::builder().method("POST").uri("/admin/settings/preview-email")
                 .header("Content-Type", "application/json");
             if authorized {
                 builder = builder.header("Authorization", "Bearer preview-test-admin");
             }
             builder.body(Body::from(json!({
-                "template_key": "low_balance", "site_name": "A < B & C", "html_override": ""
+                "template_key": template_key, "site_name": "A < B & C", "html_override": ""
             }).to_string())).unwrap()
         };
-        assert!(app.clone().oneshot(request(false)).await.unwrap().status().is_client_error());
-        let response = app.oneshot(request(true)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let preview: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
-        let html = preview["html"].as_str().unwrap();
-        assert!(html.contains("A &lt; B &amp; C"));
-        assert!(html.contains("4.37") && html.contains("5.00"));
+        assert!(app.clone().oneshot(request(false, "low_balance")).await.unwrap().status().is_client_error());
+        for (key, balance, threshold) in [("low_balance", "4.37", "5.00"), ("channel_low_balance", "8.42", "10.00")] {
+            let response = app.clone().oneshot(request(true, key)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let preview: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+            let html = preview["html"].as_str().unwrap();
+            assert!(html.contains("A &lt; B &amp; C"));
+            assert!(html.contains(balance) && html.contains(threshold));
+            assert!(!html.contains("{{channel_name}}"));
+        }
     }
 
     #[tokio::test]
@@ -20652,6 +20870,30 @@ mod tests {
         assert_eq!(profile["balance_alert"]["threshold_nano_cny"], 5 * NANO_PER_CNY);
         assert_eq!(profile["balance_alert"]["enabled"], true);
 
+        {
+            let mut guard = state.records.write().await;
+            guard.tenants.get_mut(&user.id).unwrap().balance_nano_cny = 10 * NANO_PER_CNY;
+        }
+        let response = app.clone().oneshot(request(Method::POST, &format!("/admin/tenants/{}/adjust-balance", user.id),
+            "adm-secret", json!({"delta_nano_cny": -7 * NANO_PER_CNY}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        {
+            let mut guard = state.records.write().await;
+            let tenant = guard.tenants.get_mut(&user.id).unwrap();
+            assert!(tenant.balance_alert.cycle.pending_since.is_none());
+            tenant.adjust_balance(7 * NANO_PER_CNY);
+            tenant.adjust_balance(-7 * NANO_PER_CNY);
+            let due = tenant.balance_alert.cycle.due(super::Utc::now()).unwrap();
+            assert!(tenant.balance_alert.cycle.complete(due, true));
+            tenant.adjust_balance(-NANO_PER_CNY);
+            assert!(tenant.balance_alert.cycle.pending_since.is_none());
+            tenant.adjust_balance(9 * NANO_PER_CNY);
+            assert!(tenant.balance_alert.cycle.pending_since.is_none());
+            assert!(!tenant.balance_alert.cycle.notified);
+            tenant.adjust_balance(-9 * NANO_PER_CNY);
+            assert!(tenant.balance_alert.cycle.pending_since.is_some());
+        }
+
         for (url, status) in [("javascript:alert(1)", StatusCode::BAD_REQUEST), ("https://cards.example.com/shop", StatusCode::OK)] {
             let response = app.clone().oneshot(request(Method::PUT, "/admin/settings/general", "adm-secret",
                 json!({"payment": {"redeem_purchase_url": url}}))).await.unwrap();
@@ -20672,16 +20914,16 @@ mod tests {
             let desired_balance = threshold - NANO_PER_CNY;
             tenant.adjust_balance(-NANO_PER_CNY);
             tenant.adjust_balance(desired_balance - tenant.balance_nano_cny);
-            assert_eq!(tenant.balance_alert.pending_since.is_some(), enabled);
+            assert_eq!(tenant.balance_alert.cycle.pending_since.is_some(), enabled);
             if enabled {
-                tenant.balance_alert.notified = true;
-                tenant.balance_alert.pending_since = None;
+                tenant.balance_alert.cycle.notified = true;
+                tenant.balance_alert.cycle.pending_since = None;
                 tenant.adjust_balance(-NANO_PER_CNY);
-                assert!(tenant.balance_alert.pending_since.is_none());
+                assert!(tenant.balance_alert.cycle.pending_since.is_none());
                 tenant.adjust_balance(2 * NANO_PER_CNY);
-                assert!(!tenant.balance_alert.notified);
+                assert!(!tenant.balance_alert.cycle.notified);
                 tenant.adjust_balance(-NANO_PER_CNY);
-                assert!(tenant.balance_alert.pending_since.is_some());
+                assert!(tenant.balance_alert.cycle.pending_since.is_some());
             }
         }
     }

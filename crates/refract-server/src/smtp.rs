@@ -265,6 +265,9 @@ pub fn default_login_alert_html_template() -> String {
 
 pub(crate) const LOW_BALANCE_SUBJECT: &str = "{{site_name}} 余额不足提醒";
 pub(crate) const LOW_BALANCE_TEMPLATE: &str = "low_balance";
+pub(crate) const CHANNEL_LOW_BALANCE_TEMPLATE: &str = "channel_low_balance";
+pub(crate) const WECHAT_OFFLINE_TEMPLATE: &str = "wechat_payment_offline";
+const CHANNEL_LOW_BALANCE_SUBJECT: &str = "{{site_name}} 渠道余额不足提醒 · {{channel_name}}";
 
 pub(crate) fn balance_email_amount(nano: i64) -> String {
     let cents = nano / (NANO_PER_CNY / 100);
@@ -281,6 +284,17 @@ pub(crate) fn default_low_balance_html_template() -> String {
         r#"你好 <strong style="color:#e4e4e7;">{{username}}</strong>，你的账户余额已低于提醒金额。"#,
         &[("当前可用余额", "¥{{balance}}"), ("提醒金额", "¥{{threshold}}")],
         "你可以在控制台的「余额与充值」补充余额、修改提醒金额或关闭提醒。",
+    )
+}
+
+fn default_channel_low_balance_html_template() -> String {
+    billing_email_html(
+        "渠道余额不足提醒",
+        "渠道余额提醒",
+        "渠道余额不足提醒",
+        r#"渠道 <strong style="color:#e4e4e7;overflow-wrap:anywhere;">{{channel_name}}</strong> 的可用余额已低于提醒金额。"#,
+        &[("当前可用余额（人民币）", "¥{{balance}}"), ("提醒金额", "¥{{threshold}}")],
+        "请在控制台的「渠道管理」核对余额并按需补充。余额恢复到提醒金额后，下次跌破时会再次提醒。",
     )
 }
 
@@ -321,6 +335,22 @@ pub fn default_email_templates() -> BTreeMap<String, EmailTemplateConfig> {
             html: default_low_balance_html_template(),
         },
     );
+    map.insert(
+        CHANNEL_LOW_BALANCE_TEMPLATE.to_string(),
+        EmailTemplateConfig {
+            subject: CHANNEL_LOW_BALANCE_SUBJECT.to_string(),
+            html: default_channel_low_balance_html_template(),
+        },
+    );
+    map.insert(WECHAT_OFFLINE_TEMPLATE.to_string(), EmailTemplateConfig {
+        subject: "{{site_name}} 微信收款监听不可用".into(),
+        html: billing_email_html(
+            "微信收款监听不可用", "支付提醒", "微信收款监听不可用",
+            "系统暂时无法从绑定的微信账号确认收款，用户端已暂停创建微信支付订单。",
+            &[("支付方式", "微信扫码支付"), ("监听状态", "不可用")],
+            "请进入控制台「系统设置 → 支付设置」，检查微信收款监听状态。如账号已退出，请重新扫码登录。",
+        ),
+    });
     map
 }
 
@@ -452,7 +482,7 @@ async fn send_cmd<S: AsyncRead + AsyncWrite + Unpin>(
 async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut reader: BufReader<S>,
     cfg: &SmtpSettings,
-    to_email: &str,
+    recipients: &[&str],
     subject: &str,
     html_body: &str,
     already_greeted: bool,
@@ -497,12 +527,9 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
         &[250],
     )
     .await?;
-    send_cmd(
-        &mut reader,
-        &format!("RCPT TO:<{}>", to_email.trim()),
-        &[250, 251],
-    )
-    .await?;
+    for email in recipients {
+        send_cmd(&mut reader, &format!("RCPT TO:<{}>", email.trim()), &[250, 251]).await?;
+    }
     send_cmd(&mut reader, "DATA", &[354]).await?;
 
     let from_name_header = if cfg.from_name.trim().is_empty() {
@@ -521,9 +548,13 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
         .filter_map(|c| std::str::from_utf8(c).ok())
         .collect();
 
+    let to_header = match recipients {
+        [email] => format!("<{}>", email.trim()),
+        _ => "undisclosed-recipients:;".to_string(),
+    };
     let message = format!(
         "From: {from_name_header}\r\n\
-         To: <{}>\r\n\
+         To: {to_header}\r\n\
          Subject: {subject_b64}\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: text/html; charset=UTF-8\r\n\
@@ -531,7 +562,6 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
          \r\n\
          {}\r\n\
          .\r\n",
-        to_email.trim(),
         wrapped_body.join("\r\n")
     );
 
@@ -565,11 +595,26 @@ pub async fn send_smtp_html_email(
     subject: &str,
     html_body: &str,
 ) -> Result<(), String> {
+    send_smtp_html_email_to_recipients(cfg, &[to_email], subject, html_body).await
+}
+
+pub(crate) fn valid_smtp_recipient(email: &str) -> bool {
+    let email = email.trim();
+    email.split_once('@').is_some_and(|(user, domain)| !user.is_empty() && !domain.is_empty() && !domain.contains('@'))
+        && !email.contains(|ch: char| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | ',' | ';'))
+}
+
+pub(crate) async fn send_smtp_html_email_to_recipients(
+    cfg: &SmtpSettings,
+    recipients: &[&str],
+    subject: &str,
+    html_body: &str,
+) -> Result<(), String> {
     let host = cfg.host.trim();
     if host.is_empty() {
         return Err("SMTP 服务器地址不能为空".to_string());
     }
-    if to_email.trim().is_empty() || !to_email.contains('@') {
+    if recipients.is_empty() || recipients.iter().any(|email| !valid_smtp_recipient(email)) {
         return Err("收件人邮箱格式无效".to_string());
     }
     let port = if cfg.port == 0 { 465 } else { cfg.port };
@@ -592,7 +637,7 @@ pub async fn send_smtp_html_email(
             run_smtp_session(
                 BufReader::new(tls_stream),
                 cfg,
-                to_email,
+                recipients,
                 subject,
                 html_body,
                 false,
@@ -619,12 +664,12 @@ pub async fn send_smtp_html_email(
                 .map_err(|e| format!("SMTP STARTTLS 升级失败: {e}"))?;
             let mut tls_reader = BufReader::new(tls_stream);
             send_cmd(&mut tls_reader, "EHLO refract.local", &[250]).await?;
-            run_smtp_session(tls_reader, cfg, to_email, subject, html_body, true).await
+            run_smtp_session(tls_reader, cfg, recipients, subject, html_body, true).await
         } else {
             run_smtp_session(
                 BufReader::new(tcp),
                 cfg,
-                to_email,
+                recipients,
                 subject,
                 html_body,
                 false,

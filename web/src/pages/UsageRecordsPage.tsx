@@ -1826,7 +1826,7 @@ export function UsageRecordsPage({
       >
         {selectedError && (
           <div className="space-y-4 text-xs">
-            <div className="grid min-w-0 gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 [overflow-wrap:anywhere] sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="grid min-w-0 grid-cols-2 gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 [overflow-wrap:anywhere] sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
               {selectedError.error_category !== 'route_failover' && <div>
                 <div className="text-[10px] text-neutral-400">返回状态码</div>
                 <div className="font-mono-num mt-0.5 font-semibold text-rose-600 dark:text-rose-400">
@@ -1857,6 +1857,11 @@ export function UsageRecordsPage({
                 <div className="font-mono-num mt-0.5 text-neutral-800 dark:text-neutral-200">
                   {formatRequestModeLabel(selectedError)} · {formatLatencyFigure(selectedError.total_duration_ms)}
                 </div>
+                {selectedError.reasoning_effort && (
+                  <div className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                    推理强度 <span className="font-mono-num">{formatReasoningEffortLabel(selectedError.reasoning_effort)}</span>
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-[10px] text-neutral-400">请求时间</div>
@@ -1896,6 +1901,17 @@ export function UsageRecordsPage({
                   || (selectedError.error_category === 'route_failover' && selectedError.upstream_error_message)
                   || selectedError.user_error_message || '当前请求处理失败，未产生扣费，请稍后重试。'}
               </p>
+              {!isAdmin && selectedError.user_error_original && (
+                <div className="mt-3 space-y-1.5 border-t border-rose-500/15 pt-2.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
+                    <span className="font-medium">错误原文</span>
+                    <span className="font-mono-num rounded-md border border-rose-500/25 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">HTTP {selectedError.status_code}</span>
+                  </div>
+                  <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-neutral-200/80 bg-white/75 px-3 py-2 font-mono text-[11px] leading-relaxed text-neutral-800 [overflow-wrap:anywhere] dark:border-white/10 dark:bg-black/25 dark:text-neutral-200">
+                    {JSON.stringify(selectedError.user_error_original, null, 2)}
+                  </pre>
+                </div>
+              )}
             </div>}
 
             {isAdmin && selectedError.error_category !== 'route_failover' && (

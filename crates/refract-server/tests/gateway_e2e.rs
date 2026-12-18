@@ -1042,9 +1042,16 @@ async fn temporary_upstream_rejections_only_affect_the_current_request() {
 
     let hits = Arc::new(AtomicUsize::new(0));
     let primary_hits = hits.clone();
-    let upstream = Router::new().route("/v1/chat/completions", post(move || {
-        let call = primary_hits.fetch_add(1, Ordering::Relaxed);
+    let upstream = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let hits = primary_hits.clone();
         async move {
+            if body["reasoning_effort"] == "none" {
+                return (StatusCode::BAD_REQUEST, Json(json!({
+                    "error": {"code": "unsupported_value", "type": "invalid_request_error", "param": "reasoning_effort",
+                        "message": "Unsupported value: 'none' is not supported with the model."}
+                }))).into_response();
+            }
+            let call = hits.fetch_add(1, Ordering::Relaxed);
             match call {
                 0 => (StatusCode::NOT_FOUND, Json(json!({
                     "error": {"code": "model_not_found", "message": "The requested model is unavailable."}
@@ -1105,6 +1112,17 @@ async fn temporary_upstream_rejections_only_affect_the_current_request() {
             .body(Body::from(payload.to_string())).unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::OK);
     }
+
+    let rejected = Request::post("/v1/chat/completions")
+        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({"model":"routing-fixture", "reasoning_effort":"none",
+            "messages":[{"role":"user", "content":"fixture"}]}).to_string())).unwrap();
+    let response = app.clone().oneshot(rejected).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let failure: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    assert_eq!(failure["error"]["param"], "reasoning_effort");
+    assert_eq!(failure["error"]["code"], "unsupported_value");
 
     for (expected, expected_hits) in [("backup", 1), ("backup", 2), ("backup", 3), ("backup", 5), ("primary", 6)] {
         let request = Request::post("/v1/chat/completions")
@@ -2067,7 +2085,7 @@ async fn e2e_profit_exclusive_group_best_value_key_mapping_and_soft_delete_audit
 
 /// The gateway supports embedding model aliases (`text-embedding-3-large`,
 /// `text-embedding-3-large-v2`) behind the plain OpenAI-compatible endpoint; routing must
-/// honour the account model mapping and forward upstream errors verbatim.
+/// honour the account model mapping and preserve actionable upstream errors.
 #[tokio::test]
 async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() {
     use axum::{Json, Router, http::StatusCode as MockStatus, routing::post};
@@ -2157,7 +2175,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0]["input"], json!(["alpha", "beta"]));
 
-    // A rejected input is the caller's error: pass the upstream object through.
+    // The client receives the context-limit message and a machine-readable code.
     let response = app.clone().oneshot(
         Request::post("/v1/embeddings")
             .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
@@ -2168,6 +2186,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = read_body_string(response).await;
     assert!(body.contains("input is too long"), "{body}");
+    assert!(body.contains("context_length_exceeded"), "{body}");
 
     // A 503 must say *why*: here no channel advertises the embedding model.
     let response = app.clone().oneshot(

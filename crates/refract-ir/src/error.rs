@@ -62,6 +62,8 @@ pub struct CanonicalError {
     pub message: String,
     pub upstream_code: Option<String>,
     pub upstream_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_param: Option<String>,
     pub retry_after_ms: Option<u64>,
 }
 
@@ -73,6 +75,7 @@ impl CanonicalError {
             message: message.into(),
             upstream_code: None,
             upstream_type: None,
+            upstream_param: None,
             retry_after_ms: None,
         }
     }
@@ -106,6 +109,11 @@ impl CanonicalError {
         self.upstream_code = code;
         self.upstream_type = err_type;
         self.retry_after_ms = retry_after_ms;
+        self
+    }
+
+    pub fn with_upstream_param(mut self, param: Option<String>) -> Self {
+        self.upstream_param = param;
         self
     }
 

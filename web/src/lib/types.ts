@@ -924,6 +924,11 @@ export interface RewardView {
   group_status?: GroupRoutingStatus;
 }
 
+export interface BalanceAlertConfig {
+  enabled: boolean;
+  threshold_nano_cny: number;
+}
+
 export interface SiteSettings {
   site_name: string;
   site_title?: string;
@@ -961,6 +966,8 @@ export interface SiteSettings {
   rectifier?: RectifierSettings;
   risk_control?: RiskControlSettings;
   upstream_rate_probe?: UpstreamRateProbeSettings;
+  channel_balance_alert?: BalanceAlertConfig & { usd_to_cny: number };
+  notification_admin_ids?: string[];
   channel_cache_min_hit_pct?: number;
   openai_codex_client_version?: string;
   openai_codex_client_version_synced?: string;
@@ -1209,6 +1216,13 @@ export interface UsageRecordItem {
   error_source?: 'upstream' | 'request' | 'configuration' | 'gateway' | null;
   affects_channel_availability?: boolean | null;
   user_error_message?: string | null;
+  user_error_original?: {
+    http_status: number;
+    kind: string | null;
+    message: string;
+    upstream_code: string | null;
+    upstream_type: string | null;
+  } | null;
   upstream_status_code?: number | null;
   upstream_error_message?: string | null;
   upstream_error_detail?: string | null;
@@ -1253,6 +1267,7 @@ export interface UsageRecordItem {
 }
 
 export interface PaymentOrderRecord {
+  wechat_collection?: { requested_nano_cny: number; fixed_qr: boolean };
   id: string;
   out_trade_no: string;
   trade_no?: string | null;
@@ -1276,6 +1291,24 @@ export interface PaymentOrderRecord {
   created_at: string;
   paid_at?: string | null;
   expires_at: string;
+}
+
+export interface WechatPaymentSettings {
+  enabled: boolean;
+  account_id: string;
+  generic_qr: string;
+  fixed_qrs: Record<string, string>;
+  timeout_minutes: number;
+  offline_alert_enabled: boolean;
+}
+
+export interface WechatPaymentStatus {
+  installed: boolean;
+  available: boolean;
+  version: string;
+  accounts: { id: string; alias?: string | null; online: boolean }[];
+  unmatched: { id: string; cents: number; at: string }[];
+  settings: WechatPaymentSettings;
 }
 
 export interface AdminPaymentOrderItem {
@@ -1408,6 +1441,7 @@ export interface UserAnalyticsData {
 }
 
 export interface SettingsData {
+  notification_admins?: { id: string; username: string; email: string }[];
   log_retention_days: number;
   has_pg: boolean;
   has_redis: boolean;
@@ -1455,6 +1489,7 @@ export interface UserPaymentInfo {
   help_image_data_url?: string;
   redeem_purchase_url?: string;
   active_providers?: {
+    available?: boolean;
     id: string;
     name: string;
     provider_type: string;
@@ -1478,11 +1513,7 @@ export interface UserProfileData {
   payment_orders?: PaymentOrderRecord[];
   allow_self_accounts?: boolean;
   payment_info?: UserPaymentInfo;
-  balance_alert?: {
-    enabled: boolean;
-    threshold_nano_cny: number;
-    available: boolean;
-  };
+  balance_alert?: BalanceAlertConfig & { available: boolean };
 }
 
 export interface SandboxResult {

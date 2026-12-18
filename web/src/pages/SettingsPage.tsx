@@ -23,10 +23,12 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { BalanceAlertForm } from '../components/BalanceAlertForm';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { PaymentOverview, paymentMethodLabel, paymentStatusLabel } from '../components/PaymentOverview';
 import { PrismLogo } from '../components/PrismLogo';
 import { RewardSettingsForm } from '../components/RewardSettingsForm';
+import { WechatPaymentSettingsCard } from '../components/WechatPaymentSettingsCard';
 import { Dialog } from '../components/ui/Dialog';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
@@ -70,7 +72,7 @@ import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import type { ToastAction } from '../components/ui/Toast';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 
-type EmailTemplateKey = 'register_verify' | 'password_reset' | 'recharge_success' | 'low_balance' | 'login_alert';
+type EmailTemplateKey = 'register_verify' | 'password_reset' | 'recharge_success' | 'low_balance' | 'channel_low_balance' | 'wechat_payment_offline' | 'login_alert';
 
 const EMAIL_TEMPLATE_META: {
   key: EmailTemplateKey;
@@ -115,6 +117,20 @@ const EMAIL_TEMPLATE_META: {
     desc: '账户余额低于用户设定的金额时发送',
     vars: ['{{site_name}}', '{{username}}', '{{balance}}', '{{threshold}}', '{{contact_text}}'],
     defaultSubject: '{{site_name}} 余额不足提醒',
+  },
+  {
+    key: 'channel_low_balance',
+    label: '渠道余额提醒',
+    desc: '平台渠道余额低于提醒金额时发送给管理员',
+    vars: ['{{site_name}}', '{{channel_name}}', '{{balance}}', '{{threshold}}', '{{contact_text}}'],
+    defaultSubject: '{{site_name}} 渠道余额不足提醒 · {{channel_name}}',
+  },
+  {
+    key: 'wechat_payment_offline',
+    label: '微信收款离线',
+    desc: '微信收款监听不可用时通知指定管理员',
+    vars: ['{{site_name}}', '{{contact_text}}'],
+    defaultSubject: '{{site_name}} 微信收款监听不可用',
   },
   {
     key: 'login_alert',
@@ -286,6 +302,7 @@ export function SettingsPage({
   const [defaultRpm, setDefaultRpm] = useState('0');
 
   const [smtpHost, setSmtpHost] = useState('');
+  const [notificationAdminIds, setNotificationAdminIds] = useState<string[]>([]);
   const [smtpPort, setSmtpPort] = useState('465');
   const [smtpUsername, setSmtpUsername] = useState('');
   const [smtpPassword, setSmtpPassword] = useState('');
@@ -385,6 +402,7 @@ export function SettingsPage({
   const [probeEnabled, setProbeEnabled] = useState(true);
   const [probeIntervalMins, setProbeIntervalMins] = useState('30');
   const [channelCacheMinHitPct, setChannelCacheMinHitPct] = useState('10');
+  const [channelBalanceUsdRate, setChannelBalanceUsdRate] = useState('6.7');
   const [probeMaxMul, setProbeMaxMul] = useState('100');
   const [probeStatus, setProbeStatus] = useState<UpstreamProbeRuntimeStatus | null>(null);
   const [probingNow, setProbingNow] = useState(false);
@@ -417,6 +435,7 @@ export function SettingsPage({
     }
     const s = settings.site;
     if (!s) return;
+    setChannelBalanceUsdRate(String(s.channel_balance_alert?.usd_to_cny ?? 6.7));
 
     setSiteName(s.site_name || 'Refract');
     setSiteTitle(s.site_title ?? '');
@@ -456,6 +475,7 @@ export function SettingsPage({
       setEmailTemplates(tpls);
     }
     setSmtpPasswordSet(Boolean(s.smtp_password_set));
+    setNotificationAdminIds(s.notification_admin_ids ?? []);
 
     if (s.payment) {
       setPaymentEnabled(Boolean(s.payment.enabled ?? s.payment.alipay_enabled));
@@ -1494,6 +1514,27 @@ export function SettingsPage({
               </div>
             </div>
 
+            <section className="surface-card space-y-3 rounded-2xl p-5 sm:p-6">
+              <div>
+                <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">管理员通知</h3>
+                <p className="mt-1 text-xs text-neutral-500">渠道余额不足和微信收款离线共用这份名单。留空时暂停发送这两类邮件</p>
+              </div>
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="min-w-0 flex-1 sm:max-w-md">
+                  <Select multiple searchable ariaLabel="管理员通知收件人" placeholder="选择接收邮件的管理员"
+                    value={notificationAdminIds} onChange={setNotificationAdminIds} disabled={saving}
+                    emptyText="暂无已绑定邮箱的启用管理员"
+                    options={(settings?.notification_admins ?? []).map((admin) => ({ value: admin.id, label: admin.username, desc: admin.email }))} />
+                </div>
+                <button type="button" disabled={saving || !settings?.site} className="btn-secondary h-9 px-3 text-xs"
+                  onClick={() => void savePartialSettings({ notification_admin_ids: notificationAdminIds }, '管理员通知收件人已保存')}>
+                  <Save className="h-3.5 w-3.5" />保存收件人
+                </button>
+              </div>
+              {notificationAdminIds.length > 0 && <button type="button" className="text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100"
+                disabled={saving} onClick={() => setNotificationAdminIds([])}>清空选择</button>}
+            </section>
+
             {/* SMTP Server & Multi-Scene Mail Templates */}
             <div className="surface-card space-y-4 rounded-2xl p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200/70 pb-4 dark:border-white/8">
@@ -1940,6 +1981,8 @@ export function SettingsPage({
                 </code>
               </div>
             </div>
+
+            <WechatPaymentSettingsCard onNotify={onNotify} />
 
             {/* Provider Instances Management Card */}
             <div className="surface-card space-y-4 rounded-2xl p-5 sm:p-6">
@@ -2637,7 +2680,7 @@ export function SettingsPage({
                           <span>·</span>
                           <span>
                             输出: {rule.passthrough_code ? '透传原状态码' : `HTTP ${rule.response_code ?? 502}`} /{' '}
-                            {rule.passthrough_body ? '透传原响应体' : rule.custom_message || '默认包装'}
+                            {rule.passthrough_body ? '透传上游错误详情' : rule.custom_message || '默认提示'}
                           </span>
                         </div>
                       </div>
@@ -2773,7 +2816,7 @@ export function SettingsPage({
                     />
                   )}
                   <div className="flex items-center justify-between">
-                    <span>透传上游原始 JSON 错误体</span>
+                    <span>透传上游错误详情（脱敏后）</span>
                     <Switch size="sm" checked={rPassthroughBody} onChange={setRPassthroughBody} />
                   </div>
                   {!rPassthroughBody && (
@@ -2814,6 +2857,31 @@ export function SettingsPage({
         {/* 6. Upstream Multiplier Probe & Log Lifecycle */}
         {section === 'upstream' && (
           <div className="space-y-5">
+            <BalanceAlertForm
+              title="渠道余额邮件提醒"
+              description="收件人统一在「注册与邮件 → 管理员通知」设置。每个渠道在同一低余额期间提醒一次，美元余额按这里的汇率折算。仅统计有明确币种和余额的启用平台渠道"
+              value={settings?.site?.channel_balance_alert}
+              defaultThreshold={10}
+              saving={saving}
+              onSave={(alert) => void savePartialSettings({
+                channel_balance_alert: { ...alert, usd_to_cny: Number(channelBalanceUsdRate) },
+              }, '渠道余额提醒设置已保存')}
+            >
+              <label className="min-w-32 flex-1 text-xs text-neutral-600 sm:max-w-48 dark:text-neutral-300">
+                1 美元折合人民币（元）
+                <FormInput
+                  type="number"
+                  className="input-field mt-1.5 h-9 w-full text-xs"
+                  min={0.01}
+                  max={100}
+                  step="any"
+                  required
+                  value={channelBalanceUsdRate}
+                  onChange={(event) => setChannelBalanceUsdRate(event.target.value)}
+                  disabled={saving}
+                />
+              </label>
+            </BalanceAlertForm>
             <form
               className="surface-card space-y-4 rounded-2xl p-5 sm:p-6"
               onSubmit={(event) => {

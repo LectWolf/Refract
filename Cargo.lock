@@ -1898,6 +1898,7 @@ dependencies = [
  "refract-router",
  "refract-store",
  "refract-upstream",
+ "regex",
  "reqwest",
  "ring",
  "rsa 0.10.0",

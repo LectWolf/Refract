@@ -782,6 +782,7 @@ impl UpstreamDriver {
                     tap,
                     warnings_clone,
                     rate_limits,
+                    call.upstream == Protocol::OpenAiResponses,
                     audit_tx,
                 ))
             }
@@ -794,7 +795,7 @@ impl UpstreamDriver {
                     decoder,
                     encoder,
                     warnings_clone,
-                    rate_limits,
+                    (rate_limits, call.upstream == Protocol::OpenAiResponses),
                     audit_tx,
                 ))
             }
@@ -1300,6 +1301,10 @@ fn client_cancelled_stream() -> CanonicalError {
     CanonicalError::new(ErrorKind::StreamInterrupted, 499, "client cancelled the response stream")
 }
 
+fn missing_responses_terminal_event() -> CanonicalError {
+    CanonicalError::new(ErrorKind::StreamInterrupted, 502, "upstream Responses stream ended without a terminal event")
+}
+
 // Keep reading final upstream usage after a downstream disconnect. The absolute
 // deadline also bounds providers that keep sending keepalives indefinitely.
 async fn next_audited_chunk(
@@ -1325,6 +1330,7 @@ fn async_stream_fast_path(
     mut tap: Box<dyn refract_codec::PassthroughTap>,
     warnings: Vec<DegradeWarning>,
     rate_limits: Option<UpstreamRateLimitSnapshot>,
+    require_terminal_event: bool,
     audit_tx: oneshot::Sender<StreamAuditReport>,
 ) -> impl Stream<Item = Result<Bytes, CanonicalError>> + Send + 'static {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, CanonicalError>>(32);
@@ -1361,6 +1367,13 @@ fn async_stream_fast_path(
         }
 
         let summary = tap.finish();
+        if require_terminal_event && barrier.is_committed() && cancelled_at.is_none()
+            && terminal_error.is_none() && summary.error.is_none() && summary.stop_reason.is_none()
+        {
+            let error = missing_responses_terminal_event();
+            terminal_error = Some(error.clone());
+            let _ = tx.send(Err(error)).await;
+        }
         let total_ms = started.elapsed().as_millis() as u64;
         let _ = audit_tx.send(StreamAuditReport {
             usage: summary.usage,
@@ -1386,7 +1399,7 @@ fn async_stream_ir_path(
     mut decoder: Box<dyn refract_codec::StreamDecoder>,
     mut encoder: Box<dyn refract_codec::StreamEncoder>,
     warnings: Vec<DegradeWarning>,
-    rate_limits: Option<UpstreamRateLimitSnapshot>,
+    (rate_limits, require_terminal_event): (Option<UpstreamRateLimitSnapshot>, bool),
     audit_tx: oneshot::Sender<StreamAuditReport>,
 ) -> impl Stream<Item = Result<Bytes, CanonicalError>> + Send + 'static {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, CanonicalError>>(32);
@@ -1455,7 +1468,13 @@ fn async_stream_ir_path(
                 &mut completed_delivery,
             )
             .await;
-            if let Ok(done_bytes) = encoder.finish()
+            if require_terminal_event && barrier.is_committed() && cancelled_at.is_none()
+                && terminal_error.is_none() && stop_reason.is_none()
+            {
+                let error = missing_responses_terminal_event();
+                terminal_error = Some(error.clone());
+                let _ = tx.send(Err(error)).await;
+            } else if let Ok(done_bytes) = encoder.finish()
                 && !done_bytes.is_empty()
             {
                 let _ = tx.send(Ok(done_bytes)).await;
@@ -1554,8 +1573,8 @@ fn upstream_timeout(timeout: Duration) -> CanonicalError {
 pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> CanonicalError {
     let fields = serde_json::from_str::<Value>(body).ok()
         .and_then(|value| refract_codec::upstream_error_fields(&value));
-    let (message, upstream_code, upstream_type) = fields
-        .map(|fields| (fields.message, fields.code, fields.error_type))
+    let (message, upstream_code, upstream_type, upstream_param) = fields
+        .map(|fields| (fields.message, fields.code, fields.error_type, fields.param))
         .unwrap_or_default();
     let msg = message.unwrap_or_else(|| {
         if body.is_empty() { "upstream HTTP error".to_owned() } else { body.to_owned() }
@@ -1577,7 +1596,7 @@ pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> C
         upstream_code,
         upstream_type,
         retry_after_ms,
-    )
+    ).with_upstream_param(upstream_param)
 }
 
 /// Extracts the final OpenAI Responses JSON object from a terminal Codex/Responses SSE stream
@@ -1621,12 +1640,12 @@ mod tests {
                     Instant::now(), upstream,
                     outbound_codec(Protocol::OpenAiResponses).unwrap().new_stream_decoder(),
                     inbound_codec(Protocol::OpenAiChat).unwrap().new_stream_encoder(),
-                    Vec::new(), None, audit_tx,
+                    Vec::new(), (None, true), audit_tx,
                 ))
             } else {
                 Box::pin(async_stream_fast_path(
                     Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
-                    Vec::new(), None, audit_tx,
+                    Vec::new(), None, true, audit_tx,
                 ))
             };
             chunk_tx.send(Ok(Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"model\":\"gpt-test\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}\n\n"))).await.unwrap();
@@ -1659,12 +1678,12 @@ mod tests {
                     Instant::now(), upstream,
                     outbound_codec(Protocol::OpenAiResponses).unwrap().new_stream_decoder(),
                     inbound_codec(Protocol::OpenAiChat).unwrap().new_stream_encoder(),
-                    Vec::new(), None, audit_tx,
+                    Vec::new(), (None, true), audit_tx,
                 ))
             } else {
                 Box::pin(async_stream_fast_path(
                     Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
-                    Vec::new(), None, audit_tx,
+                    Vec::new(), None, true, audit_tx,
                 ))
             };
             drop(response);
@@ -1718,12 +1737,27 @@ mod tests {
         }));
         let response = async_stream_fast_path(
             Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
-            Vec::new(), None, audit_tx,
+            Vec::new(), None, true, audit_tx,
         );
         drop(response);
         send_chunk.send(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"text\"}\n\n")).unwrap();
         let report = audit_rx.await.unwrap();
         assert_eq!(report.terminal_error.unwrap().http_status, 499);
+    }
+
+    #[tokio::test]
+    async fn responses_eof_without_terminal_event_reports_a_stream_error() {
+        let upstream = futures_util::stream::iter([Ok(Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        ))]);
+        let (audit_tx, audit_rx) = oneshot::channel();
+        let mut response = Box::pin(async_stream_fast_path(
+            Instant::now(), upstream, passthrough_tap(Protocol::OpenAiResponses).unwrap(),
+            Vec::new(), None, true, audit_tx,
+        ));
+        assert!(response.next().await.unwrap().is_ok());
+        assert_eq!(response.next().await.unwrap().unwrap_err().kind, ErrorKind::StreamInterrupted);
+        assert_eq!(audit_rx.await.unwrap().terminal_error.unwrap().http_status, 502);
     }
 
     #[tokio::test]

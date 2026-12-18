@@ -49,6 +49,7 @@ async fn main() {
     spawn_a6_reconciliation_loop(state.clone());
     refract_server::background::spawn_fingerprint_monitor_loop(state.clone());
     spawn_low_balance_email_loop(state.clone());
+    refract_server::wechat_payment::spawn(state.clone());
     spawn_oauth_persistence_loop(state.clone());
     spawn_model_protocol_persistence_loop(state.clone());
     spawn_oauth_refresh_loop(state.clone());

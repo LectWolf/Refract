@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use refract_codec::DecodeContext;
@@ -180,6 +180,83 @@ fn track_response_stream(
 
 fn tracks_response(ingress: Protocol, upstream: Protocol, store: bool, suffix: Option<&str>) -> bool {
     ingress == Protocol::OpenAiResponses && upstream == ingress && suffix.is_none() && store
+}
+
+fn sanitize_sse_failure(frame: Bytes, ingress: Protocol) -> Bytes {
+    use refract_codec::sse::{SseEvent, SseParser};
+    if !frame.windows(7).any(|word| word == b"\"error\"") {
+        return frame;
+    }
+    let mut parser = SseParser::new();
+    let mut events = parser.feed(&frame);
+    events.extend(parser.finish());
+    let Some(event) = events.into_iter().find_map(|event| match event {
+        SseEvent::Frame(frame) => Some(frame),
+        _ => None,
+    }) else { return frame; };
+    let Ok(mut payload) = serde_json::from_str::<Value>(&event.data) else { return frame; };
+    let nested_error = payload.pointer("/response/error").is_some_and(|error| !error.is_null());
+    let response = if nested_error { &payload["response"] } else { &payload };
+    if response.get("error").is_none_or(Value::is_null) && response["type"] != "error" {
+        return frame;
+    }
+    let Some(mut error) = refract_codec::parse_json_error_payload(response) else { return frame; };
+    if let Some(status) = payload["status_code"].as_u64().or_else(|| payload["status"].as_u64())
+        .or_else(|| response.pointer("/error/code").and_then(Value::as_u64))
+        .and_then(|status| u16::try_from(status).ok()).filter(|status| (400..=599).contains(status))
+    {
+        error.http_status = status;
+    }
+    let error = upstream_client_error(&error);
+    let fields = match ingress {
+        Protocol::AnthropicMessages => json!({"type": error.upstream_type.as_deref().unwrap_or("api_error"), "message": error.message}),
+        Protocol::GeminiGenAi => json!({"code": error.http_status, "status": google_status_str(error.http_status), "message": error.message}),
+        _ => openai_error_fields(&error, "api_error"),
+    };
+    if nested_error {
+        payload["response"]["error"] = fields;
+    } else if payload.get("error").is_some() {
+        payload["error"] = fields;
+    } else {
+        let mut fields = fields;
+        fields["type"] = json!("error");
+        if let Some(sequence) = payload.get("sequence_number") {
+            fields["sequence_number"] = sequence.clone();
+        }
+        payload = fields;
+    }
+    let mut wire = String::new();
+    if let Some(name) = event.event {
+        wire.push_str(&format!("event: {name}\n"));
+    }
+    wire.push_str(&format!("data: {payload}\n\n"));
+    Bytes::from(wire)
+}
+
+fn sanitize_chat_stream(
+    stream: impl futures_util::Stream<Item = Result<Bytes, CanonicalError>>,
+    ingress: Protocol,
+) -> impl futures_util::Stream<Item = Result<Bytes, CanonicalError>> {
+    futures_util::stream::unfold((Box::pin(stream), BytesMut::new(), 0, None), move |(mut stream, mut buf, mut scanned, mut line_end)| async move {
+        loop {
+            for index in scanned..buf.len() {
+                if buf[index] != b'\n' { continue; }
+                let standalone = line_end.is_none() && (buf[0] == b':' || matches!(&buf[..index], b"" | b"\r"));
+                if standalone || line_end.is_some_and(|last| matches!(&buf[last + 1..index], b"" | b"\r")) {
+                    let frame = sanitize_sse_failure(buf.split_to(index + 1).freeze(), ingress);
+                    return Some((Ok(frame), (stream, buf, 0, None)));
+                }
+                line_end = Some(index);
+            }
+            scanned = buf.len();
+            match stream.next().await {
+                Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                Some(Err(error)) => return Some((Err(error), (stream, BytesMut::new(), 0, None))),
+                None if buf.is_empty() => return None,
+                None => return Some((Ok(sanitize_sse_failure(buf.split().freeze(), ingress)), (stream, buf, 0, None))),
+            }
+        }
+    })
 }
 
 async fn billing_model_for_group(
@@ -1205,7 +1282,7 @@ fn is_request_body_buffer_capacity_error(error: &CanonicalError) -> bool {
         && error.message.to_ascii_lowercase().contains("request body buffering capacity is exhausted")
 }
 
-fn should_fail_over(error: &CanonicalError) -> bool {
+pub(crate) fn should_fail_over(error: &CanonicalError) -> bool {
     is_upstream_overload(error)
         || error.retry_disposition(FirstByteBarrier::PreFirstByte) == RetryDisposition::FailoverNextAccount
 }
@@ -1571,6 +1648,7 @@ fn format_mid_stream_sse_error(
     request_id: Uuid,
     model: &str,
 ) -> Bytes {
+    let err = upstream_client_error(err);
     let created_at = Utc::now().timestamp();
     let payload = match ingress {
         Protocol::OpenAiResponses => {
@@ -1583,10 +1661,7 @@ fn format_mid_stream_sse_error(
                     "created_at": created_at,
                     "status": "failed",
                     "model": model,
-                    "error": {
-                        "code": err.upstream_code.clone().unwrap_or_else(|| "api_error".to_string()),
-                        "message": err.message,
-                    },
+                    "error": openai_error_fields(&err, "api_error"),
                     "output": [],
                 }
             });
@@ -1613,13 +1688,7 @@ fn format_mid_stream_sse_error(
             format!("data: {ev}\n\n")
         }
         _ => {
-            let ev = json!({
-                "error": {
-                    "message": err.message,
-                    "type": err.upstream_type.clone().unwrap_or_else(|| "api_error".to_string()),
-                    "code": err.upstream_code,
-                }
-            });
+            let ev = json!({"error": openai_error_fields(&err, "api_error")});
             format!("data: {ev}\n\ndata: [DONE]\n\n")
         }
     };
@@ -1705,34 +1774,23 @@ fn match_error_passthrough_rule<'a>(
     None
 }
 
-pub fn apply_error_passthrough_rules(
-    err: &CanonicalError,
-    ingress: Protocol,
-    platform: &str,
-    raw_body: Option<&str>,
-    rules: &[crate::state::ErrorPassthroughRule],
-) -> Option<Response> {
-    let rule = match_error_passthrough_rule(err, platform, raw_body, rules)?;
-    let out_status = if rule.passthrough_code {
+fn error_for_passthrough_rule(err: &CanonicalError, rule: &crate::state::ErrorPassthroughRule) -> CanonicalError {
+    let status = if rule.passthrough_code {
         err.http_status
     } else {
         rule.response_code.unwrap_or(err.http_status)
     };
-    let status = StatusCode::from_u16(out_status).unwrap_or(StatusCode::BAD_GATEWAY);
-    if rule.passthrough_body
-        && let Some(raw) = raw_body
-        && let Ok(val) = serde_json::from_str::<Value>(raw)
-    {
-        return Some((status, Json(val)).into_response());
-    }
-    let mut modified = err.clone();
-    modified.http_status = status.as_u16();
-    if let Some(ref custom_msg) = rule.custom_message
-        && !custom_msg.trim().is_empty()
-    {
-        modified.message = custom_msg.clone();
-    }
-    Some(error_to_http_response(&modified, ingress))
+    let mut visible = if rule.passthrough_body {
+        sanitized_upstream_error(err)
+    } else {
+        let mut visible = upstream_client_error(err);
+        if let Some(message) = rule.custom_message.as_deref().filter(|message| !message.trim().is_empty()) {
+            visible.message = message.to_owned();
+        }
+        visible
+    };
+    visible.http_status = status;
+    visible
 }
 
 fn platform_request_upstream_cost(
@@ -1869,37 +1927,30 @@ fn request_mode_from_json(parsed: Option<&Value>, stream: bool) -> &'static str 
     }
 }
 
-/// Redacts secrets, raw upstream URLs, bearer tokens and IP literals from diagnostic text.
+/// Redacts common secret formats, upstream URLs and bearer credentials from diagnostic text.
 pub fn redact_sensitive_text(input: &str) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens = Vec::new();
+    let mut redact_bearer = false;
     for part in input.split_whitespace() {
-        if part.starts_with("http://") || part.starts_with("https://") {
-            tokens.push("[upstream-url-redacted]".to_string());
-        } else if let Some(prefix_idx) = part.find("sk-") {
-            let head = &part[..prefix_idx];
-            tokens.push(format!("{head}sk-***"));
-        } else if let Some(prefix_idx) = part.find("AIza") {
-            let head = &part[..prefix_idx];
-            tokens.push(format!("{head}AIza***"));
+        if redact_bearer {
+            tokens.push("***".to_owned());
+            redact_bearer = false;
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        let url = ["http://", "https://"].iter().filter_map(|scheme| lower.find(scheme)).min();
+        if let Some(start) = url {
+            tokens.push(format!("{}[upstream-url-redacted]", &part[..start]));
+        } else if let Some(start) = part.find("sk-") {
+            tokens.push(format!("{}sk-***", &part[..start]));
+        } else if let Some(start) = part.find("AIza") {
+            tokens.push(format!("{}AIza***", &part[..start]));
         } else {
-            tokens.push(part.to_string());
+            tokens.push(part.to_owned());
+            redact_bearer = part.trim_matches(|c: char| !c.is_ascii_alphanumeric()).eq_ignore_ascii_case("bearer");
         }
     }
-    let mut joined = tokens.join(" ");
-    for pat in ["Bearer ", "bearer "] {
-        if let Some(pos) = joined.find(pat) {
-            let start = pos + pat.len();
-            let end = joined[start..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-                .map(|o| start + o)
-                .unwrap_or(joined.len());
-            joined.replace_range(start..end, "***");
-        }
-    }
-    joined
+    tokens.join(" ")
 }
 
 /// LinkSyncx-aligned channel error taxonomy for availability filtering & diagnostics.
@@ -2059,6 +2110,9 @@ pub fn classify_channel_error(
 
 pub fn is_model_unsupported_error(status_code: u16, msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
+    if m.trim_start().starts_with("unsupported value:") {
+        return false;
+    }
     if m.contains("is not available for this group")
         || m.contains("not available for this group")
         || m.contains("does not support the requested model")
@@ -2079,7 +2133,7 @@ pub fn is_model_unsupported_error(status_code: u16, msg: &str) -> bool {
         && (m.contains("not available") || m.contains("does not exist") || m.contains("not supported"))
 }
 
-fn upstream_model_unsupported(error: &CanonicalError) -> bool {
+pub(crate) fn upstream_model_unsupported(error: &CanonicalError) -> bool {
     if upstream_request_category(error).is_some_and(|category| category != "invalid_request") {
         return false;
     }
@@ -2087,7 +2141,71 @@ fn upstream_model_unsupported(error: &CanonicalError) -> bool {
         && error.upstream_code.as_deref().is_some_and(|code| {
             matches!(code.to_ascii_lowercase().as_str(), "model_not_found" | "model_unavailable" | "model_not_supported" | "unsupported_model")
         });
-    has_model_code || is_model_unsupported_error(error.http_status, &error.message)
+    has_model_code || (error.upstream_param.is_none()
+        && !error.upstream_code.as_deref().is_some_and(|code| code.eq_ignore_ascii_case("unsupported_value"))
+        && is_model_unsupported_error(error.http_status, &error.message))
+}
+
+pub(crate) fn is_final_caller_error(error: &CanonicalError) -> bool {
+    upstream_request_rejected(error) && !is_upstream_account_error(error)
+        && !upstream_model_unsupported(error) && !is_upstream_overload(error)
+        && !is_explicit_endpoint_rejection(error)
+}
+
+fn sanitized_upstream_error(error: &CanonicalError) -> CanonicalError {
+    let mut visible = error.clone();
+    let message = error.message.trim();
+    visible.message = if message.is_empty() || message.starts_with('<') {
+        "上游拒绝了请求".into()
+    } else {
+        redact_sensitive_text(message).chars().take(1024).collect()
+    };
+    let metadata = |field: &Option<String>| field.as_deref().map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.[]".contains(&b))
+            && redact_sensitive_text(s) == *s).map(str::to_owned);
+    visible.upstream_code = metadata(&error.upstream_code);
+    visible.upstream_type = metadata(&error.upstream_type);
+    visible.upstream_param = metadata(&error.upstream_param);
+    visible
+}
+
+pub(crate) fn upstream_client_error(error: &CanonicalError) -> CanonicalError {
+    if is_request_body_buffer_capacity_error(error) {
+        return error.clone();
+    }
+    let category = upstream_request_category(error);
+    if matches!(category, Some("context_limit" | "content_policy")) || is_final_caller_error(error) {
+        let mut visible = sanitized_upstream_error(error);
+        if category == Some("context_limit") {
+            visible.http_status = 400;
+            visible.upstream_code = Some("context_length_exceeded".into());
+        } else if category == Some("content_policy") && visible.http_status >= 500 {
+            visible.http_status = 400;
+        }
+        if visible.http_status == 400 && visible.upstream_type.is_none() {
+            visible.upstream_type = Some("invalid_request_error".into());
+        }
+        return visible;
+    }
+    let (kind, status, message, code, error_type) = if is_upstream_overload(error) {
+        (ErrorKind::UpstreamUnavailable, 503, "上游服务过载，请稍后重试", "server_is_overloaded", "upstream_error")
+    } else if is_upstream_account_error(error) || matches!(error.http_status, 401..=403) {
+        (ErrorKind::UpstreamUnavailable, 502, "上游账号暂不可用，请稍后重试或联系管理员", "upstream_account_unavailable", "upstream_error")
+    } else if upstream_model_unsupported(error) {
+        (ErrorKind::ModelNotFound, 404, "当前渠道无法使用该模型，请选择其他可用模型", "model_not_found", "not_found_error")
+    } else {
+        match error.http_status {
+            429 => (ErrorKind::RateLimited, 429, "上游请求频率受限，请稍后重试", "rate_limit_exceeded", "rate_limit_error"),
+            504 => (ErrorKind::UpstreamTimeout, 504, "上游响应超时，请稍后重试", "upstream_timeout", "upstream_error"),
+            _ if error.kind == ErrorKind::StreamInterrupted =>
+                (ErrorKind::StreamInterrupted, 502, "上游响应流已中断，请重试", "upstream_stream_interrupted", "upstream_error"),
+            _ => (ErrorKind::UpstreamUnavailable, 502, "上游服务暂不可用，请稍后重试", "upstream_unavailable", "upstream_error"),
+        }
+    };
+    CanonicalError::new(kind, status, message).with_upstream_meta(
+        Some(code.into()), Some(error_type.into()), error.retry_after_ms.filter(|_| status == 429),
+    )
 }
 
 pub(crate) fn counts_for_upstream_availability(error: &CanonicalError) -> bool {
@@ -2167,8 +2285,62 @@ pub(crate) fn request_error_source(
     }
 }
 
+pub(crate) fn user_error_original(event: &RequestChargeEvent) -> Option<Value> {
+    let status = event.status_code;
+    let kind = event.error_kind.as_deref();
+    let message = event.upstream_error_message.as_deref()?.trim();
+    let category = classify_channel_error(status, kind, Some(message));
+    let parameter_error = message.to_ascii_lowercase().starts_with("unsupported value:");
+    let actionable = ((matches!(status, 400 | 413 | 422)
+        && (parameter_error || matches!(category, "invalid_request" | "context_limit")))
+        || (matches!(status, 400 | 403 | 422) && category == "content_policy"))
+        && kind != Some(UPSTREAM_ACCOUNT_ERROR_KIND)
+        && !is_upstream_account_error(&CanonicalError::bad_request(message))
+        && !is_upstream_overload_response(status, message);
+    let gateway_selection = event.account_id.is_none() && status == 503
+        && message.starts_with("未匹配到支持模型 ")
+        && message.ends_with(" 的可用自建账号，请检查「我的账号」配置");
+    if message.is_empty() || message.contains('<') || message.contains('\n') || message.contains('\r')
+        || !(actionable || gateway_selection)
+    {
+        return None;
+    }
+
+    static SENSITIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = SENSITIVE.get_or_init(|| regex::Regex::new(concat!(
+        r#"(?ix) (?:https?|wss?|socks5h?)://[^\s<>"'，。；、]+"#,
+        r"| \b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        r#"| \b(?:authorization|api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|client[_-]?secret|password)\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;<>]+)"#,
+        r"| \b(?:sk-[A-Z0-9_-]{6,}|AIza[A-Z0-9_-]{10,}|eyJ[A-Z0-9_-]{8,}\.[A-Z0-9_-]+\.[A-Z0-9_-]+)\b",
+        r"| \b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b",
+        r"| \b(?:\d{1,3}\.){3}\d{1,3}\b(?::\d+)?",
+        r"| (?:\[?[0-9a-f]{0,4}:)(?:[0-9a-f]{0,4}:)+[0-9a-f]{0,4}\]?(?::\d+)?",
+        r#"| \b(?:[A-Z0-9-]+\.)+(?:[A-Z]{2}|com|net|org|cloud|dev|app|online|site|local|localhost|internal|invalid|example|test|xyz|tech|info|biz|top|shop|link|live|store|digital|network|services|pro|vip|fun|mobi|ai|xn--[a-z0-9-]+)\b(?::\d+)?(?:/[^\s<>"'，。；、]*)?"#,
+    )).expect("user error redaction pattern"));
+    let redacted = pattern.replace_all(message, "***");
+    let redacted = redact_sensitive_text(&redacted);
+    let mut text: String = redacted.chars().take(768).collect();
+    if text.len() < redacted.len() {
+        text.push('…');
+    }
+    let detail = event.upstream_error_detail.as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let field = |name: &str| detail.as_ref().and_then(|d| d.get(name))
+        .and_then(Value::as_str).filter(|value| {
+            !value.is_empty() && value.len() <= 128
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !pattern.is_match(value) && redact_sensitive_text(value) == *value
+        });
+    Some(json!({
+        "http_status": event.upstream_status_code.unwrap_or(status),
+        "kind": field("kind").or_else(|| parameter_error.then_some("BadRequest")),
+        "message": text,
+        "upstream_code": field("upstream_code"),
+        "upstream_type": field("upstream_type"),
+    }))
+}
+
 /// LinkSyncx-inspired error categorization and user-safe message sanitization.
-/// Users never see upstream URLs, keys, channel IDs or raw provider traces.
 pub fn sanitize_user_error(
     status_code: u16,
     error_kind: Option<&str>,
@@ -2305,6 +2477,7 @@ fn failed_charge_event(
         "kind": format!("{:?}", err.kind),
         "upstream_type": err.upstream_type,
         "upstream_code": err.upstream_code,
+        "upstream_param": err.upstream_param.as_deref().map(redact_sensitive_text),
         "message": redacted_msg,
     });
     RequestChargeEvent {
@@ -2348,9 +2521,16 @@ struct PlatformFailover {
     excluded: Vec<String>,
     rejected_protocols: HashMap<String, Vec<Protocol>>,
     primary_failures: HashMap<String, String>,
-    last_upstream_failure: Option<(RouteDecision, CanonicalError, u64)>,
+    last_upstream_failure: Option<PlatformUpstreamFailure>,
     keep_existing_sticky: bool,
     recorded: bool,
+}
+
+struct PlatformUpstreamFailure {
+    decision: RouteDecision,
+    error: CanonicalError,
+    duration_ms: u64,
+    passthrough: Option<CanonicalError>,
 }
 
 impl PlatformFailover {
@@ -2832,7 +3012,8 @@ async fn try_self_accounts_chat(
                         let binding = (track || websocket.is_some()).then(|| (
                             state.clone(), key_snap.clone(), key_snap.group_id, acc.id.clone(), track,
                         ));
-                        let mapped_stream = track_response_stream(outcome.stream, binding, websocket.cloned()).map(move |res| match res {
+                        let stream = track_response_stream(outcome.stream, binding, websocket.cloned());
+                        let mapped_stream = sanitize_chat_stream(stream, ingress).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -3031,9 +3212,7 @@ async fn try_self_accounts_chat(
                         protocol: upstream_protocol,
                         path: execution_path,
                     });
-                    if last_err.as_ref().is_some_and(|failure| {
-                        upstream_request_category(&failure.error) == Some("content_policy")
-                    }) {
+                    if last_err.as_ref().is_some_and(|failure| is_final_caller_error(&failure.error)) {
                         return Err(last_err);
                     }
                     break;
@@ -3389,11 +3568,10 @@ async fn execute_chat_request_inner(
                 return resp;
             }
             Err(maybe_err) if key_snap.routing_mode == "self_only" || required_is_self
-                || maybe_err.as_ref().is_some_and(|failure| {
-                    upstream_request_category(&failure.error) == Some("content_policy")
-                }) => {
+                || maybe_err.as_ref().is_some_and(|failure| is_final_caller_error(&failure.error)) => {
                 trace.log(request_id, &key_snap, &model, ingress, "request_failed");
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+                let received_account_error = maybe_err.is_some();
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
@@ -3422,7 +3600,8 @@ async fn execute_chat_request_inner(
                     client_ip.as_deref(),
                 )
                 .await;
-                return error_to_http_response(&failure.error, ingress);
+                let visible = if received_account_error { upstream_client_error(&failure.error) } else { failure.error };
+                return error_to_http_response(&visible, ingress);
             }
             Err(_) => {
                 trace.log(request_id, &key_snap, &model, ingress, "platform_fallback");
@@ -4051,7 +4230,8 @@ async fn execute_chat_request_inner(
                         let binding = (track || websocket.is_some()).then(|| (
                             state.clone(), key_snap.clone(), eff_group_id, decision.account_id.clone(), track,
                         ));
-                        let mapped_stream = track_response_stream(outcome.stream, binding, websocket.cloned()).map(move |res| match res {
+                        let stream = track_response_stream(outcome.stream, binding, websocket.cloned());
+                        let mapped_stream = sanitize_chat_stream(stream, ingress).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -4276,7 +4456,10 @@ async fn execute_chat_request_inner(
                         let message = format!("渠道未提供{}", tool.label());
                         failover.skip(&decision, format!("HTTP {} · {message}", err.http_status));
                         let unavailable = CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, message);
-                        failover.last_upstream_failure = Some((decision.clone(), unavailable, call_started.elapsed().as_millis() as u64));
+                        failover.last_upstream_failure = Some(PlatformUpstreamFailure {
+                            decision: decision.clone(), error: unavailable.clone(), duration_ms: call_started.elapsed().as_millis() as u64,
+                            passthrough: Some(unavailable),
+                        });
                         break;
                     }
                     if acc_pool_mode && let Some(delay) = pool_retry_delay(
@@ -4293,7 +4476,13 @@ async fn execute_chat_request_inner(
                     {
                         failover.rejected_protocols.entry(decision.account_id.clone()).or_default()
                             .push(decision.upstream_protocol);
-                        failover.last_upstream_failure = Some((decision.clone(), err, call_started.elapsed().as_millis() as u64));
+                        let raw = state.driver.take_raw_error_body(&decision.account_id);
+                        let records = state.records.read().await;
+                        let passthrough = match_error_passthrough_rule(&err, &acc_platform, raw.as_deref(), &records.error_passthrough_rules)
+                            .map(|rule| error_for_passthrough_rule(&err, rule));
+                        failover.last_upstream_failure = Some(PlatformUpstreamFailure {
+                            decision: decision.clone(), error: err, duration_ms: call_started.elapsed().as_millis() as u64, passthrough,
+                        });
                         break;
                     }
                     if upstream_model_unsupported(&err)
@@ -4327,8 +4516,10 @@ async fn execute_chat_request_inner(
                     if isolated || (!upstream_request_rejected(&err) || is_upstream_overload(&err)) && should_fail_over(&err) {
                         failover.keep_existing_sticky |= !isolated;
                         failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
-                        failover.last_upstream_failure =
-                            Some((decision.clone(), err, call_started.elapsed().as_millis() as u64));
+                        let passthrough = matched_rule.map(|rule| error_for_passthrough_rule(&err, rule));
+                        failover.last_upstream_failure = Some(PlatformUpstreamFailure {
+                            decision: decision.clone(), error: err, duration_ms: call_started.elapsed().as_millis() as u64, passthrough,
+                        });
                         break;
                     }
                     RedisConcurrencyGuard::release(&mut redis_concurrency).await;
@@ -4350,30 +4541,23 @@ async fn execute_chat_request_inner(
                         client_ip.as_deref(),
                     )
                     .await;
-                    if let Some(resp) = apply_error_passthrough_rules(
-                        &err,
-                        ingress,
-                        &acc_platform,
-                        raw_err_body.as_deref(),
-                        &passthrough_rules,
-                    ) {
-                        return resp;
-                    }
-                    return error_to_http_response(&err, ingress);
+                    let visible = matched_rule.map_or_else(|| upstream_client_error(&err), |rule| error_for_passthrough_rule(&err, rule));
+                    return error_to_http_response(&visible, ingress);
                 }
             }
         }
     }
 
     RedisConcurrencyGuard::release(&mut redis_concurrency).await;
-    if let Some((decision, error, duration_ms)) = failover.last_upstream_failure {
+    if let Some(PlatformUpstreamFailure { decision, error, duration_ms, passthrough }) = failover.last_upstream_failure {
         enqueue_failed_charge_event(
             &state, request_id, &key_snap, eff_group_id,
             Uuid::parse_str(&decision.account_id).ok(), &model, ingress,
             decision.upstream_protocol, decision.execution_path, request_mode,
             reasoning_effort, &error, duration_ms, false, client_ip.as_deref(),
         ).await;
-        return error_to_http_response(&error, ingress);
+        let visible = passthrough.unwrap_or_else(|| upstream_client_error(&error));
+        return error_to_http_response(&visible, ingress);
     }
     let exhausted = if saw_model_unsupported {
         CanonicalError::bad_request(format!(
@@ -4726,9 +4910,7 @@ async fn try_self_accounts_image(
                     protocol: upstream_protocol,
                     path: execution_path,
                 });
-                if last_err.as_ref().is_some_and(|failure| {
-                    upstream_request_category(&failure.error) == Some("content_policy")
-                }) {
+                if last_err.as_ref().is_some_and(|failure| is_final_caller_error(&failure.error)) {
                     return Err(last_err);
                 }
             }
@@ -4784,10 +4966,9 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 return Ok(ok);
             }
             Err(maybe_err) if key_snap.routing_mode == "self_only"
-                || maybe_err.as_ref().is_some_and(|failure| {
-                    upstream_request_category(&failure.error) == Some("content_policy")
-                }) => {
+                || maybe_err.as_ref().is_some_and(|failure| is_final_caller_error(&failure.error)) => {
                 trace.log(request_id, &key_snap, &model, ingress, "request_failed");
+                let received_account_error = maybe_err.is_some();
                 let failure = maybe_err.unwrap_or_else(|| SelfAccountFailure {
                     error: CanonicalError::new(
                         ErrorKind::UpstreamUnavailable,
@@ -4816,7 +4997,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                     client_ip.as_deref(),
                 )
                 .await;
-                return Err(failure.error);
+                return Err(if received_account_error { upstream_client_error(&failure.error) } else { failure.error });
             }
             Err(_) => trace.log(request_id, &key_snap, &model, ingress, "platform_fallback"),
         }
@@ -5113,11 +5294,12 @@ pub(crate) async fn execute_prepared_image_with_ip(
                     client_ip.as_deref(),
                 )
                 .await;
-                return Err(err);
+                return Err(upstream_client_error(&err));
             }
         }
     }
 
+    let received_account_error = last_upstream_failure.is_some();
     let (account_id, protocol, path, error, duration_ms) = match last_upstream_failure {
         Some((decision, error, duration_ms)) => (
             Uuid::parse_str(&decision.account_id).ok(),
@@ -5156,7 +5338,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         client_ip.as_deref(),
     )
     .await;
-    Err(error)
+    Err(if received_account_error { upstream_client_error(&error) } else { error })
 }
 
 struct RedisConcurrencyGuard {
@@ -5293,6 +5475,18 @@ fn google_status_str(http_status: u16) -> &'static str {
     }
 }
 
+fn openai_error_fields(err: &CanonicalError, default_type: &str) -> Value {
+    let mut fields = json!({
+        "message": err.message,
+        "type": err.upstream_type.as_deref().unwrap_or(default_type),
+        "code": err.upstream_code.clone().unwrap_or_else(|| format!("{:?}", err.kind)),
+    });
+    if let Some(param) = &err.upstream_param {
+        fields["param"] = json!(param);
+    }
+    fields
+}
+
 pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Response {
     let status = StatusCode::from_u16(err.http_status).unwrap_or(StatusCode::BAD_GATEWAY);
     let code_snake = format!("{:?}", err.kind);
@@ -5311,13 +5505,7 @@ pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Respon
                 "status": google_status_str(status.as_u16()),
             }
         }),
-        _ => json!({
-            "error": {
-                "message": err.message,
-                "type": err.upstream_type.clone().unwrap_or_else(|| "refract_error".to_string()),
-                "code": err.upstream_code.clone().unwrap_or(code_snake),
-            }
-        }),
+        _ => json!({"error": openai_error_fields(err, "refract_error")}),
     };
     let mut response = (status, Json(body)).into_response();
     if status == StatusCode::TOO_MANY_REQUESTS && let Some(wait_ms) = err.retry_after_ms {
@@ -5547,32 +5735,68 @@ mod tests {
         ];
 
         let e_ctx = CanonicalError::bad_request("context overflow detected");
-        let matched = apply_error_passthrough_rules(
-            &e_ctx,
-            Protocol::OpenAiChat,
-            "openai",
-            None,
-            &rules,
-        )
-        .expect("should match r1");
+        let rule = match_error_passthrough_rule(&e_ctx, "openai", None, &rules).expect("should match r1");
+        let matched = error_to_http_response(&error_for_passthrough_rule(&e_ctx, rule), Protocol::OpenAiChat);
         assert_eq!(matched.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let mbytes = axum::body::to_bytes(matched.into_body(), 8192).await.unwrap();
         let mval: Value = serde_json::from_slice(&mbytes).unwrap();
         assert_eq!(mval["error"]["message"], "too big");
 
-        let raw_up = r#"{"error":{"message":"upstream quota","type":"insufficient_quota"}}"#;
-        let matched2 = apply_error_passthrough_rules(
-            &err,
-            Protocol::OpenAiChat,
-            "anthropic",
-            Some(raw_up),
-            &rules,
-        )
-        .expect("should match r2");
+        let raw_up = r#"{"error":{"message":"upstream quota at https://fixture.invalid/v1","type":"insufficient_quota","internal":"private"}}"#;
+        let err = refract_upstream::map_http_error(429, raw_up, Some(1400));
+        let rule = match_error_passthrough_rule(&err, "anthropic", Some(raw_up), &rules).expect("should match r2");
+        let matched2 = error_to_http_response(&error_for_passthrough_rule(&err, rule), Protocol::OpenAiChat);
         assert_eq!(matched2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(matched2.headers()[header::RETRY_AFTER], "2");
         let m2bytes = axum::body::to_bytes(matched2.into_body(), 8192).await.unwrap();
         let m2val: Value = serde_json::from_slice(&m2bytes).unwrap();
         assert_eq!(m2val["error"]["type"], "insufficient_quota");
+        assert_eq!(m2val["error"]["message"], "upstream quota at [upstream-url-redacted]");
+        assert!(m2val["error"].get("internal").is_none());
+    }
+
+    #[tokio::test]
+    async fn upstream_errors_keep_client_fields_and_hide_account_details() {
+        let rejected = refract_upstream::map_http_error(400,
+            r#"{"error":{"message":"Unsupported value: 'none' is not supported with this model","type":"invalid_request_error","code":"unsupported_value","param":"reasoning.effort"}}"#, None);
+        let visible = upstream_client_error(&rejected);
+        let response = error_to_http_response(&visible, Protocol::OpenAiResponses);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["param"], "reasoning.effort");
+        assert_eq!(error["error"]["code"], "unsupported_value");
+        assert!(!upstream_model_unsupported(&rejected));
+        assert!(!counts_for_upstream_availability(&rejected));
+
+        for (status, expected, code) in [
+            (401, 502, "upstream_account_unavailable"),
+            (402, 502, "upstream_account_unavailable"),
+            (403, 502, "upstream_account_unavailable"),
+            (429, 429, "rate_limit_exceeded"),
+            (500, 502, "upstream_unavailable"),
+            (529, 503, "server_is_overloaded"),
+            (504, 504, "upstream_timeout"),
+        ] {
+            let raw = refract_upstream::map_http_error(status, "private origin details", Some(1200));
+            let visible = upstream_client_error(&raw);
+            assert_eq!(visible.http_status, expected);
+            assert_eq!(visible.upstream_code.as_deref(), Some(code));
+            assert!(!visible.message.contains("private"));
+            assert_eq!(visible.retry_after_ms, (status == 429).then_some(1200));
+        }
+
+        let native = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\r\n\r\n",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"error\":{\"message\":\"private details\",\"code\":\"server_is_overloaded\",\"other\":\"private\"}}}\n\n",
+        );
+        let fragments = futures_util::stream::iter(native.as_bytes().chunks(5).map(|fragment| Ok(Bytes::copy_from_slice(fragment))));
+        let frames: Vec<_> = sanitize_chat_stream(fragments, Protocol::OpenAiResponses).collect().await;
+        assert_eq!(frames.len(), 2);
+        assert!(native.as_bytes().starts_with(frames[0].as_ref().unwrap()));
+        let failure = std::str::from_utf8(frames[1].as_ref().unwrap()).unwrap();
+        assert!(failure.contains("server_is_overloaded") && failure.contains("resp_1"));
+        assert!(!failure.contains("private"));
     }
 
     #[tokio::test]
@@ -5634,6 +5858,7 @@ mod tests {
             blocked_betas: vec![],
             last_balance_checked_at: None,
             last_balance_error: None,
+            balance_alert_cycle: Default::default(),
             openai_403_strikes: vec![],
 
             runtime: crate::state::AccountRuntimeDto {
@@ -5672,6 +5897,13 @@ mod tests {
         let forbidden = refract_upstream::map_http_error(403, "Upstream access denied", None);
         let model_rejected = refract_upstream::map_http_error(404,
             r#"{"error":{"code":"model_not_found","message":"Unsupported model"}}"#, None);
+        let effort_rejected = refract_upstream::map_http_error(400,
+            r#"{"error":{"code":"unsupported_value","message":"Unsupported value: 'none' is not supported with the 'gpt-6.3-astra' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}"#, None);
+        assert!(!handle_upstream_account_failure(&state, "acc_std", "gpt-6.3-astra", &effort_rejected).await.0);
+        assert!(self_account_available(&state.records.read().await.accounts["acc_std"], "gpt-6.3-astra", Utc::now()));
+        assert_eq!(classify_channel_error(400, None, Some(&effort_rejected.message)), "invalid_request");
+        assert_eq!(request_log_error_kind(&effort_rejected, false), "BadRequest");
+        assert!(!counts_for_upstream_availability(&effort_rejected));
         let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
         for _ in 0..6 {
             for error in [&overload, &generic_failure, &throttled, &unauthorized, &forbidden, &model_rejected, &context_error] {
