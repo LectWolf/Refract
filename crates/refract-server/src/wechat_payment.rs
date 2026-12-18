@@ -34,7 +34,7 @@ const SERVICE: &str = "gh_f0a92aa7146c";
 const VERSION: &str = "2.7.1";
 const HOST: &str = "http://127.0.0.1:6174";
 const MAX_BODY: usize = 2 * 1024 * 1024;
-const REUSE_DELAY: TimeDelta = TimeDelta::minutes(15);
+const RECEIPT_POLL_GRACE: TimeDelta = TimeDelta::minutes(15);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -124,8 +124,6 @@ pub(crate) struct Collection {
     pub account_id: String,
     pub requested_nano_cny: i64,
     pub fixed_qr: bool,
-    #[serde(default)]
-    pub released_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) fn allocate<'a>(
@@ -142,18 +140,9 @@ pub(crate) fn allocate<'a>(
         .iter()
         .filter_map(|order| {
             let collection = order.wechat_collection.as_ref()?;
-            if collection.account_id != settings.account_id {
-                return None;
-            }
-            let reserved = match order.status.as_str() {
-                "pending" | "expired" => order.expires_at + REUSE_DELAY > now,
-                "cancelled" => {
-                    collection.released_at.unwrap_or(order.expires_at) + REUSE_DELAY > now
-                }
-                _ => collection
-                    .released_at
-                    .is_some_and(|released_at| released_at + TimeDelta::seconds(2) > now),
-            };
+            let reserved = collection.account_id == settings.account_id
+                && order.status == "pending"
+                && order.expires_at > now;
             reserved.then_some(order.amount_nano_cny / CENT)
         })
         .collect();
@@ -180,6 +169,10 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
+    fn received_since(&self, listening_started_at: DateTime<Utc>) -> bool {
+        self.at.timestamp() >= listening_started_at.timestamp()
+    }
+
     pub(crate) fn matches(&self, order: &PaymentOrderRecord) -> bool {
         order
             .wechat_collection
@@ -254,6 +247,25 @@ pub(crate) struct Journal {
     pub first_seen_at: BTreeMap<String, DateTime<Utc>>,
     pub unmatched: Vec<Receipt>,
     pub offline_notified: BTreeMap<String, BTreeSet<Uuid>>,
+}
+
+impl Journal {
+    fn recent_unmatched(&self, account: &str) -> Vec<&Receipt> {
+        let Some(&listening_started_at) = self.first_seen_at.get(account) else {
+            return Vec::new();
+        };
+        let mut receipts: Vec<_> = self
+            .unmatched
+            .iter()
+            .rev()
+            .filter(|receipt| {
+                receipt.account_id == account && receipt.received_since(listening_started_at)
+            })
+            .collect();
+        receipts.sort_by_key(|receipt| std::cmp::Reverse(receipt.at));
+        receipts.truncate(5);
+        receipts
+    }
 }
 
 pub(crate) struct Runtime {
@@ -464,12 +476,10 @@ pub(crate) async fn status(State(state): State<AppState>, headers: HeaderMap) ->
     let installed = state.wechat.external_token.is_some() || state.wechat.executable().is_file();
     let (settings, unmatched) = {
         let guard = state.records.read().await;
-        let mut unmatched: Vec<_> = guard.wechat_payment.unmatched.iter().rev().collect();
-        unmatched.sort_by_key(|receipt| std::cmp::Reverse(receipt.at));
-        unmatched.truncate(5);
+        let settings = &guard.site_settings.payment.wechat_listener;
         (
-            guard.site_settings.payment.wechat_listener.clone(),
-            json!(unmatched),
+            settings.clone(),
+            json!(guard.wechat_payment.recent_unmatched(&settings.account_id)),
         )
     };
     let online = state.wechat.available(&settings.account_id).await;
@@ -662,23 +672,16 @@ async fn poll_receipts(state: &AppState, account: &str) -> Result<bool, Failure>
     {
         return Ok(false);
     }
-    let (cursor, oldest_event) = {
+    let (saved_cursor, listening_started_at) = {
         let mut guard = state.records.write().await;
         let journal = &mut guard.wechat_payment;
-        let oldest_event = *journal
+        let listening_started_at = *journal
             .first_seen_at
             .entry(account.to_owned())
-            .or_insert_with(Utc::now)
-            - TimeDelta::days(1);
-        (
-            journal
-                .cursors
-                .get(account)
-                .cloned()
-                .unwrap_or_else(|| "0".into()),
-            oldest_event,
-        )
+            .or_insert_with(Utc::now);
+        (journal.cursors.get(account).cloned(), listening_started_at)
     };
+    let cursor = saved_cursor.as_deref().unwrap_or("0");
     let page = state
         .wechat
         .api(
@@ -690,7 +693,7 @@ async fn poll_receipts(state: &AppState, account: &str) -> Result<bool, Failure>
     let events = page["items"]
         .as_array()
         .ok_or_else(|| Failure::new("微信收款事件格式不正确"))?;
-    let mut checkpoint = cursor.as_str();
+    let mut checkpoint = cursor;
     for event in events {
         let Some(next) = event["cursor"]
             .as_str()
@@ -707,7 +710,7 @@ async fn poll_receipts(state: &AppState, account: &str) -> Result<bool, Failure>
             && event["createdAt"]
                 .as_str()
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .is_none_or(|at| at.with_timezone(&Utc) > oldest_event)
+                .is_none_or(|at| at.timestamp() >= listening_started_at.timestamp())
             && let Some(mid) = data["messageId"]
                 .as_str()
                 .filter(|mid| !mid.is_empty() && mid.len() <= 256)
@@ -719,6 +722,7 @@ async fn poll_receipts(state: &AppState, account: &str) -> Result<bool, Failure>
             match state.wechat.api(url.path(), Method::GET, None).await {
                 Ok(message) => {
                     if let Some(receipt) = parse_receipt(&message, account)
+                        && receipt.received_since(listening_started_at)
                         && !crate::routes::settle_wechat_receipt(state, &receipt).await
                     {
                         break;
@@ -730,7 +734,7 @@ async fn poll_receipts(state: &AppState, account: &str) -> Result<bool, Failure>
         }
         checkpoint = next;
     }
-    if checkpoint != cursor {
+    if saved_cursor.as_deref() != Some(checkpoint) {
         state
             .records
             .write()
@@ -739,13 +743,15 @@ async fn poll_receipts(state: &AppState, account: &str) -> Result<bool, Failure>
             .cursors
             .insert(account.to_owned(), checkpoint.to_owned());
         if !state.persist_site_state_checked().await {
-            state
-                .records
-                .write()
-                .await
-                .wechat_payment
-                .cursors
-                .insert(account.to_owned(), cursor.clone());
+            let mut guard = state.records.write().await;
+            if let Some(cursor) = saved_cursor {
+                guard
+                    .wechat_payment
+                    .cursors
+                    .insert(account.to_owned(), cursor);
+            } else {
+                guard.wechat_payment.cursors.remove(account);
+            }
             return Err(Failure::new("无法保存微信收款监听进度"));
         }
     }
@@ -829,7 +835,7 @@ pub fn spawn(state: AppState) {
                 }
                 let pending = guard.payment_orders.iter().any(|order| {
                     matches!(order.status.as_str(), "pending" | "expired")
-                        && order.expires_at + REUSE_DELAY > Utc::now()
+                        && order.expires_at + RECEIPT_POLL_GRACE > now
                         && order
                             .wechat_collection
                             .as_ref()
@@ -1018,6 +1024,45 @@ mod tests {
         assert!(parse_receipt(&message, "account").is_none());
     }
 
+    #[test]
+    fn recent_unmatched_excludes_history_and_other_accounts() {
+        let started_at = Utc::now();
+        let make_receipt = |account, id, offset| {
+            parse_receipt(
+                &receipt_message(account, id, "1.00", started_at + TimeDelta::seconds(offset)),
+                account,
+            )
+            .unwrap()
+        };
+        let mut journal = Journal {
+            first_seen_at: BTreeMap::from([("account".into(), started_at)]),
+            unmatched: vec![make_receipt("account", "100", -1)],
+            ..Journal::default()
+        };
+        assert!(journal.recent_unmatched("account").is_empty());
+        journal.unmatched.extend([
+            make_receipt("account", "101", 1),
+            make_receipt("account", "105", 5),
+            make_receipt("account", "103", 3),
+            make_receipt("account", "102", 2),
+            make_receipt("other", "200", 7),
+            make_receipt("account", "106", 6),
+            make_receipt("account", "104", 4),
+        ]);
+        let recent = journal.recent_unmatched("account");
+        let ids: Vec<_> = recent.iter().map(|receipt| receipt.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "wx:account:106",
+                "wx:account:105",
+                "wx:account:104",
+                "wx:account:103",
+                "wx:account:102",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_orders_reserve_cents_and_only_valid_receipts_credit_once() {
         let state = AppState::new_local("adm");
@@ -1065,6 +1110,25 @@ mod tests {
         }
         let (current, next) = {
             let guard = state.records.read().await;
+            let settings = &guard.site_settings.payment.wechat_listener;
+            assert_eq!(
+                allocate(settings, &guard.payment_orders, 100, 1000, Utc::now())
+                    .unwrap()
+                    .0,
+                102
+            );
+            assert_eq!(
+                allocate(
+                    settings,
+                    &guard.payment_orders,
+                    100,
+                    1000,
+                    Utc::now() + TimeDelta::minutes(i64::from(settings.timeout_minutes)),
+                )
+                .unwrap()
+                .0,
+                100
+            );
             let find = |cents| {
                 guard
                     .payment_orders
@@ -1106,7 +1170,7 @@ mod tests {
         assert_eq!(guard.balance_ledger.len(), 1);
         assert_eq!(guard.wechat_payment.unmatched.len(), 1);
         let settings = &guard.site_settings.payment.wechat_listener;
-        let reuse_time = Utc::now() + TimeDelta::seconds(3);
+        let reuse_time = Utc::now();
         assert_eq!(
             allocate(settings, &guard.payment_orders, 100, 1000, reuse_time)
                 .unwrap()
@@ -1117,7 +1181,7 @@ mod tests {
             allocate(settings, &guard.payment_orders, 101, 1000, reuse_time)
                 .unwrap()
                 .0,
-            102
+            101
         );
     }
 }

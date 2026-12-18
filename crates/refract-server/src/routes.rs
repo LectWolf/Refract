@@ -7078,8 +7078,7 @@ async fn settle_payment_order(
             guard.payment_orders[idx].trade_no = Some(tn.trim().to_string());
         }
         guard.payment_orders[idx].paid_at = Some(receipt.map_or(now, |receipt| receipt.at));
-        if let Some(collection) = &mut guard.payment_orders[idx].wechat_collection {
-            collection.released_at = Some(now);
+        if guard.payment_orders[idx].wechat_collection.is_some() {
             guard.payment_orders[idx].qr_code = None;
         }
         let order_snapshot = guard.payment_orders[idx].clone();
@@ -7350,7 +7349,7 @@ async fn create_wechat_payment_order(state: &AppState, tenant_id: Uuid, amount: 
             tenant_id, username: tenant.username.clone(), email: tenant.email.clone(),
             provider_id: METHOD.into(), provider_name: "微信扫码支付".into(), provider_type: METHOD.into(),
             amount_nano_cny: cents * (NANO_PER_CNY / 100), amount_cny: format!("{}.{:02}", cents / 100, cents % 100),
-            wechat_collection: Some(Collection { account_id: settings.account_id.clone(), requested_nano_cny: requested * (NANO_PER_CNY/100), fixed_qr, released_at: None }),
+            wechat_collection: Some(Collection { account_id: settings.account_id.clone(), requested_nano_cny: requested * (NANO_PER_CNY/100), fixed_qr }),
             status: "pending".into(), qr_code: Some(qr.into()), pay_url: None, notify_url: String::new(),
             refund_amount_nano_cny: 0, refund_reason: None, refunded_at: None, force_refund: false, refund_error: None,
             created_at: now, paid_at: None, expires_at: now + chrono::Duration::minutes(i64::from(settings.timeout_minutes)),
@@ -7483,8 +7482,7 @@ async fn user_cancel_payment_order(
             );
         }
         o.status = "cancelled".to_string();
-        if let Some(collection) = &mut o.wechat_collection {
-            collection.released_at = Some(Utc::now());
+        if o.wechat_collection.is_some() {
             o.qr_code = None;
         }
         o.clone()

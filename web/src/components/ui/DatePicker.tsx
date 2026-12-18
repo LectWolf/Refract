@@ -1,5 +1,5 @@
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 interface DatePickerProps {
@@ -38,27 +38,15 @@ export function DatePicker({
   const [viewYear, setViewYear] = useState(() => selectedDate.getFullYear());
   const [viewMonth, setViewMonth] = useState(() => selectedDate.getMonth());
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     const d = parseYmd(value);
     setViewYear(d.getFullYear());
     setViewMonth(d.getMonth());
-    const updatePos = () => {
-      const rect = triggerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const popW = 264;
-      const popH = 296;
-      const vw = document.documentElement.clientWidth;
-      const vh = window.innerHeight;
-      const left = Math.min(Math.max(8, vw - popW - 8), Math.max(8, rect.left));
-      const top =
-        rect.bottom + popH + 8 <= vh
-          ? rect.bottom + 6
-          : Math.max(8, rect.top - popH - 6);
-      setCoords({ top, left });
-    };
-    updatePos();
+  }, [open, value]);
 
+  useEffect(() => {
+    if (!open) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (triggerRef.current?.contains(target) || popupRef.current?.contains(target)) {
@@ -71,15 +59,11 @@ export function DatePicker({
     };
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
-    window.addEventListener('resize', updatePos);
-    window.addEventListener('scroll', updatePos, true);
     return () => {
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', updatePos);
-      window.removeEventListener('scroll', updatePos, true);
     };
-  }, [open, value]);
+  }, [open]);
 
   const calendarCells = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
@@ -103,6 +87,38 @@ export function DatePicker({
     }
     return cells;
   }, [viewYear, viewMonth]);
+
+  const calendarRows = calendarCells.length / 7;
+  useLayoutEffect(() => {
+    if (!open) return;
+
+    const updatePosition = () => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      const popup = popupRef.current;
+      if (!rect || !popup) return;
+
+      const margin = 8;
+      const gap = 6;
+      const { offsetWidth: width, offsetHeight: height } = popup;
+      const viewportWidth = document.documentElement.clientWidth;
+      const viewportHeight = window.innerHeight;
+      const below = viewportHeight - rect.bottom - gap - margin;
+      const above = rect.top - gap - margin;
+      const openAbove = below < height && above > below;
+      const left = Math.max(margin, Math.min(rect.left, viewportWidth - width - margin));
+      const preferredTop = openAbove ? rect.top - height - gap : rect.bottom + gap;
+      const top = Math.max(margin, Math.min(preferredTop, viewportHeight - height - margin));
+      setCoords({ top, left });
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [open, calendarRows]);
 
   const todayStr = useMemo(() => formatYmd(new Date()), []);
 
@@ -132,7 +148,7 @@ export function DatePicker({
             ref={popupRef}
             data-datepicker-portal="true"
             style={{ top: coords.top, left: coords.left }}
-            className="fixed z-[9998] w-[264px] rounded-2xl border border-neutral-200/90 bg-white p-3 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#17181E]"
+            className="fixed z-[9998] max-h-[calc(100dvh-16px)] w-[264px] max-w-[calc(100vw-16px)] overflow-y-auto rounded-2xl border border-neutral-200/90 bg-white p-3 shadow-2xl backdrop-blur-xl dark:border-white/12 dark:bg-[#17181E]"
           >
             <div className="mb-2.5 flex items-center justify-between">
               <button
