@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use refract_ir::{CanonicalError, ExecutionPath, NormalizedUsage, Protocol, RequestMetrics};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -61,6 +62,13 @@ pub struct RequestChargeEvent {
 }
 
 impl RequestChargeEvent {
+    pub fn request_timestamp(&self) -> Option<DateTime<Utc>> {
+        self.request_id.get_timestamp().and_then(|timestamp| {
+            let (seconds, nanos) = timestamp.to_unix();
+            DateTime::from_timestamp(seconds as i64, nanos)
+        })
+    }
+
     pub fn has_recorded_usage(&self) -> bool {
         self.usage.total_input_tokens() > 0 || self.usage.billable_output_tokens() > 0
             || self.usage.image_count > 0 || self.usage.web_search_calls > 0
@@ -191,25 +199,42 @@ impl LedgerSink for DualLedgerSink {
     }
 }
 
-/// Handle to the non-blocking background billing & request-log batch writer.
+/// Handle to the bounded background billing & request-log batch writer.
 pub struct LedgerWorkerHandle {
     tx: Option<mpsc::Sender<RequestChargeEvent>>,
     join: JoinHandle<()>,
 }
 
 impl LedgerWorkerHandle {
-    /// Enqueues a billing event without blocking the request hot path.
-    pub fn enqueue(&self, event: RequestChargeEvent) -> bool {
-        let Some(tx) = &self.tx else {
-            return false;
-        };
-        tx.try_send(event).is_ok()
+    /// Wait for capacity before updating the local balance or spending counters.
+    pub async fn reserve(&self) -> Option<mpsc::Permit<'_, RequestChargeEvent>> {
+        self.tx.as_ref()?.reserve().await.ok()
     }
 
     /// Closes the channel and flushes all remaining buffered events before server exit.
     pub async fn shutdown(mut self) {
         self.tx.take();
         let _ = self.join.await;
+    }
+}
+
+async fn flush_with_retry(sink: &dyn LedgerSink, buffer: &mut Vec<RequestChargeEvent>) {
+    if buffer.is_empty() {
+        return;
+    }
+    let mut delay = Duration::from_millis(250);
+    loop {
+        match sink.flush_batch(buffer.clone()).await {
+            Ok(()) => {
+                buffer.clear();
+                return;
+            }
+            Err(error) => {
+                error!(%error, retry_ms = delay.as_millis(), events = buffer.len(), "ledger batch flush failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        }
     }
 }
 
@@ -235,30 +260,17 @@ pub fn spawn_ledger_worker(
                         Some(ev) => {
                             buffer.push(ev);
                             if buffer.len() >= max_batch {
-                                let batch = std::mem::take(&mut buffer);
-                                if let Err(e) = sink.flush_batch(batch).await {
-                                    error!("ledger batch flush failed: {e}");
-                                }
+                                flush_with_retry(sink.as_ref(), &mut buffer).await;
                             }
                         }
                         None => {
-                            if !buffer.is_empty() {
-                                let batch = std::mem::take(&mut buffer);
-                                if let Err(e) = sink.flush_batch(batch).await {
-                                    error!("final ledger batch flush failed: {e}");
-                                }
-                            }
+                            flush_with_retry(sink.as_ref(), &mut buffer).await;
                             break;
                         }
                     }
                 }
                 _ = ticker.tick() => {
-                    if !buffer.is_empty() {
-                        let batch = std::mem::take(&mut buffer);
-                        if let Err(e) = sink.flush_batch(batch).await {
-                            error!("periodic ledger batch flush failed: {e}");
-                        }
-                    }
+                    flush_with_retry(sink.as_ref(), &mut buffer).await;
                 }
             }
         }
@@ -313,7 +325,7 @@ mod tests {
         let handle = spawn_ledger_worker(sink.clone(), 512, 100, Duration::from_secs(10));
 
         for i in 0..250 {
-            assert!(handle.enqueue(dummy_event(i)));
+            handle.reserve().await.unwrap().send(dummy_event(i));
         }
         handle.shutdown().await;
 
@@ -338,5 +350,44 @@ mod tests {
         assert_eq!(total, 2);
         drop(guard);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn full_queue_waits_and_failed_flush_retries_the_same_events() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct RecoveringSink {
+            failed: AtomicBool,
+            resume: tokio::sync::Notify,
+            events: InMemoryLedgerSink,
+        }
+
+        #[async_trait]
+        impl LedgerSink for RecoveringSink {
+            async fn flush_batch(&self, batch: Vec<RequestChargeEvent>) -> Result<(), CanonicalError> {
+                if !self.failed.swap(true, Ordering::Relaxed) {
+                    self.resume.notified().await;
+                    return Err(CanonicalError::new(refract_ir::ErrorKind::UpstreamUnavailable, 503, "test storage outage"));
+                }
+                self.events.flush_batch(batch).await
+            }
+        }
+
+        let sink = Arc::new(RecoveringSink::default());
+        let handle = spawn_ledger_worker(sink.clone(), 1, 1, Duration::from_secs(60));
+        let events = [dummy_event(1), dummy_event(2), dummy_event(3)];
+        let expected = events.each_ref().map(|event| event.request_id);
+        let [first, second, third] = events;
+        handle.reserve().await.unwrap().send(first);
+        handle.reserve().await.unwrap().send(second);
+        assert!(tokio::time::timeout(Duration::from_millis(20), handle.reserve()).await.is_err());
+        sink.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), handle.reserve()).await.unwrap().unwrap().send(third);
+        handle.shutdown().await;
+
+        let batches = sink.events.batches.lock().await;
+        let actual: Vec<_> = batches.iter().flatten().map(|event| event.request_id).collect();
+        assert_eq!(actual, expected);
     }
 }

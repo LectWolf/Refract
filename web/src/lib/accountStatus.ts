@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { AccountWithHealth } from './types';
 
+export function accountFailureLabel(reason?: string | null) {
+  if (reason?.includes('HTTP 402')) return '上游计费异常';
+  if (reason?.includes('HTTP 400')) return '上游账号异常';
+  if (reason?.includes('HTTP 403')) return '上游拒绝访问';
+  return '凭据失效';
+}
+
 export function accountBlockTimes(row: AccountWithHealth) {
   const { account, health } = row;
   return [

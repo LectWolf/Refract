@@ -158,6 +158,7 @@ function formatRequestModeLabel(item: UsageRecordItem): string {
 function formatReasoningEffortLabel(effort: string | null | undefined): string {
   if (!effort) return '-';
   const low = effort.trim().toLowerCase();
+  if (low === 'persistent') return '持续';
   if (low === 'xhigh') return 'XHigh';
   if (low === 'high') return 'High';
   if (low === 'medium') return 'Medium';

@@ -654,6 +654,10 @@ export function saveSubscriptionCost(payload: object): Promise<unknown> {
   return apiFetch('/admin/subscription-costs', { method: 'POST', body: JSON.stringify(payload) });
 }
 
+export function voidSubscriptionCost(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/admin/subscription-costs/${encodeURIComponent(id)}/void`, { method: 'POST' });
+}
+
 export function getAccountCostSettings(id: string): Promise<AccountCostSettings> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/cost-settings`);
 }
@@ -765,6 +769,23 @@ export async function assignSelfAccount(id: string, ownerTenantId: string, membe
     method: 'PUT',
     body: JSON.stringify({ owner_tenant_id: ownerTenantId, member_tenant_ids: memberTenantIds, transfer_preview: transferPreview }),
   });
+}
+
+export async function restorePlatformAccount(id: string, groupIds: string[], role: AccountAdminRecord['role'], priority: number): Promise<void> {
+  await apiFetch(`/admin/accounts/${encodeURIComponent(id)}/platform`, {
+    method: 'PUT', body: JSON.stringify({ group_ids: groupIds, role, priority }),
+  });
+}
+
+export interface SelfAccountMember { id: string; username: string; available: boolean }
+
+export function manageSelfAccountMembers(id: string, action?: { add: string } | { remove: string }) {
+  const path = `/api/user/accounts/${encodeURIComponent(id)}/members`;
+  if (!action) return apiFetch<{ items: SelfAccountMember[] }>(path, {}, 'user');
+  if ('add' in action) {
+    return apiFetch<{ items: SelfAccountMember[] }>(path, { method: 'POST', body: JSON.stringify({ identifier: action.add }) }, 'user');
+  }
+  return apiFetch<{ items: SelfAccountMember[] }>(`${path}/${encodeURIComponent(action.remove)}`, { method: 'DELETE' }, 'user');
 }
 
 export function getFingerprintCatalog(signal?: AbortSignal) {
@@ -1018,12 +1039,10 @@ export async function probeAllAccountBalances(accountIds?: string[]): Promise<{
   });
 }
 
-export async function clearAccountStatus(
-  id: string,
-): Promise<{ ok: boolean; account_id: string }> {
-  return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/clear-status`, {
+export async function clearAccountStatus(id: string, selfAccount = false): Promise<{ ok: boolean; account_id: string }> {
+  return apiFetch(`${selfAccount ? '/api/user' : '/admin'}/accounts/${encodeURIComponent(id)}/clear-status`, {
     method: 'POST',
-  });
+  }, selfAccount ? 'user' : 'admin');
 }
 
 export async function updateAccountProxy(

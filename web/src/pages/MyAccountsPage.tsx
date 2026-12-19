@@ -1,10 +1,11 @@
 import { FingerprintMonitorStatus } from '../components/FingerprintMonitorStatus';
+import { AccountRecoveryButton } from '../components/AccountRecoveryButton';
 import { OAuthServiceTierSelect } from '../components/OAuthServiceTierSelect';
 import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
 import type { OAuthTokenExchangeResult } from '../lib/api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
-import { useAccountStatusClock } from '../lib/accountStatus';
+import { accountFailureLabel, useAccountStatusClock } from '../lib/accountStatus';
 import type { ToastAction } from '../components/ui/Toast';
 import {
   Activity,
@@ -25,12 +26,14 @@ import { ChannelTestModal } from '../components/ChannelTestModal';
 import { ModelIcon } from '../components/ModelIcon';
 import { PlatformIcon } from '../components/PlatformIcon';
 import { SelfAccountStatsDialog } from '../components/SelfAccountStatsDialog';
+import { SelfAccountMembersDialog } from '../components/SelfAccountMembersDialog';
 import { Dialog } from '../components/ui/Dialog';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
 import { Switch } from '../components/ui/Switch';
 import {
+  clearAccountStatus,
   deleteUserSelfAccount,
   exchangeUserOAuthCode,
   fetchUserAccountModels,
@@ -120,7 +123,9 @@ export function MyAccountsPage({ onNotify }: Props) {
   const loadRun = useRef(0);
   const manualLoading = useRef(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [recoveringId, setRecoveringId] = useState<string | null>(null);
   const [statsTarget, setStatsTarget] = useState<{ id: string; name: string } | null>(null);
+  const [membersTarget, setMembersTarget] = useState<{ id: string; name: string } | null>(null);
 
   // Add/Edit Dialog
   const [modalOpen, setModalOpen] = useState(false);
@@ -514,6 +519,19 @@ export function MyAccountsPage({ onNotify }: Props) {
     }
   }
 
+  async function handleRecover(id: string) {
+    setRecoveringId(id);
+    try {
+      await clearAccountStatus(id, true);
+      onNotify('已清除账号的调度异常标记', 'success');
+      await load();
+    } catch (error) {
+      onNotify(normalizeErrorMessage((error as Error).message), 'error');
+    } finally {
+      setRecoveringId(null);
+    }
+  }
+
   function handleDelete(entry: AccountWithHealth) {
     if (pendingDeleteId !== entry.account.id) {
       setPendingDeleteId(entry.account.id);
@@ -610,18 +628,23 @@ export function MyAccountsPage({ onNotify }: Props) {
               (!quota.window_5h_absent && quotaReached(quota.window_5h_used_pct, quota.window_5h_reset_at, acc.auto_pause_5h_threshold ?? 100)) ||
               quotaReached(quota.window_7d_used_pct, quota.window_7d_reset_at, acc.auto_pause_7d_threshold ?? 100)
             ));
-            const accountStatus = acc.auth_error ? '凭据失效'
-              : !enabledFlag ? '已停用'
-              : activeUntil(acc.temp_unschedulable_until) ? '临时不可用'
-              : activeUntil(acc.rate_limit_reset_at) ? '限流'
-              : activeUntil(acc.overload_until) ? '过载'
+            const temporary = activeUntil(acc.temp_unschedulable_until);
+            const rateLimited = activeUntil(acc.rate_limit_reset_at);
+            const overloaded = activeUntil(acc.overload_until);
+            const modelLimits = Object.entries(acc.model_rate_limits ?? {}).filter(([, until]) => activeUntil(until));
+            const recoverable = enabledFlag && Boolean(acc.auth_error || temporary || rateLimited || overloaded || modelLimits.length || acc.fingerprint_monitor?.paused_model);
+            const accountStatus = !enabledFlag ? '已停用'
+              : acc.auth_error ? accountFailureLabel(acc.auth_error)
+              : temporary ? (acc.temp_unschedulable_reason?.includes('HTTP 402') ? accountFailureLabel(acc.temp_unschedulable_reason) : '临时不可用')
+              : rateLimited ? '限流'
+              : overloaded ? '过载'
               : quotaLimited ? '额度已达上限'
               : '正常';
-            const resumeAt = accountStatus === '临时不可用' ? acc.temp_unschedulable_until
+            const resumeAt = temporary ? acc.temp_unschedulable_until
               : accountStatus === '限流' ? acc.rate_limit_reset_at
               : accountStatus === '过载' ? acc.overload_until : undefined;
             const statusTip = acc.auth_error || [
-              accountStatus === '临时不可用' ? acc.temp_unschedulable_reason : undefined,
+              temporary ? acc.temp_unschedulable_reason : undefined,
               resumeAt ? `预计恢复 ${new Date(resumeAt).toLocaleString()}` : undefined,
             ].filter(Boolean).join(' · ') || undefined;
             const supportedProtos = Object.entries(acc.probe_results || {})
@@ -669,6 +692,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                       : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'}`}>
                       {accountStatus}
                     </span>
+                    {recoverable && <AccountRecoveryButton busy={recoveringId === acc.id} onRecover={() => void handleRecover(acc.id)} />}
                     <span className="rounded bg-cyan-500/12 px-2 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
                       {acc.credential_kind.startsWith('oauth') ? 'OAuth 授权' : 'API Key'}
                     </span>
@@ -696,6 +720,10 @@ export function MyAccountsPage({ onNotify }: Props) {
                     )}
                   </div>
 
+                  {(statusTip || modelLimits.length > 0) && <div className="mt-1.5 space-y-0.5 break-words text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {statusTip && <p>{statusTip}</p>}
+                    {modelLimits.map(([model, until]) => <p key={model}>{model} 暂停至 {new Date(until).toLocaleString('zh-CN')}</p>)}
+                  </div>}
                   <div className="mt-3">
                     {acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={entry.balance_window_stats} />}
                     <AccountUsageWindow
@@ -731,6 +759,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                 </div>
 
                 <div className="mt-4 flex flex-wrap items-center justify-end gap-1.5 border-t border-neutral-200/70 pt-3 dark:border-white/8">
+                  <button type="button" className="btn-secondary h-7.5 px-2.5 text-[11px]" onClick={() => setMembersTarget({ id: acc.id, name: acc.name })}>使用者</button>
                   <button
                     type="button"
                     onClick={() => setStatsTarget({ id: acc.id, name: acc.name })}
@@ -779,6 +808,7 @@ export function MyAccountsPage({ onNotify }: Props) {
         <SelfAccountStatsDialog {...statsTarget} onClose={() => setStatsTarget(null)} />
       )}
 
+      {membersTarget && <SelfAccountMembersDialog {...membersTarget} onClose={() => setMembersTarget(null)} />}
       <Dialog
         open={modalOpen}
         onClose={() => setModalOpen(false)}

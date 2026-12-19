@@ -1,4 +1,4 @@
-use chrono::{DateTime, Months, Utc};
+use chrono::{DateTime, Utc};
 use refract_upstream::BalanceProbeResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,12 +18,15 @@ pub(crate) struct SubscriptionCost {
     #[serde(default)]
     pub time_prorated: bool,
     pub closed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub voided_at: Option<DateTime<Utc>>,
     pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubscriptionCostPlan {
     pub amount_nano_cny: i64,
+    // Keep the stored field for compatibility. It controls date suggestions only.
     pub auto_renew: bool,
 }
 
@@ -75,6 +78,7 @@ pub(crate) fn new_period(
         sync_monthly: window.is_some(),
         time_prorated: window.is_none(),
         closed_at: None,
+        voided_at: None,
         note: String::new(),
     }
 }
@@ -83,30 +87,28 @@ pub(crate) fn observed_period(
     balance: Option<&BalanceProbeResult>,
     oauth_expires: Option<DateTime<Utc>>,
 ) -> Option<(Option<DateTime<Utc>>, DateTime<Utc>)> {
-    let ends_at = balance
-        .and_then(|result| result.subscription_period_end)
-        .or(oauth_expires)?;
-    let starts_at = balance
-        .filter(|result| result.window_error.is_none())
-        .and_then(|result| {
-            result
-                .windows
-                .iter()
-                .find(|w| w.period == "monthly" && w.resets_at == Some(ends_at))?
-                .starts_at
-        });
-    Some((starts_at, ends_at))
+    if let Some(result) = balance
+        && result.window_error.is_none()
+        && let Some(end) = result.subscription_period_end
+        && result.subscription_expires_at.is_none_or(|expires| expires >= end)
+    {
+        let start = result.windows.iter()
+            .find(|window| window.period == "monthly" && window.resets_at == Some(end))
+            .and_then(|window| window.starts_at);
+        return Some((start, end));
+    }
+    oauth_expires.map(|end| (None, end))
 }
 
 pub(crate) fn sync_periods(
-    bills: &mut Vec<SubscriptionCost>,
+    bills: &mut [SubscriptionCost],
     account_id: &str,
-    account_name: &str,
-    plan: Option<&SubscriptionCostPlan>,
     balance: Option<&BalanceProbeResult>,
     oauth_expires: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) {
+    // Quota resets and entitlement dates do not establish that a renewal was paid.
+    // Only the administrator's recorded payments become subscription costs.
     let expires = balance
         .and_then(|result| {
             result
@@ -114,10 +116,9 @@ pub(crate) fn sync_periods(
                 .or(result.subscription_period_end.filter(|end| *end <= now))
         })
         .or(oauth_expires);
-    let mut last_end = None;
     for bill in bills
         .iter_mut()
-        .filter(|bill| bill.account_id == account_id)
+        .filter(|bill| bill.account_id == account_id && bill.voided_at.is_none())
     {
         if let Some(balance) = balance {
             bill.account_usage(balance, now);
@@ -127,47 +128,7 @@ pub(crate) fn sync_periods(
         {
             bill.close(at);
         }
-        let coverage_end = bill.coverage_end();
-        last_end = Some(last_end.map_or(coverage_end, |previous: DateTime<Utc>| {
-            previous.max(coverage_end)
-        }));
     }
-    let Some(plan) = plan.filter(|plan| plan.auto_renew) else {
-        return;
-    };
-    let Some((start, end)) = observed_period(balance, oauth_expires) else {
-        return;
-    };
-    let Some(previous_end) = last_end else {
-        return;
-    };
-    if end <= now
-        || (end - previous_end).num_seconds() <= 60
-        || expires.is_some_and(|at| at <= now || at < end)
-    {
-        return;
-    }
-    let Some(inferred_start) = start.or_else(|| end.checked_sub_months(Months::new(1))) else {
-        return;
-    };
-    let start = inferred_start.max(previous_end);
-    if start > now || start >= end {
-        return;
-    }
-    if bills
-        .iter()
-        .any(|bill| bill.account_id == account_id && (end - bill.ends_at).num_seconds().abs() <= 60)
-    {
-        return;
-    }
-    bills.push(new_period(
-        account_id,
-        account_name,
-        start,
-        end,
-        plan.amount_nano_cny,
-        balance,
-    ));
 }
 
 impl SubscriptionCost {
@@ -187,7 +148,7 @@ impl SubscriptionCost {
     }
 
     pub fn close(&mut self, now: DateTime<Utc>) {
-        if now < self.ends_at {
+        if self.voided_at.is_none() && now < self.ends_at {
             self.closed_at = Some(self.closed_at.map_or(now, |at| at.min(now)));
         }
     }
@@ -209,6 +170,9 @@ impl SubscriptionCost {
     }
 
     pub fn accrued_cost(&self, from: DateTime<Utc>, to: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
+        if self.voided_at.is_some() {
+            return 0;
+        }
         let stop = self.coverage_end();
         let through = now.min(stop);
         let used = self.used_cost(now);
@@ -228,12 +192,14 @@ impl SubscriptionCost {
     pub fn view(&self, now: DateTime<Utc>, account_deleted: bool) -> Value {
         let stop = self.coverage_end();
         let settled = now >= stop || account_deleted;
-        let used = self.used_cost(now);
-        let remaining = self.amount_nano_cny - used;
+        let voided = self.voided_at.is_some();
+        let used = if voided { 0 } else { self.used_cost(now) };
+        let remaining = if voided { 0 } else { self.amount_nano_cny - used };
         let mut view = json!(self);
+        view["paid_nano_cny"] = json!(if voided { 0 } else { self.amount_nano_cny });
         view["account_deleted"] = json!(account_deleted);
-        view["settled"] = json!(settled);
-        view["settled_at"] = json!(settled.then_some(stop));
+        view["settled"] = json!(settled && !voided);
+        view["settled_at"] = json!((settled && !voided).then_some(stop));
         view["used_nano_cny"] = json!(used);
         view["idle_nano_cny"] = json!(if settled { remaining } else { 0 });
         view["remaining_nano_cny"] = json!(if settled { 0 } else { remaining });
@@ -266,25 +232,19 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_renewal_and_preserves_a_gap() {
-        let plan = SubscriptionCostPlan {
-            amount_nano_cny: 100_000_000_000,
-            auto_renew: true,
-        };
+    fn later_entitlement_dates_do_not_book_renewals() {
         let previous_end = at("2026-12-30");
         let mut bills = vec![new_period(
             "channel",
             "Channel",
             at("2026-11-30"),
             previous_end,
-            plan.amount_nano_cny,
+            100_000_000_000,
             None,
         )];
         sync_periods(
             &mut bills,
             "channel",
-            "Channel",
-            Some(&plan),
             None,
             Some(previous_end),
             at("2027-01-02"),
@@ -300,16 +260,14 @@ mod tests {
             sync_periods(
                 &mut bills,
                 "channel",
-                "Channel",
-                Some(&plan),
                 None,
                 Some(renewed_until),
                 at("2027-01-05"),
             );
         }
-        assert_eq!(bills.len(), 2);
-        assert_eq!(bills[1].starts_at, at("2027-01-04"));
-        assert_eq!(bills[1].ends_at, renewed_until);
+        assert_eq!(bills.len(), 1);
+        assert_eq!(observed_period(None, Some(renewed_until)), Some((None, renewed_until)));
+        assert_eq!(bills[0].accrued_cost(at("2026-12-31"), at("2027-01-05"), at("2027-01-05")), 0);
     }
 
     #[test]
@@ -326,8 +284,6 @@ mod tests {
         sync_periods(
             &mut bills,
             "channel",
-            "Channel",
-            None,
             None,
             Some(expires_at),
             at("2026-12-12"),
@@ -339,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn renews_from_the_confirmed_monthly_quota_window() {
+    fn monthly_quota_only_updates_cost_after_the_paid_period_is_entered() {
         let mut bills = vec![new_period(
             "channel",
             "Channel",
@@ -348,10 +304,6 @@ mod tests {
             70_000_000_000,
             None,
         )];
-        let plan = SubscriptionCostPlan {
-            amount_nano_cny: 70_000_000_000,
-            auto_renew: true,
-        };
         let result: BalanceProbeResult = serde_json::from_value(json!({
             "subscription_period_end": at("2027-02-04"), "raw": {},
             "windows": [{"period": "monthly", "starts_at": at("2027-01-04"), "resets_at": at("2027-02-04"), "used": 7.0, "limit": 70.0}]
@@ -359,13 +311,13 @@ mod tests {
         sync_periods(
             &mut bills,
             "channel",
-            "Channel",
-            Some(&plan),
             Some(&result),
             None,
             at("2027-01-05"),
         );
-        let bill = &mut bills[1];
+        assert_eq!(bills.len(), 1);
+        let (start, end) = observed_period(Some(&result), None).unwrap();
+        let mut bill = new_period("channel", "Channel", start.unwrap(), end, 70_000_000_000, Some(&result));
         assert_eq!(bill.starts_at, at("2027-01-04"));
         assert!(bill.sync_monthly && !bill.time_prorated);
         assert_eq!(bill.used_credits, 7.0);
@@ -391,6 +343,7 @@ mod tests {
             sync_monthly: false,
             time_prorated: false,
             closed_at: None,
+            voided_at: None,
             note: String::new(),
         };
         let active = bill.view(now, false);
@@ -404,5 +357,11 @@ mod tests {
         let exhausted = bill.view(now, false);
         assert_eq!(exhausted["used_nano_cny"], bill.amount_nano_cny);
         assert_eq!(exhausted["idle_nano_cny"], 0);
+        bill.voided_at = Some(now);
+        let voided = bill.view(now, false);
+        assert_eq!(voided["paid_nano_cny"], 0);
+        assert_eq!(voided["used_nano_cny"], 0);
+        assert_eq!(voided["idle_nano_cny"], 0);
+        assert_eq!(bill.accrued_cost(bill.starts_at, bill.ends_at, bill.ends_at), 0);
     }
 }

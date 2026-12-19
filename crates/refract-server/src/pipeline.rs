@@ -56,6 +56,22 @@ fn response_affinity_key(key: &ApiKeySnapshot, id: &str) -> String {
     format!("response:{}:{}:{:x}", key.tenant_id, key.api_key_id, Sha256::digest(id.as_bytes()))
 }
 
+pub(crate) async fn response_destination(state: &AppState, key: &ApiKeySnapshot, id: &str) -> Option<String> {
+    let key = response_affinity_key(key, id);
+    match state.router.session_account(&key, Instant::now()) {
+        Some(destination) => Some(destination),
+        None => state.redis.as_ref()?.get_ephemeral(&key).await.ok().flatten(),
+    }
+}
+
+pub(crate) fn parse_response_destination(destination: &str) -> Option<(Uuid, &str)> {
+    let (group, account) = destination.split_once('/')?;
+    Some((Uuid::parse_str(group).ok()?, account))
+}
+
+#[derive(Clone)]
+pub(crate) struct ResponsesBillingCompletion(pub(crate) tokio::sync::watch::Receiver<()>);
+
 async fn remember_response(state: &AppState, key: &ApiKeySnapshot, group: Uuid, account: &str, id: &str) {
     let key = response_affinity_key(key, id);
     let destination = format!("{group}/{account}");
@@ -1438,14 +1454,9 @@ async fn apply_account_failure_policy(
                         acc.auth_error = Some("上游凭据无效（HTTP 401），请更新凭据或重新授权".into());
                     }
                 }
-                402 | 400 if is_upstream_account_error(err) => {
-                    if err.http_status == 402 && matches!(acc.platform.as_str(), "command_code" | "deepseek" | "kimi" | "minimax" | "zhipu") {
-                        if extend_account_deadline(&mut acc.temp_unschedulable_until, now + chrono::Duration::minutes(10)) {
-                            acc.temp_unschedulable_reason = Some("上游余额不足（HTTP 402）".into());
-                        }
-                    } else {
-                        acc.auth_error = Some(format!("上游账号或计费异常（HTTP {}），请检查上游账号", err.http_status));
-                    }
+                402 => acc.apply_billing_cooldown(now),
+                400 if is_upstream_account_error(err) => {
+                    acc.auth_error = Some("上游账号或计费异常（HTTP 400），请检查上游账号".into());
                 }
                 429 => {
                     let wait_ms = err.retry_after_ms.unwrap_or(5_000).clamp(5_000, 7 * 86_400_000) as i64;
@@ -1862,10 +1873,8 @@ pub fn extract_reasoning_effort(raw: &[u8]) -> Option<String> {
 }
 
 fn reasoning_effort_from_json(val: &Value) -> Option<String> {
-    let direct = val
-        .get("reasoning")
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
+    let responses_effort = val.pointer("/reasoning/effort").and_then(Value::as_str);
+    let direct = responses_effort
         .or_else(|| val.get("reasoning_effort").and_then(Value::as_str))
         .or_else(|| {
             val.get("thinking")
@@ -1881,6 +1890,9 @@ fn reasoning_effort_from_json(val: &Value) -> Option<String> {
     if let Some(s) = direct {
         let lower = s.trim().to_ascii_lowercase();
         if !lower.is_empty() {
+            if lower == "disabled" && responses_effort.is_some() && has_codex_persistent_mode(val) {
+                return Some("persistent".to_owned());
+            }
             return Some(lower);
         }
     }
@@ -1907,6 +1919,27 @@ fn reasoning_effort_from_json(val: &Value) -> Option<String> {
             Some("low".to_string())
         }
     })
+}
+
+fn has_codex_persistent_mode(val: &Value) -> bool {
+    // Codex keeps earlier mode instructions in the input. The last block wins after a mode switch.
+    let Some(items) = val["input"].as_array() else {
+        return false;
+    };
+    items.iter()
+        .rev()
+        .filter(|item| item["role"] == "developer")
+        .filter_map(|item| item["content"].as_array())
+        .flat_map(|content| content.iter().rev())
+        .filter_map(|part| part["text"].as_str())
+        .find_map(|text| {
+            let (_, block) = text.rsplit_once("<persistent_mode>")?;
+            let (instruction, _) = block.split_once("</persistent_mode>")?;
+            Some(!instruction.trim_start().starts_with(
+                "The previously provided persistent-mode instructions no longer apply.",
+            ))
+        })
+        .unwrap_or(false)
 }
 
 pub fn detect_request_mode(raw: &[u8], stream: bool, is_image: bool) -> String {
@@ -3329,6 +3362,9 @@ pub async fn execute_chat_request_with_transport(
     path_suffix: Option<String>,
     websocket: Option<&refract_upstream::ResponsesWebSocketSession>,
 ) -> Response {
+    if let Err(error) = state.check_inference_rate_limit(&key_snap).await {
+        return error_to_http_response(&error, ingress);
+    }
     let guard = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let response = execute_chat_request_inner(state, key_snap, ingress, raw_body, model_override,
         stream_override, sticky_key, client_ip, client_headers, path_suffix, websocket).await;
@@ -3521,19 +3557,14 @@ async fn execute_chat_request_inner(
     let (required_group, required_account, local_ws_continuation) = if ingress == Protocol::OpenAiResponses
         && let Some(previous) = previous.as_deref()
     {
-        let key = response_affinity_key(&key_snap, previous);
         let local = websocket.and_then(|session| session.response_destination(previous));
         let is_local = local.is_some();
-        let mut account = local
-            .or_else(|| state.router.session_account(&key, Instant::now()));
-        if account.is_none() && let Some(redis) = &state.redis {
-            account = redis.get_ephemeral(&key).await.ok().flatten();
-        }
-        match account.as_deref().and_then(|destination| {
-            let (group, account) = destination.split_once('/')?;
-            Some((Uuid::parse_str(group).ok()?, account.to_owned()))
-        }) {
-            Some((group, account)) => (Some(group), Some(account), is_local),
+        let destination = match local {
+            Some(destination) => Some(destination),
+            None => response_destination(&state, &key_snap, previous).await,
+        };
+        match destination.as_deref().and_then(parse_response_destination) {
+            Some((group, account)) => (Some(group), Some(account.to_owned()), is_local),
             None => {
                 RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                 return error_to_http_response(&refract_upstream::responses_continuation_error(
@@ -4014,6 +4045,7 @@ async fn execute_chat_request_inner(
         };
         if !state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
             account.enabled && account.owner_tenant_id.is_none()
+                && (account.group_id == route_req.group_id || account.group_ids.contains(&route_req.group_id))
                 && self_account_available(account, &model, Utc::now())
                 && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
         }) || state.router.group(&route_req.group_id).is_none_or(|group| !group.enabled)
@@ -4150,8 +4182,15 @@ async fn execute_chat_request_inner(
                         let taken_conc_guard = acc_conc_guard.take();
                         let observation = observation.take();
                         let reward_hold = reward_hold.take();
+                        let (billing_sender, billing_completion) = if websocket.is_some() {
+                            let (sender, receiver) = tokio::sync::watch::channel(());
+                            (Some(sender), Some(ResponsesBillingCompletion(receiver)))
+                        } else {
+                            (None, None)
+                        };
 
                         tokio::spawn(async move {
+                            let _billing_sender = billing_sender;
                             let _pending = pending;
                             let _reward_hold = reward_hold;
                             let _keep_acc_conc = taken_conc_guard;
@@ -4277,6 +4316,9 @@ async fn execute_chat_request_inner(
                             .header("x-refract-request-id", request_id.to_string())
                             .body(Body::from_stream(mapped_stream))
                             .unwrap();
+                        if let Some(completion) = billing_completion {
+                            response.extensions_mut().insert(completion);
+                        }
                         relay_turn_state(&mut response, &state, &key_snap, &decision.account_id,
                             ingress, outcome.codex_turn_state).await;
                         Ok(response)
@@ -4968,6 +5010,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
     if key_snap.reward_key {
         return Err(CanonicalError::bad_request("签到专用 Key 仅用于对话"));
     }
+    state.check_inference_rate_limit(&key_snap).await?;
     let _key_concurrency = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let model = request.model.clone();
 
@@ -5178,6 +5221,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         };
         if !state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
             account.enabled && account.owner_tenant_id.is_none()
+                && (account.group_id == route_req.group_id || account.group_ids.contains(&route_req.group_id))
                 && self_account_available(account, &model, Utc::now())
                 && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
         }) || state.router.group(&route_req.group_id).is_none_or(|group| !group.enabled)
@@ -5462,7 +5506,7 @@ impl Drop for RedisConcurrencyGuard {
     }
 }
 
-fn is_explicit_zero_price(mode: &PricingMode) -> bool {
+pub(crate) fn is_explicit_zero_price(mode: &PricingMode) -> bool {
     match mode {
         PricingMode::PerToken(tp) => {
             tp.input_per_m_nano == 0
@@ -5503,7 +5547,7 @@ fn google_status_str(http_status: u16) -> &'static str {
     }
 }
 
-fn openai_error_fields(err: &CanonicalError, default_type: &str) -> Value {
+pub(crate) fn openai_error_fields(err: &CanonicalError, default_type: &str) -> Value {
     let mut fields = json!({
         "message": err.message,
         "type": err.upstream_type.as_deref().unwrap_or(default_type),
@@ -5982,6 +6026,17 @@ mod tests {
             assert!(account.rate_limit_reset_at.unwrap() >= now + chrono::Duration::seconds(30));
             assert!(account.model_rate_limits["gpt-4o"] >= now + chrono::Duration::minutes(30));
         }
+        let billing = CanonicalError::new(ErrorKind::UpstreamUnavailable, 402, "Payment required");
+        assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &billing).await.0);
+        {
+            let guard = state.records.read().await;
+            let account = &guard.accounts["acc_std"];
+            assert!(account.auth_error.is_none());
+            assert!(account.temp_unschedulable_until.unwrap() >= now + chrono::Duration::minutes(10));
+            assert!(account.temp_unschedulable_reason.as_deref().unwrap().contains("HTTP 402"));
+        }
+        assert!(!handle_upstream_account_failure(&state, "acc_pool", "gpt-4o", &billing).await.0);
+
         for _ in 0..3 {
             assert!(handle_upstream_account_failure(&state, "acc_std", "gpt-4o", &forbidden).await.0);
         }

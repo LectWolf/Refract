@@ -685,6 +685,15 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
     assert_eq!(event["type"], "error", "{event}");
     assert_eq!(event["status"], 400, "{event}");
     assert_eq!(event["error"]["code"], "previous_response_not_found", "{event}");
+    let hash = refract_store::hash_secret(DEFAULT_LOCAL_DEV_KEY);
+    state.records.write().await.api_keys.get_mut(&hash).unwrap().active = false;
+    socket.send(ClientMessage::Text(json!({
+        "type": "response.create", "model": "ws-fixture", "input": "hello",
+    }).to_string().into())).await.unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await.unwrap().unwrap().unwrap();
+    let event: Value = serde_json::from_str(next.to_text().unwrap()).unwrap();
+    assert_eq!(event["status"], 401, "{event}");
     assert_eq!(refreshes.load(Ordering::Relaxed), 1);
     assert_eq!(connections.load(Ordering::Relaxed), 2);
     gateway.abort();
@@ -2138,13 +2147,21 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
             "enabled_protocols": ["open_ai_chat"],
             "upstream_models": [
                 "provider/embed-fixture", "provider/embed-reject",
-                "text-embedding-3-large", "text-embedding-3-large-v2"
+                "text-embedding-3-large", "text-embedding-3-large-v2", "embedding-unpriced"
             ],
             "model_mapping": {
                 "text-embedding-3-large*": "provider/embed-fixture",
                 "embedding-reject": "provider/embed-reject"
             },
             "credential": {"kind": "api_key", "key": "fixture-key"}
+        })),
+        ("/admin/prices", json!({
+            "model_id":"text-embedding-*", "enabled":true,
+            "mode":{"mode":"per_token", "input_per_m_nano":0, "output_per_m_nano":0}
+        })),
+        ("/admin/prices", json!({
+            "model_id":"embedding-reject", "enabled":true,
+            "mode":{"mode":"per_token", "input_per_m_nano":0, "output_per_m_nano":0}
         })),
     ] {
         let response = app.clone().oneshot(
@@ -2233,7 +2250,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert!(body.contains("未为模型"), "{body}");
 
     // The embeddings-only declaration is visible to clients as the `embedding`
-    // category, so `text-embedding-3-large` is discoverable without a price rule.
+    // category and exposes the matching API protocol.
     let response = app.clone().oneshot(
         Request::get("/v1/models")
             .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
@@ -2254,6 +2271,14 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         "probe": "supported"
     }]);
     assert_eq!(embedding["protocols"], embedding_protocol);
+    let response = app.clone().oneshot(
+        Request::post("/v1/embeddings")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"model": "embedding-unpriced", "input": "x"}).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response = app.oneshot(
         Request::get("/api/public/catalog").body(Body::empty()).unwrap(),
     ).await.unwrap();
@@ -2262,7 +2287,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
         .find(|group| group["slug"] == "free").unwrap();
     assert_eq!(group["model_protocols"]["text-embedding-3-large"], embedding_protocol);
     assert!(group["unpriced_models"].as_array().unwrap().iter()
-        .any(|model| model["model_id"] == "text-embedding-3-large"));
+        .any(|model| model["model_id"] == "embedding-unpriced"));
     upstream.abort();
 }
 

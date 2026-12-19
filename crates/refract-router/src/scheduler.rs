@@ -219,7 +219,9 @@ impl RouterEngine {
 
     pub fn clear_account_blocks(&self, account_id: &str) {
         if let Ok(mut guard) = self.state.write() {
-            if let Some(slot) = guard.accounts.get_mut(account_id) {
+            if let Some(slot) = guard.accounts.get_mut(account_id)
+                && !matches!(slot.health, AccountHealth::Disabled { .. })
+            {
                 slot.health = AccountHealth::Healthy;
             }
             if let Some(c) = guard.constraints.get_mut(account_id) {

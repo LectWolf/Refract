@@ -1,4 +1,5 @@
 import { FingerprintMonitorStatus } from '../components/FingerprintMonitorStatus';
+import { AccountRecoveryButton } from '../components/AccountRecoveryButton';
 import { AccountAssignmentDialog } from '../components/AccountAssignmentDialog';
 import { OAuthServiceTierSelect } from '../components/OAuthServiceTierSelect';
 import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
@@ -6,7 +7,7 @@ import type { OAuthTokenExchangeResult } from '../lib/api';
 import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
-import { accountBlockTimes, useAccountStatusClock } from '../lib/accountStatus';
+import { accountBlockTimes, accountFailureLabel, useAccountStatusClock } from '../lib/accountStatus';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
@@ -32,7 +33,6 @@ import {
   Plus,
   Radar,
   RefreshCw,
-  RotateCcw,
   Search,
   Server,
   ShieldAlert,
@@ -405,10 +405,11 @@ function channelStatus(row: AccountWithHealth, now: number): {
     return { kind: 'disabled', label: '已停用', reason: undefined };
   }
   if (row.health.status === 'auth_expired') {
-    return { kind: 'auth_expired', label: '凭据失效', reason: row.health.reason };
+    return { kind: 'auth_expired', label: accountFailureLabel(row.health.reason), reason: row.health.reason };
   }
   if (active(temporary, row.effective_temp_unschedulable)) {
-    return { kind: 'cooldown', label: '临时不可调度', reason: row.temp_unschedulable_reason ?? row.account.temp_unschedulable_reason, until: temporary };
+    const reason = row.temp_unschedulable_reason ?? row.account.temp_unschedulable_reason;
+    return { kind: 'cooldown', label: reason?.includes('HTTP 402') ? accountFailureLabel(reason) : '临时不可调度', reason, until: temporary };
   }
   if (active(overloaded, row.effective_overloaded)) {
     return { kind: 'cooldown', label: '上游过载冷却中', until: overloaded };
@@ -448,25 +449,14 @@ function ChannelSchedulingStatus({ row, now, clearing, onRecover }: {
   const status = channelStatus(row, now);
   const modelLimits = Object.entries(row.account.model_rate_limits ?? {})
     .filter(([, until]) => Date.parse(until) > now);
-  const recoverable = status.kind === 'cooldown' || status.kind === 'probing_failback'
-    || (status.kind === 'healthy' && modelLimits.length > 0);
+  const recoverable = status.kind !== 'disabled' && (status.kind !== 'healthy' || modelLimits.length > 0 || Boolean(row.account.fingerprint_monitor?.paused_model));
 
   return (
     <div className="min-w-0 space-y-1 whitespace-normal [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${channelStatusClasses[status.kind]}`}>{status.label}</span>
         {row.account.pool_mode && <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">池模式</span>}
-        {recoverable && (
-          <button
-            type="button"
-            disabled={clearing}
-            onClick={onRecover}
-            className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
-          >
-            <RotateCcw className={`h-2.5 w-2.5 ${clearing ? 'animate-spin' : ''}`} />
-            恢复调度
-          </button>
-        )}
+        {recoverable && <AccountRecoveryButton busy={clearing} onRecover={onRecover} />}
       </div>
       {(status.reason || status.until) && (
         <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-neutral-600 dark:text-neutral-300">
@@ -1817,7 +1807,7 @@ export function ChannelsPage({
     setClearingStatusId(accId);
     try {
       await clearAccountStatus(accId);
-      onNotify('已清除渠道的临时限制与等待恢复状态', 'success');
+      onNotify('已清除渠道的调度异常标记', 'success');
       onRefresh();
     } catch (e) {
       onNotify(normalizeErrorMessage((e as Error).message), 'error');
@@ -2394,7 +2384,7 @@ export function ChannelsPage({
       )}
 
       {assignmentTarget && (
-        <AccountAssignmentDialog row={assignmentTarget} onClose={() => setAssignmentTarget(null)} onSaved={() => {
+        <AccountAssignmentDialog row={assignmentTarget} groups={groups} onClose={() => setAssignmentTarget(null)} onSaved={() => {
           setAssignmentTarget(null);
           onNotify('账号归属已更新', 'success');
           onRefresh();
@@ -2449,12 +2439,10 @@ export function ChannelsPage({
                 <Eye className="h-3.5 w-3.5 text-neutral-400" />
                 渠道详情
               </button>
-              {!isUserOwnedChannel(item) && (
-                <button type="button" onClick={() => { setMoreMenuState(null); setAssignmentTarget(item); }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8">
-                  <ArrowRight className="h-3.5 w-3.5 text-cyan-500" />转为自建账号
-                </button>
-              )}
+              <button type="button" onClick={() => { setMoreMenuState(null); setAssignmentTarget(item); }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8">
+                <ArrowRight className="h-3.5 w-3.5 text-cyan-500" />{isUserOwnedChannel(item) ? '账号归属与使用者' : '转为自建账号'}
+              </button>
               {isOAuth && (
                 <>
                   {oauthActions.map(({ label, icon: Icon, action }) => (

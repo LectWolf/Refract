@@ -1,20 +1,26 @@
 import { useEffect, useState } from 'react';
-import { assignSelfAccount, getAccountTransferImpact, listTenants, normalizeErrorMessage } from '../lib/api';
-import type { AccountTransferImpact, AccountWithHealth, TenantRecord } from '../lib/types';
+import { assignSelfAccount, getAccountTransferImpact, listTenants, normalizeErrorMessage, restorePlatformAccount } from '../lib/api';
+import type { AccountAdminRecord, AccountTransferImpact, AccountWithHealth, GroupConfig, TenantRecord } from '../lib/types';
 import { Checkbox } from './ui/Checkbox';
 import { Dialog } from './ui/Dialog';
 import { Select } from './ui/Select';
+import { FormInput } from './ui/FormField';
 
 interface Props {
   row: AccountWithHealth;
+  groups: GroupConfig[];
   onClose: () => void;
   onSaved: () => void;
 }
 
-export function AccountAssignmentDialog({ row, onClose, onSaved }: Props) {
+export function AccountAssignmentDialog({ row, groups, onClose, onSaved }: Props) {
   const transferring = !(row.owner_tenant_id ?? row.account.owner_tenant_id);
   const [impact, setImpact] = useState<AccountTransferImpact | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [toPlatform, setToPlatform] = useState(false);
+  const [groupIds, setGroupIds] = useState<string[]>([]);
+  const [role, setRole] = useState<AccountAdminRecord['role']>(row.account.role);
+  const [priority, setPriority] = useState(String(row.account.priority));
   const [owner, setOwner] = useState(row.owner_tenant_id ?? row.account.owner_tenant_id ?? '');
   const [members, setMembers] = useState(row.account.member_tenant_ids ?? []);
   const [users, setUsers] = useState<TenantRecord[]>([]);
@@ -42,16 +48,25 @@ export function AccountAssignmentDialog({ row, onClose, onSaved }: Props) {
   const ownerExists = eligible.has(owner);
   const selectedMembers = members.filter(id => eligible.has(id) && id !== owner);
   const inactiveMembers = members.length - selectedMembers.length;
+  const priorityValue = Number(priority);
+  const validPlatform = confirmed && groupIds.length > 0 && priority.trim() !== ''
+    && Number.isInteger(priorityValue) && priorityValue >= 0 && priorityValue <= 0xffffffff;
+  const canSave = !saving && (toPlatform ? validPlatform : !loading && ownerExists && (!transferring || Boolean(impact && confirmed)));
 
   async function save() {
+    if (!canSave) return;
     setSaving(true);
     setError('');
     try {
-      await assignSelfAccount(row.account.id, owner, selectedMembers, impact?.revision);
+      if (toPlatform) {
+        await restorePlatformAccount(row.account.id, groupIds, role, priorityValue);
+      } else {
+        await assignSelfAccount(row.account.id, owner, selectedMembers, impact?.revision);
+      }
       onSaved();
     } catch (error) {
       setError(normalizeErrorMessage((error as Error).message));
-      if (transferring) {
+      if (transferring && error instanceof Error && error.message.includes('请重新查看转移影响')) {
         setConfirmed(false);
         setImpact(await getAccountTransferImpact(row.account.id).catch(() => null));
       }
@@ -62,7 +77,35 @@ export function AccountAssignmentDialog({ row, onClose, onSaved }: Props) {
 
   return (
     <Dialog open title={transferring ? "转为自建账号" : "账号归属与使用者"} description={row.account.name} onClose={saving ? () => {} : onClose}>
-      <div className="space-y-4">
+      <form className="space-y-4" onSubmit={event => { event.preventDefault(); void save(); }}>
+        {!transferring && <Select ariaLabel="账号归属类型" options={[
+          { value: 'self', label: '用户自建账号' }, { value: 'platform', label: '转回平台渠道' },
+        ]} value={toPlatform ? 'platform' : 'self'} disabled={saving} onChange={value => {
+          setToPlatform(value === 'platform'); setConfirmed(false); setError('');
+        }} />}
+        {toPlatform ? <>
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium">平台分组</div>
+            <Select ariaLabel="平台分组" multiple searchable options={groups.map(group => ({
+              value: group.id, label: group.name, desc: group.enabled === false ? '已停用' : undefined,
+            }))} value={groupIds} onChange={setGroupIds} disabled={saving} placeholder="选择要接入的分组" />
+            {groupIds.length > 1 && <p className="text-[11px] text-neutral-500">主分组 {groups.find(group => group.id === groupIds[0])?.name}</p>}
+          </div>
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <label className="space-y-1.5">调度角色
+              <Select ariaLabel="调度角色" options={[{value:'primary', label:'主用'}, {value:'backup', label:'备用'}]}
+                value={role} onChange={value => setRole(value as AccountAdminRecord['role'])} disabled={saving} />
+            </label>
+            <label className="space-y-1.5">优先级
+              <FormInput type="number" min="0" max="4294967295" step="1" required value={priority}
+                onChange={event => setPriority(event.target.value)} disabled={saving} />
+            </label>
+          </div>
+          <label className="flex items-start gap-2 text-xs">
+            <Checkbox ariaLabel="确认转回平台渠道" checked={confirmed} onChange={setConfirmed} />
+            <span>转回后解除原所有者和共享使用者，使用所选平台分组调度。渠道 ID、凭据、代理和历史用量保留。</span>
+          </label>
+        </> : <>
         <div className="space-y-1.5">
           <div className="text-xs font-medium">所有者</div>
           <Select ariaLabel="所有者" searchable searchPlaceholder="搜索用户名或邮箱" options={options}
@@ -102,14 +145,15 @@ export function AccountAssignmentDialog({ row, onClose, onSaved }: Props) {
             </label>
           </div>
         )}
+        </>}
         {error && <p role="alert" className="text-xs text-rose-500">{error}</p>}
         <div className="flex justify-end gap-2 border-t border-neutral-200 pt-3 dark:border-white/8">
           <button type="button" disabled={saving} onClick={onClose} className="btn-secondary h-8 px-3 text-xs">取消</button>
-          <button type="button" disabled={loading || saving || !ownerExists || (transferring && (!impact || !confirmed))} onClick={() => void save()} className="btn-primary h-8 px-3 text-xs">
-            {saving ? '保存中…' : transferring ? '确认转移' : '保存归属'}
+          <button type="submit" disabled={!canSave} className="btn-primary h-8 px-3 text-xs">
+            {saving ? '保存中…' : toPlatform ? '确认转回' : transferring ? '确认转移' : '保存归属'}
           </button>
         </div>
-      </div>
+      </form>
     </Dialog>
   );
 }

@@ -425,6 +425,23 @@ pub struct AccountAdminRecord {
 }
 
 impl AccountAdminRecord {
+    pub(crate) fn apply_billing_cooldown(&mut self, now: DateTime<Utc>) {
+        let until = now + chrono::Duration::minutes(10);
+        if self.temp_unschedulable_until.is_none_or(|current| current < until) {
+            self.temp_unschedulable_until = Some(until);
+            self.temp_unschedulable_reason = Some("上游计费异常（HTTP 402），请检查上游余额或套餐".into());
+        }
+    }
+
+    fn migrate_legacy_billing_block(&mut self, now: DateTime<Utc>) -> bool {
+        if self.auth_error.as_deref() == Some("上游账号或计费异常（HTTP 402），请检查上游账号") {
+            self.auth_error = None;
+            self.apply_billing_cooldown(now);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn supports_native_web_tool(&self, tool: NativeWebTool, upstream_model: &str) -> bool {
         upstream_model.rsplit('/').next().is_some_and(|model| model.starts_with("deepseek-"))
             && self.credential_kind == "api_key"
@@ -2331,6 +2348,7 @@ impl AppState {
             None
         };
         let had_loaded_blob = loaded_blob.is_some();
+        let mut migrated_billing_blocks = false;
 
         if let Some(blob) = loaded_blob {
             records.site_settings = blob.site_settings;
@@ -2383,6 +2401,7 @@ impl AppState {
             records.revoked_sessions.retain(|_, expires| *expires > Utc::now().timestamp());
             if !blob.accounts.is_empty() {
                 records.accounts = blob.accounts;
+                let now = Utc::now();
                 for acc in records.accounts.values_mut() {
                     if acc.temp_unschedulable_reason.as_deref()
                         .is_some_and(|reason| reason.starts_with("pool_mode 熔断保护"))
@@ -2390,6 +2409,7 @@ impl AppState {
                         acc.temp_unschedulable_until = None;
                         acc.temp_unschedulable_reason = None;
                     }
+                    migrated_billing_blocks |= acc.migrate_legacy_billing_block(now);
                     let rt = acc.upstream_runtime();
                     records.runtimes.insert(acc.id.clone(), rt);
                     if acc.owner_tenant_id.is_none() {
@@ -2519,7 +2539,7 @@ impl AppState {
             async_image_tasks: Arc::new(RwLock::new(HashMap::new())),
             image_batches: Arc::new(RwLock::new(HashMap::new())),
         };
-        if built.pg.is_some() && !had_loaded_blob {
+        if migrated_billing_blocks || (built.pg.is_some() && !had_loaded_blob) {
             built.persist_site_state().await;
         }
         Ok(built)
@@ -2708,12 +2728,30 @@ impl AppState {
             };
         }
 
-        // Runtime `records.api_keys` (backed by `refract_runtime_state`) is authoritative.
+        let snap = self.authenticate_api_key_hash(&key_hash).await?;
+        if !snap.reward_key {
+            self.cache.put_api_key(key_hash, snap.clone(), now).await;
+        }
+        Ok(snap)
+    }
+
+    pub(crate) async fn authenticate_api_key_hash(
+        &self,
+        key_hash: &str,
+    ) -> Result<ApiKeySnapshot, CanonicalError> {
+        let inactive = || CanonicalError::new(
+            ErrorKind::Unauthorized,
+            401,
+            "该 API 密钥或用户账号已被停用",
+        );
+
+        // A deleted runtime key must never fall through to the legacy PostgreSQL table.
         let guard = self.records.read().await;
-        if let Some(rec) = guard.api_keys.get(&key_hash)
-            && !rec.deleted
-            && let Some(tenant) = guard.tenants.get(&rec.tenant_id)
-        {
+        if let Some(rec) = guard.api_keys.get(key_hash) {
+            let tenant = guard.tenants.get(&rec.tenant_id).ok_or_else(inactive)?;
+            if rec.deleted || !rec.active || !tenant.active {
+                return Err(inactive());
+            }
             if let Some(exp) = rec.expires_at
                 && exp <= Utc::now()
             {
@@ -2770,33 +2808,17 @@ impl AppState {
                 snap.allow_self_accounts = false;
                 return Ok(snap);
             }
-            drop(guard);
-            self.cache.put_api_key(key_hash, snap.clone(), now).await;
-            return if snap.active {
-                Ok(snap)
-            } else {
-                Err(CanonicalError::new(
-                    ErrorKind::Unauthorized,
-                    401,
-                    "该 API 密钥或用户账号已被停用",
-                ))
-            };
+            return Ok(snap);
         }
         drop(guard);
 
         if let Some(pg) = &self.pg
-            && let Some(snap) = pg.lookup_api_key(&key_hash).await?
+            && let Some(snap) = pg.lookup_api_key(key_hash).await?
         {
-            self.cache.put_api_key(key_hash, snap.clone(), now).await;
-            return if snap.active {
-                Ok(snap)
-            } else {
-                Err(CanonicalError::new(
-                    ErrorKind::Unauthorized,
-                    401,
-                    "该 API 密钥或用户账号已被停用",
-                ))
-            };
+            if snap.expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+                return Err(CanonicalError::new(ErrorKind::Unauthorized, 401, "该 API 密钥已过期"));
+            }
+            return if snap.active { Ok(snap) } else { Err(inactive()) };
         }
 
         Err(CanonicalError::new(
@@ -2804,6 +2826,16 @@ impl AppState {
             401,
             "无效的 API 密钥",
         ))
+    }
+
+    pub(crate) async fn check_inference_rate_limit(&self, key: &ApiKeySnapshot) -> Result<(), CanonicalError> {
+        if let Some(limit) = key.rpm_limit.filter(|limit| *limit > 0)
+            && let Err(retry_after) = self.check_panel_rate_limit(&format!("inference:{}", key.api_key_id), limit).await
+        {
+            return Err(CanonicalError::new(ErrorKind::RateLimited, 429, "当前 API 密钥请求频率已达每分钟上限")
+                .with_upstream_meta(None, None, Some(retry_after * 1_000)));
+        }
+        Ok(())
     }
 
     pub async fn enqueue_charge(&self, mut event: RequestChargeEvent) {
@@ -2815,6 +2847,24 @@ impl AppState {
             event.upstream_error_message = None;
             event.upstream_error_detail = None;
         }
+        // A completed upstream request can still lose its client while waiting for capacity.
+        let state = self.clone();
+        let request_id = event.request_id;
+        if let Err(error) = tokio::spawn(async move { state.record_charge(event).await }).await {
+            tracing::error!(%request_id, %error, "billing event task stopped");
+        }
+    }
+
+    async fn record_charge(&self, event: RequestChargeEvent) {
+        let ledger = self.ledger.read().await;
+        let Some(handle) = ledger.as_ref() else {
+            tracing::error!(request_id = %event.request_id, "billing event arrived after ledger shutdown");
+            return;
+        };
+        let Some(permit) = handle.reserve().await else {
+            tracing::error!(request_id = %event.request_id, "billing worker stopped before accepting event");
+            return;
+        };
         if !event.is_self_account && event.cost.total_nano_cny != 0 {
             let mut guard = self.records.write().await;
             if let Some(t) = guard.tenants.get_mut(&event.tenant_id) {
@@ -2825,11 +2875,11 @@ impl AppState {
                     k.spent_nano_cny += event.cost.total_nano_cny;
                 }
             }
+            permit.send(event);
             drop(guard);
             self.cache.invalidate_all().await;
-        }
-        if let Some(handle) = self.ledger.read().await.as_ref() {
-            let _ = handle.enqueue(event);
+        } else {
+            permit.send(event);
         }
     }
 

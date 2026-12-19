@@ -902,7 +902,7 @@ impl LedgerSink for PgLedgerSink {
             let ttft_i32 = ev.metrics.ttft_ms.map(|v| v as i32);
             let dur_i32 = ev.metrics.total_duration_ms as i32;
 
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO request_logs ( \
                     id, tenant_id, api_key_id, api_key_name, group_id, account_id, model, \
                     ingress_protocol, upstream_protocol, execution_path, status_code, \
@@ -912,7 +912,7 @@ impl LedgerSink for PgLedgerSink {
                     output_tokens, reasoning_tokens, image_count, cache_hit_rate, ttft_ms, total_duration_ms, \
                     tps, error_kind, request_mode, reasoning_effort, upstream_status_code, \
                     upstream_error_message, upstream_error_detail, web_search_calls, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown, a6_cost_pending \
+                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown, a6_cost_pending, created_at \
                  ) VALUES ( \
                     $1, $2, $3, $4, $5, $6, $7, \
                     $8, $9, $10, $11, \
@@ -923,7 +923,7 @@ impl LedgerSink for PgLedgerSink {
                     $27, $28, $29, $30, $31, \
                     $32, $33, $34, \
                     $35, $36, $37, $38, $39, \
-                    $40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1) \
+                    $40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1), $41 \
                  ) ON CONFLICT DO NOTHING",
             )
             .bind(ev.request_id)
@@ -966,11 +966,14 @@ impl LedgerSink for PgLedgerSink {
             .bind(&ev.client_ip)
             .bind(sqlx::types::Json(&ev.cost))
             .bind(ev.a6_cost_pending)
+            // The partitioned primary key includes created_at. Keep it stable across retries.
+            .bind(ev.request_timestamp().unwrap_or(DateTime::<Utc>::UNIX_EPOCH))
             .execute(&mut *tx)
             .await
-            .map_err(pg_err)?;
+            .map_err(pg_err)?
+            .rows_affected() != 0;
 
-            if !ev.is_self_account && ev.cost.total_nano_cny > 0 {
+            if inserted && !ev.is_self_account && ev.cost.total_nano_cny > 0 {
                 *tenant_debits.entry(ev.tenant_id).or_insert(0) += ev.cost.total_nano_cny;
                 *key_spents.entry(ev.api_key_id).or_insert(0) += ev.cost.total_nano_cny;
             }

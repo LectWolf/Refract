@@ -25,6 +25,14 @@ end
 return redis.call('DECR', KEYS[1])
 "#;
 
+const RATE_WINDOW_INCREMENT_LUA: &str = r#"
+local count = redis.call('INCR', KEYS[1])
+if redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"#;
+
 /// Acquires a distributed lock only if unset (NX + PX).
 pub const OAUTH_LOCK_ACQUIRE_LUA: &str = r#"
 if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', tonumber(ARGV[2])) then
@@ -170,15 +178,12 @@ impl RedisCoordinator {
         window_secs: u64,
     ) -> Result<u64, CanonicalError> {
         let mut conn = self.conn.clone();
-        let key = format!("refract:rl:{scope_key}");
-        let count: u64 = conn.incr(&key, 1u64).await.map_err(redis_err)?;
-        if count == 1 {
-            let _: bool = conn
-                .expire(&key, window_secs as i64)
-                .await
-                .map_err(redis_err)?;
-        }
-        Ok(count)
+        Script::new(RATE_WINDOW_INCREMENT_LUA)
+            .key(format!("refract:rl:{scope_key}"))
+            .arg(window_secs)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)
     }
 
     pub async fn set_ephemeral(

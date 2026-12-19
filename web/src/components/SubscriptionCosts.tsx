@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { listSubscriptionCosts, normalizeErrorMessage, saveSubscriptionCost } from '../lib/api';
+import { listSubscriptionCosts, normalizeErrorMessage, saveSubscriptionCost, voidSubscriptionCost } from '../lib/api';
 import { cnyToNano, formatCnyShort, nanoToCnyNumber } from '../lib/format';
 import { Dialog } from './ui/Dialog';
 import { FormInput } from './ui/FormField';
@@ -25,6 +25,8 @@ interface Bill extends BillInput {
   account_deleted: boolean;
   settled: boolean;
   settled_at?: string | null;
+  voided_at?: string | null;
+  paid_nano_cny?: number;
   used_nano_cny: number;
   idle_nano_cny: number;
   remaining_nano_cny: number;
@@ -44,6 +46,7 @@ export function SubscriptionCosts() {
   const [draft, setDraft] = useState<(BillInput & { close: boolean }) | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [pendingVoid, setPendingVoid] = useState<string | null>(null);
   const read = useCallback(async () => {
     try {
       setLedger(await listSubscriptionCosts<Ledger>());
@@ -81,15 +84,33 @@ export function SubscriptionCosts() {
     }
   };
 
+  const voidBill = async (id: string) => {
+    if (pendingVoid !== id) {
+      setPendingVoid(id);
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await voidSubscriptionCost(id);
+      setPendingVoid(null);
+      await read();
+    } catch (error) {
+      setError(normalizeErrorMessage((error as Error).message));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const totals = (ledger?.items ?? []).reduce((sum, bill) => ({
-    paid: sum.paid + bill.amount_nano_cny, used: sum.used + bill.used_nano_cny, idle: sum.idle + bill.idle_nano_cny,
+    paid: sum.paid + (bill.paid_nano_cny ?? bill.amount_nano_cny), used: sum.used + bill.used_nano_cny, idle: sum.idle + bill.idle_nano_cny,
   }), { paid: 0, used: 0, idle: 0 });
 
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="text-xs text-neutral-500">可在渠道的成本设置里开启自动续期记账。</p>
+          <p className="text-xs text-neutral-500">录入已付款的账期。误记或未付款的账单可以作废。</p>
         </div>
         <button type="button" onClick={() => edit()} disabled={!ledger} className="btn-secondary h-8 px-3 text-xs"><Plus className="h-4 w-4" />录入账单</button>
       </div>
@@ -104,15 +125,18 @@ export function SubscriptionCosts() {
           <thead className="text-neutral-500"><tr>{['渠道 / 账期（北京时间）', '实付', '摊销依据', '已用成本', '闲置成本', '剩余待摊', '状态', '操作'].map((title) => <th className="px-2 py-2 font-medium" key={title}>{title}</th>)}</tr></thead>
           <tbody className="divide-y divide-neutral-200 dark:divide-white/8">{ledger.items.map((bill) => <tr key={bill.id}>
             <td data-mobile-label="渠道 / 账期（北京时间）" data-mobile-wide className="px-2 py-2"><div className="font-medium">{bill.account_name}{bill.account_deleted && ' · 已删除'}</div><div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.starts_at))} 至 {formatTime.format(new Date(bill.ends_at))}</div></td>
-            <td data-mobile-label="实付" className="px-2">{formatCnyShort(bill.amount_nano_cny)}</td>
+            <td data-mobile-label="实付" className="px-2">{formatCnyShort(bill.paid_nano_cny ?? bill.amount_nano_cny)}</td>
             <td data-mobile-label="摊销依据" className="px-2">{bill.time_prorated ? '按时间' : `${Number(bill.used_credits.toFixed(4))} / ${Number(bill.total_credits.toFixed(4))} 积分`}</td>
             <td data-mobile-label="已用成本" className="px-2">{formatCnyShort(bill.used_nano_cny)}</td>
             <td data-mobile-label="闲置成本" className="px-2">{formatCnyShort(bill.idle_nano_cny)}</td>
             <td data-mobile-label="剩余待摊" className="px-2">{formatCnyShort(bill.remaining_nano_cny)}</td>
-            <td data-mobile-label="状态" className="px-2">{bill.settled ? '已结算' : new Date(bill.starts_at).getTime() > Date.now() ? '待开始' : '账期中'}
-              {bill.settled_at && <div className="text-[11px] text-neutral-500">{formatTime.format(new Date(bill.settled_at))}</div>}
+            <td data-mobile-label="状态" className="px-2">{bill.voided_at ? '已作废' : bill.settled ? '已结算' : new Date(bill.starts_at).getTime() > Date.now() ? '待开始' : '账期中'}
+              {(bill.voided_at || bill.settled_at) && <div className="text-[11px] text-neutral-500">{formatTime.format(new Date((bill.voided_at || bill.settled_at)!))}</div>}
             </td>
-            <td className="px-2"><button type="button" className="btn-secondary h-7 px-2 text-xs" onClick={() => edit(bill)}>核对</button></td>
+            <td className="px-2">{!bill.voided_at && <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary h-7 px-2 text-xs" onClick={() => { setPendingVoid(null); edit(bill); }}>核对</button>
+              <button type="button" disabled={saving} className="btn-secondary h-7 px-2 text-xs text-rose-600" onClick={() => void voidBill(bill.id)}>{pendingVoid === bill.id ? '确认作废' : '作废'}</button>
+            </div>}</td>
           </tr>)}</tbody>
         </table>
       </div> : ledger && <p className="text-xs text-neutral-500">暂无订阅账单</p>}
