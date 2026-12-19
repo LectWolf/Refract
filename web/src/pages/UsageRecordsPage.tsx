@@ -537,7 +537,11 @@ export function UsageRecordsPage({
     if (!options.some((option) => option.value === selectedGroup.value)) {
       options.push(selectedGroup);
     }
-    return options;
+    return options.map(option => ({
+      ...option,
+      label: !option.label.trim() || (option.label === option.value && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(option.value))
+        ? '历史分组' : option.label,
+    }));
   }, [report?.filter_options?.groups, selectedGroup]);
 
   const sortedUserRanking = useMemo(() => {

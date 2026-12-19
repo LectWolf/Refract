@@ -5797,7 +5797,7 @@ fn usage_group(
         if group_id.is_nil() {
             "未设置".to_string()
         } else {
-            id.clone()
+            "历史分组".to_string()
         }
     });
     (id, name)
@@ -6503,8 +6503,9 @@ async fn user_usage(
     let labels = {
         let guard = state.records.read().await;
         let g: HashMap<String, String> = guard
-            .groups
-            .iter()
+            .deleted_groups
+            .values()
+            .chain(guard.groups.iter())
             .map(|g| (g.id.clone(), g.name.clone()))
             .collect();
         let t = guard
@@ -21219,6 +21220,22 @@ mod tests {
         assert_eq!(stats["windows"]["90m"]["requests"], 1);
         assert_eq!(stats["windows"]["90m"]["avg_ttft_ms"], 200);
         assert_eq!(stats["buckets"].as_array().unwrap().len(), 18);
+
+        {
+            let mut records = state.records.write().await;
+            let index = records.groups.iter().position(|group| group.id == group_id).unwrap();
+            let mut deleted = records.groups.remove(index);
+            deleted.name = "DeepSeek-OD".into();
+            records.deleted_groups.insert(group_id.clone(), deleted);
+        }
+        let historical = read(app.clone().oneshot(request(
+            "GET", &format!("/api/user/usage?group_id={group_id}"), Body::empty(),
+        )).await.unwrap()).await;
+        assert!(historical["filter_options"]["groups"].as_array().unwrap().iter()
+            .any(|group| group["id"] == group_id && group["name"] == "DeepSeek-OD"));
+        let items = historical["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|row| row["group_name"] == "DeepSeek-OD"));
 
         let mut cancelled = state.mem_logs.batches.lock().await[0][1].clone();
         cancelled.request_id = uuid::Uuid::now_v7();
