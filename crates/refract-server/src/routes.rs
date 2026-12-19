@@ -8904,6 +8904,7 @@ async fn admin_delete_group(
     };
     let removed = guard.groups.remove(pos);
     guard.deleted_groups.insert(id.clone(), removed);
+    guard.prune_user_group_multipliers();
     state.router.remove_group(&id);
     drop(guard);
     state.cache.invalidate_all().await;
@@ -14030,7 +14031,7 @@ async fn admin_create_tenant(
         _ => "user".to_string(),
     };
     let tid = req.id.unwrap_or_else(Uuid::now_v7);
-    let rec = TenantRecord {
+    let mut rec = TenantRecord {
         id: tid,
         username: req.username,
         email: req.email.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -14055,6 +14056,8 @@ async fn admin_create_tenant(
         allow_self_accounts: req.allow_self_accounts.unwrap_or(false),
     };
     let mut guard = state.records.write().await;
+    let keys = crate::state::group_multiplier_keys(&guard.groups);
+    rec.group_multipliers_bps.retain(|key, _| keys.contains(key.as_str()));
     if is_import && (guard.tenants.contains_key(&rec.id) || guard.tenants.values().any(|t| {
         t.username.eq_ignore_ascii_case(&rec.username)
             || t.email.as_deref().zip(rec.email.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
@@ -14106,6 +14109,11 @@ async fn admin_update_tenant(
         None
     };
     let mut guard = state.records.write().await;
+    let group_multipliers = req.group_multipliers_bps.map(|mut multipliers| {
+        let keys = crate::state::group_multiplier_keys(&guard.groups);
+        multipliers.retain(|key, _| keys.contains(key.as_str()));
+        multipliers
+    });
     let Some(t) = guard.tenants.get_mut(&id) else {
         return error_to_http_response(
             &CanonicalError::bad_request("未找到该用户"),
@@ -14151,7 +14159,7 @@ async fn admin_update_tenant(
     if let Some(pub_grps) = req.allowed_public_groups {
         t.allowed_public_groups = pub_grps;
     }
-    if let Some(gm) = req.group_multipliers_bps {
+    if let Some(gm) = group_multipliers {
         t.group_multipliers_bps = gm;
     }
     if req.note.is_some() {
@@ -19738,6 +19746,59 @@ mod tests {
     async fn console_auth(state: &crate::state::AppState) -> String {
         let (token, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
         format!("Bearer {token}")
+    }
+
+    #[tokio::test]
+    async fn group_deletion_clears_tenant_overrides_and_stale_edits_cannot_readd_them() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("test-admin");
+        let (removed_id, kept_id, overrides) = {
+            let mut records = state.records.write().await;
+            let removed_id = records.groups[0].id.clone();
+            let removed_slug = records.groups[0].slug.clone();
+            let mut kept = records.groups[0].clone();
+            kept.id = uuid::Uuid::now_v7().to_string();
+            kept.slug = "kept".into();
+            let kept_id = kept.id.clone();
+            records.groups.push(kept);
+            let mut overrides = std::collections::BTreeMap::new();
+            overrides.insert(removed_id.clone(), 0);
+            overrides.insert(removed_slug, 0);
+            overrides.insert(kept_id.clone(), 2500);
+            (removed_id, kept_id, overrides)
+        };
+        let app = super::build_app(state);
+        let request = |method, uri: String, payload: Value| {
+            app.clone().oneshot(Request::builder().method(method).uri(uri)
+                .header("Authorization", "Bearer test-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(payload.to_string())).unwrap())
+        };
+        let read = |response: axum::response::Response| async {
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap()
+        };
+        let user = read(request("POST", "/admin/tenants".into(), json!({
+            "username":"fixture", "group_multipliers_bps":overrides,
+        })).await.unwrap()).await;
+        assert_eq!(user["group_multipliers_bps"].as_object().unwrap().len(), 3);
+        let user_path = format!("/admin/tenants/{}", user["id"].as_str().unwrap());
+        let group_path = format!("/admin/groups/{removed_id}");
+        read(request("DELETE", group_path.clone(), Value::Null).await.unwrap()).await;
+        let expected = json!({(kept_id):2500});
+        let detail_path = format!("{user_path}/detail");
+        let detail = read(request("GET", detail_path.clone(), Value::Null).await.unwrap()).await;
+        assert_eq!(detail["user"]["group_multipliers_bps"], expected);
+        let updated = read(request("PUT", user_path, json!({
+            "group_multipliers_bps":overrides,
+        })).await.unwrap()).await;
+        assert_eq!(updated["group_multipliers_bps"], expected);
+        read(request("POST", format!("{group_path}/restore"), Value::Null).await.unwrap()).await;
+        let detail = read(request("GET", detail_path, Value::Null).await.unwrap()).await;
+        assert_eq!(detail["user"]["group_multipliers_bps"], expected);
     }
 
     #[tokio::test]

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the Refract process fence
+
+[Timer]
+OnBootSec=3s
+OnUnitActiveSec=2s
+AccuracySec=250ms
+
+[Install]
+WantedBy=timers.target

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
@@ -1983,11 +1983,26 @@ pub struct LocalRuntimeRecords {
 }
 
 impl LocalRuntimeRecords {
+    pub(crate) fn prune_user_group_multipliers(&mut self) -> bool {
+        let keys = group_multiplier_keys(&self.groups);
+        let mut changed = false;
+        for tenant in self.tenants.values_mut().chain(self.deleted_tenants.values_mut()) {
+            let previous_count = tenant.group_multipliers_bps.len();
+            tenant.group_multipliers_bps.retain(|key, _| keys.contains(key.as_str()));
+            changed |= tenant.group_multipliers_bps.len() != previous_count;
+        }
+        changed
+    }
+
     pub(crate) fn admin_notification_recipients(&self) -> impl Iterator<Item = (Uuid, &str)> {
         self.site_settings.notification_admin_ids.iter().filter_map(|id| {
             Some((*id, self.tenants.get(id)?.admin_notification_email()?))
         })
     }
+}
+
+pub(crate) fn group_multiplier_keys(groups: &[GroupConfig]) -> HashSet<&str> {
+    groups.iter().flat_map(|group| [group.id.as_str(), group.slug.as_str()]).collect()
 }
 
 impl Default for LocalRuntimeRecords {
@@ -2493,6 +2508,7 @@ impl AppState {
                 }
             }
         }
+        let pruned_group_multipliers = records.prune_user_group_multipliers();
         let managed_clash = cfg.mihomo.is_none().then(crate::clash::ClashRuntime::bundled).flatten().map(Arc::new);
         for account in records.accounts.values_mut() {
             if account.balance_probe.as_ref().and_then(|probe| probe.template.as_deref()) == Some("open_design")
@@ -2552,7 +2568,7 @@ impl AppState {
             async_image_tasks: Arc::new(RwLock::new(HashMap::new())),
             image_batches: Arc::new(RwLock::new(HashMap::new())),
         };
-        if migrated_billing_blocks || (built.pg.is_some() && !had_loaded_blob) {
+        if migrated_billing_blocks || pruned_group_multipliers || (built.pg.is_some() && !had_loaded_blob) {
             built.persist_site_state().await;
         }
         Ok(built)

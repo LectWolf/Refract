@@ -1,0 +1,13 @@
+[Unit]
+Description=Report Refract readiness to its Cloudflare witness
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /data/refract/ha-witness/heartbeat.py /data/refract/ha-witness/config.json
+LoadCredential=witness-key:/data/refract/ha-witness/key
+TimeoutStartSec=16s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

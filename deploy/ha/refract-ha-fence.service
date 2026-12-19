@@ -1,0 +1,8 @@
+[Unit]
+Description=Fence Refract when its local write lease expires
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /data/refract/ha-witness/lease_agent.py fence
+TimeoutStartSec=60s

@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the Refract write lease every 15 seconds
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

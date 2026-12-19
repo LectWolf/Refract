@@ -96,6 +96,9 @@ function formatRateNum(bps: number): string {
   return String(Number((bps / 10000).toFixed(4)));
 }
 
+function userGroupMultiplier(user: TenantRecord, group: GroupConfig) {
+  return user.group_multipliers_bps?.[group.id] ?? user.group_multipliers_bps?.[group.slug];
+}
 
 export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: Props) {
   const pending = usePendingDeletions();
@@ -322,8 +325,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     );
     const mapStr: Record<string, string> = {};
     for (const g of groups) {
-      const customBps =
-        u.group_multipliers_bps?.[g.id] ?? u.group_multipliers_bps?.[g.slug];
+      const customBps = userGroupMultiplier(u, g);
       if (customBps !== undefined) {
         mapStr[g.id] = formatRateNum(customBps);
       }
@@ -538,7 +540,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
             <tbody className="divide-y divide-neutral-200/60 dark:divide-white/6">
               {pagedUsers.map((u) => {
                 const av = userAvatarMeta(u);
-                const mulCount = Object.keys(u.group_multipliers_bps ?? {}).length;
+                const mulCount = groups.filter(group => userGroupMultiplier(u, group) !== undefined).length;
                 return (
                   <tr
                     key={u.id}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the Refract write lease
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /data/refract/ha-witness/lease_agent.py tick
+LoadCredential=witness-key:/data/refract/ha-witness/key
+TimeoutStartSec=42s
+NoNewPrivileges=yes
