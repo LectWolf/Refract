@@ -491,6 +491,7 @@ pub(crate) fn spawn(state: AppState) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            if state.node_control.paused() { continue; }
             state.fingerprint_bank.refresh_if_used(&state).await;
             let due = {
                 let records = state.records.read().await;

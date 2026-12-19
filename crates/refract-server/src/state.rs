@@ -2045,6 +2045,8 @@ pub struct AppState {
     pub mihomo: Option<MihomoController>,
     pub(crate) managed_clash: Option<Arc<crate::clash::ClashRuntime>>,
     pub admin_token: String,
+    pub(crate) node_name: Option<String>,
+    pub(crate) node_control: crate::node_control::NodeControl,
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
     site_persist_lock: Arc<Mutex<()>>,
@@ -2098,6 +2100,10 @@ impl OAuthRefresher for AccountOAuthRefresher {
 }
 
 impl AppState {
+    pub fn start_node_control(&self) {
+        self.node_control.spawn_refresh();
+    }
+
     pub(crate) async fn observe_model_protocol(
         &self,
         runtime: &UpstreamAccountRuntime,
@@ -2205,6 +2211,8 @@ impl AppState {
             mihomo: None,
             managed_clash: None,
             admin_token: admin_token.into(),
+            node_name: None,
+            node_control: Default::default(),
             web_dir: None,
             site_state_path: None,
             site_persist_lock: Arc::new(Mutex::new(())),
@@ -2228,6 +2236,7 @@ impl AppState {
     }
 
     pub async fn from_config(cfg: &ServerConfig) -> Result<Self, CanonicalError> {
+        let node_control = crate::node_control::NodeControl::new(cfg.node_control_dir.as_deref());
         let clients = Arc::new(HttpClientPool::new(cfg.mihomo.clone()));
         let runtime_records = Arc::new(RwLock::new(LocalRuntimeRecords::default()));
         let creds = Arc::new(CredentialManager::new(Arc::new(AccountOAuthRefresher {
@@ -2249,8 +2258,10 @@ impl AppState {
 
         let pg = if let Some(db_url) = &cfg.database_url {
             let store = PgStore::connect(db_url, cfg.pg_max_connections).await?;
-            store.run_migrations().await?;
-            store.ensure_daily_log_partitions(7).await?;
+            if node_control.can_persist() {
+                store.run_migrations().await?;
+                store.ensure_daily_log_partitions(7).await?;
+            }
             let catalog = store.load_pricing_catalog().await?;
             cache.replace_pricing(catalog).await;
             Some(store)
@@ -2311,9 +2322,9 @@ impl AppState {
                 mem_logs.batches.lock().await.push(rows);
             }
             if let Some(val) = store.load_runtime_state_json("runtime_v1").await? {
-                let _ = store
-                    .save_runtime_state_json("runtime_v1_last_boot", &val)
-                    .await;
+                if node_control.can_persist() {
+                    let _ = store.save_runtime_state_json("runtime_v1_last_boot", &val).await;
+                }
                 let blob = serde_json::from_value::<SitePersistBlob>(val).map_err(|e| {
                     tracing::error!(
                         error = %e,
@@ -2519,6 +2530,8 @@ impl AppState {
             mihomo,
             managed_clash,
             admin_token: cfg.admin_token.clone(),
+            node_name: cfg.node_name.clone(),
+            node_control,
             web_dir: cfg.web_dir.clone(),
             wechat: Arc::new(crate::wechat_payment::Runtime::new(site_state_path.as_deref())),
             site_state_path,
@@ -2554,6 +2567,9 @@ impl AppState {
             return true;
         }
         let _persist = self.site_persist_lock.lock().await;
+        if !self.node_control.can_persist() {
+            return false;
+        }
         let account_credentials = self.creds.snapshot_all().await;
         let pricing_rules = self.cache.pricing_snapshot().await.list_rules();
         let guard = self.records.read().await;
@@ -2939,6 +2955,7 @@ impl AppState {
         let tenant = guard.tenants.get_mut(&matched.id)
             .filter(|tenant| tenant.active && tenant.password_hash == matched.password_hash)
             .ok_or_else(invalid)?;
+        let upgrade = upgrade.filter(|_| self.node_control.can_persist());
         let upgraded = upgrade.is_some();
         if let Some(hash) = upgrade { tenant.password_hash = hash; }
         let matched = tenant.clone();

@@ -269,6 +269,7 @@ impl Journal {
 }
 
 pub(crate) struct Runtime {
+    disabled: bool,
     root: PathBuf,
     external_token: Option<PathBuf>,
     client: Client,
@@ -281,6 +282,8 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) fn new(site_path: Option<&Path>) -> Self {
         Self {
+            disabled: std::env::var("REFRACT_WECHAT_DISABLED")
+                .is_ok_and(|value| matches!(value.trim(), "1" | "true")),
             root: site_path
                 .and_then(Path::parent)
                 .unwrap_or_else(|| Path::new(".refract-local"))
@@ -310,7 +313,7 @@ impl Runtime {
     }
 
     pub(crate) async fn available(&self, account: &str) -> bool {
-        self.ready
+        !self.disabled && self.ready
             .read()
             .await
             .as_ref()
@@ -323,6 +326,9 @@ impl Runtime {
         method: Method,
         body: Option<Value>,
     ) -> Result<Vec<u8>, Failure> {
+        if self.disabled {
+            return Err(Failure::new("此服务节点未启用微信收款"));
+        }
         let token = tokio::fs::read_to_string(self.token_path())
             .await
             .map_err(|_| Failure::new("微信运行服务尚未安装或缺少连接令牌"))?;
@@ -355,6 +361,9 @@ impl Runtime {
     }
 
     async fn ensure(&self) -> Result<(), Failure> {
+        if self.disabled {
+            return Err(Failure::new("此服务节点未启用微信收款"));
+        }
         if self.external_token.is_some() {
             return Ok(());
         }
@@ -422,6 +431,9 @@ impl Runtime {
     }
 
     async fn install(&self) -> Result<(), Failure> {
+        if self.disabled {
+            return Err(Failure::new("此服务节点未启用微信收款"));
+        }
         let _install = self
             .install
             .try_lock()
@@ -816,6 +828,7 @@ pub(crate) async fn notify_offline(state: &AppState, settings: &Settings) {
 }
 
 pub fn spawn(state: AppState) {
+    if state.wechat.disabled { return; }
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_secs(3));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -824,6 +837,7 @@ pub fn spawn(state: AppState) {
         let mut last_account = String::new();
         loop {
             timer.tick().await;
+            if state.node_control.paused() { continue; }
             let now = Utc::now();
             let (settings, needed, alert_enabled, expired) = {
                 let guard = state.records.read().await;

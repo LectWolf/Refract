@@ -46,6 +46,7 @@ import {
   normalizeErrorMessage,
   refundAdminPaymentOrder,
   setLogRetention,
+  setNodeServiceSettings,
   syncCodexClientVersion,
   previewEmail,
   testSmtpEmail,
@@ -62,6 +63,7 @@ import type {
   CyberBlockedSession,
   EmailTemplateConfig,
   ErrorPassthroughRule,
+  NodeServiceStatus,
   PaymentProviderInstance,
   SettingsData,
   UpstreamProbeRuntimeStatus,
@@ -170,6 +172,8 @@ function createEmptyProviderDraft(providerType = 'alipay'): PaymentProviderInsta
 
 interface Props {
   settings: SettingsData | null;
+  nodeService: NodeServiceStatus | null;
+  onNodeServiceChanged: (status: NodeServiceStatus) => void;
   operationsView?: AffAuditTab | "payment_overview" | "payment_orders";
   onRefresh: () => void;
   onSiteSettingsChanged?: () => void;
@@ -265,6 +269,8 @@ const NAV_ITEMS: { key: SettingsSection; label: string; desc: string; icon: Reac
 
 export function SettingsPage({
   settings,
+  nodeService,
+  onNodeServiceChanged,
   operationsView,
   onRefresh,
   onSiteSettingsChanged,
@@ -274,6 +280,20 @@ export function SettingsPage({
   const paymentView = operationsView === 'payment_overview' || operationsView === 'payment_orders';
   const section = operationsView ? paymentView ? 'payment' : 'aff' : settingsSection;
   const [saving, setSaving] = useState(false);
+  const [savingNodeSettings, setSavingNodeSettings] = useState(false);
+
+  async function updateNodeSettings(allowWithoutStandby: boolean) {
+    if (savingNodeSettings) return;
+    setSavingNodeSettings(true);
+    try {
+      onNodeServiceChanged(await setNodeServiceSettings(allowWithoutStandby));
+      onNotify('本站主备设置已保存', 'success');
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : '保存主备设置失败', 'error');
+    } finally {
+      setSavingNodeSettings(false);
+    }
+  }
 
   // 1. General & Site
   const [siteName, setSiteName] = useState('Refract');
@@ -1078,6 +1098,33 @@ export function SettingsPage({
                   <span>{saving ? '保存中...' : '保存通用设置'}</span>
                 </button>
               </div>
+
+              {settings && (
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-neutral-200/80 px-3 py-2.5 text-xs dark:border-white/8">
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-neutral-500 dark:text-neutral-400">
+                    <Server className="h-3.5 w-3.5" aria-hidden />
+                    当前服务节点
+                  </span>
+                  <span className="min-w-0 flex-1 wrap-anywhere font-medium text-neutral-900 dark:text-neutral-100">
+                    {settings.node_name || '未命名'}
+                  </span>
+                  <button type="button" onClick={onRefresh} className="btn-secondary h-7 shrink-0 gap-1 px-2 text-[11px]">
+                    <RefreshCw className="h-3 w-3" aria-hidden />
+                    刷新
+                  </button>
+                </div>
+              )}
+
+              {nodeService?.enabled && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200/80 px-3 py-2.5 text-xs dark:border-white/8">
+                  <div className="min-w-0">
+                    <p className="font-medium text-neutral-900 dark:text-neutral-100">允许无备站运行</p>
+                    <p className="mt-1 text-neutral-500 dark:text-neutral-400">主域名仍指向本站且本站持有写入权时，备站离线可继续服务。</p>
+                  </div>
+                  <Switch label="允许无备站运行" checked={nodeService.allow_without_standby} size="sm"
+                    disabled={savingNodeSettings} onChange={value => void updateNodeSettings(value)} />
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="md:col-span-2">

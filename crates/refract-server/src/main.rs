@@ -37,6 +37,8 @@ async fn main() {
         .await
         .expect("failed to initialize Refract server state");
 
+    state.start_node_control();
+
     if state.pg.is_none() {
         info!("Running in local zero-dependency memory mode (no DATABASE_URL set)");
     }

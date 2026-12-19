@@ -35,6 +35,7 @@ import {
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
 import { HoverCard } from './components/HoverCard';
+import { NodeServiceNotice } from './components/NodeServiceNotice';
 import { PrismLogo } from './components/PrismLogo';
 import { VersionDialog } from './components/VersionDialog';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
@@ -48,6 +49,7 @@ import {
   checkAdminVersion,
   getAdminToken,
   getAuthMe,
+  getNodeServiceStatus,
   getOverview,
   getPublicCatalog,
   getPublicVersion,
@@ -75,6 +77,7 @@ import type {
   AuthUser,
   GroupConfig,
   ModelPriceRule,
+  NodeServiceStatus,
   OverviewData,
   ProxyPoolState,
   RedeemCodeRecord,
@@ -331,6 +334,7 @@ export function App() {
   const [users, setUsers] = useState<TenantRecord[]>([]);
   const [redeemCodes, setRedeemCodes] = useState<RedeemCodeRecord[]>([]);
   const [settings, setSettings] = useState<SettingsData | null>(null);
+  const [nodeService, setNodeService] = useState<NodeServiceStatus | null>(null);
   const [proxiesState, setProxiesState] = useState<ProxyPoolState>({
     configured: false,
     proxies: {},
@@ -683,6 +687,28 @@ export function App() {
   }, [viewKey, authChecked, isConsole, isAdmin, currentUser?.id, clearExpiredSession, notify]);
 
   useEffect(() => { void loadAdminView(false); }, [loadAdminView]);
+
+  useEffect(() => {
+    if (!authChecked || !isConsole || !isAdmin) {
+      setNodeService(null);
+      return;
+    }
+    const controller = new AbortController();
+    const refresh = () => {
+      if (document.hidden) return;
+      void getNodeServiceStatus(controller.signal).then(status => {
+        if (!controller.signal.aborted) setNodeService(status);
+      }).catch(() => {});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 10_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [authChecked, isConsole, isAdmin, currentUser?.id]);
 
   useEffect(() => {
     if (!isConsole) return;
@@ -1186,6 +1212,9 @@ export function App() {
             </nav>
           </div>
 
+          {isAdmin && nodeService?.paused && (
+            <NodeServiceNotice status={nodeService} onUpdate={setNodeService} onNotify={notify} />
+          )}
           <div className="relative z-10 flex shrink-0 items-center gap-2 border-t border-neutral-200/80 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] dark:border-white/8">
             <button ref={avatarBtnRef} type="button" aria-label={`用户菜单 · ${displayName}`}
               aria-expanded={avatarOpen} aria-controls={avatarOpen ? 'console-user-menu' : undefined}
@@ -1415,6 +1444,8 @@ export function App() {
                     key={operationsPage?.path ?? "settings"}
                     operationsView={operationsPage?.view}
                     settings={settings}
+                    nodeService={nodeService}
+                    onNodeServiceChanged={setNodeService}
                     onRefresh={refreshCurrentView}
                     onSiteSettingsChanged={loadPublicSiteAndAnnouncements}
                     onNotify={notify}

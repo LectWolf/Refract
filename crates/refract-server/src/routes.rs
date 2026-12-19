@@ -77,6 +77,7 @@ use crate::{
 pub fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readiness))
         // Public Catalog & Landing APIs (unauthenticated)
         .route("/api/public/catalog", get(public_catalog))
         .route("/api/public/model-token-estimates", get(public_model_token_estimates))
@@ -370,6 +371,8 @@ pub fn build_app(state: AppState) -> Router {
             post(admin_refund_payment_order),
         )
         .route("/admin/settings", get(admin_get_settings))
+        .route("/admin/system/node", get(admin_node_status).put(admin_set_node_settings))
+        .route("/admin/system/node/resume", post(admin_request_node_resume))
         .route("/admin/rewards/stats", get(admin_reward_stats))
         .route("/admin/system/version-check", get(admin_check_version))
         .route("/admin/settings/general", put(admin_set_general_settings))
@@ -435,6 +438,7 @@ pub fn build_app(state: AppState) -> Router {
             put(admin_update_clash_subscription_filters),
         )
         .route("/admin/proxies/{group}", put(admin_select_proxy))
+        .route_layer(middleware::from_fn_with_state(state.clone(), node_service_gate))
         .fallback(spa_or_api_fallback)
         .layer(DefaultBodyLimit::max(crate::request_encoding::MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(panel_cache_policy))
@@ -1515,6 +1519,39 @@ async fn handle_gemini_models(
             }).collect::<Vec<_>>() })).into_response(),
         Err(response) => response,
     }
+}
+
+async fn node_service_gate(State(state): State<AppState>, req: Request<Body>, next: middleware::Next) -> Response {
+    if !state.node_control.paused() || matches!(req.uri().path(),
+        "/healthz" | "/readyz" | "/api/public/version" | "/api/auth/login" | "/api/auth/me" | "/api/auth/logout"
+            | "/admin/settings" | "/admin/system/node" | "/admin/system/node/resume")
+    {
+        return next.run(req).await;
+    }
+    let mut response = error_to_http_response(
+        &CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "当前节点暂停服务，请稍后重试"),
+        Protocol::OpenAiChat,
+    );
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn readiness(State(state): State<AppState>) -> Response {
+    let ready = async {
+        let (Some(pg), Some(redis)) = (&state.pg, &state.redis) else {
+            return false;
+        };
+        let (primary, redis) = tokio::join!(pg.is_writable_primary(), redis.ping());
+        matches!(primary, Ok(true)) && redis.is_ok()
+    };
+    let status = if !state.node_control.paused()
+        && matches!(tokio::time::timeout(std::time::Duration::from_secs(2), ready).await, Ok(true))
+    {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, [(CACHE_CONTROL, "no-store")]).into_response()
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<Value> {
@@ -14583,6 +14620,40 @@ async fn admin_list_logs(
     Json(json!({ "items": items })).into_response()
 }
 
+async fn admin_node_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    Json(state.node_control.status()).into_response()
+}
+
+async fn admin_set_node_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(settings): Json<crate::node_control::NodeSettings>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    if let Err(error) = state.node_control.save_settings(settings) {
+        return node_control_error(error);
+    }
+    Json(state.node_control.status()).into_response()
+}
+
+async fn admin_request_node_resume(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    match state.node_control.request_resume() {
+        Ok(true) => (StatusCode::ACCEPTED, Json(state.node_control.status())).into_response(),
+        Ok(false) => Json(state.node_control.status()).into_response(),
+        Err(error) => node_control_error(error),
+    }
+}
+
+fn node_control_error(error: std::io::Error) -> Response {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return error_to_http_response(&CanonicalError::bad_request("本站尚未启用主备管理"), Protocol::OpenAiChat);
+    }
+    tracing::warn!(%error, "unable to save node control state");
+    error_to_http_response(&CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "无法保存节点控制信息"), Protocol::OpenAiChat)
+}
+
 async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
@@ -14618,6 +14689,7 @@ async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -
         "pg_connected": pg_connected,
         "redis_connected": redis_connected,
         "storage_mode": if has_pg { "postgres" } else { "memory" },
+        "node_name": state.node_name,
         "version": crate::APP_VERSION,
         "repo_url": crate::REPO_URL,
         "has_mihomo": state.mihomo.is_some(),
@@ -19665,6 +19737,107 @@ mod tests {
     async fn console_auth(state: &crate::state::AppState) -> String {
         let (token, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
         format!("Bearer {token}")
+    }
+
+    #[tokio::test]
+    async fn node_name_is_local_to_each_admin_settings_response() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let mut japan = crate::state::AppState::new_local("test-admin");
+        japan.node_name = Some("日本橙子".into());
+        let mut chicago = japan.clone();
+        chicago.node_name = Some("美国芝加哥".into());
+        for (state, name) in [(japan, "日本橙子"), (chicago, "美国芝加哥")] {
+            let app = super::build_app(state);
+            let request = Request::get("/admin/settings").header("Authorization", "Bearer test-admin")
+                .body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["node_name"], name);
+            assert!(value["site"].get("node_name").is_none());
+
+            let request = Request::get("/admin/settings").body(Body::empty()).unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+            for path in ["/api/public/version", "/healthz"] {
+                let response = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+                let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(value.get("node_name").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_closed_without_production_dependencies() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let app = super::build_app(crate::state::AppState::new_local("test-admin"));
+        let request = Request::get("/readyz").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    #[tokio::test]
+    async fn suspended_node_keeps_admin_control_and_reopens_only_after_a_mock_handoff() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("refract-node-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut state = crate::state::AppState::new_local("test-admin");
+        let authority = |local: bool| json!({
+            "expires_at": chrono::Utc::now() + chrono::TimeDelta::minutes(1),
+            "origin_local": local,
+            "can_write": local,
+            "standby_available": false,
+        });
+        std::fs::write(dir.join("authority.json"), authority(false).to_string()).unwrap();
+        state.node_control = crate::node_control::NodeControl::new(Some(&dir));
+        state.start_node_control();
+        let app = super::build_app(state);
+        let status = |response: axum::response::Response| async {
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let call = |method, path, auth, body: &'static str| {
+            app.clone().oneshot(Request::builder().method(method).uri(path)
+                .header("Authorization", auth).header("Content-Type", "application/json")
+                .body(Body::from(body)).unwrap())
+        };
+        let admin = "Bearer test-admin";
+        let inference = format!("Bearer {}", crate::state::DEFAULT_LOCAL_DEV_KEY);
+        let response = call("GET", "/admin/system/node", admin, "").await.unwrap();
+        assert_eq!(status(response).await["paused"], true);
+        assert_eq!(call("GET", "/v1/models", &inference, "").await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(call("POST", "/api/payments/alipay/notify", "", "").await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(call("POST", "/admin/system/node/resume", &inference, "").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let response = call("PUT", "/admin/system/node", admin, r#"{"allow_without_standby":true}"#).await.unwrap();
+        assert_eq!(status(response).await["paused"], true);
+        let response = call("POST", "/admin/system/node/resume", admin, "").await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let queued = status(response).await;
+        assert_eq!(queued["resume_pending"], true);
+        assert_eq!(queued["paused"], true);
+        assert!(dir.join("resume-request.json").is_file());
+        assert_eq!(call("GET", "/v1/models", &inference, "").await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        std::fs::write(dir.join("authority.json"), authority(true).to_string()).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let response = call("GET", "/v1/models", &inference, "").await.unwrap();
+                if response.status() != StatusCode::SERVICE_UNAVAILABLE { break response; }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

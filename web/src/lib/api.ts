@@ -1385,6 +1385,21 @@ export async function getSettings(): Promise<SettingsData> {
   return apiFetch('/admin/settings');
 }
 
+export function getNodeServiceStatus(signal?: AbortSignal): Promise<import('./types').NodeServiceStatus> {
+  return apiFetch('/admin/system/node', { signal });
+}
+
+export function setNodeServiceSettings(allowWithoutStandby: boolean): Promise<import('./types').NodeServiceStatus> {
+  return apiFetch('/admin/system/node', {
+    method: 'PUT',
+    body: JSON.stringify({ allow_without_standby: allowWithoutStandby }),
+  });
+}
+
+export function requestNodeResume(): Promise<import('./types').NodeServiceStatus> {
+  return apiFetch('/admin/system/node/resume', { method: 'POST' });
+}
+
 export async function getPublicVersion(): Promise<{ version: string; repo_url: string }> {
   return apiFetch('/api/public/version', {}, 'none');
 }

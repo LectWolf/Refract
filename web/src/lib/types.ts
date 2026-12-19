@@ -1440,8 +1440,17 @@ export interface UserAnalyticsData {
   by_protocol: OverviewProtocolStat[];
 }
 
+export interface NodeServiceStatus {
+  enabled: boolean;
+  allow_without_standby: boolean;
+  paused: boolean;
+  reason: string | null;
+  resume_pending: boolean;
+}
+
 export interface SettingsData {
   notification_admins?: { id: string; username: string; email: string }[];
+  node_name?: string | null;
   log_retention_days: number;
   has_pg: boolean;
   has_redis: boolean;

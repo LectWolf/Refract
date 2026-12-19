@@ -441,6 +441,13 @@ impl PgStore {
         Ok(())
     }
 
+    pub async fn is_writable_primary(&self) -> Result<bool, CanonicalError> {
+        sqlx::query_scalar("SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(pg_err)
+    }
+
     pub async fn load_runtime_state_json(
         &self,
         state_key: &str,
