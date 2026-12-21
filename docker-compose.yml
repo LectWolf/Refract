@@ -1,14 +1,14 @@
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: refract-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-refract}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: ${POSTGRES_DB:-refract}
     volumes:
-      - pg_data:/var/lib/postgresql/data
+      - pg_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-refract} -d $${POSTGRES_DB:-refract}"]
       interval: 10s
@@ -58,8 +58,8 @@ services:
       ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}
       REFRACT_ANTIGRAVITY_CLI: ${REFRACT_ANTIGRAVITY_CLI:-}
       REFRACT_ANTIGRAVITY_QUOTA_DIR: ${REFRACT_ANTIGRAVITY_QUOTA_DIR:-}
-      DATABASE_URL: postgres://${POSTGRES_USER:-refract}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-refract}
-      REDIS_URL: redis://redis:6379
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-refract}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@${POSTGRES_HOST:-postgres}:5432/${POSTGRES_DB:-refract}}
+      REDIS_URL: ${REDIS_URL:-redis://${REDIS_HOST:-redis}:6379/2}
       PG_MAX_CONNECTIONS: ${PG_MAX_CONNECTIONS:-16}
       REFRACT_WEB_DIR: /app/web/dist
       REFRACT_LOCAL_LOGS_PATH: /app/data/usage_logs.json

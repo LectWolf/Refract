@@ -578,7 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a PostgreSQL 18 database via REFRACT_TEST_DATABASE_URL"]
+    #[ignore = "requires a PostgreSQL 19 database via REFRACT_TEST_DATABASE_URL"]
     async fn usage_rollups_keep_billing_errors_and_retries_in_their_respective_totals() {
         let url = std::env::var("REFRACT_TEST_DATABASE_URL").unwrap();
         let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();

@@ -13,7 +13,7 @@ export default {
     if (!['GET', 'POST'].includes(request.method)) {
       return new Response(null, { status: 405, headers: { Allow: 'GET, POST' } });
     }
-    // Also checked inside the object, where lease decisions are serialized.
+    // All lease decisions are serialized by a single Durable Object.
     return env.WITNESS.get(env.WITNESS.idFromName('refract')).fetch(request);
   },
 };
@@ -36,7 +36,10 @@ export class Witness {
       if (Number(request.headers.get('Content-Length')) > 256) {
         return new Response(null, { status: 413 });
       }
-      const body = await request.json().catch(() => null);
+      const raw = await request.text();
+      if (raw.length > 256) return new Response(null, { status: 413 });
+      let body;
+      try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
       if (!body || !['primary', 'standby', 'unavailable'].includes(body.database)
         || typeof body.ready !== 'boolean' || typeof body.streaming !== 'boolean') {
         return new Response(null, { status: 400 });
@@ -47,13 +50,17 @@ export class Witness {
         streaming: body.streaming,
         receivedAt: now,
         guarded: body.guarded === true,
+        storage: body.storage === 'logical' ? 'logical' : 'physical',
+        maintenance: body.maintenance === true,
       };
       const committed = await this.storage.transaction(async tx => {
         const state = await tx.get([...nodes, 'lease']);
         const previous = state.get(node);
         if (previous && previous.receivedAt > now) return state;
         if (report.streaming && report.database === 'standby') report.lastStreamAt = now;
-        else report.lastStreamAt = previous?.lastStreamAt ?? null;
+        else if (report.database === 'standby' && previous?.storage === report.storage) {
+          report.lastStreamAt = previous.lastStreamAt ?? null;
+        } else report.lastStreamAt = null;
         await tx.put(node, report);
         state.set(node, report);
         const japan = state.get('japan');
@@ -62,11 +69,12 @@ export class Witness {
         if (!lease && node === 'japan' && report.database === 'primary') {
           lease = { owner: 'japan', generation: 1, expiresAt: 0, origin: 'japan' };
         }
-        const japaneseDown = japan?.guarded && now - japan.receivedAt >= failoverDelay;
+        const japaneseDown = japan?.guarded && japan.storage === report.storage
+          && now - japan.receivedAt >= failoverDelay;
         const standbyWasFollowing = report.lastStreamAt !== null
           && japan && report.lastStreamAt >= japan.receivedAt - heartbeatTimeout;
         if (lease?.owner === 'japan' && node === 'chicago' && japaneseDown
-          && lease.expiresAt <= now && standbyWasFollowing && report.database === 'standby') {
+          && !report.maintenance && lease.expiresAt <= now && standbyWasFollowing && report.database === 'standby') {
           lease = { ...lease, owner: 'chicago', generation: lease.generation + 1, expiresAt: 0 };
         }
         if (lease?.owner === node) {
@@ -78,11 +86,16 @@ export class Witness {
       });
       for (const [key, value] of committed) records.set(key, value);
       const lease = records.get('lease');
-      if (armed && node === 'chicago' && body.publish === true && report.guarded
-        && report.database === 'primary' && lease?.owner === node && lease.origin !== node) {
+      if (armed && node === 'chicago' && body.publish === true && report.guarded && !report.maintenance
+        && report.database === 'primary' && lease?.owner === node && lease.origin !== node
+        && (body.generation === lease.generation || (body.generation == null && body.storage == null))
+        && lease.expiresAt > Date.now() + 10_000) {
         if (!await this.publishChicago()) return new Response(null, { status: 502 });
         const published = await this.storage.transaction(async tx => {
           const latest = await tx.get('lease');
+          if (latest?.owner !== node || latest.generation !== lease.generation || latest.expiresAt <= Date.now()) {
+            return latest;
+          }
           const updated = { ...latest, origin: node };
           await tx.put('lease', updated);
           return updated;
@@ -106,7 +119,7 @@ export class Witness {
         owner: lease.owner,
         generation: lease.generation,
         origin: lease.origin,
-        remainingMs: Math.max(0, lease.expiresAt - now),
+        remainingMs: Math.max(0, lease.expiresAt - Date.now()),
       } : null,
       failover: {
         delayMs: failoverDelay,

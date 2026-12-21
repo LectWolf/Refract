@@ -1,15 +1,15 @@
 # Refract 两机主备验证
 
-验证环境中，日本是首选主站，芝加哥同时运行 PostgreSQL 备库和 pg_auto_failover 监控库。两台数据库使用 PostgreSQL 18，通过 WireGuard 传输 WAL。
+验证环境中，日本是首选主站，芝加哥同时运行 PostgreSQL 备库和 pg_auto_failover 监控库。两台数据库使用 PostgreSQL 19，通过 WireGuard 传输 WAL。
 
 这个监控器布局只用于验证数据库接管和回切。日本同时失去监控库和备库时会在隔离超时后停止写入。生产若要在芝加哥整机离线时仍由日本对外服务，写入权协调须独立于芝加哥。
 
 ## 使用隔离数据验证
 
 ```sh
-docker build -t refract-ha-validation:pg18 deploy/ha
+docker build -t refract-ha-validation:pg19 deploy/ha
 sh deploy/ha/validate.sh
-docker image rm refract-ha-validation:pg18
+docker image rm refract-ha-validation:pg19
 ```
 
 脚本在独立 Docker 网络内启动三个临时数据库容器。验证日本停止后芝加哥自动晋升、日本重新加入、切回日本，以及两次写入仍可查询。脚本自动清理容器和网络。脚本中的 `trust` 只用于隔离验证。
@@ -30,7 +30,7 @@ docker image rm refract-ha-validation:pg18
 
 心跳记录数据库角色、复制连接和本机就绪状态。
 
-## 租约和接管
+## 独立物理复制实例的租约和接管
 
 启用 `HA_ARMED=1` 后，改用 `refract-ha-lease.timer` 上报，两种上报定时器只运行一个。两地 Docker 容器 `refract` 和 `refract-db` 的实时重启策略和 Compose 配置均须设为 `no`。写入节点只通过有租约的服务启动，具备 `standby.signal` 的只读备库可以直接启动。两地均启用 `refract-ha-fence.timer`，它在本机租约到期后撤掉应用授权并关闭应用和可写数据库的 cgroup。systemd、Docker 和 cgroup v2 是这套隔离的运行前提。隔离机制由客体系统执行，机房控制面的硬隔离另行配置。
 
@@ -38,10 +38,28 @@ Cloudflare 租约为 75 秒，本地租约按发出请求时的 Linux 启动时�
 
 `managed.json` 用于启动本地隔离，内容为 `node`（`japan` 或 `chicago`）和 `standby_signal`（对应主机上 PostgreSQL `standby.signal` 的绝对路径）。安装时须先在 Cloudflare 验证当前 Japan 租约，并确认本地新租约已写入 `/run/refract-ha/lease`，再放置 `managed.json`。选择自动接管后，租约服务失联足够久也会暂停写入。现用 PostgreSQL 异步复制，故障时未传输的事务可能丢失。部署期间保持租约服务运行，应用停止期间仍会收到节点心跳。
 
+## 主站数据库维护
+
+需要让应用重新加载数据库数据时，在持有写入租约的主站执行已核对的 SQL。两地的租约代理应使用同版本脚本。
+
+```sh
+python3 /data/refract/ha-witness/lease_agent.py maintain-db /path/to/repair.sql
+```
+
+维护期间应用会短暂停止接收请求。默认等待 30 秒排空现有请求。超过时限，Docker 会强制停止应用，维护命令会跳过 SQL。psql 在单个事务中执行 SQL 文件。文件应只包含 SQL 语句，由维护命令负责提交或回滚。
+
+维护期间租约和数据库复制继续运行。应用正常退出且本站仍持有租约后才执行 SQL。SQL 成功或失败都会释放维护锁，由租约代理恢复应用，维护命令随后检查本机 `/readyz`。
+
+## 应用更新
+
+在 1Panel 的共享 Refract 代理 location 中载入 deploy/openresty/refract-rollout.inc，确认已挂载 /opt/1panel/www 到 /www。上线前先检查配置并验证仅网关入口应用排队规则。既有连接从停止信号开始最多等待 30 秒，然后继续替换。新请求在代理转发前最多等 30 秒，超时返回 503 和 Retry-After。该时间上限针对各自等待阶段，镜像下载在停止服务之前完成。
+
+在持有本地入口和写入权的主站，使用 lease_agent.py 的 rollout 子命令，参数为完整的版本化 GHCR 镜像名。脚本校验容器名、存储地址和挂载，预拉镜像，再用同一服务重新创建容器并等待 /readyz。就绪失败且租约仍有效时尝试恢复原镜像。数据库变更须先确认前后版本兼容。主站更新和停机维护共用部署锁，续租进程独立运行。备站更新须保留原来的待命状态。
+
 ## 生产接入条件
 
-- 使用独立的 Refract 数据库实例和私网地址。从现有实例迁移 Refract 库，保留现有实例上的其他库。
-- Refract 进程、支付监听和对账只在当前主库一侧运行。备用入口保持关闭。站点切换时，让 Refract 在新主库重新加载状态。
+- 独立实例使用 physical 模式。复用 1Panel 实例时采用 logical 模式，配置和限制见 [共享存储迁移](../../docs/ha-storage-migration.md)。该模式仅隔离应用，接管只停 Refract 专属订阅。
+- 两台节点可以复用现有 Redis。Refract 固定使用 Redis 逻辑库 2，其他业务使用自己的逻辑库或 key 前缀。REDIS_URL 必须显式包含 /2。
 - 通过 `/readyz` 检查本地数据库是否可写以及 Redis 是否可用。入口仍需检查当前站点已启用。就绪探测只决定流量去向。
 - Refract 更新期间保留数据库角色和租约代理，避免应用重启触发交接。
 - 自动接管从日本到芝加哥。发生接管后，将日本从当前主库重新建为备库，再安排回切。不要直接启动旧的日本可写库或仅靠修改 DNS 回切。

@@ -341,6 +341,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/prices/{model_id}", delete(admin_delete_price))
         .route("/admin/prices/{model_id}/original-price-display", put(admin_update_original_price_display))
         .route("/admin/tenants", get(admin_list_tenants).post(admin_create_tenant))
+        .route("/admin/tenants/reserve-summary", get(admin_tenant_reserve_summary))
         .route(
             "/admin/tenants/{id}",
             put(admin_update_tenant).delete(admin_delete_tenant),
@@ -376,6 +377,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/rewards/stats", get(admin_reward_stats))
         .route("/admin/system/version-check", get(admin_check_version))
         .route("/admin/settings/general", put(admin_set_general_settings))
+        .route("/admin/maintenance", get(admin_maintenance_catalog).post(admin_run_maintenance))
         .route("/admin/settings/payment-providers/{id}", delete(admin_delete_payment_provider))
         .route(
             "/admin/settings/codex-version/sync",
@@ -2140,6 +2142,13 @@ async fn run_openai_responses_ws_loop(
                 _ => break,
             },
         };
+        if state.node_control.paused() || state.node_control.draining() {
+            let _ = socket.send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1012,
+                reason: "节点切换，请重新连接".into(),
+            }))).await;
+            break;
+        }
         match msg {
             WsMessage::Text(txt) => {
                 let raw_val = match serde_json::from_str::<Value>(txt.as_str()) {
@@ -4496,6 +4505,7 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .filter(|e| e.tenant_id == snap.tenant_id)
         .rev()
         .take(100)
+        .map(crate::state::BalanceLedgerEntry::display_entry)
         .map(|e| {
             json!({
                 "id": e.id,
@@ -4503,7 +4513,7 @@ async fn user_profile(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 "delta_cny": nano_to_cny_string(e.delta_nano_cny),
                 "balance_after_nano_cny": e.balance_after_nano_cny,
                 "balance_after_cny": nano_to_cny_string(e.balance_after_nano_cny),
-                "kind": e.display_kind(),
+                "kind": e.kind,
                 "reason": e.reason,
                 "ref_id": e.ref_id,
                 "created_at": e.created_at,
@@ -4745,9 +4755,15 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             if event_timestamp(ev) < cutoff_24h {
                 continue;
             }
+            let ok = ev.status_code < 400 && ev.error_kind.is_none();
+            if !ok && !crate::pipeline::logged_failure_affects_availability(
+                ev.account_id, ev.status_code, ev.error_kind.as_deref(), ev.upstream_error_message.as_deref(),
+            ) {
+                continue;
+            }
             let entry = grp_agg.entry(ev.group_id.to_string()).or_default();
             entry.total += 1;
-            if ev.status_code < 400 && ev.error_kind.is_none() {
+            if ok {
                 entry.success += 1;
             }
         }
@@ -7210,7 +7226,11 @@ async fn settle_payment_order(
                 ref_id: format!("pay:{out_trade_no}"),
                 created_at: now,
             });
-            credit_aff_commission_if_applicable(&mut guard, tenant_id, amount_nano, "online_recharge");
+            if credit_aff_commission_if_applicable(&mut guard, tenant_id, amount_nano, "online_recharge") > 0
+                && let Some(commission) = guard.aff_commissions.last_mut()
+            {
+                commission.payment_order_id = Some(order_snapshot.id);
+            }
             if let Some(em) = t_email {
                 mail_info = Some((
                     guard.site_settings.clone(),
@@ -8180,6 +8200,47 @@ pub(crate) async fn check_admin(state: &AppState, headers: &HeaderMap) -> Result
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AdminMaintenanceRequest {
+    /// Typed maintenance operations are intentionally explicit. Raw SQL is not accepted here.
+    operation: String,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn admin_maintenance_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    Json(json!({
+        "operations": [{
+            "name": "affiliate-repair",
+            "description": "补齐历史邀请绑定并补发已核实的在线充值返利",
+            "supports_dry_run": true,
+            "requires_apply": true,
+        }]
+    })).into_response()
+}
+
+async fn admin_run_maintenance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminMaintenanceRequest>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await { return response; }
+    match request.operation.trim() {
+        "affiliate-repair" | "affiliate_repair" => match state.repair_affiliate_bindings(request.apply).await {
+            Ok(report) => Json(json!({ "success": true, "operation": "affiliate-repair", "report": report })).into_response(),
+            Err(message) => error_to_http_response(
+                &CanonicalError::new(ErrorKind::BadRequest, 409, message),
+                Protocol::OpenAiChat,
+            ),
+        },
+        _ => error_to_http_response(
+            &CanonicalError::bad_request("未知维护操作。请使用已注册的维护操作名称"),
+            Protocol::OpenAiChat,
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 struct OverviewQuery {
     range: Option<String>,
@@ -9111,16 +9172,17 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             .owner_tenant_id
             .and_then(|tid| guard.tenants.get(&tid))
             .map(|t| t.username.clone());
-        let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
+        let (oauth_expires_at, oauth_has_refresh_token, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
             match state.creds.get(&acc.id).await {
                 Some(AccountCredential::OAuth { state: st, provider }) => (
-                    Some(st.expires_at_epoch_secs),
+                    (st.expires_at_epoch_secs > 0).then_some(st.expires_at_epoch_secs),
+                    Some(!st.refresh_token.trim().is_empty()),
                     st.email.or_else(|| (provider == OAuthProvider::ChatGptCodex)
                         .then(|| extract_openai_jwt_claims(&st.access_token).1).flatten()),
                     st.plan_type,
                     st.subscription_expires_at,
                 ),
-                _ => (None, None, None, None),
+                _ => (None, None, None, None, None),
             };
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let mut acc_view = acc.clone();
@@ -9151,6 +9213,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             "owner_tenant_id": acc.owner_tenant_id,
             "owner_username": owner_username,
             "oauth_expires_at": oauth_expires_at,
+            "oauth_has_refresh_token": oauth_has_refresh_token,
             "oauth_email": oauth_email,
             "oauth_plan_type": oauth_plan_type,
             "oauth_subscription_expires_at": oauth_subscription_expires_at,
@@ -12779,6 +12842,8 @@ async fn account_stats_response(
         }
     };
 
+    use refract_store::pg::AccountUsageLog;
+
     #[derive(Default)]
     struct WinAgg {
         requests: u64,
@@ -12799,33 +12864,30 @@ async fn account_stats_response(
         hit_sum: f64,
     }
     impl WinAgg {
-        fn push(&mut self, ev: &RequestChargeEvent) {
+        fn push(&mut self, ev: &AccountUsageLog, is_ok: bool, affects_availability: bool) {
             self.requests += 1;
-            self.cost_nano += ev.cost.total_nano_cny;
+            self.cost_nano += ev.cost_nano_cny;
             self.upstream_cost_nano += ev.upstream_cost_nano_cny;
-            let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
             if is_ok || ev.status_code == 499 {
-                self.input_tokens += ev.usage.uncached_input_tokens;
-                self.cache_read_tokens += ev.usage.cache_read_tokens;
-                self.cache_write_tokens +=
-                    ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens;
-                self.output_tokens += ev.usage.output_tokens;
-                self.image_count += u64::from(ev.usage.image_count);
+                self.input_tokens += ev.uncached_input_tokens.max(0) as u64;
+                self.cache_read_tokens += ev.cache_read_tokens.max(0) as u64;
+                self.cache_write_tokens += ev.cache_write_tokens.max(0) as u64;
+                self.output_tokens += ev.output_tokens.max(0) as u64;
+                self.image_count += ev.image_count.max(0) as u64;
             }
             if is_ok {
                 self.ok_requests += 1;
-                self.dur_sum += ev.metrics.total_duration_ms;
-                if let Some(t) = ev.metrics.ttft_ms {
-                    self.ttft_sum += t;
+                self.dur_sum += ev.total_duration_ms.max(0) as u64;
+                if let Some(t) = ev.ttft_ms {
+                    self.ttft_sum += t.max(0) as u64;
                     self.ttft_cnt += 1;
                 }
-                let tps = ev.metrics.tps(&ev.usage);
-                if tps > 0.0 {
-                    self.tps_sum += tps;
+                if ev.tps > 0.0 {
+                    self.tps_sum += ev.tps;
                     self.tps_cnt += 1;
                 }
-                self.hit_sum += ev.usage.cache_hit_rate();
-            } else if ev.status_code != 499 {
+                self.hit_sum += ev.cache_hit_rate;
+            } else if affects_availability {
                 self.error_requests += 1;
             }
         }
@@ -12886,66 +12948,64 @@ async fn account_stats_response(
     let mut w_24h = WinAgg::default();
     let mut w_7d = WinAgg::default();
     let mut w_all = WinAgg::default();
-    let mut models: HashMap<String, ModelAgg> = HashMap::new();
+    let mut models = HashMap::<String, ModelAgg>::new();
+    let mut models_24h = HashMap::<String, ModelAgg>::new();
+    let mut models_7d = HashMap::<String, ModelAgg>::new();
     let mut recent_errors = Vec::new();
     let recent_error_limit = 5;
 
-    let batches = state.mem_logs.batches.lock().await;
-    for ev in batches.iter().flatten().rev() {
-        if ev.account_id != Some(acc_uuid) || owner_id.is_some_and(|id| id != ev.tenant_id) {
-            continue;
-        }
-        let ts = event_timestamp(ev);
-        w_all.push(ev);
+    let mut add = |ev: AccountUsageLog| {
+        let ts = ev.request_at;
+        let status = ev.status_code as u16;
+        let kind = ev.error_kind.as_deref();
+        let message = ev.upstream_message.as_deref();
+        let is_ok = status < 400 && kind.is_none();
+        let affects_availability = !is_ok && status != 499
+            && crate::pipeline::logged_failure_affects_availability(Some(acc_uuid), status, kind, message);
+        let update_model = |models: &mut HashMap<String, ModelAgg>| {
+            let entry = models.entry(ev.model.clone()).or_default();
+            entry.requests += 1;
+            entry.cost_nano += ev.cost_nano_cny;
+            if is_ok || status == 499 {
+                entry.tokens += (ev.uncached_input_tokens.max(0) + ev.cache_read_tokens.max(0)
+                    + ev.cache_write_tokens.max(0) + ev.output_tokens.max(0)) as u64;
+            }
+            entry.ok_requests += u64::from(is_ok);
+        };
+        w_all.push(&ev, is_ok, affects_availability);
         if ts >= cut_7d {
-            w_7d.push(ev);
+            w_7d.push(&ev, is_ok, affects_availability);
+            if owner_id.is_none() {
+                update_model(&mut models_7d);
+            }
         }
         if ts >= cut_24h {
-            w_24h.push(ev);
+            w_24h.push(&ev, is_ok, affects_availability);
+            if owner_id.is_none() {
+                update_model(&mut models_24h);
+            }
         }
         if ts >= cut_90m {
-            w_90m.push(ev);
+            w_90m.push(&ev, is_ok, affects_availability);
         }
         if owner_id.is_some() {
             if ts < cutoff {
-                continue;
+                return;
             }
             let idx = ((ts - cutoff).num_seconds() / bucket_secs) as usize;
-            buckets[idx.min(bucket_count - 1)].push(ev);
+            buckets[idx.min(bucket_count - 1)].push(&ev, is_ok, affects_availability);
         }
-        let is_ok = ev.status_code < 400 && ev.error_kind.is_none();
-        let entry = models.entry(ev.model.clone()).or_default();
-        entry.requests += 1;
-        entry.cost_nano += ev.cost.total_nano_cny;
-        if is_ok || ev.status_code == 499 {
-            entry.tokens += ev.usage.uncached_input_tokens
-                + ev.usage.cache_read_tokens
-                + ev.usage.cache_write_5m_tokens
-                + ev.usage.cache_write_1h_tokens
-                + ev.usage.output_tokens;
-        }
-        if is_ok {
-            entry.ok_requests += 1;
-        } else if (recent_errors.len() < recent_error_limit
+        update_model(&mut models);
+        if affects_availability && (recent_errors.len() < recent_error_limit
             || recent_errors.last().is_some_and(|(last, _)| ts > *last))
-            && !crate::pipeline::is_client_availability_ignored_error(
-                ev.status_code,
-                ev.error_kind.as_deref(),
-                ev.upstream_error_message.as_deref().or(ev.upstream_error_detail.as_deref()),
-            )
         {
             let message = if owner_id.is_some() {
-                crate::pipeline::sanitize_user_error(
-                    ev.status_code,
-                    ev.error_kind.as_deref(),
-                    ev.upstream_error_message.as_deref(),
-                ).1
+                crate::pipeline::sanitize_user_error(status, kind, message).1
             } else {
-                ev.upstream_error_message.clone().or_else(|| ev.error_kind.clone())
-                    .unwrap_or_else(|| format!("HTTP {}", ev.status_code))
+                message.or(kind).map(str::to_owned).unwrap_or_else(|| format!("HTTP {status}"))
             };
             recent_errors.push((ts, json!({
-                "id": ev.request_id,
+                "id": ev.id,
                 "created_at": ts,
                 "model": ev.model,
                 "status_code": ev.upstream_status_code.unwrap_or(ev.status_code),
@@ -12954,11 +13014,48 @@ async fn account_stats_response(
             recent_errors.sort_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
             recent_errors.truncate(recent_error_limit);
         }
-    }
-    drop(batches);
+    };
 
-    let mut top_models: Vec<Value> = models
-        .into_iter()
+    if let Some(pg) = &state.pg {
+        if let Err(err) = pg.visit_account_usage_logs(acc_uuid, owner_id, &mut add).await {
+            tracing::warn!(account_id = %acc_uuid, error = %err, "account usage query failed");
+            return error_to_http_response(
+                &CanonicalError::new(ErrorKind::Internal, 503, "暂时无法读取渠道使用统计"),
+                Protocol::OpenAiChat,
+            );
+        }
+    } else {
+        let batches = state.mem_logs.batches.lock().await;
+        for ev in batches.iter().flatten().rev().filter(|ev| {
+            ev.account_id == Some(acc_uuid) && owner_id.is_none_or(|id| id == ev.tenant_id)
+        }) {
+            add(AccountUsageLog {
+                id: ev.request_id,
+                request_at: event_timestamp(ev),
+                model: ev.model.clone(),
+                status_code: i32::from(ev.status_code),
+                cost_nano_cny: ev.cost.total_nano_cny,
+                upstream_cost_nano_cny: ev.upstream_cost_nano_cny,
+                uncached_input_tokens: ev.usage.uncached_input_tokens as i64,
+                cache_read_tokens: ev.usage.cache_read_tokens as i64,
+                cache_write_tokens: (ev.usage.cache_write_5m_tokens + ev.usage.cache_write_1h_tokens) as i64,
+                output_tokens: ev.usage.output_tokens as i64,
+                image_count: ev.usage.image_count as i32,
+                cache_hit_rate: ev.usage.cache_hit_rate(),
+                ttft_ms: ev.metrics.ttft_ms.map(|ms| ms as i64),
+                total_duration_ms: ev.metrics.total_duration_ms as i64,
+                tps: ev.metrics.tps(&ev.usage),
+                error_kind: ev.error_kind.clone(),
+                upstream_status_code: ev.upstream_status_code.map(i32::from),
+                upstream_message: ev.upstream_error_message.clone().or_else(|| ev.upstream_error_detail.clone()),
+            });
+        }
+    }
+
+    let ranked_models = |models: HashMap<String, ModelAgg>| {
+        let mut models: Vec<_> = models.into_iter().collect();
+        models.sort_unstable_by(|(left, a), (right, b)| b.requests.cmp(&a.requests).then_with(|| left.cmp(right)));
+        models.into_iter().take(8)
         .map(|(model, agg)| {
             json!({
                 "model": model,
@@ -12968,11 +13065,9 @@ async fn account_stats_response(
                 "cost_nano_cny": agg.cost_nano,
             })
         })
-        .collect();
-    top_models.sort_by_key(|v| {
-        std::cmp::Reverse(v.get("requests").and_then(Value::as_u64).unwrap_or(0))
-    });
-    top_models.truncate(8);
+        .collect::<Vec<_>>()
+    };
+    let top_models = ranked_models(models);
 
     let buckets: Vec<_> = buckets.iter().enumerate().map(|(idx, bucket)| {
         let start = cutoff + chrono::Duration::seconds(bucket_secs * idx as i64);
@@ -12995,6 +13090,11 @@ async fn account_stats_response(
             "all": w_all.to_json(),
         },
         "top_models": top_models,
+        "top_models_by_window": owner_id.is_none().then(|| json!({
+            "24h": ranked_models(models_24h),
+            "7d": ranked_models(models_7d),
+            "all": top_models,
+        })),
         "recent_errors": recent_errors.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
         "buckets": buckets,
     }))
@@ -13924,6 +14024,73 @@ async fn admin_restore_price(
     Json(rule).into_response()
 }
 
+async fn admin_tenant_reserve_summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+
+    let now = Utc::now();
+    let day = now - chrono::Duration::days(1);
+    let week = now - chrono::Duration::days(7);
+    let usage: HashMap<_, refract_store::pg::TenantReserveUsage> = if let Some(pg) = &state.pg {
+        match pg.tenant_reserve_usage(now).await {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(error) => return error_to_http_response(&error, Protocol::OpenAiChat),
+        }
+    } else {
+        let batches = state.mem_logs.batches.lock().await;
+        let mut usage = HashMap::<Uuid, refract_store::pg::TenantReserveUsage>::new();
+        for event in batches.iter().flatten() {
+            let ts = event_timestamp(event);
+            if ts < week || ts >= now || event.error_kind.as_deref() == Some("RouteFailover") {
+                continue;
+            }
+            let tenant = usage.entry(event.tenant_id).or_default();
+            tenant.cost_7d += event.upstream_cost_nano_cny;
+            if ts >= day {
+                tenant.cost_24h += event.upstream_cost_nano_cny;
+            }
+            tenant.active_7d |= (200..300).contains(&event.status_code) && event.error_kind.is_none();
+            tenant.pending_a6_7d += i64::from(event.a6_cost_pending);
+        }
+        usage
+    };
+
+    let records = state.records.read().await;
+    let accrued = |from| records.subscription_costs.iter()
+        .map(|bill| bill.accrued_cost(from, now, now))
+        .sum::<i64>();
+    let upstream_cost_24h = usage.values().map(|row| row.cost_24h).sum::<i64>() + accrued(day);
+    let upstream_cost_7d = usage.values().map(|row| row.cost_7d).sum::<i64>() + accrued(week);
+    let mut total_balance = 0i64;
+    let mut non_admin_balance = 0i64;
+    let mut active_balance = 0i64;
+    let mut active_users = 0usize;
+    for tenant in records.tenants.values() {
+        let balance = tenant.balance_nano_cny.max(0);
+        total_balance += balance;
+        if tenant.role != "admin" {
+            non_admin_balance += balance;
+            if usage.get(&tenant.id).is_some_and(|row| row.active_7d) {
+                active_users += 1;
+                active_balance += balance;
+            }
+        }
+    }
+
+    Json(json!({
+        "as_of": now,
+        "upstream_cost_24h_nano_cny": upstream_cost_24h,
+        "upstream_cost_7d_nano_cny": upstream_cost_7d,
+        "total_balance_nano_cny": total_balance,
+        "non_admin_balance_nano_cny": non_admin_balance,
+        "active_user_balance_7d_nano_cny": active_balance,
+        "active_users_7d": active_users,
+        "pending_a6_requests_7d": usage.values().map(|row| row.pending_a6_7d).sum::<i64>(),
+        "request_log_retention_days": state.pg.as_ref().map(|_| records.log_retention_days),
+    })).into_response()
+}
+
 async fn admin_list_tenants(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
@@ -14256,11 +14423,7 @@ async fn admin_tenant_detail(
         .balance_ledger
         .iter()
         .filter(|entry| entry.tenant_id == id)
-        .map(|entry| {
-            let mut view = entry.clone();
-            view.kind = entry.display_kind().to_owned();
-            view
-        })
+        .map(crate::state::BalanceLedgerEntry::display_entry)
         .collect();
     recharge_records.reverse();
     drop(guard);
@@ -15806,6 +15969,11 @@ async fn user_get_aff(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .iter()
         .filter(|c| c.inviter_id == t.id)
         .cloned()
+        .map(|mut commission| {
+            // Internal reconciliation links belong to the paying tenant.
+            commission.payment_order_id = None;
+            commission
+        })
         .collect();
     commissions.sort_by_key(|c| std::cmp::Reverse(c.created_at));
     let mut transfers: Vec<_> = guard
@@ -18796,10 +18964,12 @@ pub async fn probe_account_usage_for_id(state: &AppState, id: &str) -> Result<Va
         ));
     };
 
-    if tok.is_expiring(Utc::now().timestamp()) && !tok.refresh_token.trim().is_empty()
-        && let Ok(refreshed) = state.creds.force_refresh(id).await
-    {
-        tok = refreshed;
+    if tok.is_expiring_for(provider, Utc::now().timestamp()) && !tok.refresh_token.trim().is_empty() {
+        match state.creds.force_refresh(id).await {
+            Ok(refreshed) => tok = refreshed,
+            Err(error) if provider == OAuthProvider::ChatGptCodex => return Err(error),
+            Err(_) => {}
+        }
     }
 
     let client = state.clients.client_for(&proxy_cfg).await?;
@@ -18879,33 +19049,38 @@ pub async fn probe_account_usage_for_id(state: &AppState, id: &str) -> Result<Va
             }
         }
         OAuthProvider::ChatGptCodex => {
-            let mut req_builder = client
-                .get("https://chatgpt.com/backend-api/wham/usage")
-                .header("Authorization", format!("Bearer {}", tok.access_token))
-                .header("User-Agent", current_codex_user_agent())
-                .header("Originator", "Codex Desktop")
-                .header("OpenAI-Beta", "codex-1")
-                .header("Accept", "application/json")
-                .timeout(std::time::Duration::from_secs(15));
-            if let Some(ref acct) = tok.account_id {
-                req_builder = req_builder.header("ChatGPT-Account-Id", acct);
+            let query_usage = |token: &refract_upstream::OAuthTokenState| {
+                let mut request = client
+                    .get("https://chatgpt.com/backend-api/wham/usage")
+                    .bearer_auth(&token.access_token)
+                    .header("User-Agent", current_codex_user_agent())
+                    .header("Originator", "Codex Desktop")
+                    .header("OpenAI-Beta", "codex-1")
+                    .header("Accept", "application/json")
+                    .timeout(std::time::Duration::from_secs(15));
+                if let Some(ref account_id) = token.account_id {
+                    request = request.header("ChatGPT-Account-Id", account_id);
+                }
+                request.send()
+            };
+            let unavailable = |_| CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "查询 Codex 额度失败");
+            let mut resp = query_usage(&tok).await.map_err(unavailable)?;
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && state.creds.refresh_after_unauthorized(id, &tok.access_token).await?
+                && let Some(AccountCredential::OAuth { provider: OAuthProvider::ChatGptCodex, state: refreshed }) =
+                    state.creds.get(id).await
+            {
+                resp = query_usage(&refreshed).await.map_err(unavailable)?;
             }
-            let resp = req_builder.send().await.map_err(|e| {
-                CanonicalError::new(
-                    ErrorKind::UpstreamUnavailable,
-                    502,
-                    format!("查询 Codex 额度失败: {e}"),
-                )
-            })?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
                 return Err(CanonicalError::new(
                     ErrorKind::UpstreamUnavailable,
                     status.as_u16(),
-                    format!("Codex /wham/usage 返回 {status}: {text}"),
+                    format!("Codex /wham/usage 返回 {status}"),
                 ));
             }
+            let text = resp.text().await.unwrap_or_default();
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
                 let rate_limit = val.get("rate_limit").unwrap_or(&val);
                 let parse_win = |win: &Value| -> (Option<f64>, Option<DateTime<Utc>>) {
@@ -19281,16 +19456,17 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
             }));
             continue;
         }
-        let (oauth_expires_at, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
+        let (oauth_expires_at, oauth_has_refresh_token, oauth_email, oauth_plan_type, oauth_subscription_expires_at) =
             match state.creds.get(&acc.id).await {
                 Some(AccountCredential::OAuth { state: st, provider }) => (
-                    Some(st.expires_at_epoch_secs),
+                    (st.expires_at_epoch_secs > 0).then_some(st.expires_at_epoch_secs),
+                    Some(!st.refresh_token.trim().is_empty()),
                     st.email.or_else(|| (provider == OAuthProvider::ChatGptCodex)
                         .then(|| extract_openai_jwt_claims(&st.access_token).1).flatten()),
                     st.plan_type,
                     st.subscription_expires_at,
                 ),
-                _ => (None, None, None, None),
+                _ => (None, None, None, None, None),
             };
         let (w5, w7) = win_map.get(&acc.id).cloned().unwrap_or_default();
         let now_utc = Utc::now();
@@ -19315,6 +19491,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
             },
             "active_concurrency": state.active_account_conc(&acc.id),
             "oauth_expires_at": oauth_expires_at,
+            "oauth_has_refresh_token": oauth_has_refresh_token,
             "oauth_email": oauth_email,
             "oauth_plan_type": oauth_plan_type,
             "oauth_subscription_expires_at": oauth_subscription_expires_at,
@@ -19746,6 +19923,80 @@ mod tests {
     async fn console_auth(state: &crate::state::AppState) -> String {
         let (token, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
         format!("Bearer {token}")
+    }
+
+    #[tokio::test]
+    async fn tenant_reserve_summary_counts_positive_balances_and_successful_activity() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let state = super::AppState::new_local("test-admin");
+        let ids = {
+            let mut records = state.records.write().await;
+            let template = records.tenants.values().next().unwrap().clone();
+            records.tenants.clear();
+            [("admin", 500), ("user", 200), ("user", 100), ("user", -50)].map(|(role, balance)| {
+                let id = uuid::Uuid::now_v7();
+                records.tenants.insert(id, super::TenantRecord {
+                    id, role: role.into(), balance_nano_cny: balance, ..template.clone()
+                });
+                id
+            })
+        };
+        let log = |tenant_id, days, status_code, upstream_cost_nano_cny, error_kind: Option<&str>| {
+            let at = chrono::Utc::now() - chrono::Duration::days(days) - chrono::Duration::seconds(5);
+            let timestamp = uuid::Timestamp::from_unix(uuid::NoContext, at.timestamp() as u64, 0);
+            super::RequestChargeEvent {
+                request_id: uuid::Uuid::new_v7(timestamp),
+                tenant_id,
+                api_key_id: uuid::Uuid::nil(),
+                api_key_name: String::new(),
+                group_id: uuid::Uuid::nil(),
+                account_id: None,
+                model: "test-model".into(),
+                ingress_protocol: refract_ir::Protocol::OpenAiChat,
+                upstream_protocol: refract_ir::Protocol::OpenAiChat,
+                execution_path: refract_ir::ExecutionPath::FastPath,
+                status_code,
+                usage: Default::default(),
+                metrics: refract_ir::RequestMetrics { ttft_ms: None, total_duration_ms: 0 },
+                cost: Default::default(),
+                upstream_cost_nano_cny,
+                a6_cost_pending: false,
+                profit_nano_cny: 0,
+                error_kind: error_kind.map(str::to_owned),
+                request_mode: None,
+                reasoning_effort: None,
+                upstream_status_code: None,
+                upstream_error_message: None,
+                upstream_error_detail: None,
+                is_self_account: false,
+                client_ip: None,
+            }
+        };
+        state.mem_logs.batches.lock().await.push(vec![
+            log(ids[0], 0, 200, 10, None),
+            log(ids[1], 2, 200, 20, None),
+            log(ids[1], 0, 200, 15, None),
+            log(ids[2], 0, 502, 5, Some("UpstreamUnavailable")),
+            log(ids[2], 8, 200, 50, None),
+            log(ids[2], 0, 200, 50, Some("RouteFailover")),
+        ]);
+
+        let app = super::build_app(state);
+        let path = "/admin/tenants/reserve-summary";
+        let denied = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let response = app.oneshot(Request::get(path).header("Authorization", "Bearer test-admin")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let summary: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(summary["upstream_cost_24h_nano_cny"], 30);
+        assert_eq!(summary["upstream_cost_7d_nano_cny"], 50);
+        assert_eq!(summary["total_balance_nano_cny"], 800);
+        assert_eq!(summary["non_admin_balance_nano_cny"], 300);
+        assert_eq!(summary["active_user_balance_7d_nano_cny"], 200);
+        assert_eq!(summary["active_users_7d"], 1);
     }
 
     #[tokio::test]
@@ -21336,7 +21587,17 @@ mod tests {
             upstream_error_message: Some("private provider diagnostics".into()),
             ..rejected.clone()
         };
-        state.mem_logs.batches.lock().await.push(vec![rejected, blocked]);
+        let policy_rejection = super::RequestChargeEvent {
+            request_id: uuid::Uuid::now_v7(), status_code: 502,
+            error_kind: Some("UpstreamUnavailable".into()),
+            upstream_status_code: Some(502),
+            upstream_error_message: Some("Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://upstream.example.com/v1?key=secret".into()),
+            upstream_error_detail: Some(r#"{"kind":"UpstreamUnavailable","upstream_type":"upstream_error","internal":"admin-only"}"#.into()),
+            ..rejected.clone()
+        };
+        let policy_id = policy_rejection.request_id.to_string();
+        let blocked_id = blocked.request_id.to_string();
+        state.mem_logs.batches.lock().await.push(vec![rejected, blocked, policy_rejection]);
         let errors = read(app.clone().oneshot(request(
             "GET", "/api/user/usage?group_id=self_account&view=errors", Body::empty(),
         )).await.unwrap()).await;
@@ -21352,8 +21613,15 @@ mod tests {
         assert!(message.contains("reasoning.effort") && message.contains("***"));
         assert!(!["upstream.example.com", "secret", "api.internal", "192.0.2.4"].iter().any(|value| message.contains(value)));
         assert!(rejected.get("upstream_error_detail").is_none());
-        let blocked = rows.iter().find(|row| row["status_code"] == 502).unwrap();
+        let blocked = rows.iter().find(|row| row["id"] == blocked_id).unwrap();
         assert!(blocked.get("user_error_original").is_none());
+        assert_eq!(blocked["affects_channel_availability"], true);
+        let policy = rows.iter().find(|row| row["id"] == policy_id).unwrap();
+        assert_eq!(policy["error_source"], "request");
+        assert_eq!(policy["affects_channel_availability"], false);
+        assert_eq!(policy["user_error_original"]["http_status"], 502);
+        assert_eq!(policy["user_error_original"]["message"], "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: ***");
+        assert!(policy["user_error_original"].get("internal").is_none());
         let html = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(), status_code: 422,
             upstream_error_message: Some("HTTP 422: &lt;html&gt;private origin&lt;/html&gt;".into()),
@@ -21380,6 +21648,31 @@ mod tests {
                 assert_eq!(node["health"], "untested");
             }
         }
+
+        let now = chrono::Utc::now();
+        let old_event = |days, model: &str, template: &super::RequestChargeEvent| {
+            let at = now - chrono::Duration::days(days);
+            let id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix_time(
+                at.timestamp() as u64, at.timestamp_subsec_nanos(), 0, 0,
+            ));
+            super::RequestChargeEvent { request_id: id, model: model.into(), ..template.clone() }
+        };
+        {
+            let mut batches = state.mem_logs.batches.lock().await;
+            let template = &batches[0][0];
+            let historical = vec![old_event(2, "model-from-this-week", template), old_event(8, "older-model", template)];
+            batches.push(historical);
+        }
+        let stats = read(app.clone().oneshot(Request::builder()
+            .uri(format!("/admin/accounts/{account_id}/stats"))
+            .header("Authorization", "Bearer adm-secret")
+            .body(Body::empty()).unwrap()).await.unwrap()).await;
+        let recent = stats["windows"]["24h"]["requests"].as_u64().unwrap();
+        assert_eq!(stats["windows"]["7d"]["requests"], recent + 1);
+        assert_eq!(stats["windows"]["all"]["requests"], recent + 2);
+        assert_eq!(stats["top_models_by_window"]["24h"].as_array().unwrap().len(), 1);
+        assert_eq!(stats["top_models_by_window"]["7d"].as_array().unwrap().len(), 2);
+        assert_eq!(stats["top_models_by_window"]["all"].as_array().unwrap().len(), 3);
 
         state.records.write().await.accounts.get_mut(account_id).unwrap().owner_tenant_id = Some(uuid::Uuid::now_v7());
         let response = app.oneshot(request("GET", &stats_url, Body::empty())).await.unwrap();
@@ -21836,7 +22129,10 @@ mod tests {
 
         let state = crate::state::AppState::new_local("adm-secret");
         let tenant_id = *state.records.read().await.tenants.keys().next().unwrap();
-        for (ref_id, reason) in [("admin:fixture", "管理员充值"), ("pay:fixture", "在线充值 (支付宝官方)")] {
+        for (ref_id, reason) in [
+            ("admin:fixture", "管理员充值"), ("pay:fixture", "在线充值 (支付宝官方)"),
+            ("compensation:vendor-low-cache", "vendor 低缓存补偿。北京时间 21:05"),
+        ] {
             state.records.write().await.balance_ledger.push(crate::state::BalanceLedgerEntry {
                 id: uuid::Uuid::now_v7(), tenant_id, delta_nano_cny: 1_000_000_000,
                 balance_after_nano_cny: 1_000_000_000, kind: "recharge".into(),
@@ -21872,6 +22168,10 @@ mod tests {
             );
             let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let ledger = record[field].as_array().unwrap();
+            let compensation = ledger.iter().find(|e| e["kind"] == "compensation").unwrap();
+            assert_eq!(compensation["reason"], "低缓存补偿");
+            assert_eq!(compensation["ref_id"], compensation["id"]);
+            assert!(!record.to_string().contains("vendor"));
             for (ref_id, expected) in [("admin:fixture", "recharge"), ("pay:fixture", "payment")] {
                 let entry = ledger.iter().find(|item| item["ref_id"] == ref_id).unwrap();
                 assert_eq!(entry["kind"], expected);

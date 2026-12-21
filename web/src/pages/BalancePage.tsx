@@ -42,12 +42,12 @@ import {
   redeemUserCode,
   updateUserBalanceAlert,
 } from '../lib/api';
-import { formatCny, formatCnyShort, formatPercent } from '../lib/format';
+import { LedgerBadge, ledgerView } from '../components/LedgerBadge';
+import { formatCnyShort, formatPercent } from '../lib/format';
 import type {
   BalanceAlertConfig,
   PaymentOrderRecord,
   UserAnalyticsData,
-  UserBillingRecord,
   UserProfileData,
 } from '../lib/types';
 import { FormInput } from '../components/ui/FormField';
@@ -139,41 +139,6 @@ function ProviderBrandIcon({ type, size = 20 }: { type: string; size?: number })
       <CreditCard className="h-3.5 w-3.5" />
     </span>
   );
-}
-
-function billingKindMeta(kind: UserBillingRecord['kind']) {
-  switch (kind) {
-    case 'compensation':
-      return {
-        label: '余额补偿',
-        cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
-      };
-    case 'redeem':
-      return {
-        label: '卡密兑换',
-        cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
-      };
-    case 'payment':
-      return {
-        label: '在线支付',
-        cls: 'bg-sky-500/12 text-sky-600 dark:text-sky-400',
-      };
-    case 'aff_transfer':
-      return {
-        label: '返利转入',
-        cls: 'bg-violet-500/12 text-violet-600 dark:text-violet-400',
-      };
-    case 'refund':
-      return {
-        label: '余额退回',
-        cls: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-      };
-    default:
-      return {
-        label: '人工调整',
-        cls: 'bg-neutral-200/75 text-neutral-700 dark:bg-white/10 dark:text-neutral-300',
-      };
-  }
 }
 
 function formatCountdown(secs: number): string {
@@ -685,7 +650,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                 充值与兑换记录
               </h3>
               <p className="mt-0.5 text-[11px] text-neutral-400">
-                展示卡密核销、在线支付入账、返利转余额与人工调账明细
+                展示卡密核销、在线支付入账、返利转入、余额补偿与人工调账明细
               </p>
             </div>
           </div>
@@ -698,7 +663,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
               { value: 'all', label: '全部记录' },
               { value: 'redeem', label: '卡密充值' },
               { value: 'payment', label: '支付充值' },
-              { value: 'adjust', label: '其他入账' },
+              { value: 'adjust', label: '其他变动' },
             ]}
           />
         </div>
@@ -722,7 +687,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
               </thead>
               <tbody className="block divide-y divide-neutral-200/60 md:table-row-group dark:divide-white/6">
                 {filteredRecords.map((rec) => {
-                  const meta = billingKindMeta(rec.kind);
+                  const view = ledgerView(rec);
                   const positive = rec.delta_nano_cny >= 0;
                   return (
                     <tr
@@ -730,11 +695,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                       className="grid grid-cols-2 items-start gap-x-4 gap-y-2 px-4 py-3 transition hover:bg-neutral-50/70 md:table-row dark:hover:bg-white/[0.02]"
                     >
                       <td className="md:px-6 md:py-3">
-                        <span
-                          className={`inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium ${meta.cls}`}
-                        >
-                          {meta.label}
-                        </span>
+                        <LedgerBadge kind={view.kind} />
                       </td>
                       <td
                         className={`font-mono-num text-right font-semibold md:px-4 md:py-3 ${
@@ -744,7 +705,7 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                         }`}
                       >
                         {positive ? '+' : ''}
-                        {rec.kind === 'compensation' ? formatCny(rec.delta_nano_cny, 6) : formatCnyShort(rec.delta_nano_cny)}
+                        {formatCnyShort(rec.delta_nano_cny)}
                       </td>
                       <td className="font-mono-num text-neutral-700 md:px-4 md:py-3 md:text-right dark:text-neutral-200">
                         <span className="mr-1 text-[11px] text-neutral-500 md:hidden">变动后余额</span>
@@ -752,10 +713,10 @@ export function BalancePage({ onNotify, onBalanceChanged }: Props) {
                       </td>
                       <td className="font-mono-num col-span-2 row-start-3 min-w-0 wrap-anywhere text-[11px] text-neutral-500 md:px-4 md:py-3">
                         <span className="mr-1 md:hidden">流水凭证</span>
-                        {rec.ref_id}
+                        {view.reference}
                       </td>
                       <td className="col-span-2 min-w-0 wrap-anywhere text-neutral-600 md:px-4 md:py-3 dark:text-neutral-300">
-                        {rec.reason}
+                        {view.reason}
                       </td>
                       <td className="font-mono-num col-start-2 row-start-2 text-right text-[11px] text-neutral-500 md:px-6 md:py-3">
                         {new Date(rec.created_at).toLocaleString('zh-CN', { hour12: false })}

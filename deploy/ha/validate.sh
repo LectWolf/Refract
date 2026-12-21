@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Use disposable databases to verify PostgreSQL 18 promotion and rejoin.
+# Use disposable databases to verify PostgreSQL 19 promotion and rejoin.
 # No ports are published. Run with the image built from deploy/ha/Dockerfile.
-image=${1:-refract-ha-validation:pg18}
+image=${1:-refract-ha-validation:pg19}
 prefix="refract-ha-test-$$"
 monitor="$prefix-monitor"
 japan="$prefix-japan"

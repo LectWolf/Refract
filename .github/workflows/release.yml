@@ -94,7 +94,10 @@ jobs:
           docker cp "${CONTAINER}:/app/refract-server" "${STAGE}/"
           docker cp "${CONTAINER}:/app/web/dist" "${STAGE}/web/"
           docker cp "${CONTAINER}:/app/migrations" "${STAGE}/"
-          cp docker-compose.yml .env.example LICENSE README.md "${STAGE}/"
+          cp docker-compose.yml docker-compose.external.yml .env.example LICENSE README.md "${STAGE}/"
+          mkdir -p "${STAGE}/docs"
+          cp docs/ha-storage-migration.md docs/online-maintenance-api.md "${STAGE}/docs/"
+          cp -R deploy "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
 

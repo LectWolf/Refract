@@ -302,7 +302,7 @@ pub(crate) fn spawn(state: AppState) {
         let mut fx_cache = None;
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             let wallets = match pg.pending_a6_wallets().await {
                 Ok(wallets) => wallets,
                 Err(error) => {

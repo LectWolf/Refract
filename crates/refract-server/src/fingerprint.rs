@@ -384,7 +384,7 @@ pub(crate) async fn score(
     outputs: Vec<lmfpd::Output>,
 ) -> Review {
     tokio::task::spawn_blocking(move || {
-        let mut review = Review::insufficient("样本不足或校准不可用");
+        let mut review = Review::insufficient("样本分析失败，暂无法确认");
         review.reference_built_at = Some(reference.built_at());
         review.reference_version = Some(reference.version().to_owned());
         if !reference.has_model(&expected) {
@@ -396,15 +396,23 @@ pub(crate) async fn score(
         };
         review.valid_samples = result.used_outputs;
         review.candidates = result.results.iter().take(3).cloned().collect();
-        let (Some(top), Some(second)) = (result.results.first(), result.results.get(1)) else {
-            return review;
-        };
-        if result.decision != lmfpd::Decision::Scored
-            || result.used_outputs != 3
-            || result.probability_status != lmfpd::ProbabilityStatus::ReferenceCalibrated
-        {
+        if result.used_outputs < 3 {
+            review.reason = "有效样本不足，请检查回复是否按题目要求输出了足够的数字".into();
             return review;
         }
+        if result.decision == lmfpd::Decision::NotModel {
+            review.reason = "数字序列与指纹库中的模型回复特征差异较大，暂无法确认".into();
+            return review;
+        }
+        if result.decision != lmfpd::Decision::Scored
+            || result.probability_status != lmfpd::ProbabilityStatus::ReferenceCalibrated {
+            review.reason = "未获得已校准的指纹结果，暂无法确认".into();
+            return review;
+        }
+        let (Some(top), Some(second)) = (result.results.first(), result.results.get(1)) else {
+            review.reason = "可比对的候选模型不足，暂无法确认".into();
+            return review;
+        };
         let probability = top.probability.unwrap_or_default();
         let gap = probability - second.probability.unwrap_or_default();
         let expected_candidate = result
@@ -491,7 +499,7 @@ pub(crate) fn spawn(state: AppState) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             state.fingerprint_bank.refresh_if_used(&state).await;
             let due = {
                 let records = state.records.read().await;

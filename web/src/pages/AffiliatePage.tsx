@@ -1,3 +1,4 @@
+import { commissionSource } from '../components/LedgerBadge';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, Check, Coins, Copy, Gift, Users } from 'lucide-react';
@@ -232,7 +233,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
                       来自 {c.invitee_username} 的充值返利
                     </div>
                     <div className="font-mono-num text-[11px] text-neutral-400">
-                      来源 {c.source_kind === 'redeem' ? '卡密兑换' : '余额充值'} · 充值金额{' '}
+                      来源 {commissionSource(c.source_kind)} · 充值金额{' '}
                       {formatCnyShort(c.recharge_nano_cny)}
                     </div>
                   </div>

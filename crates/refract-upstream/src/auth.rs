@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -731,6 +731,22 @@ pub trait OAuthRefreshLock: Send + Sync {
     }
 }
 
+/// Durable storage for Codex token rotation, coordinated with site snapshots.
+#[async_trait]
+pub trait CodexRefreshStore: Send + Sync {
+    fn snapshot_lock(&self) -> &tokio::sync::Mutex<()>;
+
+    async fn load(&self, account_id: &str) -> Result<OAuthTokenState, CanonicalError>;
+
+    /// Replaces only the credential revision used for this refresh.
+    async fn save(
+        &self,
+        account_id: &str,
+        previous: &OAuthTokenState,
+        refreshed: &OAuthTokenState,
+    ) -> Result<(), CanonicalError>;
+}
+
 pub struct CredentialManager {
     store: Arc<RwLock<HashMap<String, AccountCredential>>>,
     refresher: Arc<dyn OAuthRefresher>,
@@ -738,6 +754,10 @@ pub struct CredentialManager {
     refresh_completed: Arc<Notify>,
     refresh_updates: Arc<Mutex<HashMap<String, OAuthRefreshUpdate>>>,
     refresh_lock: Arc<RwLock<Option<Arc<dyn OAuthRefreshLock>>>>,
+    codex_refresh_store: Option<Arc<dyn CodexRefreshStore>>,
+    pending_codex_refreshes: Arc<Mutex<HashMap<String, OAuthRefreshSnapshot>>>,
+    refresh_gate: Arc<RwLock<()>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl CredentialManager {
@@ -749,7 +769,21 @@ impl CredentialManager {
             refresh_completed: Arc::new(Notify::new()),
             refresh_updates: Arc::new(Mutex::new(HashMap::new())),
             refresh_lock: Arc::new(RwLock::new(None)),
+            codex_refresh_store: None,
+            pending_codex_refreshes: Default::default(),
+            refresh_gate: Default::default(),
+            stopping: Default::default(),
         }
+    }
+
+    pub fn with_codex_refresh_store(mut self, store: Arc<dyn CodexRefreshStore>) -> Self {
+        self.codex_refresh_store = Some(store);
+        self
+    }
+
+    pub async fn shutdown_refreshes(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let _finished = self.refresh_gate.write().await;
     }
 
     /// Installs the cross-replica refresh lock (Redis lease + token snapshot).
@@ -759,7 +793,10 @@ impl CredentialManager {
     }
 
     pub async fn upsert(&self, account_id: impl Into<String>, cred: AccountCredential) {
-        self.store.write().await.insert(account_id.into(), cred);
+        let account_id = account_id.into();
+        let mut store = self.store.write().await;
+        self.pending_codex_refreshes.lock().unwrap().remove(&account_id);
+        store.insert(account_id, cred);
     }
 
     pub async fn get(&self, account_id: &str) -> Option<AccountCredential> {
@@ -769,15 +806,15 @@ impl CredentialManager {
     /// In-memory OAuth accounts, used by the background token refresher:
     /// `(account_id, provider, expires_at_epoch_secs, has_refresh_token)`.
     pub async fn oauth_accounts(&self) -> Vec<(String, OAuthProvider, i64, bool)> {
-        self.store
-            .read()
-            .await
+        let store = self.store.read().await;
+        let pending = self.pending_codex_refreshes.lock().unwrap();
+        store
             .iter()
             .filter_map(|(account_id, credential)| match credential {
                 AccountCredential::OAuth { provider, state } => Some((
                     account_id.clone(),
                     *provider,
-                    state.expires_at_epoch_secs,
+                    if pending.contains_key(account_id) { 0 } else { state.expires_at_epoch_secs },
                     !state.refresh_token.trim().is_empty(),
                 )),
                 _ => None,
@@ -796,7 +833,8 @@ impl CredentialManager {
             return Ok(false);
         };
         if state.refresh_token.trim().is_empty()
-            || now_epoch_secs() + window_secs < state.expires_at_epoch_secs
+            || (now_epoch_secs() + window_secs < state.expires_at_epoch_secs
+                && !self.pending_codex_refreshes.lock().unwrap().contains_key(account_id))
         {
             return Ok(false);
         }
@@ -929,7 +967,7 @@ impl CredentialManager {
         self.refresh_oauth(account_id, provider, state.access_token, true).await
     }
 
-    pub(crate) async fn refresh_after_unauthorized(
+    pub async fn refresh_after_unauthorized(
         &self,
         account_id: &str,
         rejected_access_token: &str,
@@ -953,9 +991,18 @@ impl CredentialManager {
         let refresh_completed = Arc::clone(&self.refresh_completed);
         let refresh_updates = Arc::clone(&self.refresh_updates);
         let refresh_lock = self.refresh_lock.read().await.clone();
+        let codex_store = self.codex_refresh_store.clone()
+            .filter(|_| provider == OAuthProvider::ChatGptCodex);
+        let pending_codex_refreshes = self.pending_codex_refreshes.clone();
+        let refresh_gate = self.refresh_gate.clone();
+        let stopping = self.stopping.clone();
         let account_id = account_id.to_string();
         self.sf
             .work((account_id.clone(), provider), move || async move {
+                let _refreshing = refresh_gate.read().await;
+                if stopping.load(Ordering::Acquire) {
+                    return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "OAuth 刷新服务正在关闭"));
+                }
                 let Some(AccountCredential::OAuth { provider: current_provider, state }) =
                     store.read().await.get(&account_id).cloned()
                 else {
@@ -986,6 +1033,11 @@ impl CredentialManager {
                     {
                         LeaseOutcome::Acquired(owner) => Some(owner),
                         LeaseOutcome::Adopted(snapshot) => {
+                            if let Some(durable) = codex_store.as_deref()
+                                && oauth_revision(&durable.load(&account_id).await?) != oauth_revision(&snapshot)
+                            {
+                                return Err(codex_refresh_storage_error());
+                            }
                             let active = store_refreshed_oauth(
                                 &store,
                                 &account_id,
@@ -1007,15 +1059,14 @@ impl CredentialManager {
                     },
                     None => None,
                 };
-                let result = refresh_under_lease(
-                    &store,
-                    &refresher,
-                    refresh_lock.as_ref(),
-                    &account_id,
-                    provider,
-                    &state,
-                )
-                .await;
+                let result = if let Some(durable) = codex_store.as_deref() {
+                    refresh_codex_durably(
+                        &store, refresher.as_ref(), refresh_lock.as_deref(), durable,
+                        &pending_codex_refreshes, &account_id, &state,
+                    ).await
+                } else {
+                    refresh_under_lease(&store, &refresher, refresh_lock.as_ref(), &account_id, provider, &state).await
+                };
                 match &result {
                     Ok(active) => publish_refresh_update(
                         &refresh_updates, &refresh_completed, &account_id, provider, active, false,
@@ -1156,13 +1207,110 @@ async fn adoptable_snapshot(
     account_id: &str,
     state: &OAuthTokenState,
 ) -> Result<Option<OAuthTokenState>, CanonicalError> {
+    Ok(replacement_snapshot(lock, account_id, state).await?
+        .filter(|candidate| candidate.expires_at_epoch_secs > now_epoch_secs()))
+}
+
+async fn replacement_snapshot(
+    lock: &dyn OAuthRefreshLock,
+    account_id: &str,
+    state: &OAuthTokenState,
+) -> Result<Option<OAuthTokenState>, CanonicalError> {
     let Some(snapshot) = lock.load_snapshot(account_id).await? else {
         return Ok(None);
     };
     let matches = snapshot.previous_revision == oauth_revision(state)
-        && snapshot.state.access_token != state.access_token
-        && snapshot.state.expires_at_epoch_secs > now_epoch_secs();
+        && oauth_revision(&snapshot.state) != oauth_revision(state);
     Ok(matches.then_some(snapshot.state))
+}
+
+fn codex_refresh_storage_error() -> CanonicalError {
+    CanonicalError::new(
+        ErrorKind::UpstreamUnavailable, 503, "Codex OAuth 凭据保存状态暂不可用，请稍后重试",
+    )
+}
+
+async fn refresh_codex_durably(
+    store: &RwLock<HashMap<String, AccountCredential>>,
+    refresher: &dyn OAuthRefresher,
+    lock: Option<&dyn OAuthRefreshLock>,
+    durable: &dyn CodexRefreshStore,
+    pending: &Mutex<HashMap<String, OAuthRefreshSnapshot>>,
+    account_id: &str,
+    previous: &OAuthTokenState,
+) -> Result<OAuthTokenState, CanonicalError> {
+    let provider = OAuthProvider::ChatGptCodex;
+    let revision = oauth_revision(previous);
+    let database = durable.load(account_id).await?;
+    let pending_state = pending.lock().unwrap().get(account_id)
+        .filter(|snapshot| snapshot.previous_revision == revision)
+        .map(|snapshot| snapshot.state.clone());
+    let recovered = match (pending_state, lock) {
+        (Some(state), _) => Some(state),
+        (None, Some(lock)) => replacement_snapshot(lock, account_id, previous).await?,
+        (None, None) => None,
+    };
+    let refreshed = if let Some(state) = recovered {
+        state
+    } else {
+        if oauth_revision(&database) != revision {
+            // A concurrent reauthorization may have changed local state before saving it.
+            // Do not replay an old token or overwrite a credential that is still being saved.
+            return Err(codex_refresh_storage_error());
+        }
+        match refresher.refresh_for_account(account_id, provider, previous).await {
+            Ok(state) => state,
+            Err(error) if error.upstream_code.as_deref() == Some(OAUTH_REFRESH_REVOKED) => {
+                let _snapshot = durable.snapshot_lock().lock().await;
+                let latest = durable.load(account_id).await?;
+                if oauth_revision(&latest) == revision {
+                    return Err(error);
+                }
+                return store_refreshed_oauth(store, account_id, provider, previous, latest).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let snapshot = OAuthRefreshSnapshot { previous_revision: revision, state: refreshed.clone() };
+
+    let saved = {
+        let _snapshot = durable.snapshot_lock().lock().await;
+        let mut credentials = store.write().await;
+        let Some(AccountCredential::OAuth { provider: OAuthProvider::ChatGptCodex, state }) =
+            credentials.get_mut(account_id)
+        else {
+            return Err(CanonicalError::bad_request("OAuth 凭据已变更，请重试"));
+        };
+        if oauth_revision(state) != revision {
+            return Ok(state.clone());
+        }
+        let result = if oauth_revision(&database) != oauth_revision(&refreshed) {
+            if oauth_revision(&database) != revision {
+                return Err(codex_refresh_storage_error());
+            }
+            // Keep the provider's result for retry if PostgreSQL is briefly unavailable.
+            // A save failure must never cause another exchange with the consumed token.
+            pending.lock().unwrap().insert(account_id.into(), snapshot.clone());
+            durable.save(account_id, previous, &refreshed).await
+        } else {
+            Ok(())
+        };
+        if result.is_ok() {
+            *state = refreshed.clone();
+            pending.lock().unwrap().remove(account_id);
+        }
+        result
+    };
+
+    // Backup for a restart after a failed DB save. A lock waiter may only use
+    // this snapshot after verifying the matching revision is already durable.
+    if let Some(lock) = lock
+        && let Err(error) = lock.store_snapshot(account_id, &snapshot).await
+    {
+        tracing::warn!(account = %account_id, "发布 OAuth token 快照失败: {}", error.message);
+    }
+    saved?;
+    Ok(refreshed)
 }
 
 /// Performs the refresh while holding the lease, then publishes the result.
@@ -1377,6 +1525,77 @@ mod tests {
             *self.snapshot.lock().unwrap() = Some(snapshot.clone());
             Ok(())
         }
+    }
+
+    struct MockCodexStore {
+        snapshot_lock: tokio::sync::Mutex<()>,
+        credential: Mutex<OAuthTokenState>,
+        reject_save: AtomicBool,
+        refresh_lock: Arc<MockRefreshLock>,
+    }
+
+    #[async_trait]
+    impl CodexRefreshStore for MockCodexStore {
+        fn snapshot_lock(&self) -> &tokio::sync::Mutex<()> {
+            &self.snapshot_lock
+        }
+
+        async fn load(&self, _: &str) -> Result<OAuthTokenState, CanonicalError> {
+            Ok(self.credential.lock().unwrap().clone())
+        }
+
+        async fn save(&self, _: &str, previous: &OAuthTokenState, refreshed: &OAuthTokenState)
+            -> Result<(), CanonicalError>
+        {
+            assert!(self.refresh_lock.held.load(Ordering::SeqCst));
+            let mut current = self.credential.lock().unwrap();
+            assert_eq!(oauth_revision(&current), oauth_revision(previous));
+            if self.reject_save.load(Ordering::SeqCst) {
+                return Err(codex_refresh_storage_error());
+            }
+            *current = refreshed.clone();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_codex_refresh_recovers_unsaved_rotation_after_restart() {
+        let previous = oauth_state(60);
+        let lease = MockRefreshLock::new();
+        let durable = Arc::new(MockCodexStore {
+            snapshot_lock: Default::default(),
+            credential: Mutex::new(previous.clone()),
+            reject_save: AtomicBool::new(true),
+            refresh_lock: lease.clone(),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let new_manager = || CredentialManager::new(Arc::new(MockRefresher { calls: calls.clone(), gate: None }))
+            .with_codex_refresh_store(durable.clone());
+
+        let credential = AccountCredential::OAuth {
+            provider: OAuthProvider::ChatGptCodex,
+            state: previous.clone(),
+        };
+        let manager = new_manager();
+        manager.set_refresh_lock(lease.clone()).await;
+        manager.upsert("codex", credential.clone()).await;
+        assert!(manager.refresh_if_due("codex", 300).await.is_err());
+        assert_eq!(oauth_revision(&durable.load("codex").await.unwrap()), oauth_revision(&previous));
+        assert!(manager.take_refresh_updates().is_empty());
+        assert!(!lease.held.load(Ordering::SeqCst));
+        drop(manager);
+
+        durable.reject_save.store(false, Ordering::SeqCst);
+        let restarted = new_manager();
+        restarted.set_refresh_lock(lease).await;
+        restarted.upsert("codex", credential).await;
+        assert!(restarted.refresh_if_due("codex", 300).await.unwrap());
+        let active = restarted.get("codex").await.unwrap();
+        let AccountCredential::OAuth { state, .. } = &active else { panic!("missing OAuth credential") };
+        assert_eq!(oauth_revision(&durable.load("codex").await.unwrap()), oauth_revision(state));
+        assert!(restarted.take_refresh_updates()[0].matches(&active));
+        assert!(!restarted.refresh_if_due("codex", 300).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

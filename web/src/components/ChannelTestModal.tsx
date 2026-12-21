@@ -34,6 +34,17 @@ const FINGERPRINT_PROTOCOLS = {
 } as const;
 const fingerprintDate = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 type SampleResult = AccountTestResult | { pending: true; output_text?: string } | undefined;
+type FingerprintScoreInput = { expected: string; outputs: Parameters<typeof scoreFingerprint>[1] };
+type FingerprintResult =
+  | { status: 'scoring' }
+  | { status: 'insufficient' | 'error'; message: string }
+  | { status: 'complete'; review: FingerprintReview };
+
+const FINGERPRINT_VERDICT = {
+  match: { label: '指纹一致', color: 'text-emerald-700 dark:text-emerald-300' },
+  mismatch: { label: '指纹不一致', color: 'text-rose-600 dark:text-rose-400' },
+  inconclusive: { label: '无法确认', color: 'text-amber-700 dark:text-amber-300' },
+} satisfies Record<FingerprintReview['verdict'], { label: string; color: string }>;
 
 function defaultChatMode(account: NonNullable<ChannelTestModalProps['account']>): ChatMode {
   if (account.runtime.endpoint.base_url.toLowerCase().includes('/backend-api/codex')) return 'responses';
@@ -79,7 +90,9 @@ export function ChannelTestModal({
   const [monitor, setMonitor] = useState<FingerprintMonitor | null>(null);
   const [interval, setIntervalMinutes] = useState('60');
   const [monitorBusy, setMonitorBusy] = useState(false);
-  const [fingerprintReview, setFingerprintReview] = useState<FingerprintReview | null>(null);
+  const [fingerprintResult, setFingerprintResult] = useState<FingerprintResult | null>(null);
+  const fingerprintScoreInput = useRef<FingerprintScoreInput | null>(null);
+  const fingerprintBatch = useRef<{ model: string; expected: string; mode: ChatMode | 'image' | 'protocol' } | null>(null);
   const collectedSamples = useRef<(AccountTestResult | undefined)[]>([]);
   const runVersion = useRef(0);
   const sampleAbort = useRef<AbortController | null>(null);
@@ -105,7 +118,9 @@ export function ChannelTestModal({
     setResult(null);
     setSource('manual');
     setFingerprintCatalog(null);
-    setFingerprintReview(null);
+    setFingerprintResult(null);
+    fingerprintScoreInput.current = null;
+    fingerprintBatch.current = null;
     setFingerprintError('');
     setExpectedModel(account.fingerprint_monitor?.settings.reference_model ?? '');
     setMonitor(account.fingerprint_monitor ?? null);
@@ -156,7 +171,9 @@ export function ChannelTestModal({
     if (running || next === source) return;
     setSource(next);
     setSampleResults([]);
-    setFingerprintReview(null);
+    setFingerprintResult(null);
+    fingerprintScoreInput.current = null;
+    fingerprintBatch.current = null;
     collectedSamples.current = [];
     if (next === 'lm' && monitor) {
       setCustomModel(monitor.settings.model);
@@ -192,26 +209,69 @@ export function ChannelTestModal({
     }
   };
 
+  const scoreSamples = async (input: FingerprintScoreInput, controller: AbortController, version: number) => {
+    const timeout = AbortSignal.timeout(30_000);
+    setFingerprintResult({ status: 'scoring' });
+    try {
+      const review = await scoreFingerprint(input.expected, input.outputs, AbortSignal.any([controller.signal, timeout]));
+      if (!Object.hasOwn(FINGERPRINT_VERDICT, review.verdict) || !Array.isArray(review.candidates)) {
+        throw new Error('未收到有效的指纹鉴定结果');
+      }
+      if (version === runVersion.current) setFingerprintResult({ status: 'complete', review });
+    } catch (error) {
+      if (version === runVersion.current) setFingerprintResult({
+        status: 'error',
+        message: timeout.aborted ? '指纹鉴定请求超时' : normalizeErrorMessage((error as Error).message),
+      });
+    }
+  };
+
+  const retryFingerprintScore = async () => {
+    const input = fingerprintScoreInput.current;
+    if (!input || running) return;
+    const version = ++runVersion.current;
+    const controller = new AbortController();
+    sampleAbort.current = controller;
+    setRunning(true);
+    try {
+      await scoreSamples(input, controller, version);
+    } finally {
+      if (sampleAbort.current === controller) sampleAbort.current = null;
+      if (version === runVersion.current) setRunning(false);
+    }
+  };
+
   const handleRunTest = async (retrySlot?: number) => {
     if (!account || running) return;
     const version = ++runVersion.current;
-    const model = customModel.trim() || effectiveModel || undefined;
+    const previousBatch = retrySlot !== undefined && source === 'lm' ? fingerprintBatch.current : null;
+    const model = previousBatch?.model || testedModel || undefined;
+    const mode = previousBatch?.mode ?? effectiveMode;
+    const expected = previousBatch?.expected ?? actualExpected;
     setRunning(true);
     setResult(null);
     try {
       if (tab === 'model') {
         let batch = fingerprintCatalog;
-        setFingerprintReview(null);
+        setFingerprintResult(null);
+        fingerprintScoreInput.current = null;
+        const controller = new AbortController();
+        sampleAbort.current = controller;
         if (source === 'lm' && retrySlot === undefined) {
-          batch = await getFingerprintCatalog();
+          fingerprintBatch.current = null;
+          setSampleResults([]);
+          collectedSamples.current = [];
+          batch = await getFingerprintCatalog(controller.signal);
           if (version !== runVersion.current) return;
           setFingerprintCatalog(batch);
+          if (!model || !batch.models.some((candidate) => candidate.id === expected)) {
+            throw new Error('当前指纹库未收录期望模型，请重新选择期望指纹');
+          }
+          fingerprintBatch.current = { model, expected, mode };
         }
         const prompts = source === 'lm' ? batch?.challenges.map((challenge) => challenge.prompt) ?? [] :
           samplePrompts.map((text) => text.trim() ? text : '');
         if (retrySlot === undefined) collectedSamples.current = [];
-        const controller = new AbortController();
-        sampleAbort.current = controller;
         const pending: SampleResult = { pending: true };
         setSampleResults((previous) => prompts.map((text, index) =>
           retrySlot !== undefined && retrySlot !== index ? previous[index] : text ? pending : undefined,
@@ -227,7 +287,7 @@ export function ChannelTestModal({
           };
           try {
             sample = await testConnection(account.id, {
-              mode: effectiveMode,
+              mode,
               model,
               prompt: text,
               system_prompt: source === 'manual' && sampleSystemPrompt.trim() ? sampleSystemPrompt : undefined,
@@ -242,7 +302,7 @@ export function ChannelTestModal({
           } catch (error) {
             sample = {
               ok: false,
-              mode: effectiveMode,
+              mode,
               latency_ms: 0,
               error: normalizeErrorMessage((error as Error).message),
               output_text: output || undefined,
@@ -251,16 +311,20 @@ export function ChannelTestModal({
           if (version === runVersion.current) collectedSamples.current[index] = sample;
           update(sample);
         }));
-        if (source === 'lm' && batch && version === runVersion.current && actualExpected) {
+        if (source === 'lm' && batch && version === runVersion.current && expected) {
           const outputs = batch.challenges.flatMap((challenge, index) => {
             const sample = collectedSamples.current[index];
-            return sample?.ok && sample.output_text
+            return sample?.ok && sample.output_text?.trim()
               ? [{ text: sample.output_text, expected_count: challenge.expected_count }] : [];
           });
-          const review = outputs.length > 0 ? await scoreFingerprint(actualExpected, outputs, controller.signal) : null;
-          if (version === runVersion.current) setFingerprintReview(review);
+          if (outputs.length === 0) {
+            setFingerprintResult({ status: 'insufficient', message: '没有完整的样本回复，请重试失败的样本。' });
+          } else {
+            const input = { expected, outputs };
+            fingerprintScoreInput.current = input;
+            await scoreSamples(input, controller, version);
+          }
         }
-        if (sampleAbort.current === controller) sampleAbort.current = null;
         return;
       }
       const res = await testConnection(account.id, {
@@ -284,6 +348,10 @@ export function ChannelTestModal({
     } catch (e) {
       if (version !== runVersion.current) return;
       const msg = normalizeErrorMessage((e as Error).message);
+      if (tab === 'model' && source === 'lm') {
+        setFingerprintResult({ status: 'error', message: msg });
+        return;
+      }
       setResult({
         ok: false,
         mode: effectiveMode,
@@ -291,7 +359,10 @@ export function ChannelTestModal({
         error: msg,
       });
     } finally {
-      if (version === runVersion.current) setRunning(false);
+      if (version === runVersion.current) {
+        sampleAbort.current = null;
+        setRunning(false);
+      }
     }
   };
 
@@ -514,6 +585,49 @@ export function ChannelTestModal({
                   className="input-field w-full resize-y p-2.5 text-xs"
                 />
               </label>}
+              {source === 'lm' && fingerprintResult && (
+                <div aria-live="polite" className="space-y-1.5 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
+                  <h3 className="font-semibold text-neutral-900 dark:text-neutral-100">指纹鉴定结果</h3>
+                  {fingerprintBatch.current && (
+                    <p className="wrap-anywhere text-neutral-500">
+                      {fingerprintBatch.current.model} · 期望 {fingerprintBatch.current.expected}
+                    </p>
+                  )}
+                  {fingerprintResult.status === 'scoring' && (
+                    <p className="flex items-center gap-1.5 text-neutral-500">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />正在鉴定样本…
+                    </p>
+                  )}
+                  {fingerprintResult.status === 'insufficient' && (
+                    <p className="text-amber-700 dark:text-amber-300">无法确认 · {fingerprintResult.message}</p>
+                  )}
+                  {fingerprintResult.status === 'error' && (
+                    <>
+                      <p className="wrap-anywhere text-rose-600 dark:text-rose-400">{fingerprintResult.message}</p>
+                      {fingerprintScoreInput.current && (
+                        <button type="button" disabled={running} onClick={() => void retryFingerprintScore()} className="btn-secondary h-7 px-2 text-xs">
+                          <RefreshCw className="h-3 w-3" />重试鉴定
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {fingerprintResult.status === 'complete' && (
+                    <>
+                      <p className={FINGERPRINT_VERDICT[fingerprintResult.review.verdict].color}>
+                        <strong>{FINGERPRINT_VERDICT[fingerprintResult.review.verdict].label}</strong>
+                        {' · '}有效样本 {fingerprintResult.review.valid_samples}/3
+                      </p>
+                      <p className="text-neutral-500">{fingerprintResult.review.reason}</p>
+                      {fingerprintResult.review.candidates.map((candidate, index) => (
+                        <div key={candidate.model} className="flex justify-between gap-3 text-neutral-500">
+                          <span className="wrap-anywhere">{index + 1}. {candidate.model}</span>
+                          {candidate.probability != null && <span>{(candidate.probability * 100).toFixed(1)}%</span>}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
               <div className="grid gap-3 md:grid-cols-3">
                 {SAMPLE_SLOTS.map((index) => {
                   const sample = sampleResults[index];
@@ -570,17 +684,6 @@ export function ChannelTestModal({
                   );
                 })}
               </div>
-              {source === 'lm' && fingerprintReview && (
-                <div className="space-y-1 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
-                  <p className="font-medium">{fingerprintReview.reason} · 有效样本 {fingerprintReview.valid_samples}/3</p>
-                  {fingerprintReview.candidates.map((candidate, index) => (
-                    <div key={candidate.model} className="flex justify-between gap-3 text-neutral-500">
-                      <span className="wrap-anywhere">{index + 1}. {candidate.model}</span>
-                      {candidate.probability != null && <span>{(candidate.probability * 100).toFixed(1)}%</span>}
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           )}
 

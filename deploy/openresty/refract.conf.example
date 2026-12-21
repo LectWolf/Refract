@@ -23,6 +23,8 @@ server {
     # real_ip_header CF-Connecting-IP;
 
     location / {
+        # 1Panel HA deployments install this snippet on both nodes before using rollout.
+        # include /usr/local/openresty/nginx/conf/conf.d/refract-rollout.inc;
         proxy_pass http://refract_backend;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;

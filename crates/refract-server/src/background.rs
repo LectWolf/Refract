@@ -34,7 +34,7 @@ pub fn spawn_low_balance_email_loop(state: AppState) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             let mut pending = {
                 let guard = state.records.read().await;
                 if guard.site_settings.smtp.host.trim().is_empty() {
@@ -138,55 +138,62 @@ async fn send_balance_alert(state: &AppState, since: DateTime<Utc>, target: Bala
     cycle.is_some_and(|cycle| cycle.complete(since, sent))
 }
 
-/// Refreshes OAuth tokens ahead of expiry so a request never starts inside the
-/// last five minutes of a token's life. Matches LinkSyncx's background
-/// `token_refresh_service` structure, but keeps the shared 5-minute window:
-/// one tick per minute, accounts inside the window are refreshed once.
+/// Checks enabled OAuth accounts every minute, including idle accounts, and
+/// refreshes credentials within five minutes of expiry.
 pub fn spawn_oauth_refresh_loop(state: AppState) {
+    use futures_util::StreamExt;
+
     tokio::spawn(async move {
         const TICK: Duration = Duration::from_secs(60);
         const WINDOW_SECS: i64 = 300;
-        const MAX_BACKOFF_SECS: u64 = 600;
         let mut failures: HashMap<String, (i64, u32)> = HashMap::new();
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
+            let eligible: std::collections::HashSet<_> = {
+                let records = state.records.read().await;
+                records.accounts.values()
+                    .filter(|account| account.enabled && records.runtimes.contains_key(&account.id))
+                    .filter(|account| account.auth_error.as_deref() != Some(crate::state::OPENAI_REFRESH_REAUTHORIZE))
+                    .map(|account| account.id.clone())
+                    .collect()
+            };
+            failures.retain(|account_id, _| eligible.contains(account_id));
             let now = refract_upstream::auth::now_epoch_secs();
-            for (account_id, provider, expires_at, has_refresh_token) in
-                state.creds.oauth_accounts().await
-            {
-                if !has_refresh_token || now + WINDOW_SECS < expires_at {
-                    continue;
-                }
-                if let Some((retry_at, _)) = failures.get(&account_id)
-                    && now < *retry_at
-                {
-                    continue;
-                }
-                if provider == refract_upstream::OAuthProvider::ChatGptCodex
-                    && state.records.read().await.accounts.get(&account_id).is_some_and(|account| {
-                        account.auth_error.as_deref() == Some(crate::state::OPENAI_REFRESH_REAUTHORIZE)
-                    })
-                {
-                    failures.remove(&account_id);
-                    continue;
-                }
-                match state.creds.refresh_if_due(&account_id, WINDOW_SECS).await {
+            let due: Vec<_> = state.creds.oauth_accounts().await.into_iter()
+                .filter(|(id, _, expires_at, has_refresh_token)| {
+                    *has_refresh_token && now + WINDOW_SECS >= *expires_at && eligible.contains(id)
+                        && failures.get(id).is_none_or(|(retry_at, _)| now >= *retry_at)
+                })
+                .collect();
+            let mut results = futures_util::stream::iter(due)
+                .map(|(account_id, provider, ..)| {
+                    let state = &state;
+                    async move {
+                        let result = state.creds.refresh_if_due(&account_id, WINDOW_SECS).await;
+                        (account_id, provider, result)
+                    }
+                })
+                .buffer_unordered(4);
+            while let Some((account_id, provider, result)) = results.next().await {
+                match result {
                     Ok(_) => {
                         failures.remove(&account_id);
                     }
                     Err(error) => {
                         let attempt = failures.get(&account_id).map(|(_, n)| *n).unwrap_or(0) + 1;
-                        let delay = (30u64 << attempt.min(4)).min(MAX_BACKOFF_SECS);
+                        let ceiling = if provider == refract_upstream::OAuthProvider::ChatGptCodex { 120 } else { 600 };
+                        let delay = (30u64 << attempt.min(4)).min(ceiling);
                         warn!(
                             account_id = %account_id,
                             "OAuth 后台刷新失败（{}s 后重试）: {}",
                             delay,
                             error.message
                         );
-                        failures.insert(account_id, (now + delay as i64, attempt));
+                        let retry_at = refract_upstream::auth::now_epoch_secs() + delay as i64;
+                        failures.insert(account_id, (retry_at, attempt));
                     }
                 }
             }
@@ -211,7 +218,7 @@ pub fn spawn_model_protocol_persistence_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             state.flush_model_protocol_observations().await;
         }
     });
@@ -224,7 +231,7 @@ pub fn spawn_failback_probe_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             let now = Instant::now();
             let due_ids = state.router.due_failback_probes(now);
             for acc_id in due_ids {
@@ -284,7 +291,7 @@ pub fn spawn_log_partition_maintenance_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             if let Err(e) = pg.ensure_daily_log_partitions(7).await {
                 warn!("failed ensuring daily log partitions: {e}");
             }
@@ -309,7 +316,7 @@ pub fn spawn_upstream_rate_probe_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             let cfg = {
                 let guard = state.records.read().await;
                 guard.site_settings.upstream_rate_probe.clone()
@@ -343,7 +350,7 @@ pub fn spawn_balance_probe_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             let now = chrono::Utc::now();
             let due_ids: Vec<String> = {
                 let guard = state.records.read().await;
@@ -388,7 +395,7 @@ pub fn spawn_oauth_quota_probe_loop(state: AppState) {
         let mut last_attempted: HashMap<String, Instant> = HashMap::new();
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             let now = chrono::Utc::now();
             let now_inst = Instant::now();
             let due_ids: Vec<String> = {
@@ -398,6 +405,7 @@ pub fn spawn_oauth_quota_probe_loop(state: AppState) {
                     .values()
                     .filter(|acc| {
                         acc.enabled
+                            && acc.auth_error.as_deref() != Some(crate::state::OPENAI_REFRESH_REAUTHORIZE)
                             && (acc.credential_kind.starts_with("oauth")
                                 || acc.account_type == "oauth")
                     })
@@ -620,7 +628,7 @@ pub fn spawn_codex_version_sync_loop(state: AppState) {
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             if let Err(e) = sync_openai_codex_client_version_once(&state, false).await {
                 warn!(error = %e.message, "scheduled openai codex client version sync failed");
             }
@@ -635,6 +643,7 @@ pub fn spawn_managed_clash_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             if runtime.sync(&state).await.is_err() {
                 warn!("managed Mihomo configuration or startup failed");
             }

@@ -56,6 +56,7 @@ import type {
   StudioJobRecord,
   StudioJobRefImage,
   TenantRecord,
+  TenantReserveSummary,
   UpstreamProbeRuntimeStatus,
   UpstreamRateProbeSettings,
   UsageRecordItem,
@@ -1238,6 +1239,10 @@ export async function restorePrice(modelId: string): Promise<ModelPriceRule> {
   });
 }
 
+export function getTenantReserveSummary(signal?: AbortSignal) {
+  return apiFetch<TenantReserveSummary>('/admin/tenants/reserve-summary', { signal });
+}
+
 export async function listTenants(): Promise<TenantRecord[]> {
   const res = await apiFetch<{ items: TenantRecord[] }>('/admin/tenants');
   return res.items;
@@ -1294,7 +1299,7 @@ export async function restoreTenant(id: string): Promise<TenantRecord> {
   return apiFetch(`/admin/tenants/${encodeURIComponent(id)}/restore`, { method: 'POST' });
 }
 
-export async function getTenantDetail(id: string): Promise<{
+export async function getTenantDetail(id: string, signal?: AbortSignal): Promise<{
   user: TenantRecord;
   keys: {
     id: string;
@@ -1308,7 +1313,7 @@ export async function getTenantDetail(id: string): Promise<{
   recent_logs: ChargeLogItem[];
   recharge_records?: import('./types').BalanceLedgerEntry[];
 }> {
-  return apiFetch(`/admin/tenants/${encodeURIComponent(id)}/detail`);
+  return apiFetch(`/admin/tenants/${encodeURIComponent(id)}/detail`, { signal });
 }
 
 export async function adjustTenantBalance(

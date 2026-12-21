@@ -37,7 +37,8 @@ import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { Select } from '../components/ui/Select';
 import { Tooltip } from '../components/ui/Tooltip';
-import { getTenantDetail, getUsagePage, getUsageReport, normalizeErrorMessage } from '../lib/api';
+import { TenantLedgerDialog } from '../components/TenantLedgerDialog';
+import { getUsagePage, getUsageReport, normalizeErrorMessage } from '../lib/api';
 import {
   formatCompactTokens,
   formatCny,
@@ -47,7 +48,6 @@ import {
   formatPercent,
 } from '../lib/format';
 import type {
-  BalanceLedgerEntry,
   UsageDimensionItem,
   UsageHeatmapCell,
   UsageRecordItem,
@@ -218,13 +218,6 @@ function ErrorAvailability({ item }: { item: UsageRecordItem }) {
   );
 }
 
-const LEDGER_KIND_LABELS: Record<string, string> = {
-  recharge: '人工调整',
-  payment: '在线支付',
-  refund: '人工退款',
-  redeem: '兑换码兑换',
-};
-
 export function UsageRecordsPage({
   isAdmin = false,
   personalView = false,
@@ -276,9 +269,6 @@ export function UsageRecordsPage({
     tenantId: string;
     username: string;
     email?: string;
-    balanceNanoCny?: number;
-    loading: boolean;
-    records: BalanceLedgerEntry[];
   } | null>(null);
 
   const [modelMetric, setModelMetric] = useState<'tokens' | 'cost'>('tokens');
@@ -413,29 +403,8 @@ export function UsageRecordsPage({
     return () => controller.abort();
   }, [currentQuery, rowView, rowKey, page, pageSize, onNotify]);
 
-  async function openUserBillingModal(tenantId: string, username: string, email?: string) {
-    if (!isAdmin || !tenantId) return;
-    setUserBillingModal({
-      tenantId,
-      username,
-      email,
-      loading: true,
-      records: [],
-    });
-    try {
-      const detail = await getTenantDetail(tenantId);
-      setUserBillingModal({
-        tenantId,
-        username: detail.user?.username || username,
-        email: detail.user?.email || email,
-        balanceNanoCny: detail.user?.balance_nano_cny,
-        loading: false,
-        records: detail.recharge_records ?? [],
-      });
-    } catch (e) {
-      setUserBillingModal((prev) => (prev ? { ...prev, loading: false } : null));
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    }
+  function openUserBillingModal(tenantId: string, username: string, email?: string) {
+    if (isAdmin && tenantId) setUserBillingModal({ tenantId, username, email });
   }
 
   const handleSelectPreset = (p: Exclude<PresetRange, 'custom'>) => {
@@ -1833,7 +1802,7 @@ export function UsageRecordsPage({
           <div className="space-y-4 text-xs">
             <div className="grid min-w-0 grid-cols-2 gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3.5 [overflow-wrap:anywhere] sm:grid-cols-3 dark:border-white/10 dark:bg-white/[0.03]">
               {selectedError.error_category !== 'route_failover' && <div>
-                <div className="text-[10px] text-neutral-400">返回状态码</div>
+                <div className="text-[10px] text-neutral-400">记录状态码</div>
                 <div className="font-mono-num mt-0.5 font-semibold text-rose-600 dark:text-rose-400">
                   HTTP {selectedError.status_code}
                 </div>
@@ -1910,7 +1879,7 @@ export function UsageRecordsPage({
                 <div className="mt-3 space-y-1.5 border-t border-rose-500/15 pt-2.5">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
                     <span className="font-medium">错误原文</span>
-                    <span className="font-mono-num rounded-md border border-rose-500/25 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">HTTP {selectedError.status_code}</span>
+                    <span className="font-mono-num rounded-md border border-rose-500/25 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">HTTP {selectedError.user_error_original.http_status}</span>
                   </div>
                   <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-neutral-200/80 bg-white/75 px-3 py-2 font-mono text-[11px] leading-relaxed text-neutral-800 [overflow-wrap:anywhere] dark:border-white/10 dark:bg-black/25 dark:text-neutral-200">
                     {JSON.stringify(selectedError.user_error_original, null, 2)}
@@ -1958,95 +1927,10 @@ export function UsageRecordsPage({
         )}
       </Dialog>
 
-      {/* Admin Clickable User Recharge & Redeem History Dialog */}
-      <Dialog
-        open={Boolean(userBillingModal)}
-        onClose={() => setUserBillingModal(null)}
-        title={
-          userBillingModal
-            ? `用户充值与兑换记录 · ${userBillingModal.username}`
-            : '用户充值记录'
-        }
-        description={
-          userBillingModal?.email
-            ? `${userBillingModal.email}${
-                userBillingModal.balanceNanoCny !== undefined
-                  ? ` · 当前余额 ${formatCnyShort(userBillingModal.balanceNanoCny)}`
-                  : ''
-              }`
-            : undefined
-        }
-        maxWidthClass="max-w-xl"
-      >
-        {userBillingModal && (
-          <div className="space-y-4 text-xs">
-            {userBillingModal.loading ? (
-              <LoadingSkeleton layout="dialog" label="正在加载用户充值与兑换明细" />
-            ) : userBillingModal.records.length === 0 ? (
-              <div className="rounded-xl border border-neutral-200/80 py-8 text-center text-neutral-400 dark:border-white/10">
-                暂无充值或兑换记录
-              </div>
-            ) : (
-              <div className="max-h-[52vh] space-y-2 overflow-y-auto pr-1">
-                {userBillingModal.records.map((entry) => {
-                  const isPos = entry.delta_nano_cny >= 0;
-                  return (
-                    <div
-                      key={entry.id}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200/80 bg-neutral-50/70 px-3.5 py-2.5 dark:border-white/8 dark:bg-white/[0.03]"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="rounded-md bg-teal-500/12 px-2 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300">
-                            {LEDGER_KIND_LABELS[entry.kind] || entry.kind}
-                          </span>
-                          <span className="truncate font-medium text-neutral-800 dark:text-neutral-200">
-                            {entry.reason || '-'}
-                          </span>
-                        </div>
-                        <div className="font-mono-num mt-1 text-[10px] text-neutral-400">
-                          {new Date(entry.created_at).toLocaleString('zh-CN', { hour12: false })}
-                          {` · 变动后余额 ${formatCnyShort(entry.balance_after_nano_cny)}`}
-                        </div>
-                      </div>
-                      <div
-                        className={`font-mono-num shrink-0 text-sm font-bold ${
-                          isPos
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
-                        }`}
-                      >
-                        {isPos ? `+${formatCnyShort(entry.delta_nano_cny)}` : formatCnyShort(entry.delta_nano_cny)}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = userBillingModal.email || userBillingModal.username;
-                  setUserQuery(target);
-                  setUserBillingModal(null);
-                }}
-                className="btn-secondary h-9 px-3 text-xs"
-              >
-                仅筛选该用户记录
-              </button>
-              <button
-                type="button"
-                onClick={() => setUserBillingModal(null)}
-                className="btn-primary h-9 px-4 text-xs"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        )}
-      </Dialog>
+      {userBillingModal && (
+        <TenantLedgerDialog key={userBillingModal.tenantId} {...userBillingModal}
+          onFilter={setUserQuery} onClose={() => setUserBillingModal(null)} />
+      )}
     </div>
   );
 }

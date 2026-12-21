@@ -1,0 +1,27 @@
+# Use existing PostgreSQL 19 and Redis instances.
+# Example:
+# docker compose -f docker-compose.yml -f docker-compose.external.yml up -d refract
+services:
+  refract:
+    depends_on: !reset {}
+    container_name: refract
+    restart: "no"
+    ports: !override
+      - "127.0.0.1:30415:5173"
+    volumes: !override
+      - ./data:/app/data
+      - ./ha:/app/ha
+    networks: [panel]
+    environment:
+      REFRACT_HA_CONTROL_DIR: /app/ha
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the existing PostgreSQL 19 instance}
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL to the existing Redis URL, including /2}
+  postgres:
+    profiles: [bundled]
+  redis:
+    profiles: [bundled]
+
+networks:
+  panel:
+    external: true
+    name: 1panel-network

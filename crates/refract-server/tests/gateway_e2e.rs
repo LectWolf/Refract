@@ -388,6 +388,12 @@ async fn image_content_safety_rejection_keeps_channel_available() {
                 "error": {"message": "The provider rejected this request.", "code": "content_policy_violation"}
             })));
         }
+        if body["prompt"] == "wrapped rejection fixture" {
+            return (StatusCode::BAD_GATEWAY, Json(json!({"error": {
+                "message": "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://upstream.example.invalid/private",
+                "type": "upstream_error"
+            }})));
+        }
         (StatusCode::OK, Json(json!({"data": [{"b64_json": "aW1hZ2U="}]})))
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -411,6 +417,9 @@ async fn image_content_safety_rejection_keeps_channel_available() {
             "temp_unschedulable_rules": [{
                 "error_code": 403, "keywords": [], "duration_minutes": 5,
                 "description": "Generic 403 cooldown"
+            }, {
+                "error_code": 502, "keywords": [], "duration_minutes": 5,
+                "description": "Generic 502 cooldown"
             }]
         })),
     ] {
@@ -425,6 +434,7 @@ async fn image_content_safety_rejection_keeps_channel_available() {
     for (prompt, status) in [
         ("rejected fixture", StatusCode::FORBIDDEN),
         ("coded rejection fixture", StatusCode::FORBIDDEN),
+        ("wrapped rejection fixture", StatusCode::BAD_REQUEST),
         ("A blue circle", StatusCode::OK),
     ] {
         let response = app.clone().oneshot(
@@ -435,12 +445,17 @@ async fn image_content_safety_rejection_keeps_channel_available() {
                 .unwrap(),
         ).await.unwrap();
         assert_eq!(response.status(), status, "{}", read_body_string(response).await);
+        if prompt == "wrapped rejection fixture" {
+            let body = read_body_string(response).await;
+            assert!(body.contains("content_policy_violation"));
+            assert!(!body.contains("upstream.example.invalid"));
+        }
         let guard = state.records.read().await;
         let account = &guard.accounts[ACCOUNT];
         assert!(account.temp_unschedulable_until.is_none());
         assert!(account.openai_403_strikes.is_empty());
         assert!(matches!(state.router.get_account(ACCOUNT).unwrap().health, AccountHealth::Healthy));
-        if status == StatusCode::FORBIDDEN {
+        if status.is_client_error() {
             assert!(!guard.channel_stats.contains_key(ACCOUNT));
         }
     }

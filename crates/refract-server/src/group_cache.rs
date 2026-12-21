@@ -135,7 +135,9 @@ async fn refresh(state: &AppState, history: TimeDelta, min_hit_pct: u8) -> Resul
         if let Some(pg) = &state.pg {
             let value = serde_json::to_value(&snapshots)
                 .map_err(|error| CanonicalError::codec(error.to_string()))?;
-            pg.save_runtime_state_json(STATE_KEY, &value).await?;
+            if state.node_control.can_persist() {
+                pg.save_runtime_state_json(STATE_KEY, &value).await?;
+            }
         }
         *state.group_picker_cache.write().await = snapshots;
     }
@@ -150,6 +152,7 @@ pub(crate) fn spawn_refresh(state: AppState) {
         let mut last_min_hit_pct = None;
         loop {
             ticker.tick().await;
+            if state.node_control.paused() || state.node_control.draining() { continue; }
             if !initialized && let Some(pg) = &state.pg {
                 match pg.load_runtime_state_json(STATE_KEY).await {
                     Ok(Some(value)) => match serde_json::from_value(value) {

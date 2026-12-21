@@ -1,7 +1,7 @@
 services:
   postgres:
-    image: postgres:18-alpine
-    container_name: refract-local-pg18
+    image: postgres:19-alpine
+    container_name: refract-local-pg19
     environment:
       POSTGRES_USER: refract
       POSTGRES_PASSWORD: refract_local_password
@@ -9,7 +9,7 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
-      - refract_pg18_data:/var/lib/postgresql/data
+      - refract_pg19_data:/var/lib/postgresql
 
   redis:
     image: redis:8-alpine
@@ -18,4 +18,4 @@ services:
       - "127.0.0.1:6380:6379"
 
 volumes:
-  refract_pg18_data:
+  refract_pg19_data:

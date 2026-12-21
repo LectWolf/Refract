@@ -16,7 +16,9 @@ import {
   Search,
   Shield,
   Trash2,
+  Wallet,
 } from 'lucide-react';
+import { UserReserveDialog } from '../components/UserReserveDialog';
 import { PlatformIcon } from '../components/PlatformIcon';
 import { Checkbox } from '../components/ui/Checkbox';
 import { Dialog } from '../components/ui/Dialog';
@@ -34,7 +36,8 @@ import {
   updateTenant,
 } from '../lib/api';
 import { cnyToNano, formatCnyShort } from '../lib/format';
-import type { BalanceLedgerEntry, GroupConfig, TenantRecord } from '../lib/types';
+import { TenantLedgerDialog } from '../components/TenantLedgerDialog';
+import type { GroupConfig, TenantRecord } from '../lib/types';
 import { FormInput } from '../components/ui/FormField';
 
 interface ToastAction {
@@ -107,6 +110,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
   const [roleFilter, setRoleFilter] = useState<'all' | 'admin' | 'user'>('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  const [reserveOpen, setReserveOpen] = useState(false);
 
   // Create User Dialog
   const [createOpen, setCreateOpen] = useState(false);
@@ -165,7 +169,6 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
       active: boolean;
     }[]
   >([]);
-  const [detailLedger, setDetailLedger] = useState<BalanceLedgerEntry[]>([]);
 
   // Inline two-click Delete Confirm
   const [pendingDeleteUserId, setPendingDeleteUserId] = useState<string | null>(null);
@@ -438,20 +441,6 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     }
   }
 
-  async function openUserLedgerModal(u: TenantRecord) {
-    setLedgerTarget(u);
-    setDetailLoading(true);
-    setDetailLedger([]);
-    try {
-      const res = await getTenantDetail(u.id);
-      setDetailLedger(res.recharge_records ?? []);
-    } catch (e) {
-      onNotify(normalizeErrorMessage((e as Error).message), 'error');
-    } finally {
-      setDetailLoading(false);
-    }
-  }
-
   function performDeleteUser(victim: TenantRecord) {
     scheduleDeletion({
       keys: [`user:${victim.id}`], label: `用户「${victim.username}」`,
@@ -476,7 +465,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
       {/* Top Toolbar matching Figure 1 */}
       <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 sm:p-5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative w-64 sm:w-72">
+          <div className="relative w-64 max-w-full sm:w-72">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
             <FormInput
               value={query}
@@ -512,15 +501,16 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          className="btn-primary h-9 px-3.5 text-xs"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          创建用户
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => setReserveOpen(true)} className="btn-secondary h-9 px-3.5 text-xs">
+            <Wallet className="h-3.5 w-3.5" />余额与成本
+          </button>
+          <button type="button" onClick={() => setCreateOpen(true)} className="btn-primary h-9 px-3.5 text-xs">
+            <Plus className="h-3.5 w-3.5" />创建用户
+          </button>
+        </div>
       </div>
+      <UserReserveDialog open={reserveOpen} onClose={() => setReserveOpen(false)} />
 
       {/* Main Users Table (Figure 1 layout) */}
       <div className="surface-card overflow-hidden rounded-2xl">
@@ -850,7 +840,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
               onClick={() => {
                 const u = moreMenu.user;
                 setMoreMenu(null);
-                void openUserLedgerModal(u);
+                setLedgerTarget(u);
               }}
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/8"
             >
@@ -1401,67 +1391,10 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         )}
       </Dialog>
 
-      {/* User Recharge Records Modal */}
-      <Dialog
-        open={Boolean(ledgerTarget)}
-        onClose={() => setLedgerTarget(null)}
-        title={ledgerTarget ? `充值记录 · ${ledgerTarget.email || ledgerTarget.username}` : '充值记录'}
-        maxWidthClass="max-w-2xl"
-      >
-        {detailLoading ? (
-          <div className="py-10 text-center text-xs text-neutral-400">加载充值流水...</div>
-        ) : detailLedger.length === 0 ? (
-          <div className="py-10 text-center text-xs text-neutral-400">暂无充值或退款记录</div>
-        ) : (
-          <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
-            {detailLedger.map((item) => {
-              const isPositive = item.delta_nano_cny >= 0;
-              const kindLabel = {
-                payment: '在线支付',
-                redeem: '卡密兑换',
-                refund: '余额退款',
-                aff_transfer: '返利转入',
-              }[item.kind] ?? '人工调整';
-              return (
-                <div
-                  key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-neutral-200/80 px-3.5 py-2.5 text-xs dark:border-white/8"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          item.kind === 'refund'
-                            ? 'bg-amber-500/12 text-amber-600 dark:text-amber-300'
-                            : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300'
-                        }`}
-                      >
-                        {kindLabel}
-                      </span>
-                      <span className="font-medium text-neutral-800 dark:text-neutral-100">
-                        {item.reason}
-                      </span>
-                    </div>
-                    <div className="font-mono-num mt-1 text-[10px] text-neutral-400">
-                      {new Date(item.created_at).toLocaleString()} · 变更后余额{' '}
-                      {formatCnyShort(item.balance_after_nano_cny)}
-                    </div>
-                  </div>
-                  <span
-                    className={`font-mono-num text-sm font-bold ${
-                      isPositive
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                    }`}
-                  >
-                    {isPositive ? `+${formatCnyShort(item.delta_nano_cny)}` : formatCnyShort(item.delta_nano_cny)}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Dialog>
+      {ledgerTarget && (
+        <TenantLedgerDialog key={ledgerTarget.id} tenantId={ledgerTarget.id}
+          username={ledgerTarget.username} email={ledgerTarget.email} onClose={() => setLedgerTarget(null)} />
+      )}
     </div>
   );
 }

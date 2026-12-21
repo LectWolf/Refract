@@ -70,16 +70,18 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(state.clone()))
     .await
     .expect("server exited with error");
 
+    state.drain_active_generations().await;
+    state.creds.shutdown_refreshes().await;
     state.shutdown_ledger().await;
     state.flush_model_protocol_observations().await;
     state.flush_proxy_traffic().await;
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(state: AppState) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -92,5 +94,6 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await.expect("listen for Ctrl-C");
 
+    state.begin_shutdown();
     info!("Shutting down Refract gateway, draining active HTTP requests");
 }

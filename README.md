@@ -7,7 +7,7 @@
 [![Version](https://img.shields.io/badge/version-v0.1.1.1-0ea5e9?style=flat-square)](https://github.com/LectWolf/Refract/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-f97316?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-19_%2B_Vite_6-3b82f6?style=flat-square&logo=react)](https://react.dev/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791?style=flat-square&logo=postgresql)](https://www.postgresql.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-19-336791?style=flat-square&logo=postgresql)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-8-dc2626?style=flat-square&logo=redis)](https://redis.io/)
 [![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Flectwolf%2Frefract-22c55e?style=flat-square&logo=docker)](https://github.com/LectWolf/Refract/pkgs/container/refract)
 [![License: MIT](https://img.shields.io/badge/License-MIT-a855f7?style=flat-square)](LICENSE)
@@ -107,10 +107,13 @@ docker compose up -d
 
 Once healthy, open `http://localhost:5173` and sign in with `REFRACT_DEFAULT_ADMIN_EMAIL` and the password set before the first boot.
 
-To upgrade an existing Docker Compose deployment:
+For application-only updates, keep the existing PostgreSQL major version and data mount. Follow [the storage migration guide](docs/ha-storage-migration.md) before moving an existing database to 19.
+
+To upgrade the application in an existing Docker Compose deployment:
 
 ```bash
-docker compose pull && docker compose up -d
+docker compose pull refract
+docker compose up -d --no-deps refract
 ```
 
 ### 2. Local Development (Zero-Dependency Mode)

@@ -45,7 +45,7 @@ pub struct RequestLogItem {
     pub created_at: DateTime<Utc>,
 }
 
-/// PostgreSQL 18 repository wrapper sized for lean memory footprint (default max 10 conns).
+/// PostgreSQL 19 repository wrapper sized for lean memory footprint (default max 10 conns).
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
@@ -62,6 +62,28 @@ pub struct GroupMonitorLog {
     pub upstream_message: Option<String>,
     pub cache_hit_rate: f64,
     pub ttft_ms: Option<i32>,
+}
+
+#[derive(FromRow)]
+pub struct AccountUsageLog {
+    pub id: Uuid,
+    pub request_at: DateTime<Utc>,
+    pub model: String,
+    pub status_code: i32,
+    pub cost_nano_cny: i64,
+    pub upstream_cost_nano_cny: i64,
+    pub uncached_input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub image_count: i32,
+    pub cache_hit_rate: f64,
+    pub ttft_ms: Option<i64>,
+    pub total_duration_ms: i64,
+    pub tps: f64,
+    pub error_kind: Option<String>,
+    pub upstream_status_code: Option<i32>,
+    pub upstream_message: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -100,6 +122,14 @@ pub struct OverviewTotals {
     pub fast_paths: i64,
     pub ir_paths: i64,
     pub errors: i64,
+}
+
+#[derive(Default, FromRow)]
+pub struct TenantReserveUsage {
+    pub cost_24h: i64,
+    pub cost_7d: i64,
+    pub active_7d: bool,
+    pub pending_a6_7d: i64,
 }
 
 macro_rules! request_event_columns {
@@ -239,6 +269,30 @@ pub(crate) async fn decode_request_events(
 }
 
 impl PgStore {
+    pub async fn visit_account_usage_logs(
+        &self,
+        account_id: Uuid,
+        tenant_id: Option<Uuid>,
+        mut visit: impl FnMut(AccountUsageLog),
+    ) -> Result<(), CanonicalError> {
+        use crate::usage_report::EVENT_TIME;
+        let query = format!(
+            "SELECT id, {EVENT_TIME} AS request_at, model, status_code, cost_nano_cny,
+                    upstream_cost_nano_cny, uncached_input_tokens, cache_read_tokens,
+                    cache_write_5m_tokens + cache_write_1h_tokens AS cache_write_tokens,
+                    output_tokens, image_count, cache_hit_rate, ttft_ms::bigint,
+                    total_duration_ms::bigint, tps, error_kind, upstream_status_code,
+                    COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message
+             FROM request_logs WHERE account_id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)"
+        );
+        let mut rows = sqlx::query_as::<_, AccountUsageLog>(&query)
+            .bind(account_id).bind(tenant_id).fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(pg_err)? {
+            visit(row);
+        }
+        Ok(())
+    }
+
     pub async fn reward_usage_totals(
         &self,
         keys: &[Uuid],
@@ -269,6 +323,31 @@ impl PgStore {
             AND account_id IS NOT NULL AND NOT is_self_account LIMIT $3
         ) AS eligible")
             .bind(tenant).bind(start).bind(i64::from(limit)).fetch_one(self.pool()).await.map_err(pg_err)
+    }
+
+    pub async fn tenant_reserve_usage(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(Uuid, TenantReserveUsage)>, CanonicalError> {
+        let rows: Vec<(Uuid, i64, i64, bool, i64)> = sqlx::query_as(
+            "SELECT tenant_id,
+                    coalesce(sum(upstream_cost_nano_cny) FILTER (WHERE created_at >= $2), 0)::bigint,
+                    coalesce(sum(upstream_cost_nano_cny), 0)::bigint,
+                    bool_or(status_code >= 200 AND status_code < 300 AND error_kind IS NULL),
+                    count(*) FILTER (WHERE a6_cost_pending)
+             FROM request_logs
+             WHERE created_at >= $1 AND created_at < $3 AND error_kind IS DISTINCT FROM 'RouteFailover'
+             GROUP BY tenant_id",
+        )
+        .bind(now - Duration::days(7))
+        .bind(now - Duration::days(1))
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Ok(rows.into_iter().map(|(id, cost_24h, cost_7d, active_7d, pending_a6_7d)| {
+            (id, TenantReserveUsage { cost_24h, cost_7d, active_7d, pending_a6_7d })
+        }).collect())
     }
 
     pub async fn overview_totals(
@@ -478,6 +557,55 @@ impl PgStore {
         .await
         .map_err(pg_err)?;
         Ok(())
+    }
+
+    pub async fn load_runtime_account_credential(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<serde_json::Value>, CanonicalError> {
+        sqlx::query_scalar(
+            "SELECT payload->'account_credentials'->$1::text FROM refract_runtime_state
+             WHERE state_key = 'runtime_v1' AND payload->'accounts' ? $1::text
+               AND payload->'account_credentials' ? $1::text",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(pg_err)
+    }
+
+    pub async fn replace_runtime_codex_credential(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        refresh_token: &str,
+        credential: &serde_json::Value,
+    ) -> Result<bool, CanonicalError> {
+        let mut tx = self.pool.begin().await.map_err(pg_err)?;
+        // Let PostgreSQL cancel a blocked write before returning control to the
+        // snapshot writer. A client-side timeout alone leaves the write in flight.
+        sqlx::query("SET LOCAL statement_timeout = '4s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_err)?;
+        let result = sqlx::query(
+            "UPDATE refract_runtime_state
+             SET payload = jsonb_set(payload, ARRAY['account_credentials', $1::text], $4, false),
+                 updated_at = now()
+             WHERE state_key = 'runtime_v1' AND payload->'accounts' ? $1::text
+               AND payload #>> ARRAY['account_credentials', $1::text, 'provider'] = 'chat_gpt_codex'
+               AND payload #>> ARRAY['account_credentials', $1::text, 'state', 'access_token'] = $2
+               AND payload #>> ARRAY['account_credentials', $1::text, 'state', 'refresh_token'] = $3",
+        )
+        .bind(account_id)
+        .bind(access_token)
+        .bind(refresh_token)
+        .bind(credential)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_err)?;
+        tx.commit().await.map_err(pg_err)?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn load_recent_request_logs(
@@ -881,7 +1009,7 @@ impl PgStore {
     }
 }
 
-/// PostgreSQL 18 batched ledger sink writing logs, aggregating tenant debits, and idempotent ledger rows.
+/// PostgreSQL 19 batched ledger sink writing logs, aggregating tenant debits, and idempotent ledger rows.
 pub struct PgLedgerSink {
     store: PgStore,
 }

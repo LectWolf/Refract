@@ -2013,6 +2013,7 @@ fn is_content_policy_error(text: &str) -> bool {
         "content safety review",
         "content_safety",
         "content_filter",
+        "flagged as potentially violating our usage policy",
         "safety policy",
         "safety_violation",
         "image_safety",
@@ -2236,7 +2237,10 @@ pub(crate) fn upstream_client_error(error: &CanonicalError) -> CanonicalError {
             visible.http_status = 400;
             visible.upstream_code = Some("context_length_exceeded".into());
         } else if category == Some("content_policy") && visible.http_status >= 500 {
+            visible.kind = ErrorKind::BadRequest;
             visible.http_status = 400;
+            visible.upstream_code.get_or_insert_with(|| "content_policy_violation".into());
+            visible.upstream_type = Some("invalid_request_error".into());
         }
         if visible.http_status == 400 && visible.upstream_type.is_none() {
             visible.upstream_type = Some("invalid_request_error".into());
@@ -2351,7 +2355,7 @@ pub(crate) fn user_error_original(event: &RequestChargeEvent) -> Option<Value> {
     let parameter_error = message.to_ascii_lowercase().starts_with("unsupported value:");
     let actionable = ((matches!(status, 400 | 413 | 422)
         && (parameter_error || matches!(category, "invalid_request" | "context_limit")))
-        || (matches!(status, 400 | 403 | 422) && category == "content_policy"))
+        || ((matches!(status, 400 | 403 | 422) || status >= 500) && category == "content_policy"))
         && kind != Some(UPSTREAM_ACCOUNT_ERROR_KIND)
         && !is_upstream_account_error(&CanonicalError::bad_request(message))
         && !is_upstream_overload_response(status, message);

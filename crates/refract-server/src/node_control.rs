@@ -21,6 +21,7 @@ struct ControlState {
     settings: NodeSettings,
     authority: Option<Authority>,
     resume: Option<ResumeRequest>,
+    stopping: bool,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -61,7 +62,7 @@ impl ControlState {
             .authority
             .as_ref()
             .filter(|value| value.expires_at > now);
-        let resumed = self.resume.is_some_and(|request| {
+        let resumed = resume.is_some_and(|request| {
             authority.is_some_and(|value| value.resumed_request_id == Some(request.id))
         });
         let reason = match authority {
@@ -94,6 +95,7 @@ impl NodeControl {
                     settings: read_json(&dir.join("settings.json")).unwrap_or_default(),
                     authority: read_json(&dir.join("authority.json")),
                     resume: read_json(&dir.join("resume-request.json")),
+                    stopping: false,
                 }),
             })
         }))
@@ -136,6 +138,19 @@ impl NodeControl {
         )
     }
 
+    pub(crate) fn begin_shutdown(&self) {
+        if let Some(control) = self.0.as_ref() {
+            control.state.write().expect("node control lock").stopping = true;
+        }
+    }
+
+    pub(crate) fn draining(&self) -> bool {
+        self.0.as_ref().is_some_and(|control| {
+            let state = control.state.read().expect("node control lock");
+            state.stopping
+        })
+    }
+
     pub(crate) fn paused(&self) -> bool {
         self.status().paused
     }
@@ -148,7 +163,7 @@ impl NodeControl {
                 .expect("node control lock")
                 .authority
                 .as_ref()
-                .is_some_and(|value| value.can_write && value.expires_at > Utc::now())
+                .is_some_and(|value| value.origin_local && value.can_write && value.expires_at > Utc::now())
         })
     }
 
@@ -213,6 +228,11 @@ mod tests {
             ..Default::default()
         };
         assert!(state.status(now).paused);
+        let request = ResumeRequest { id: Uuid::now_v7(), expires_at: now + TimeDelta::seconds(2) };
+        state.resume = Some(request);
+        state.authority.as_mut().unwrap().resumed_request_id = Some(request.id);
+        assert!(!state.status(now).paused);
+        assert!(state.status(now + TimeDelta::seconds(3)).paused);
         state.settings.allow_without_standby = true;
         assert!(!state.status(now).paused);
         state.authority.as_mut().unwrap().origin_local = false;

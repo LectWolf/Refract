@@ -1,3 +1,4 @@
+import { commissionSource } from '../components/LedgerBadge';
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   Activity,
@@ -3406,7 +3407,7 @@ export function SettingsPage({
                             </td>
                             <td data-mobile-label="来源" className="px-4 py-3">
                               <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
-                                {c.source_kind === 'redeem' ? '兑换码充值' : '账户充值'}
+                                {commissionSource(c.source_kind)}
                               </span>
                             </td>
                             <td data-mobile-label="充值金额" className="font-mono-num px-4 py-3 text-right text-neutral-600 dark:text-neutral-300">

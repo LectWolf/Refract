@@ -7,7 +7,7 @@ import type { OAuthTokenExchangeResult } from '../lib/api';
 import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
-import { accountBlockTimes, accountFailureLabel, useAccountStatusClock } from '../lib/accountStatus';
+import { accountBlockTimes, accountFailureLabel, oauthAccountIssue, useAccountStatusClock } from '../lib/accountStatus';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
@@ -399,10 +399,14 @@ function channelStatus(row: AccountWithHealth, now: number): {
   until?: string | null;
 } {
   const [temporary, rateLimit, overloaded, cooldown] = accountBlockTimes(row);
+  const oauthIssue = oauthAccountIssue(row, now);
   const active = (until: string | null | undefined, reported?: boolean) =>
     until ? Date.parse(until) > now : reported === true;
   if (row.account.enabled === false || row.health.status === 'disabled') {
-    return { kind: 'disabled', label: '已停用', reason: undefined };
+    return { kind: 'disabled', label: '已停用', reason: oauthIssue?.reason };
+  }
+  if (oauthIssue) {
+    return { kind: 'auth_expired', label: oauthIssue.label, reason: oauthIssue.reason };
   }
   if (row.health.status === 'auth_expired') {
     return { kind: 'auth_expired', label: accountFailureLabel(row.health.reason), reason: row.health.reason };
@@ -440,23 +444,33 @@ function channelRecoveryTime(until: string) {
   });
 }
 
-function ChannelSchedulingStatus({ row, now, clearing, onRecover }: {
+function ChannelSchedulingStatus({ row, now, clearing, refreshingOAuth, onRecover, onRefreshOAuth, onReauthorize }: {
   row: AccountWithHealth;
   now: number;
   clearing: boolean;
+  refreshingOAuth: boolean;
   onRecover: () => void;
+  onRefreshOAuth: () => void;
+  onReauthorize: () => void;
 }) {
   const status = channelStatus(row, now);
   const modelLimits = Object.entries(row.account.model_rate_limits ?? {})
     .filter(([, until]) => Date.parse(until) > now);
   const recoverable = status.kind !== 'disabled' && (status.kind !== 'healthy' || modelLimits.length > 0 || Boolean(row.account.fingerprint_monitor?.paused_model));
+  const oauthIssue = status.kind === 'auth_expired' ? oauthAccountIssue(row, now) : null;
 
   return (
     <div className="min-w-0 space-y-1 whitespace-normal [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${channelStatusClasses[status.kind]}`}>{status.label}</span>
         {row.account.pool_mode && <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">池模式</span>}
-        {recoverable && <AccountRecoveryButton busy={clearing} onRecover={onRecover} />}
+        {oauthIssue?.requiresReauthorization ? (
+          <button type="button" onClick={onReauthorize} className="btn-secondary h-6 px-2 text-[10px]">重新授权</button>
+        ) : oauthIssue ? (
+          <button type="button" disabled={refreshingOAuth} onClick={onRefreshOAuth} className="btn-secondary h-6 px-2 text-[10px]">
+            {refreshingOAuth ? '刷新中' : '刷新令牌'}
+          </button>
+        ) : recoverable && <AccountRecoveryButton busy={clearing} onRecover={onRecover} />}
       </div>
       {(status.reason || status.until) && (
         <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-neutral-600 dark:text-neutral-300">
@@ -2226,7 +2240,8 @@ export function ChannelsPage({
                             onChange={() => handleToggleEnabled(acc)}
                           />
                           <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === acc.id}
-                            onRecover={() => void handleClearStatus(acc.id)} />
+                            refreshingOAuth={pendingOAuthIds.includes(acc.id)} onRecover={() => void handleClearStatus(acc.id)}
+                            onRefreshOAuth={() => void runOAuthAction(row, true)} onReauthorize={() => openEditModal(row, true)} />
                         </div>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right align-middle">
@@ -2319,7 +2334,8 @@ export function ChannelsPage({
                     {boundGroups.length === 0 && <span className="text-neutral-500">未分组</span>}
                   </div>
                   <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === acc.id}
-                    onRecover={() => void handleClearStatus(acc.id)} />
+                    refreshingOAuth={pendingOAuthIds.includes(acc.id)} onRecover={() => void handleClearStatus(acc.id)}
+                    onRefreshOAuth={() => void runOAuthAction(row, true)} onReauthorize={() => openEditModal(row, true)} />
                   <button type="button" onClick={() => openProxyModal(acc)}
                     className="flex max-w-full items-start gap-1 text-left text-[10px] text-neutral-500 dark:text-neutral-400">
                     <Globe className="mt-0.5 h-3 w-3 shrink-0" />
@@ -4535,6 +4551,7 @@ export function ChannelsPage({
                   ) : detailStats ? (
                     (() => {
                       const win = detailStats.windows[detailStatsWindow];
+                      const topModels = detailStats.top_models_by_window?.[detailStatsWindow] ?? detailStats.top_models;
                       return (
                         <div className="space-y-3">
                           <div className="grid gap-2.5 sm:grid-cols-4">
@@ -4582,10 +4599,10 @@ export function ChannelsPage({
                             </div>
                           </div>
 
-                          {detailStats.top_models.length > 0 && (
+                          {topModels.length > 0 && (
                             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                               <span className="text-neutral-400">热门模型：</span>
-                              {detailStats.top_models.map((tm) => (
+                              {topModels.map((tm) => (
                                 <span
                                   key={tm.model}
                                   className="font-mono-num inline-flex items-center gap-1 rounded-md border border-neutral-200/80 bg-neutral-50 px-2 py-0.5 dark:border-white/10 dark:bg-white/5"

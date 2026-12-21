@@ -16,12 +16,12 @@ RUN apt-get update \
     && printf '%s\n' 'create_main_cluster = false' >/etc/postgresql-common/createcluster.conf \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        postgresql-18 postgresql-18-auto-failover pg-auto-failover-cli \
+        postgresql-19 postgresql-19-auto-failover pg-auto-failover-cli \
     && install -d -o postgres -g postgres /var/lib/refract-ha \
     && rm -rf /var/lib/apt/lists/*
 
 ENV HOME=/var/lib/refract-ha \
-    PATH=/usr/lib/postgresql/18/bin:$PATH \
+    PATH=/usr/lib/postgresql/19/bin:$PATH \
     XDG_CONFIG_HOME=/var/lib/refract-ha/config \
     XDG_DATA_HOME=/var/lib/refract-ha/data \
     XDG_RUNTIME_DIR=/var/lib/refract-ha/run \

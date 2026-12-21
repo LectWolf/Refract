@@ -5,7 +5,7 @@ import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
 import type { OAuthTokenExchangeResult } from '../lib/api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
-import { accountFailureLabel, useAccountStatusClock } from '../lib/accountStatus';
+import { accountFailureLabel, oauthAccountIssue, useAccountStatusClock } from '../lib/accountStatus';
 import type { ToastAction } from '../components/ui/Toast';
 import {
   Activity,
@@ -632,8 +632,10 @@ export function MyAccountsPage({ onNotify }: Props) {
             const rateLimited = activeUntil(acc.rate_limit_reset_at);
             const overloaded = activeUntil(acc.overload_until);
             const modelLimits = Object.entries(acc.model_rate_limits ?? {}).filter(([, until]) => activeUntil(until));
+            const oauthIssue = oauthAccountIssue(entry, Math.max(now, statusNow));
             const recoverable = enabledFlag && Boolean(acc.auth_error || temporary || rateLimited || overloaded || modelLimits.length || acc.fingerprint_monitor?.paused_model);
             const accountStatus = !enabledFlag ? '已停用'
+              : oauthIssue ? oauthIssue.label
               : acc.auth_error ? accountFailureLabel(acc.auth_error)
               : temporary ? (acc.temp_unschedulable_reason?.includes('HTTP 402') ? accountFailureLabel(acc.temp_unschedulable_reason) : '临时不可用')
               : rateLimited ? '限流'
@@ -643,7 +645,7 @@ export function MyAccountsPage({ onNotify }: Props) {
             const resumeAt = temporary ? acc.temp_unschedulable_until
               : accountStatus === '限流' ? acc.rate_limit_reset_at
               : accountStatus === '过载' ? acc.overload_until : undefined;
-            const statusTip = acc.auth_error || [
+            const statusTip = oauthIssue?.reason || acc.auth_error || [
               temporary ? acc.temp_unschedulable_reason : undefined,
               resumeAt ? `预计恢复 ${new Date(resumeAt).toLocaleString()}` : undefined,
             ].filter(Boolean).join(' · ') || undefined;
@@ -688,11 +690,13 @@ export function MyAccountsPage({ onNotify }: Props) {
                   <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
                     <span title={statusTip} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${accountStatus === '正常'
                       ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                      : acc.auth_error ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                      : oauthIssue || acc.auth_error ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
                       : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'}`}>
                       {accountStatus}
                     </span>
-                    {recoverable && <AccountRecoveryButton busy={recoveringId === acc.id} onRecover={() => void handleRecover(acc.id)} />}
+                    {enabledFlag && oauthIssue?.requiresReauthorization ? (
+                      <button type="button" onClick={() => openEdit(entry)} className="btn-secondary h-6 px-2 text-[10px]">重新授权</button>
+                    ) : recoverable && !oauthIssue && <AccountRecoveryButton busy={recoveringId === acc.id} onRecover={() => void handleRecover(acc.id)} />}
                     <span className="rounded bg-cyan-500/12 px-2 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
                       {acc.credential_kind.startsWith('oauth') ? 'OAuth 授权' : 'API Key'}
                     </span>

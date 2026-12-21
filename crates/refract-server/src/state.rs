@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 use crate::config::ServerConfig;
 
+mod affiliate_repair;
+
 #[derive(Default)]
 struct AccountConcurrency {
     active: u32,
@@ -1488,9 +1490,23 @@ pub struct AffCommissionRecord {
     pub invitee_id: Uuid,
     pub invitee_username: String,
     pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_order_id: Option<Uuid>,
     pub recharge_nano_cny: i64,
     pub commission_nano_cny: i64,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AffiliateRepairReport {
+    pub applied: bool,
+    pub bindings_repaired: usize,
+    pub code_changes: usize,
+    pub payouts: usize,
+    pub commission_nano_cny: i64,
+    pub inviter_totals_nano_cny: BTreeMap<String, i64>,
+    pub review: BTreeMap<Uuid, String>,
+    pub rate_bps: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1787,14 +1803,35 @@ pub struct BalanceLedgerEntry {
     pub tenant_id: Uuid,
     pub delta_nano_cny: i64,
     pub balance_after_nano_cny: i64,
-    pub kind: String, // "recharge" | "refund" | "redeem"
+    pub kind: String,
     pub reason: String,
     pub ref_id: String,
     pub created_at: DateTime<Utc>,
 }
 
 impl BalanceLedgerEntry {
+    // Internal references are idempotency keys. Only return the public ledger ID for compensation.
+    pub(crate) fn display_entry(&self) -> Self {
+        let mut view = self.clone();
+        view.kind = self.display_kind().to_owned();
+        if view.kind == "compensation" {
+            view.reason = if self.reason.contains("缓存") || self.ref_id.contains("low-cache") {
+                "低缓存补偿"
+            } else {
+                "余额补偿"
+            }.into();
+            view.ref_id = self.id.to_string();
+        } else if view.reason == "admin_adjust" {
+            view.reason = "人工调整".into();
+        }
+        view
+    }
+
     pub(crate) fn display_kind(&self) -> &str {
+        if self.ref_id.starts_with("compensation:") {
+            return "compensation";
+        }
+
         if self.kind == "recharge"
             && self.delta_nano_cny > 0
             && (self.ref_id.starts_with("pay:") || self.ref_id.starts_with("alipay:"))
@@ -2115,6 +2152,23 @@ impl OAuthRefresher for AccountOAuthRefresher {
 }
 
 impl AppState {
+    // Upgraded WebSocket sessions and detached image jobs outlive Axum's HTTP drain.
+    // The container supervisor enforces the overall 30-second deadline.
+    pub async fn drain_active_generations(&self) {
+        if !self.node_control.draining() { return; }
+        loop {
+            let busy = !self.key_inflight.lock().expect("key inflight lock").is_empty();
+            if !busy && !self.records.read().await.studio_jobs.values().any(|job| job.status == "pending") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.node_control.begin_shutdown();
+    }
+
     pub fn start_node_control(&self) {
         self.node_control.spawn_refresh();
     }
@@ -2254,11 +2308,7 @@ impl AppState {
         let node_control = crate::node_control::NodeControl::new(cfg.node_control_dir.as_deref());
         let clients = Arc::new(HttpClientPool::new(cfg.mihomo.clone()));
         let runtime_records = Arc::new(RwLock::new(LocalRuntimeRecords::default()));
-        let creds = Arc::new(CredentialManager::new(Arc::new(AccountOAuthRefresher {
-            clients: clients.clone(),
-            records: runtime_records.clone(),
-        })));
-        let driver = Arc::new(UpstreamDriver::new(clients.clone(), creds.clone()));
+        let site_persist_lock = Arc::new(Mutex::new(()));
         let router = Arc::new(RouterEngine::default());
         let cache = Arc::new(HotCache::default());
         const RECENT_LOG_LIMIT: usize = 12_000;
@@ -2283,6 +2333,19 @@ impl AppState {
         } else {
             None
         };
+        let mut creds = CredentialManager::new(Arc::new(AccountOAuthRefresher {
+            clients: clients.clone(),
+            records: runtime_records.clone(),
+        }));
+        if let Some(pg) = &pg {
+            creds = creds.with_codex_refresh_store(Arc::new(crate::oauth_lock::PgCodexRefreshStore {
+                pg: pg.clone(),
+                snapshot_lock: site_persist_lock.clone(),
+                node_control: node_control.clone(),
+            }));
+        }
+        let creds = Arc::new(creds);
+        let driver = Arc::new(UpstreamDriver::new(clients.clone(), creds.clone()));
 
         let redis = if let Some(r_url) = &cfg.redis_url {
             Some(RedisCoordinator::connect(r_url).await?)
@@ -2551,7 +2614,7 @@ impl AppState {
             web_dir: cfg.web_dir.clone(),
             wechat: Arc::new(crate::wechat_payment::Runtime::new(site_state_path.as_deref())),
             site_state_path,
-            site_persist_lock: Arc::new(Mutex::new(())),
+            site_persist_lock,
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
@@ -2589,6 +2652,16 @@ impl AppState {
         let account_credentials = self.creds.snapshot_all().await;
         let pricing_rules = self.cache.pricing_snapshot().await.list_rules();
         let guard = self.records.read().await;
+        let blob = Self::site_snapshot(&guard, account_credentials, pricing_rules);
+        drop(guard);
+        self.save_site_snapshot(&blob).await
+    }
+
+    fn site_snapshot(
+        guard: &LocalRuntimeRecords,
+        account_credentials: HashMap<String, AccountCredential>,
+        pricing_rules: Vec<ModelPriceRule>,
+    ) -> SitePersistBlob {
         let tenant_aff = guard
             .tenants
             .iter()
@@ -2615,7 +2688,7 @@ impl AppState {
             .iter()
             .map(|(&tid, t)| (tid, t.password_hash.clone()))
             .collect();
-        let blob = SitePersistBlob {
+        SitePersistBlob {
             site_settings: guard.site_settings.clone(),
             announcements: guard.announcements.clone(),
             aff_invites: guard.aff_invites.clone(),
@@ -2645,15 +2718,19 @@ impl AppState {
             channel_stats: guard.channel_stats.clone(),
             log_retention_days: Some(guard.log_retention_days),
             error_passthrough_rules: guard.error_passthrough_rules.clone(),
-        };
-        drop(guard);
+        }
+    }
 
-        let pg_saved = if let Some(pg) = &self.pg {
-            match serde_json::to_value(&blob) {
-                Ok(value) => pg.save_runtime_state_json("runtime_v1", &value).await.is_ok(),
-                Err(_) => false,
+    async fn save_site_snapshot(&self, blob: &SitePersistBlob) -> bool {
+        if !self.node_control.can_persist() {
+            return false;
+        }
+        if let Some(pg) = &self.pg {
+            let Ok(value) = serde_json::to_value(blob) else { return false };
+            if pg.save_runtime_state_json("runtime_v1", &value).await.is_err() {
+                return false;
             }
-        } else { true };
+        }
         let file_saved = self.site_state_path.as_deref().is_none_or(|path| {
             if let Some(parent) = path.parent()
                 && std::fs::create_dir_all(parent).is_err() { return false; }
@@ -2664,7 +2741,7 @@ impl AppState {
             let temporary = path.with_extension("json.tmp");
             std::fs::write(&temporary, contents).is_ok() && std::fs::rename(&temporary, path).is_ok()
         });
-        if self.pg.is_some() { pg_saved } else { file_saved }
+        self.pg.is_some() || file_saved
     }
 
     pub fn try_acquire_account_conc(&self, account_id: &str, limit: Option<u32>) -> bool {
@@ -3804,6 +3881,10 @@ pub(crate) fn group_billing_model<'a>(
     }
 }
 
+fn commission_amount(amount: i64, rate_bps: u32) -> i64 {
+    ((i128::from(amount) * i128::from(rate_bps.min(10_000))) / 10_000) as i64
+}
+
 pub fn credit_aff_commission_if_applicable(
     records: &mut LocalRuntimeRecords,
     invitee_id: Uuid,
@@ -3827,7 +3908,7 @@ pub fn credit_aff_commission_if_applicable(
         return 0;
     }
     let rate_bps = records.site_settings.aff_rate_bps;
-    let raw_comm = ((i128::from(recharge_nano) * i128::from(rate_bps)) / 10_000) as i64;
+    let raw_comm = commission_amount(recharge_nano, rate_bps);
     if raw_comm <= 0 {
         return 0;
     }
@@ -3858,6 +3939,7 @@ pub fn credit_aff_commission_if_applicable(
         invitee_id,
         invitee_username: invitee_name,
         source_kind: source_kind.to_string(),
+        payment_order_id: None,
         recharge_nano_cny: recharge_nano,
         commission_nano_cny: granted,
         created_at: Utc::now(),

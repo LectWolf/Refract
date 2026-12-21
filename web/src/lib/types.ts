@@ -434,6 +434,7 @@ export interface AccountWithHealth {
   owner_tenant_id?: string | null;
   owner_username?: string | null;
   oauth_expires_at?: number | null;
+  oauth_has_refresh_token?: boolean | null;
   oauth_email?: string | null;
   managed_command_code_balance?: boolean;
   oauth_plan_type?: string | null;
@@ -485,6 +486,7 @@ export interface AccountUsageStats {
     tokens: number;
     cost_nano_cny: number;
   }[];
+  top_models_by_window?: Record<'24h' | '7d' | 'all', AccountUsageStats['top_models']>;
   recent_errors: {
     id: string;
     created_at: string;
@@ -571,10 +573,22 @@ export interface BalanceLedgerEntry {
   tenant_id: string;
   delta_nano_cny: number;
   balance_after_nano_cny: number;
-  kind: 'recharge' | 'refund' | 'redeem' | string;
+  kind: string;
   reason: string;
   ref_id: string;
   created_at: string;
+}
+
+export interface TenantReserveSummary {
+  as_of: string;
+  upstream_cost_24h_nano_cny: number;
+  upstream_cost_7d_nano_cny: number;
+  total_balance_nano_cny: number;
+  non_admin_balance_nano_cny: number;
+  active_user_balance_7d_nano_cny: number;
+  active_users_7d: number;
+  pending_a6_requests_7d: number;
+  request_log_retention_days: number | null;
 }
 
 export interface TenantRecord {
@@ -1476,16 +1490,9 @@ export interface VersionCheckResult {
   check_error?: string | null;
 }
 
-export interface UserBillingRecord {
-  id: string;
-  delta_nano_cny: number;
+export interface UserBillingRecord extends Omit<BalanceLedgerEntry, 'tenant_id'> {
   delta_cny: string;
-  balance_after_nano_cny: number;
   balance_after_cny: string;
-  kind: 'redeem' | 'recharge' | 'refund' | 'payment' | 'aff_transfer' | string;
-  reason: string;
-  ref_id: string;
-  created_at: string;
 }
 
 export interface UserPaymentInfo {
