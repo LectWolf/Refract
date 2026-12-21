@@ -252,11 +252,29 @@ fn missing_commissions(
             }
             let mut candidates = orders
                 .iter()
+                .copied()
                 .filter(|o| o.amount_nano_cny == c.recharge_nano_cny);
-            let Some(order) = candidates.next() else {
+            let Some(first) = candidates.next() else {
                 return Err("旧返利未能关联唯一订单");
             };
-            if candidates.next().is_some() || !legacy_matches.insert(order.id) {
+            let order = if candidates.next().is_none() {
+                first
+            } else {
+                // Legacy callbacks wrote the commission immediately after payment.
+                // Only disambiguate same-amount orders with a unique timestamp match.
+                let mut near = orders.iter().copied().filter(|o| {
+                    o.amount_nano_cny == c.recharge_nano_cny
+                        && o.paid_at.is_some_and(|paid| {
+                            (c.created_at - paid).abs() <= chrono::Duration::seconds(1)
+                        })
+                });
+                let matched = near.next().ok_or("同额订单需要复核")?;
+                if near.next().is_some() {
+                    return Err("同额订单需要复核");
+                }
+                matched
+            };
+            if !legacy_matches.insert(order.id) {
                 return Err("同额订单需要复核");
             }
             order.id
@@ -342,7 +360,7 @@ mod tests {
                 "id": Uuid::now_v7(), "out_trade_no": "test", "tenant_id": id,
                 "username": "user", "provider_id": "test", "provider_name": "test",
                 "provider_type": "test", "amount_nano_cny": 800, "amount_cny": "0.0000008",
-                "status": "paid", "notify_url": "", "created_at": time, "expires_at": time,
+                "status": "paid", "notify_url": "", "created_at": time, "paid_at": time, "expires_at": time,
             }))
             .unwrap(),
         );
@@ -403,6 +421,41 @@ mod tests {
             records.aff_commissions[1].payment_order_id,
             Some(records.payment_orders[0].id)
         );
+    }
+
+    #[tokio::test]
+    async fn equal_payments_match_by_time_and_partial_credits_are_topped_up() {
+        let (state, id, inviter) = fixture().await;
+        let mut records = state.records.write().await;
+        let first = records.payment_orders[0].clone();
+        let mut second = first.clone();
+        second.id = Uuid::now_v7();
+        second.out_trade_no = "second".into();
+        second.paid_at = Some(first.created_at + chrono::Duration::days(1));
+        records.payment_orders.push(second.clone());
+        let mut entry = records.balance_ledger[0].clone();
+        entry.id = Uuid::now_v7();
+        entry.ref_id = "pay:second".into();
+        records.balance_ledger.push(entry);
+        records.aff_commissions.push(AffCommissionRecord {
+            id: "original".into(),
+            inviter_id: inviter,
+            invitee_id: id,
+            invitee_username: "user".into(),
+            source_kind: "payment".into(),
+            payment_order_id: None,
+            recharge_nano_cny: 800,
+            commission_nano_cny: 100,
+            created_at: first.created_at + chrono::Duration::milliseconds(30),
+        });
+        let (plan, report) = repair_plan(&records).unwrap();
+        assert_eq!(report.payouts, 1);
+        assert_eq!(plan[0].payouts[0].payment_order_id, Some(second.id));
+        records.tenants.get_mut(&id).unwrap().invited_by = Some(inviter);
+        records.aff_commissions[0].commission_nano_cny = 50;
+        assert_eq!(repair_plan(&records).unwrap().1.commission_nano_cny, 150);
+        records.payment_orders[1].paid_at = first.paid_at;
+        assert!(repair_plan(&records).unwrap().1.review.contains_key(&id));
     }
 
     #[tokio::test]
