@@ -611,10 +611,32 @@ impl ProbeAttempt {
     }
 }
 
+fn transient_probe_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502..=504)
+}
+
 pub fn failed_protocol_probe(status: u16, reason: String) -> ProtocolProbeStatus {
+    if transient_probe_status(status) {
+        ProtocolProbeStatus::Inconclusive { reason }
+    } else {
+        ProtocolProbeStatus::Unsupported { reason }
+    }
+}
+
+/// Older saved probes used Unsupported for transport failures too. Only recognize
+/// errors produced by the probe itself, never arbitrary upstream message text.
+pub fn inconclusive_probe(status: &ProtocolProbeStatus) -> bool {
     match status {
-        408 | 500 | 502..=504 => ProtocolProbeStatus::Inconclusive { reason },
-        _ => ProtocolProbeStatus::Unsupported { reason },
+        ProtocolProbeStatus::Inconclusive { .. } => true,
+        ProtocolProbeStatus::Unsupported { reason } => {
+            reason.starts_with("request failed: ")
+                || matches!(reason.as_str(), "读取上游响应失败" | "上游未返回有效协议数据" | "验证超时")
+                || reason.strip_prefix("HTTP ")
+                    .and_then(|head| head.split([' ', ':']).next())
+                    .and_then(|code| code.parse().ok())
+                    .is_some_and(transient_probe_status)
+        }
+        _ => false,
     }
 }
 

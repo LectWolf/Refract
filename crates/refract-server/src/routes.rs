@@ -22073,6 +22073,21 @@ mod tests {
             Some((chat, ExecutionPath::IrPath)));
         assert_eq!(account.select_model_protocol(responses, &[], "provider-model"), direct);
         assert_eq!(account.select_model_protocol(responses, &[chat], "another-model"), direct);
+        account.protocol_probe_models.insert(responses, "legacy".into());
+        account.record_protocol("legacy", chat.id(), ProtocolProbeStatus::Supported, Default::default());
+        for (reason, expected) in [
+            ("request failed: error sending request for url (https://example.com)", Some((chat, ExecutionPath::IrPath))),
+            ("HTTP 502 Bad Gateway: upstream unavailable", Some((chat, ExecutionPath::IrPath))),
+            ("HTTP 400 Bad Request: invalid parameter", direct),
+            ("HTTP 429 Too Many Requests: request failed: rate limited", direct),
+        ] {
+            account.probe_results.insert(responses, ProtocolProbeStatus::Unsupported { reason: reason.into() });
+            assert_eq!(account.select_model_protocol(responses, &[chat], "legacy"), expected);
+            assert_eq!(account.select_model_protocol(responses, &[], "legacy"), direct);
+        }
+        account.probe_results.insert(responses, ProtocolProbeStatus::Unsupported { reason: "request failed: timeout".into() });
+        account.record_protocol("legacy", responses.id(), ProtocolProbeStatus::Supported, Default::default());
+        assert_eq!(account.select_model_protocol(responses, &[chat], "legacy"), direct);
     }
 
     #[tokio::test]

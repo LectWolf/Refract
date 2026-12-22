@@ -521,6 +521,17 @@ impl AccountAdminRecord {
             })
     }
 
+    fn responses_probe_inconclusive(&self, model: &str) -> bool {
+        let protocol = Protocol::OpenAiResponses;
+        // Model observations can also come from live traffic. Only the legacy
+        // manual probe snapshot may reinterpret an old Unsupported result.
+        if let Some(status) = self.model_protocol_checks.get(model).and_then(|checks| checks.get(protocol.id())) {
+            return matches!(status, ProtocolProbeStatus::Inconclusive { .. });
+        }
+        self.protocol_probe_models.get(&protocol).is_some_and(|tested| tested == model)
+            && self.probe_results.get(&protocol).is_some_and(refract_upstream::probe::inconclusive_probe)
+    }
+
     pub(crate) fn model_protocol_rejected(&self, model: &str, protocol: &str) -> bool {
         matches!(self.model_protocol_status(model, protocol),
             Some(ProtocolProbeStatus::Unsupported { reason }) if is_confirmed_protocol_rejection(reason))
@@ -556,7 +567,7 @@ impl AccountAdminRecord {
         // Only a manual probe can set this soft preference. Never route a real request
         // through an unverified alternative just because a probe timed out.
         if ingress == Protocol::OpenAiResponses
-            && matches!(status(ingress), Some(ProtocolProbeStatus::Inconclusive { .. }))
+            && self.responses_probe_inconclusive(upstream_model)
             && fallback.contains(&Protocol::OpenAiChat)
             && convertible(Protocol::OpenAiChat)
             && matches!(status(Protocol::OpenAiChat), Some(ProtocolProbeStatus::Supported))
