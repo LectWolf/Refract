@@ -1,3 +1,5 @@
+import { useAffiliatePagination } from '../lib/useAffiliatePagination';
+import { Pagination } from '../components/ui/Pagination';
 import { commissionSource } from '../components/LedgerBadge';
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
@@ -443,6 +445,7 @@ export function SettingsPage({
   const [affLoading, setAffLoading] = useState(false);
   const [settingsAuditTab, setAffAuditTab] = useState<AffAuditTab>('invites');
   const affAuditTab = operationsView && !paymentView ? operationsView : settingsAuditTab;
+  const affRecords = useAffiliatePagination(affOverview, affAuditTab);
 
   // 8. Version & Updates
   const [versionInfo, setVersionInfo] = useState<VersionCheckResult | null>(null);
@@ -3231,7 +3234,7 @@ export function SettingsPage({
                     邀请返利 (AFF) 全局规则
                   </h3>
                   <p className="mt-0.5 text-xs text-neutral-400">
-                    开启后访问带 ?aff= 参数的链接将自动记录邀请人并在注册时生效
+                    好友通过邀请链接注册后，仅在线支付成功的充值订单计入返利。
                   </p>
                 </div>
                 <div className="flex items-center gap-3">
@@ -3265,7 +3268,7 @@ export function SettingsPage({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                    充值 / 兑换返利比例 (%)
+                    在线支付返利比例 (%)
                   </label>
                   <FormInput
                     type="number"
@@ -3353,7 +3356,7 @@ export function SettingsPage({
                           </td>
                         </tr>
                       ) : (
-                        (affOverview?.invites ?? []).map((inv) => (
+                        affRecords.invites.map((inv) => (
                           <tr key={inv.id}>
                             <td data-mobile-label="邀请人" className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
                               {inv.inviter_username || inv.inviter_id}
@@ -3397,7 +3400,7 @@ export function SettingsPage({
                           </td>
                         </tr>
                       ) : (
-                        (affOverview?.commissions ?? []).map((c) => (
+                        affRecords.commissions.map((c) => (
                           <tr key={c.id}>
                             <td data-mobile-label="受益邀请人" className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
                               {c.inviter_username || c.inviter_id}
@@ -3446,7 +3449,7 @@ export function SettingsPage({
                           </td>
                         </tr>
                       ) : (
-                        (affOverview?.transfers ?? []).map((t) => (
+                        affRecords.transfers.map((t) => (
                           <tr key={t.id}>
                             <td data-mobile-label="提取用户" data-mobile-wide className="px-5 py-3 font-medium text-neutral-900 dark:text-neutral-100">
                               {t.username || t.tenant_id}
@@ -3468,6 +3471,7 @@ export function SettingsPage({
                   </table>
                 </div>
               )}
+              <Pagination {...affRecords.pagination} />
             </div>
           </div>
         )}

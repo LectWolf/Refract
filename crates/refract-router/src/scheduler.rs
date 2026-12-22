@@ -141,6 +141,17 @@ impl RouterEngine {
             .and_then(|g| g.constraints.get(account_id).cloned())
     }
 
+    /// Replace one configuration snapshot without losing live load or sticky waiters.
+    pub fn replace_account_constraints(&self, id: &str, mut snapshot: AccountSchedulingConstraints) {
+        if let Ok(mut guard) = self.state.write() {
+            let current = guard.constraints.entry(id.to_owned()).or_default();
+            snapshot.active_inflight = current.active_inflight;
+            snapshot.sticky_waiting = current.sticky_waiting;
+            snapshot.last_used = current.last_used;
+            *current = snapshot;
+        }
+    }
+
     pub fn set_account_auth_error(&self, account_id: &str, auth_error: bool) {
         if let Ok(mut guard) = self.state.write() {
             guard.constraints.entry(account_id.to_string()).or_default().auth_error = auth_error;

@@ -7,7 +7,7 @@ import type { OAuthTokenExchangeResult } from '../lib/api';
 import { paginate } from '../lib/pagination';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteSelected, scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
-import { accountBlockTimes, accountFailureLabel, oauthAccountIssue, useAccountStatusClock } from '../lib/accountStatus';
+import { schedulingStatus, useAccountStatusClock } from '../lib/accountStatus';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
@@ -392,59 +392,7 @@ function typeCardIcon(authMode: AccountTypeSpec['authMode']) {
 }
 
 
-function channelStatus(row: AccountWithHealth, now: number): {
-  kind: AccountWithHealth['health']['status'];
-  label: string;
-  reason?: string | null;
-  until?: string | null;
-} {
-  const [temporary, rateLimit, overloaded, cooldown] = accountBlockTimes(row);
-  const oauthIssue = oauthAccountIssue(row, now);
-  const active = (until: string | null | undefined, reported?: boolean) =>
-    until ? Date.parse(until) > now : reported === true;
-  if (row.account.enabled === false || row.health.status === 'disabled') {
-    return { kind: 'disabled', label: '已停用', reason: oauthIssue?.reason };
-  }
-  if (oauthIssue) {
-    return { kind: 'auth_expired', label: oauthIssue.label, reason: oauthIssue.reason };
-  }
-  if (row.health.status === 'auth_expired') {
-    return { kind: 'auth_expired', label: accountFailureLabel(row.health.reason), reason: row.health.reason };
-  }
-  if (active(temporary, row.effective_temp_unschedulable)) {
-    const reason = row.temp_unschedulable_reason ?? row.account.temp_unschedulable_reason;
-    return { kind: 'cooldown', label: reason?.includes('HTTP 402') ? accountFailureLabel(reason) : '临时不可调度', reason, until: temporary };
-  }
-  if (active(overloaded, row.effective_overloaded)) {
-    return { kind: 'cooldown', label: '上游过载冷却中', until: overloaded };
-  }
-  if (active(rateLimit, row.effective_rate_limited)) {
-    return { kind: 'cooldown', label: '限流冷却', until: rateLimit };
-  }
-  if (row.health.status === 'cooldown' && active(cooldown, true)) {
-    return { kind: 'cooldown', label: '冷却中', reason: row.health.reason, until: cooldown };
-  }
-  if (row.health.status === 'probing_failback') {
-    return { kind: 'probing_failback', label: '等待恢复' };
-  }
-  return { kind: 'healthy', label: '在线' };
-}
-
-const channelStatusClasses = {
-  healthy: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-  cooldown: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
-  auth_expired: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
-  probing_failback: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
-  disabled: 'bg-neutral-500/12 text-neutral-500 dark:bg-white/10 dark:text-neutral-400',
-};
-
-function channelRecoveryTime(until: string) {
-  return new Date(until).toLocaleString('zh-CN', {
-    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-  });
-}
-
-function ChannelSchedulingStatus({ row, now, clearing, refreshingOAuth, onRecover, onRefreshOAuth, onReauthorize }: {
+function ChannelSchedulingStatus({ row, now, clearing, refreshingOAuth, onRecover, onRefreshOAuth, onReauthorize, onUsage, onBalance }: {
   row: AccountWithHealth;
   now: number;
   clearing: boolean;
@@ -452,39 +400,35 @@ function ChannelSchedulingStatus({ row, now, clearing, refreshingOAuth, onRecove
   onRecover: () => void;
   onRefreshOAuth: () => void;
   onReauthorize: () => void;
+  onUsage: () => void;
+  onBalance: () => void;
 }) {
-  const status = channelStatus(row, now);
-  const modelLimits = Object.entries(row.account.model_rate_limits ?? {})
-    .filter(([, until]) => Date.parse(until) > now);
-  const recoverable = status.kind !== 'disabled' && (status.kind !== 'healthy' || modelLimits.length > 0 || Boolean(row.account.fingerprint_monitor?.paused_model));
-  const oauthIssue = status.kind === 'auth_expired' ? oauthAccountIssue(row, now) : null;
-
+  const status = schedulingStatus(row, now);
+  const color = status.disabled ? 'bg-neutral-500/12 text-neutral-500 dark:text-neutral-400'
+    : status.hard ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+    : status.blocked || status.limited ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+    : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400';
   return (
-    <div className="min-w-0 space-y-1 whitespace-normal [overflow-wrap:anywhere]">
+    <div className="min-w-0 max-w-72 space-y-1 whitespace-normal wrap-anywhere">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${channelStatusClasses[status.kind]}`}>{status.label}</span>
+        <span className={'rounded-full px-2 py-0.5 text-[10px] font-semibold ' + color}>{status.label}</span>
         {row.account.pool_mode && <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">池模式</span>}
-        {oauthIssue?.requiresReauthorization ? (
+        {status.oauth?.requiresReauthorization ? (
           <button type="button" onClick={onReauthorize} className="btn-secondary h-6 px-2 text-[10px]">重新授权</button>
-        ) : oauthIssue ? (
+        ) : status.oauth && (
           <button type="button" disabled={refreshingOAuth} onClick={onRefreshOAuth} className="btn-secondary h-6 px-2 text-[10px]">
             {refreshingOAuth ? '刷新中' : '刷新令牌'}
           </button>
-        ) : recoverable && <AccountRecoveryButton busy={clearing} onRecover={onRecover} />}
+        )}
+        {status.canClear && <AccountRecoveryButton busy={clearing} onRecover={onRecover} />}
+        {status.queryUsage && <button type="button" disabled={refreshingOAuth} onClick={onUsage}
+          className="btn-secondary h-6 px-2 text-[10px]">复查额度</button>}
+        {status.queryBalance && <button type="button" onClick={onBalance}
+          className="btn-secondary h-6 px-2 text-[10px]">复查余额</button>}
       </div>
-      {(status.reason || status.until) && (
-        <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-neutral-600 dark:text-neutral-300">
-          {status.reason && <span>{status.reason}</span>}
-          {status.until && <time dateTime={status.until}>恢复时间 {channelRecoveryTime(status.until)}</time>}
-        </div>
-      )}
-      {modelLimits.length > 0 && (
-        <ul className="space-y-0.5 text-[10px] text-amber-700 dark:text-amber-300">
-          {modelLimits.map(([model, until]) => (
-            <li key={model}>模型 {model} 暂停至 <time dateTime={until}>{channelRecoveryTime(until)}</time></li>
-          ))}
-        </ul>
-      )}
+      {status.reasons.map((reason, index) => (
+        <div key={index} className="text-[11px] text-neutral-600 dark:text-neutral-300">{reason}</div>
+      ))}
     </div>
   );
 }
@@ -506,7 +450,7 @@ export function ChannelsPage({
   const [groupFilter, setGroupFilter] = useState(initialGroupFilter || 'all');
   const [assignmentTarget, setAssignmentTarget] = useState<AccountWithHealth | null>(null);
   const [ownerFilter, setOwnerFilter] = useState<'all' | 'platform' | 'self'>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'unhealthy'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'unhealthy' | 'blocked' | 'temporary' | 'limited'>('all');
 
   useEffect(() => {
     if (!initialGroupFilter) return;
@@ -875,7 +819,11 @@ export function ChannelsPage({
       const isEnabled = acc.enabled ?? true;
       if (statusFilter === 'enabled' && !isEnabled) return false;
       if (statusFilter === 'disabled' && isEnabled) return false;
-      if (statusFilter === 'unhealthy' && channelStatus(row, statusNow).kind === 'healthy') return false;
+      const status = schedulingStatus(row, statusNow);
+      if (statusFilter === 'unhealthy' && !status.blocked && !status.limited) return false;
+      if (statusFilter === 'blocked' && !status.blocked) return false;
+      if (statusFilter === 'temporary' && !status.temporaryBlock) return false;
+      if (statusFilter === 'limited' && !status.limited) return false;
       if (!q) return true;
       return (
         acc.name.toLowerCase().includes(q) ||
@@ -900,24 +848,18 @@ export function ChannelsPage({
     setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [accounts]);
 
-  const hasAccountUsage = accounts.some(
-    (a) =>
-      a.account.credential_kind?.startsWith('oauth') ||
-      a.account.account_type === 'oauth' ||
-      a.account.balance_probe?.template === 'command_code' ||
-      a.account.balance_probe?.template === 'open_design' ||
-      a.antigravity_usage,
-  );
   const pendingCommandCodeBalance = accounts.some((row) => row.managed_command_code_balance
     && row.account.enabled && !row.last_balance_checked_at);
 
   useEffect(() => {
-    if (!hasAccountUsage) return;
-    const id = window.setInterval(() => {
-      onRefresh();
-    }, pendingCommandCodeBalance ? 5_000 : 60_000);
-    return () => window.clearInterval(id);
-  }, [hasAccountUsage, onRefresh, pendingCommandCodeBalance]);
+    const refresh = () => { if (!document.hidden) onRefresh(); };
+    const timer = window.setInterval(refresh, pendingCommandCodeBalance ? 5_000 : 30_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [onRefresh, pendingCommandCodeBalance]);
 
   const parsedImportItems = useMemo(() => {
     if (!importText.trim()) return [];
@@ -1032,6 +974,7 @@ export function ChannelsPage({
   }
 
   function openEditModal(item: AccountWithHealth, reauthorize = false) {
+    setDetailAccId(null);
     const acc = item.account;
     const platKey = reauthorize ? 'openai' : resolvePlatformKey(acc.platform ?? 'custom');
     const spec = getPlatformSpec(platKey);
@@ -1817,6 +1760,24 @@ export function ChannelsPage({
     }
   }
 
+  async function refreshBalance(acc: AccountWithHealth['account']) {
+    try {
+      await probeAccountBalance(acc.id);
+      onNotify('渠道「' + acc.name + '」余额已刷新', 'success');
+      onRefresh();
+    } catch (error) {
+      onNotify(normalizeErrorMessage((error as Error).message), 'error');
+    }
+  }
+
+  function schedulingControl(row: AccountWithHealth) {
+    const { id } = row.account;
+    return <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === id}
+      refreshingOAuth={pendingOAuthIds.includes(id)} onRecover={() => void handleClearStatus(id)}
+      onRefreshOAuth={() => void runOAuthAction(row, true)} onReauthorize={() => openEditModal(row, true)}
+      onUsage={() => void runOAuthAction(row, false)} onBalance={() => void refreshBalance(row.account)} />;
+  }
+
   async function handleClearStatus(accId: string) {
     setClearingStatusId(accId);
     try {
@@ -1926,6 +1887,9 @@ export function ChannelsPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-secondary inline-flex h-9 items-center gap-1.5 px-3 text-xs" onClick={onRefresh}>
+            <RefreshCw className="h-3.5 w-3.5" />刷新状态
+          </button>
           <button
             type="button"
             onClick={() => setCostLedgerOpen(true)}
@@ -2014,7 +1978,10 @@ export function ChannelsPage({
               { value: 'all', label: '全部状态' },
               { value: 'enabled', label: '仅看启用' },
               { value: 'disabled', label: '已停用' },
-              { value: 'unhealthy', label: '健康异常' },
+              { value: 'blocked', label: '不可调度' },
+              { value: 'temporary', label: '临时不可调度' },
+              { value: 'limited', label: '部分模型暂停' },
+              { value: 'unhealthy', label: '全部异常' },
             ]}
           />
         </div>
@@ -2204,15 +2171,7 @@ export function ChannelsPage({
                           {acc.balance_probe && (
                             <button
                               type="button"
-                              onClick={async () => {
-                                try {
-                                  await probeAccountBalance(acc.id);
-                                  onNotify(`渠道「${acc.name}」余额已刷新`, 'success');
-                                  onRefresh();
-                                } catch (e) {
-                                  onNotify(normalizeErrorMessage((e as Error).message), 'error');
-                                }
-                              }}
+                              onClick={() => void refreshBalance(acc)}
                               className="rounded p-0.5 text-neutral-400 transition hover:bg-neutral-100 hover:text-emerald-600 dark:hover:bg-white/10"
                             >
                               <RefreshCw className="h-2.5 w-2.5" />
@@ -2239,9 +2198,7 @@ export function ChannelsPage({
                             checked={isEnabled}
                             onChange={() => handleToggleEnabled(acc)}
                           />
-                          <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === acc.id}
-                            refreshingOAuth={pendingOAuthIds.includes(acc.id)} onRecover={() => void handleClearStatus(acc.id)}
-                            onRefreshOAuth={() => void runOAuthAction(row, true)} onReauthorize={() => openEditModal(row, true)} />
+                          {schedulingControl(row)}
                         </div>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right align-middle">
@@ -2333,9 +2290,7 @@ export function ChannelsPage({
                     {boundGroups.map((group) => <ChannelGroupBadge key={group.id} group={group} />)}
                     {boundGroups.length === 0 && <span className="text-neutral-500">未分组</span>}
                   </div>
-                  <ChannelSchedulingStatus row={row} now={statusNow} clearing={clearingStatusId === acc.id}
-                    refreshingOAuth={pendingOAuthIds.includes(acc.id)} onRecover={() => void handleClearStatus(acc.id)}
-                    onRefreshOAuth={() => void runOAuthAction(row, true)} onReauthorize={() => openEditModal(row, true)} />
+                  {schedulingControl(row)}
                   <button type="button" onClick={() => openProxyModal(acc)}
                     className="flex max-w-full items-start gap-1 text-left text-[10px] text-neutral-500 dark:text-neutral-400">
                     <Globe className="mt-0.5 h-3 w-3 shrink-0" />
@@ -4174,7 +4129,6 @@ export function ChannelsPage({
         {detailItem &&
           (() => {
             const acc = detailItem.account;
-            const status = channelStatus(detailItem, statusNow);
             const conc = detailItem.active_concurrency ?? 0;
             const spec = getPlatformSpec(acc.platform || 'openai');
             const typeSpec = spec.accountTypes.find((t) => t.id === acc.account_type);
@@ -4263,8 +4217,7 @@ export function ChannelsPage({
                   <div>
                     <div className="text-[10px] text-neutral-400">当前状态</div>
                     <div className="mt-0.5 font-semibold text-neutral-900 dark:text-neutral-100">
-                      {status.label}
-                      {status.reason && <div className="mt-0.5 break-words font-normal text-neutral-500 dark:text-neutral-400">{status.reason}</div>}
+                      {schedulingControl(detailItem)}
                     </div>
                   </div>
                   <div>
@@ -4651,7 +4604,6 @@ export function ChannelsPage({
                     type="button"
                     onClick={() => {
                       const item = detailItem;
-                      setDetailAccId(null);
                       openEditModal(item);
                     }}
                     className="btn-secondary h-9 px-3.5 text-xs"

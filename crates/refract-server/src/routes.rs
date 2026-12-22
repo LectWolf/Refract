@@ -68,7 +68,7 @@ use crate::{
         PublicSiteSettings, RectifierSettings, RedeemCodeRecord, RiskControlSettings,
         StudioJobRecord, StudioJobRefImage, TempUnschedulableRule, TenantRecord,
         UpstreamProbeAccountResult, UpstreamProbeRuntimeStatus, UpstreamRateProbeSettings,
-        credit_aff_commission_if_applicable, generate_aff_code, hash_password,
+        credit_payment_commission, generate_aff_code, hash_password,
         is_email_domain_allowed, normalize_email_for_alias_dedup, resolve_group_channel_mapping,
         resolve_user_group_multiplier_bps, user_can_access_group,
     },
@@ -7031,7 +7031,6 @@ async fn user_redeem(
         ref_id: ref_id.clone(),
         created_at: chrono::Utc::now(),
     });
-    credit_aff_commission_if_applicable(&mut guard, snap.tenant_id, amount, "redeem");
     let site_for_mail = guard.site_settings.clone();
     drop(guard);
     if let Some(pg) = &state.pg {
@@ -7226,11 +7225,7 @@ async fn settle_payment_order(
                 ref_id: format!("pay:{out_trade_no}"),
                 created_at: now,
             });
-            if credit_aff_commission_if_applicable(&mut guard, tenant_id, amount_nano, "online_recharge") > 0
-                && let Some(commission) = guard.aff_commissions.last_mut()
-            {
-                commission.payment_order_id = Some(order_snapshot.id);
-            }
+            credit_payment_commission(&mut guard, &order_snapshot);
             if let Some(em) = t_email {
                 mail_info = Some((
                     guard.site_settings.clone(),
@@ -9143,20 +9138,19 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             json!({ "status": "auth_expired", "reason": reason })
         } else { match state.router.get_account(&acc.id).map(|s| s.health) {
             Some(AccountHealth::Healthy) => json!({ "status": "healthy" }),
-            Some(AccountHealth::Cooldown { until, failures, reason }) if until > now
-                && !crate::pipeline::is_model_unsupported_error(0, &reason) => json!({
+            Some(AccountHealth::Cooldown { until, failures, reason }) if until > now => json!({
                 "status": "cooldown",
                 "failures": failures,
                 "reason": reason,
                 "until": now_utc + (until - now),
             }),
             Some(AccountHealth::ProbingFailback {
-                attempt, reason, probe_error, ..
-            }) if !crate::pipeline::is_model_unsupported_error(0, &reason) => json!({
+                attempt, reason, next_probe_at, ..
+            }) => json!({
                 "status": "probing_failback",
+                "next_probe_at": now_utc + next_probe_at.saturating_duration_since(now),
                 "attempt": attempt,
-                "reason": reason,
-                "probe_error": probe_error
+                "reason": reason
             }),
             Some(AccountHealth::AuthExpired { reason, .. }) => json!({
                 "status": "auth_expired",
@@ -9208,6 +9202,7 @@ async fn admin_list_accounts(State(state): State<AppState>, headers: HeaderMap) 
             "overload_until": acc_view.overload_until,
             "last_balance_checked_at": acc.last_balance_checked_at,
             "last_balance_error": acc.last_balance_error,
+            "exhausted_provider_windows": exhausted_provider_windows(acc, now_utc),
             "managed_command_code_balance": acc.manages_command_code_balance(),
             "monthly_cost": guard.subscription_cost_plans.contains_key(&acc.id),
             "owner_tenant_id": acc.owner_tenant_id,
@@ -9240,7 +9235,17 @@ async fn admin_antigravity_usage(State(state): State<AppState>, headers: HeaderM
     }
 }
 
+fn exhausted_provider_windows(account: &AccountAdminRecord, now: DateTime<Utc>) -> Vec<Option<DateTime<Utc>>> {
+    let quota = crate::state::account_provider_quota(account);
+    if !quota.is_exhausted(now.timestamp()) { return Vec::new(); }
+    quota.windows.into_iter()
+        .filter(|(pct, reset)| pct.is_finite() && *pct >= 100.0 && reset.is_none_or(|t| t > now.timestamp()))
+        .map(|(_, reset)| reset.and_then(|t| DateTime::from_timestamp(t, 0)))
+        .collect()
+}
+
 fn clear_expired_account_blocks_for_view(account: &mut AccountAdminRecord, now: DateTime<Utc>) {
+    account.model_rate_limits.retain(|_, until| *until > now);
     account.temp_unschedulable_until = account.temp_unschedulable_until.filter(|until| *until > now);
     account.rate_limit_reset_at = account.rate_limit_reset_at.filter(|until| *until > now);
     account.overload_until = account.overload_until.filter(|until| *until > now);
@@ -10024,17 +10029,23 @@ async fn admin_batch_accounts(
             if let Some(mut slot) = state.router.get_account(id) {
                 slot.role = acc.role;
                 slot.priority = acc.priority;
-                slot.health = if acc.enabled {
-                    AccountHealth::Healthy
-                } else {
-                    AccountHealth::Disabled {
-                        reason: "已停用".to_string(),
-                    }
-                };
+                if !acc.enabled {
+                    slot.health = AccountHealth::Disabled { reason: "已停用".to_string() };
+                } else if matches!(slot.health, AccountHealth::Disabled { .. }) {
+                    slot.health = AccountHealth::Healthy;
+                }
                 state.router.upsert_account(slot);
+                state.sync_account_constraints_to_router(acc);
             }
             updated += 1;
         }
+    }
+    drop(guard);
+    if updated > 0 && !state.persist_site_state_checked().await {
+        return error_to_http_response(
+            &CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "渠道状态暂时无法保存，请重试"),
+            Protocol::OpenAiChat,
+        );
     }
     Json(json!({ "updated": updated })).into_response()
 }
@@ -13142,13 +13153,12 @@ async fn admin_set_account_balance_probe(
         }
     }
     rec.balance_probe = cfg;
-    let record = rec.clone();
-    drop(guard);
-    if record.owner_tenant_id.is_none() {
-        state.sync_account_constraints_to_router(&record);
+    if rec.owner_tenant_id.is_none() {
+        state.sync_account_constraints_to_router(rec);
     }
+    let mut record = rec.clone();
+    drop(guard);
     state.persist_site_state().await;
-    let mut record = record;
     redact_a6_balance_token(&mut record);
     Json(record).into_response()
 }
@@ -13436,7 +13446,6 @@ pub async fn probe_single_account_balance(
             if res.account_email.is_none() {
                 res.account_email.clone_from(&raw_cfg.authorized_email);
             }
-            let mut updated_acc = None;
             {
                 let mut guard = state.records.write().await;
                 let alert = guard.site_settings.channel_balance_alert.clone();
@@ -13472,14 +13481,11 @@ pub async fn probe_single_account_balance(
                     rec.last_balance_checked_at = Some(now);
                     rec.last_balance_error = None;
                     alert.observe(rec);
-                    updated_acc = Some(rec.clone());
+                    if rec.owner_tenant_id.is_none() {
+                        state.sync_account_constraints_to_router(rec);
+                    }
                     crate::subscription_cost::sync_periods(&mut guard.subscription_costs, id, Some(&res), None, now);
                 }
-            }
-            if let Some(acc) = updated_acc
-                && acc.owner_tenant_id.is_none()
-            {
-                state.sync_account_constraints_to_router(&acc);
             }
             state.persist_site_state().await;
             Ok(res)
@@ -14525,14 +14531,11 @@ async fn admin_adjust_tenant_balance(
             tenant_id: id,
             delta_nano_cny: req.delta_nano_cny,
             balance_after_nano_cny: bal,
-            kind: kind.clone(),
+            kind,
             reason: reason.clone(),
             ref_id: ref_id.clone(),
             created_at: chrono::Utc::now(),
         });
-        if !req.compensation && req.delta_nano_cny > 0 {
-            credit_aff_commission_if_applicable(&mut guard, id, req.delta_nano_cny, &kind);
-        }
         bal
     };
     if !req.compensation && let Some(pg) = &state.pg {
@@ -18821,7 +18824,7 @@ async fn admin_replace_oauth_credential(
     if token.access_token.trim().is_empty() || token.expires_at_epoch_secs <= Utc::now().timestamp() {
         return error_to_http_response(&CanonicalError::bad_request("OAuth 凭据为空或已过期"), Protocol::OpenAiChat);
     }
-    let updated = {
+    {
         let mut records = state.records.write().await;
         let Some(account) = records.accounts.get_mut(&id).filter(|account| {
             account.credential_kind == format!("oauth:{provider:?}")
@@ -18831,15 +18834,12 @@ async fn admin_replace_oauth_credential(
         state.creds.upsert(id.clone(), credential).await;
         account.oauth_quota = None;
         account.auth_error = None;
-        account.clone()
-    };
-    if updated.enabled && state.router.get_account(&id).is_some_and(|slot| matches!(slot.health, AccountHealth::AuthExpired { .. })) {
-        state.router.clear_account_blocks(&id);
-        state.sync_account_constraints_to_router(&updated);
-    }
-    if updated.owner_tenant_id.is_none() {
-        state.router.set_account_auth_error(&id, false);
-        state.router.update_account_quota(&id, Some(0.0), None, Some(0.0), None);
+        if account.owner_tenant_id.is_none() {
+            if account.enabled && state.router.get_account(&id).is_some_and(|slot| matches!(slot.health, AccountHealth::AuthExpired { .. })) {
+                state.router.clear_account_blocks(&id);
+            }
+            state.sync_account_constraints_to_router(account);
+        }
     }
     state.persist_site_state().await;
     Json(json!({ "ok": true })).into_response()
@@ -19258,27 +19258,21 @@ pub async fn probe_account_usage_for_id(state: &AppState, id: &str) -> Result<Va
 
     quota.updated_at = Some(now);
     let normalized = quota.normalized_for_display(now);
-    let updated_rec = {
+    {
         let mut guard = state.records.write().await;
         if !matches!(state.creds.get(id).await, Some(AccountCredential::OAuth { state: current, .. }) if current.access_token == tok.access_token && current.refresh_token == tok.refresh_token) {
             return Err(CanonicalError::bad_request("渠道授权已更新，请重新查询额度"));
         }
         if let Some(rec) = guard.accounts.get_mut(id) {
             rec.oauth_quota = Some(normalized.clone());
-            let updated = rec.clone();
+            if rec.owner_tenant_id.is_none() {
+                state.sync_account_constraints_to_router(rec);
+            }
             if provider == OAuthProvider::ChatGptCodex {
                 let expires = parse_subscription_expiry(tok.subscription_expires_at.as_deref());
                 crate::subscription_cost::sync_periods(&mut guard.subscription_costs, id, None, expires, now);
             }
-            Some(updated)
-        } else {
-            None
         }
-    };
-    if let Some(rec) = updated_rec
-        && rec.owner_tenant_id.is_none()
-    {
-        state.sync_account_constraints_to_router(&rec);
     }
     state.persist_site_state().await;
     Ok(json!({
@@ -19495,6 +19489,7 @@ async fn user_list_accounts(State(state): State<AppState>, headers: HeaderMap) -
             "oauth_email": oauth_email,
             "oauth_plan_type": oauth_plan_type,
             "oauth_subscription_expires_at": oauth_subscription_expires_at,
+            "exhausted_provider_windows": exhausted_provider_windows(acc, now_utc),
             "managed_command_code_balance": acc.manages_command_code_balance(),
             "balance_window_stats": balance_win_map.get(&acc.id),
             "window_5h_stats": w5,
@@ -21220,6 +21215,23 @@ mod tests {
             account.rate_limit_reset_at = Some(deadline);
             account.overload_until = Some(deadline);
             account.model_rate_limits.insert("fixture-model".into(), deadline);
+            account.oauth_quota = Some(crate::state::OAuthQuotaSnapshot {
+                window_5h_used_pct: Some(100),
+                window_5h_reset_at: Some(deadline),
+                ..Default::default()
+            });
+            state.sync_account_constraints_to_router(account);
+            let limits = state.router.get_constraints(id).unwrap();
+            assert_eq!(limits.quota_5h_used_pct, Some(100.0));
+            assert!(limits.model_rate_limits_epoch.contains_key("fixture-model"));
+            account.model_rate_limits.clear();
+            account.oauth_quota.as_mut().unwrap().window_5h_absent = true;
+            state.sync_account_constraints_to_router(account);
+            let limits = state.router.get_constraints(id).unwrap();
+            assert!(limits.model_rate_limits_epoch.is_empty());
+            assert_eq!(limits.quota_5h_used_pct, None);
+            assert_eq!(limits.quota_5h_reset_at_epoch, None);
+            account.model_rate_limits.insert("fixture-model".into(), deadline);
             state.sync_account_constraints_to_router(account);
             let mut slot = state.router.get_account(id).unwrap();
             slot.health = refract_router::AccountHealth::AuthExpired {
@@ -22040,6 +22052,18 @@ mod tests {
         };
         let initial_bal = state.records.read().await.tenants.get(&tid).unwrap().balance_nano_cny;
 
+        {
+            let mut records = state.records.write().await;
+            records.site_settings.aff_enabled = true;
+            records.site_settings.aff_rate_bps = 1000;
+            let mut inviter = records.tenants[&tid].clone();
+            inviter.id = uuid::Uuid::now_v7();
+            inviter.username = "inviter".into();
+            inviter.email = None;
+            inviter.role = "user".into();
+            records.tenants.get_mut(&tid).unwrap().invited_by = Some(inviter.id);
+            records.tenants.insert(inviter.id, inviter);
+        }
         // 1. Admin recharge +12.5 CNY
         let delta: i64 = 12_500_000_000;
         let adj_req = Request::builder()
@@ -22120,6 +22144,7 @@ mod tests {
         assert_eq!(redeem_resp.status(), axum::http::StatusCode::OK);
         let after_redeem = state.records.read().await.tenants.get(&tid).unwrap().balance_nano_cny;
         assert_eq!(after_redeem, initial_bal + delta + 5_000_000_000);
+        assert!(state.records.read().await.aff_commissions.is_empty());
     }
 
     #[tokio::test]

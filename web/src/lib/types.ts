@@ -393,6 +393,7 @@ export interface AccountHealth {
   attempt?: number;
   reason?: string;
   probe_error?: string | null;
+  next_probe_at?: string | null;
   until?: string;
 }
 
@@ -417,6 +418,7 @@ export interface AntigravityUsageSnapshot {
 }
 
 export interface AccountWithHealth {
+  exhausted_provider_windows?: (string | null)[];
   monthly_cost?: boolean;
   a6_actual_cost?: boolean;
   account: AccountAdminRecord;

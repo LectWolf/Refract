@@ -5,7 +5,7 @@ import { oauthTokenFields, useOAuthDraft } from '../lib/oauthDraft';
 import type { OAuthTokenExchangeResult } from '../lib/api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
-import { accountFailureLabel, oauthAccountIssue, useAccountStatusClock } from '../lib/accountStatus';
+import { schedulingStatus, useAccountStatusClock } from '../lib/accountStatus';
 import type { ToastAction } from '../components/ui/Toast';
 import {
   Activity,
@@ -619,36 +619,10 @@ export function MyAccountsPage({ onNotify }: Props) {
             }
             const acc = entry.account;
             const enabledFlag = acc.enabled ?? true;
-            const now = Date.now();
-            const activeUntil = (date?: string | null) => date != null && Date.parse(date) > Math.max(now, statusNow);
-            const quotaReached = (used?: number | null, reset?: string | null, threshold = 100) =>
-              threshold > 0 && used != null && used >= threshold && (!reset || activeUntil(reset));
-            const quota = acc.oauth_quota;
-            const quotaLimited = Boolean(quota && (
-              (!quota.window_5h_absent && quotaReached(quota.window_5h_used_pct, quota.window_5h_reset_at, acc.auto_pause_5h_threshold ?? 100)) ||
-              quotaReached(quota.window_7d_used_pct, quota.window_7d_reset_at, acc.auto_pause_7d_threshold ?? 100)
-            ));
-            const temporary = activeUntil(acc.temp_unschedulable_until);
-            const rateLimited = activeUntil(acc.rate_limit_reset_at);
-            const overloaded = activeUntil(acc.overload_until);
-            const modelLimits = Object.entries(acc.model_rate_limits ?? {}).filter(([, until]) => activeUntil(until));
-            const oauthIssue = oauthAccountIssue(entry, Math.max(now, statusNow));
-            const recoverable = enabledFlag && Boolean(acc.auth_error || temporary || rateLimited || overloaded || modelLimits.length || acc.fingerprint_monitor?.paused_model);
-            const accountStatus = !enabledFlag ? '已停用'
-              : oauthIssue ? oauthIssue.label
-              : acc.auth_error ? accountFailureLabel(acc.auth_error)
-              : temporary ? (acc.temp_unschedulable_reason?.includes('HTTP 402') ? accountFailureLabel(acc.temp_unschedulable_reason) : '临时不可用')
-              : rateLimited ? '限流'
-              : overloaded ? '过载'
-              : quotaLimited ? '额度已达上限'
-              : '正常';
-            const resumeAt = temporary ? acc.temp_unschedulable_until
-              : accountStatus === '限流' ? acc.rate_limit_reset_at
-              : accountStatus === '过载' ? acc.overload_until : undefined;
-            const statusTip = oauthIssue?.reason || acc.auth_error || [
-              temporary ? acc.temp_unschedulable_reason : undefined,
-              resumeAt ? `预计恢复 ${new Date(resumeAt).toLocaleString()}` : undefined,
-            ].filter(Boolean).join(' · ') || undefined;
+            const status = schedulingStatus(entry, statusNow);
+            const { oauth: oauthIssue, canClear: recoverable } = status;
+            const accountStatus = status.label === '在线' ? '正常' : status.label;
+            const statusTip = status.reasons.join(' · ') || undefined;
             const supportedProtos = Object.entries(acc.probe_results || {})
               .filter(([, st]) => st?.status === 'supported')
               .map(([p]) => PROTOCOL_SHORT_LABELS[p as Protocol] ?? p);
@@ -696,7 +670,7 @@ export function MyAccountsPage({ onNotify }: Props) {
                     </span>
                     {enabledFlag && oauthIssue?.requiresReauthorization ? (
                       <button type="button" onClick={() => openEdit(entry)} className="btn-secondary h-6 px-2 text-[10px]">重新授权</button>
-                    ) : recoverable && !oauthIssue && <AccountRecoveryButton busy={recoveringId === acc.id} onRecover={() => void handleRecover(acc.id)} />}
+                    ) : recoverable && <AccountRecoveryButton busy={recoveringId === acc.id} onRecover={() => void handleRecover(acc.id)} />}
                     <span className="rounded bg-cyan-500/12 px-2 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
                       {acc.credential_kind.startsWith('oauth') ? 'OAuth 授权' : 'API Key'}
                     </span>
@@ -724,10 +698,9 @@ export function MyAccountsPage({ onNotify }: Props) {
                     )}
                   </div>
 
-                  {(statusTip || modelLimits.length > 0) && <div className="mt-1.5 space-y-0.5 break-words text-[11px] text-neutral-500 dark:text-neutral-400">
-                    {statusTip && <p>{statusTip}</p>}
-                    {modelLimits.map(([model, until]) => <p key={model}>{model} 暂停至 {new Date(until).toLocaleString('zh-CN')}</p>)}
-                  </div>}
+                  {status.reasons.map((reason, index) => (
+                    <p key={index} className="mt-1.5 wrap-anywhere text-[11px] text-neutral-500 dark:text-neutral-400">{reason}</p>
+                  ))}
                   <div className="mt-3">
                     {acc.last_balance && <BalanceUsageWindows result={acc.last_balance} stats={entry.balance_window_stats} />}
                     <AccountUsageWindow

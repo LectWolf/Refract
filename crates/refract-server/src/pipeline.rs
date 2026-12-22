@@ -5990,6 +5990,8 @@ mod tests {
 
         let overload = refract_upstream::map_http_error(529, "Provider overloaded", None);
         let generic_failure = refract_upstream::map_http_error(502, "Bad Gateway", None);
+        let unavailable = refract_upstream::map_http_error(503, "Service temporarily unavailable", None);
+        assert!(should_fail_over(&unavailable));
         let throttled = refract_upstream::map_http_error(429, "Rate limited", Some(30_000));
         let unauthorized = refract_upstream::map_http_error(401, "Invalid API key", None);
         let forbidden = refract_upstream::map_http_error(403, "Upstream access denied", None);
@@ -6004,7 +6006,7 @@ mod tests {
         assert!(!counts_for_upstream_availability(&effort_rejected));
         let context_error = CanonicalError::bad_request("Input is too long for the model's token context limit");
         for _ in 0..6 {
-            for error in [&overload, &generic_failure, &throttled, &unauthorized, &forbidden, &model_rejected, &context_error] {
+            for error in [&overload, &generic_failure, &unavailable, &throttled, &unauthorized, &forbidden, &model_rejected, &context_error] {
                 assert!(!handle_upstream_account_failure(&state, "acc_pool", "gpt-4o", error).await.0);
             }
         }

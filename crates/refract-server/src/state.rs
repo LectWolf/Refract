@@ -1497,6 +1497,12 @@ pub struct AffCommissionRecord {
     pub created_at: DateTime<Utc>,
 }
 
+impl AffCommissionRecord {
+    fn is_online_payment(&self) -> bool {
+        matches!(self.source_kind.as_str(), "online_recharge" | "payment")
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AffiliateRepairReport {
     pub applied: bool,
@@ -1557,6 +1563,12 @@ pub struct PaymentOrderRecord {
     #[serde(default)]
     pub paid_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl PaymentOrderRecord {
+    fn eligible_for_commission(&self) -> bool {
+        self.status == "paid" && self.refund_amount_nano_cny == 0
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3669,70 +3681,48 @@ impl AppState {
         account_id: &str,
         rl: &refract_upstream::UpstreamRateLimitSnapshot,
     ) {
-        let updated_acc: AccountAdminRecord;
-        {
-            let mut guard = self.records.write().await;
-            let Some(acc) = guard.accounts.get_mut(account_id) else {
-                return;
-            };
-            let now = Utc::now();
-            let mut q = acc.oauth_quota.clone().unwrap_or_default();
-            if let Some(p5) = rl.window_5h_used_pct {
-                q.window_5h_absent = false;
-                if p5 <= 0.0 {
-                    q.window_5h_used_pct = Some(0);
-                    q.window_5h_reset_at = None;
-                } else {
-                    q.window_5h_used_pct = Some((p5.clamp(0.0, 999.0).round() as u32).max(1));
-                    if let Some(r5) = rl.window_5h_reset_at_secs {
-                        q.window_5h_reset_at =
-                            DateTime::<Utc>::from_timestamp(r5, 0).filter(|r| *r > now);
-                    }
-                }
-            } else if let Some(r5) = rl.window_5h_reset_at_secs {
-                q.window_5h_reset_at = DateTime::<Utc>::from_timestamp(r5, 0).filter(|r| *r > now);
-            }
-            if let Some(p7) = rl.window_7d_used_pct {
-                if p7 <= 0.0 {
-                    q.window_7d_used_pct = Some(0);
-                    q.window_7d_reset_at = None;
-                } else {
-                    q.window_7d_used_pct = Some((p7.clamp(0.0, 999.0).round() as u32).max(1));
-                    if let Some(r7) = rl.window_7d_reset_at_secs {
-                        q.window_7d_reset_at =
-                            DateTime::<Utc>::from_timestamp(r7, 0).filter(|r| *r > now);
-                    }
-                }
-            } else if let Some(r7) = rl.window_7d_reset_at_secs {
-                q.window_7d_reset_at = DateTime::<Utc>::from_timestamp(r7, 0).filter(|r| *r > now);
-            }
-            q.updated_at = Some(now);
-            let t5 = acc.auto_pause_5h_threshold.unwrap_or(100.0);
-            let t7 = acc.auto_pause_7d_threshold.unwrap_or(100.0);
-            if let Some(p5) = rl.window_5h_used_pct
-                && t5 > 0.0
-                && p5 >= t5
-                && q.window_5h_reset_at.is_some_and(|r| r > now)
-            {
-                let r5 = q.window_5h_reset_at.unwrap();
-                if acc.rate_limit_reset_at.is_none_or(|cur| r5 > cur) {
-                    acc.rate_limit_reset_at = Some(r5);
+        let mut guard = self.records.write().await;
+        let Some(acc) = guard.accounts.get_mut(account_id) else {
+            return;
+        };
+        let now = Utc::now();
+        let mut q = acc.oauth_quota.as_ref().map(|q| q.normalized_for_display(now)).unwrap_or_default();
+        if let Some(p5) = rl.window_5h_used_pct {
+            q.window_5h_absent = false;
+            if p5 <= 0.0 {
+                q.window_5h_used_pct = Some(0);
+                q.window_5h_reset_at = None;
+            } else {
+                q.window_5h_used_pct = Some((p5.clamp(0.0, 999.0).round() as u32).max(1));
+                if let Some(r5) = rl.window_5h_reset_at_secs {
+                    q.window_5h_reset_at =
+                        DateTime::<Utc>::from_timestamp(r5, 0);
                 }
             }
-            if let Some(p7) = rl.window_7d_used_pct
-                && t7 > 0.0
-                && p7 >= t7
-                && q.window_7d_reset_at.is_some_and(|r| r > now)
-            {
-                let r7 = q.window_7d_reset_at.unwrap();
-                if acc.rate_limit_reset_at.is_none_or(|cur| r7 > cur) {
-                    acc.rate_limit_reset_at = Some(r7);
-                }
-            }
-            acc.oauth_quota = Some(q);
-            updated_acc = acc.clone();
+        } else if let Some(r5) = rl.window_5h_reset_at_secs {
+            q.window_5h_reset_at = DateTime::<Utc>::from_timestamp(r5, 0);
         }
-        self.sync_account_constraints_to_router(&updated_acc);
+        if let Some(p7) = rl.window_7d_used_pct {
+            if p7 <= 0.0 {
+                q.window_7d_used_pct = Some(0);
+                q.window_7d_reset_at = None;
+            } else {
+                q.window_7d_used_pct = Some((p7.clamp(0.0, 999.0).round() as u32).max(1));
+                if let Some(r7) = rl.window_7d_reset_at_secs {
+                    q.window_7d_reset_at =
+                        DateTime::<Utc>::from_timestamp(r7, 0);
+                }
+            }
+        } else if let Some(r7) = rl.window_7d_reset_at_secs {
+            q.window_7d_reset_at = DateTime::<Utc>::from_timestamp(r7, 0);
+        }
+        q.updated_at = Some(now);
+        // Quota windows have their own thresholds and resets. Only explicit
+        // upstream rate limits should set the independent 429 deadline.
+        acc.oauth_quota = Some(q.normalized_for_display(now));
+        if acc.owner_tenant_id.is_none() {
+            self.sync_account_constraints_to_router(acc);
+        }
     }
 
     pub fn sync_account_constraints_to_router(&self, acc: &AccountAdminRecord) {
@@ -3780,33 +3770,27 @@ pub(crate) const OPENAI_401_COOLDOWN: &str = "Upstream 401 temporary cooldown (1
 pub(crate) const OPENAI_REFRESH_REAUTHORIZE: &str = "OpenAI Refresh Token 已失效，请重新授权";
 
 pub fn sync_account_constraints_with_router(router: &RouterEngine, acc: &AccountAdminRecord) {
-    router.set_account_auth_error(&acc.id, acc.auth_error.is_some());
-    router.set_provider_quota(&acc.id, account_provider_quota(acc));
-    router.set_temp_unschedulable(
-        &acc.id,
-        acc.temp_unschedulable_until.map(|t| t.timestamp()),
-        acc.temp_unschedulable_reason.clone(),
-    );
-    router.set_rate_limit_reset(&acc.id, acc.rate_limit_reset_at.map(|t| t.timestamp()));
-    router.set_overload_until(&acc.id, acc.overload_until.map(|t| t.timestamp()));
-    for (m, until) in &acc.model_rate_limits {
-        router.set_model_rate_limit(&acc.id, m, until.timestamp());
-    }
-    router.update_account_limits(
-        &acc.id,
-        acc.concurrency_limit.unwrap_or(0),
-        acc.auto_pause_5h_threshold.unwrap_or(100.0),
-        acc.auto_pause_7d_threshold.unwrap_or(100.0),
-    );
+    let mut limits = refract_router::AccountSchedulingConstraints::default();
+    limits.auth_error = acc.auth_error.is_some();
+    limits.provider_quota = account_provider_quota(acc);
+    limits.temp_unschedulable_until_epoch = acc.temp_unschedulable_until.map(|t| t.timestamp());
+    limits.temp_unschedulable_reason.clone_from(&acc.temp_unschedulable_reason);
+    limits.rate_limit_reset_at_epoch = acc.rate_limit_reset_at.map(|t| t.timestamp());
+    limits.overload_until_epoch = acc.overload_until.map(|t| t.timestamp());
+    limits.model_rate_limits_epoch = acc.model_rate_limits.iter()
+        .map(|(model, until)| (model.clone(), until.timestamp())).collect();
+    limits.concurrency_limit = acc.concurrency_limit.unwrap_or(0);
+    limits.pause_5h_threshold = acc.auto_pause_5h_threshold.unwrap_or(100.0);
+    limits.pause_7d_threshold = acc.auto_pause_7d_threshold.unwrap_or(100.0);
     if let Some(q) = &acc.oauth_quota {
-        router.update_account_quota(
-            &acc.id,
-            q.window_5h_used_pct.map(|v| v as f64),
-            q.window_5h_reset_at.map(|t| t.timestamp()),
-            q.window_7d_used_pct.map(|v| v as f64),
-            q.window_7d_reset_at.map(|t| t.timestamp()),
-        );
+        if !q.window_5h_absent {
+            limits.quota_5h_used_pct = q.window_5h_used_pct.map(f64::from);
+            limits.quota_5h_reset_at_epoch = q.window_5h_reset_at.map(|t| t.timestamp());
+        }
+        limits.quota_7d_used_pct = q.window_7d_used_pct.map(f64::from);
+        limits.quota_7d_reset_at_epoch = q.window_7d_reset_at.map(|t| t.timestamp());
     }
+    router.replace_account_constraints(&acc.id, limits);
 }
 
 pub fn account_provider_quota(account: &AccountAdminRecord) -> refract_router::AccountProviderQuota {
@@ -3885,13 +3869,14 @@ fn commission_amount(amount: i64, rate_bps: u32) -> i64 {
     ((i128::from(amount) * i128::from(rate_bps.min(10_000))) / 10_000) as i64
 }
 
-pub fn credit_aff_commission_if_applicable(
+pub(crate) fn credit_payment_commission(
     records: &mut LocalRuntimeRecords,
-    invitee_id: Uuid,
-    recharge_nano: i64,
-    source_kind: &str,
+    order: &PaymentOrderRecord,
 ) -> i64 {
-    if !records.site_settings.aff_enabled
+    let invitee_id = order.tenant_id;
+    let recharge_nano = order.amount_nano_cny;
+    if !order.eligible_for_commission()
+        || !records.site_settings.aff_enabled
         || recharge_nano <= 0
         || records.site_settings.aff_rate_bps == 0
     {
@@ -3904,7 +3889,9 @@ pub fn credit_aff_commission_if_applicable(
     else {
         return 0;
     };
-    if inviter_id == invitee_id {
+    if inviter_id == invitee_id
+        || records.aff_commissions.iter().any(|c| c.payment_order_id == Some(order.id))
+    {
         return 0;
     }
     let rate_bps = records.site_settings.aff_rate_bps;
@@ -3915,7 +3902,7 @@ pub fn credit_aff_commission_if_applicable(
     let prior_pair_total: i64 = records
         .aff_commissions
         .iter()
-        .filter(|c| c.inviter_id == inviter_id && c.invitee_id == invitee_id)
+        .filter(|c| c.inviter_id == inviter_id && c.invitee_id == invitee_id && c.is_online_payment())
         .map(|c| c.commission_nano_cny)
         .sum();
     let cap = records.site_settings.aff_max_per_user_nano_cny;
@@ -3938,8 +3925,8 @@ pub fn credit_aff_commission_if_applicable(
         inviter_id,
         invitee_id,
         invitee_username: invitee_name,
-        source_kind: source_kind.to_string(),
-        payment_order_id: None,
+        source_kind: "online_recharge".into(),
+        payment_order_id: Some(order.id),
         recharge_nano_cny: recharge_nano,
         commission_nano_cny: granted,
         created_at: Utc::now(),
@@ -4648,12 +4635,25 @@ mod tests {
             },
         );
 
-        let c1 = credit_aff_commission_if_applicable(&mut records, invitee_id, 100 * NANO_PER_CNY, "recharge");
-        assert_eq!(c1, 10 * NANO_PER_CNY);
-        let c2 = credit_aff_commission_if_applicable(&mut records, invitee_id, 100 * NANO_PER_CNY, "redeem");
-        assert_eq!(c2, 5 * NANO_PER_CNY);
-        let c3 = credit_aff_commission_if_applicable(&mut records, invitee_id, 100 * NANO_PER_CNY, "recharge");
-        assert_eq!(c3, 0);
+        let now = Utc::now();
+        let mut order: PaymentOrderRecord = serde_json::from_value(serde_json::json!({
+            "id": Uuid::now_v7(), "out_trade_no": "first", "tenant_id": invitee_id,
+            "username": "user", "provider_id": "test", "provider_name": "test",
+            "provider_type": "test", "amount_nano_cny": 100 * NANO_PER_CNY, "amount_cny": "100",
+            "status": "pending", "notify_url": "", "created_at": now, "expires_at": now,
+        })).unwrap();
+        assert_eq!(credit_payment_commission(&mut records, &order), 0);
+        order.status = "paid".into();
+        order.refund_amount_nano_cny = NANO_PER_CNY;
+        assert_eq!(credit_payment_commission(&mut records, &order), 0);
+        order.refund_amount_nano_cny = 0;
+        assert_eq!(credit_payment_commission(&mut records, &order), 10 * NANO_PER_CNY);
+        assert_eq!(credit_payment_commission(&mut records, &order), 0);
+        order.id = Uuid::now_v7();
+        order.out_trade_no = "second".into();
+        assert_eq!(credit_payment_commission(&mut records, &order), 5 * NANO_PER_CNY);
+        order.id = Uuid::now_v7();
+        assert_eq!(credit_payment_commission(&mut records, &order), 0);
         assert_eq!(records.tenants[&inviter_id].aff_balance_nano_cny, 15 * NANO_PER_CNY);
     }
 

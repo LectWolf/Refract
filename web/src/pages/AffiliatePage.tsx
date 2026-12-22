@@ -1,3 +1,5 @@
+import { useAffiliatePagination } from '../lib/useAffiliatePagination';
+import { Pagination } from '../components/ui/Pagination';
 import { commissionSource } from '../components/LedgerBadge';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useCallback, useEffect, useState } from 'react';
@@ -23,6 +25,8 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
   const [transferring, setTransferring] = useState(false);
   const [copied, setCopied] = useState(false);
   const [tab, setTab] = useState<'invites' | 'commissions' | 'transfers'>('invites');
+
+  const records = useAffiliatePagination(data, tab);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -89,7 +93,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
             )}
           </div>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            分享下方专属链接，好友访问后浏览器会自动隐性记录邀请关系，完成注册及后续充值后返利自动入账，可随时一键转入钱包余额使用。
+            好友通过专属链接注册后，每次在线支付充值成功，返利会自动入账，可转入钱包余额。
           </p>
         </div>
 
@@ -204,7 +208,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
             <div className="p-10 text-center text-xs text-neutral-400">暂无邀请用户记录</div>
           ) : (
             <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
-              {data!.invites.map((inv) => (
+              {records.invites.map((inv) => (
                 <div key={inv.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3.5 py-3 text-xs sm:px-5">
                   <div className="min-w-0 wrap-anywhere">
                     <div className="font-medium text-neutral-900 dark:text-neutral-100">
@@ -226,7 +230,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
             <div className="p-10 text-center text-xs text-neutral-400">暂无返利入账记录</div>
           ) : (
             <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
-              {data!.commissions.map((c) => (
+              {records.commissions.map((c) => (
                 <div key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3.5 py-3 text-xs sm:px-5">
                   <div className="min-w-0 wrap-anywhere">
                     <div className="font-medium text-neutral-900 dark:text-neutral-100">
@@ -253,7 +257,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
           <div className="p-10 text-center text-xs text-neutral-400">暂无提取转入余额记录</div>
         ) : (
           <div className="divide-y divide-neutral-200/60 dark:divide-white/6">
-            {data!.transfers.map((tr) => (
+            {records.transfers.map((tr) => (
               <div key={tr.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3.5 py-3 text-xs sm:px-5">
                 <div className="min-w-0 wrap-anywhere">
                   <div className="font-medium text-neutral-900 dark:text-neutral-100">
@@ -275,6 +279,7 @@ export function AffiliatePage({ onNotify, onBalanceChanged }: Props) {
             ))}
           </div>
         )}
+        {!loading && <Pagination {...records.pagination} />}
       </div>
     </div>
   );

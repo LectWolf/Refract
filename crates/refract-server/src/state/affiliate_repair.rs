@@ -206,8 +206,7 @@ fn missing_commissions(
         .iter()
         .filter(|o| {
             o.tenant_id == user.id
-                && o.status == "paid"
-                && o.refund_amount_nano_cny == 0
+                && o.eligible_for_commission()
                 && o.paid_at.unwrap_or(o.created_at) >= invite.created_at
         })
         .collect();
@@ -219,25 +218,12 @@ fn missing_commissions(
     for c in records
         .aff_commissions
         .iter()
-        .filter(|c| c.invitee_id == user.id)
+        .filter(|c| c.invitee_id == user.id && c.is_online_payment())
     {
         if c.inviter_id != invite.inviter_id || c.commission_nano_cny < 0 {
             return Err("已有返利归属或金额异常");
         }
         remaining = remaining.saturating_sub(c.commission_nano_cny).max(0);
-        if c.source_kind == "redeem" {
-            continue;
-        }
-        if c.source_kind == "recharge" {
-            // Historical recharge rows can represent either manual or online credit.
-            if orders
-                .iter()
-                .any(|order| order.amount_nano_cny == c.recharge_nano_cny)
-            {
-                return Err("历史调账与支付订单同额，需要复核");
-            }
-            continue;
-        }
         let id = if let Some(id) = c.payment_order_id {
             if !orders
                 .iter()
@@ -247,9 +233,6 @@ fn missing_commissions(
             }
             id
         } else {
-            if !matches!(c.source_kind.as_str(), "payment" | "online_recharge") {
-                return Err("历史返利来源需要复核");
-            }
             let mut candidates = orders
                 .iter()
                 .copied()
@@ -421,6 +404,32 @@ mod tests {
             records.aff_commissions[1].payment_order_id,
             Some(records.payment_orders[0].id)
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_manual_and_redeem_credits_do_not_consume_the_online_cap() {
+        let (state, id, inviter) = fixture().await;
+        let mut records = state.records.write().await;
+        records.site_settings.aff_max_per_user_nano_cny = 100;
+        for source in ["recharge", "redeem"] {
+            records.aff_commissions.push(AffCommissionRecord {
+                id: source.into(),
+                inviter_id: inviter,
+                invitee_id: id,
+                invitee_username: "user".into(),
+                source_kind: source.into(),
+                payment_order_id: None,
+                recharge_nano_cny: 800,
+                commission_nano_cny: 100,
+                created_at: Utc::now(),
+            });
+        }
+        let (_, report) = repair_plan(&records).unwrap();
+        assert_eq!(report.commission_nano_cny, 100);
+        records.tenants.get_mut(&id).unwrap().invited_by = Some(inviter);
+        let order = records.payment_orders[0].clone();
+        assert_eq!(credit_payment_commission(&mut records, &order), 100);
+        assert_eq!(repair_plan(&records).unwrap().1.payouts, 0);
     }
 
     #[tokio::test]

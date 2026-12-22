@@ -59,7 +59,7 @@ export function Pagination({
   className = '',
 }: PaginationProps) {
   const safeTotal = Math.max(1, totalPages);
-  if (safeTotal <= 1) {
+  if (safeTotal <= 1 && !(pageSize && onPageSizeChange && totalItems > Math.min(...pageSizeOptions))) {
     return null;
   }
   const safePage = Math.max(1, Math.min(safeTotal, page));
