@@ -1,3 +1,4 @@
+import { Tooltip } from './ui/Tooltip';
 import type { ModelProtocolSupport, Protocol, ProtocolModes } from '../lib/types';
 import { PROTOCOL_SHORT_LABELS } from '../lib/format';
 
@@ -20,6 +21,23 @@ const verificationLabels: Record<string, string> = {
   untested: '未验证',
 };
 
+export function ResponsesFallbackBadge({ reason }: { reason?: string }) {
+  return (
+    <Tooltip content={reason || '按分组配置转换为 Chat'}>
+      <span className="rounded bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-600 dark:text-violet-300">
+        转 Chat
+      </span>
+    </Tooltip>
+  );
+}
+
+function routeLabel(item: ModelProtocolSupport, showVerification: boolean) {
+  if (item.mixed) return '直连/转换';
+  if (!item.converted) return '直连';
+  if (showVerification && item.upstream_protocol) return '→ ' + protocolLabel(item.upstream_protocol);
+  return '转换';
+}
+
 export function ModelProtocolBadges({ items, showVerification = false }: {
   items: ModelProtocolSupport[];
   showVerification?: boolean;
@@ -29,12 +47,14 @@ export function ModelProtocolBadges({ items, showVerification = false }: {
       {items.map((item) => (
         <span key={item.protocol} className="inline-flex flex-col items-start gap-0.5">
           <span className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
-            item.converted
+            item.mixed
+              ? 'border-sky-500/25 bg-sky-500/8 text-sky-700 dark:text-sky-300'
+              : item.converted
               ? 'border-violet-500/25 bg-violet-500/8 text-violet-700 dark:text-violet-300'
               : 'border-emerald-500/25 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
           }`}>
             {protocolLabel(item.protocol)}
-            <span className="opacity-80">{item.converted ? (showVerification && item.upstream_protocol ? '→ ' + protocolLabel(item.upstream_protocol) : '转换') : '直连'}</span>
+            <span className="opacity-80">{routeLabel(item, showVerification)}</span>
             {showVerification && (
               <span className={item.probe === 'failed' ? 'text-rose-600 dark:text-rose-300' : item.probe === 'inconclusive' ? 'text-amber-600 dark:text-amber-300' : 'opacity-75'}>
                 · {verificationLabels[item.probe ?? 'untested'] ?? verificationLabels.untested}

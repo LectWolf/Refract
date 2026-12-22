@@ -1,4 +1,4 @@
-import { protocolModesLabel } from '../components/ModelProtocolBadges';
+import { protocolModesLabel, ResponsesFallbackBadge } from '../components/ModelProtocolBadges';
 import { FingerprintMonitorStatus } from '../components/FingerprintMonitorStatus';
 import { AccountRecoveryButton } from '../components/AccountRecoveryButton';
 import { AccountAssignmentDialog } from '../components/AccountAssignmentDialog';
@@ -1155,12 +1155,15 @@ export function ChannelsPage({
         true,
         probeModel || undefined,
       );
+      if (detailAccId === acc.id && res.used_models?.open_ai_responses) {
+        setDetailProbeModel(res.used_models.open_ai_responses);
+      }
       const supported = Object.entries(res.results)
         .filter(([, st]) => st?.status === 'supported')
         .map(([p]) => PROTOCOL_SHORT_LABELS[p as Protocol] ?? p);
       onNotify(
         supported.length > 0
-          ? `探测完成，支持直通协议：${supported.join(' / ')}`
+          ? `直连通过 ${supported.join(' / ')}${res.responses_via_chat ? ' · Responses 转 Chat' : ''}`
           : '协议探测完成，未检测到额外直通协议',
         supported.length > 0 ? 'success' : 'info',
       );
@@ -4361,6 +4364,8 @@ export function ChannelsPage({
                       const ok = st?.status === 'supported';
                       const fail = st?.status === 'unsupported';
                       const modes = acc.model_protocol_modes?.[detailProbeModel]?.[proto];
+                      const viaChat = proto === 'open_ai_responses'
+                        && detailItem.responses_chat_fallbacks?.includes(detailProbeModel);
                       return (
                         <div
                           key={proto}
@@ -4375,7 +4380,9 @@ export function ChannelsPage({
                               {modes && <span className="block">{protocolModesLabel(modes)}</span>}
                             </span>
                           </div>
-                          {ok ? (
+                          {viaChat ? (
+                            <ResponsesFallbackBadge reason={st && 'reason' in st ? st.reason : undefined} />
+                          ) : ok ? (
                             <span className="rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                               支持直通
                             </span>

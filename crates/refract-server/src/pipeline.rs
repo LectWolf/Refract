@@ -2896,8 +2896,10 @@ async fn try_self_accounts_chat(
     store: bool,
     trace: &mut SelfRouteTrace,
 ) -> Result<Response, Option<SelfAccountFailure>> {
+    let direct_only = path_suffix == Some("/compact") || required_account_id.is_some();
+    let fallback = if direct_only { &[][..] } else { &SELF_CHAT_PROTOCOLS };
     let candidates = self_account_candidates(
-        state, key_snap, model, ingress, if path_suffix == Some("/compact") { &[] } else { &SELF_CHAT_PROTOCOLS }, stream, required_account_id, trace,
+        state, key_snap, model, ingress, fallback, stream, required_account_id, trace,
     ).await;
     let sticky_key = sticky_key.filter(|_| required_account_id.is_none());
     let sticky = self_sticky_account(state, sticky_key.as_deref()).await;

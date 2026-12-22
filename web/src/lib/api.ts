@@ -706,7 +706,15 @@ export async function upsertGroup(payload: {
   });
 }
 
+export interface ProbeTarget {
+  account_id: string;
+  model: string;
+  protocol: string;
+}
+
 export interface GroupModelProtocolItem {
+  targets: ProbeTarget[];
+  checks: GroupModelCheck[];
   model: string;
   protocols: import('./types').ModelProtocolSupport[];
   endpoints: import('./types').EndpointKind[] | null;
@@ -714,22 +722,25 @@ export interface GroupModelProtocolItem {
 }
 
 /** Per-model protocol matrix for a group (which protocols, and which are translated). */
-export async function adminGroupModelProtocols(id: string): Promise<GroupModelProtocolItem[]> {
+export async function adminGroupModelProtocols(id: string, model?: string): Promise<GroupModelProtocolItem[]> {
+  const query = model ? '?' + new URLSearchParams({ model }) : '';
   const res = await apiFetch<{ items: GroupModelProtocolItem[] }>(
-    `/admin/groups/${encodeURIComponent(id)}/model-protocols`,
+    `/admin/groups/${encodeURIComponent(id)}/model-protocols${query}`,
   );
   return res.items ?? [];
 }
 
 export interface GroupModelCheck {
+  account_id: string;
+  account_name: string;
   protocol: import('./types').ModelProtocolSupport;
   error: string | null;
 }
 
-export function adminVerifyGroupModel(id: string, model: string, whitelistOnly: boolean) {
+export function adminVerifyGroupModel(id: string, model: string, whitelistOnly: boolean, targets: ProbeTarget[]) {
   return apiFetch<{ item: GroupModelProtocolItem; checks: GroupModelCheck[] }>(
     `/admin/groups/${encodeURIComponent(id)}/model-protocols`,
-    { method: 'POST', body: JSON.stringify({ model, whitelist_only: whitelistOnly }) },
+    { method: 'POST', body: JSON.stringify({ model, whitelist_only: whitelistOnly, targets }) },
   );
 }
 
@@ -969,6 +980,7 @@ export async function probeAccountProtocols(
   account_id: string;
   results: Partial<Record<Protocol, ProtocolProbeStatus>>;
   used_models?: Partial<Record<Protocol, string>>;
+  responses_via_chat?: boolean;
 }> {
   return apiFetch(`/admin/accounts/${encodeURIComponent(id)}/probe-protocols`, {
     method: 'POST',

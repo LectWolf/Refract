@@ -2399,6 +2399,55 @@ async fn group_model_verification_respects_whitelist_and_deduplicates_converted_
     let response = call(&endpoint, json!({"model": "channel-only"})).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK, "{}", read_body_string(response).await);
     assert_eq!(*seen.lock().unwrap(), ["mapped-model", "another-model", "channel-only"]);
+
+    // The same public model can be direct on one channel and converted on another.
+    let mut mixed = group(true);
+    mixed["fallback_protocols"] = json!(["open_ai_chat", "open_ai_responses"]);
+    mixed["model_mapping"]["second-alias"] = json!("mapped-model");
+    assert_eq!(call("/admin/groups", mixed).await.unwrap().status(), StatusCode::OK);
+    let second = call("/admin/accounts", json!({
+        "id": "chat-fixture", "name": "Chat relay", "group_id": group_id, "role": "primary",
+        "priority": 0, "base_url": format!("http://{addr}"), "enabled_protocols": ["open_ai_chat"],
+        "upstream_models": ["mapped-model"], "credential": {"kind": "api_key", "key": "fixture-key"}
+    })).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let get = |uri: &str| app.clone().oneshot(Request::get(uri)
+        .header("Authorization", "Bearer admin-secret").body(Body::empty()).unwrap());
+    let mut targets = Value::Null;
+    for alias in ["public-model", "second-alias"] {
+        let response = get(&format!("{endpoint}?model={alias}")).await.unwrap();
+        let preview: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+        let planned = &preview["items"][0]["targets"];
+        assert_eq!(planned.as_array().unwrap().len(), 3);
+        if !targets.is_null() {
+            assert_eq!(&targets, planned);
+        }
+        targets = planned.clone();
+    }
+    assert_eq!(chat_seen.lock().unwrap().len(), 3);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    let response = call(&endpoint, json!({"model":"public-model", "targets":targets})).await.unwrap();
+    let body: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let checks: Vec<_> = body["checks"].as_array().unwrap().iter()
+        .filter(|check| check["protocol"]["protocol"] == "open_ai_responses").collect();
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(|check| check["protocol"]["probe"] == "supported"));
+    assert!(checks.iter().any(|check| check["account_name"] == "Chat relay" && check["protocol"]["converted"] == true));
+    assert!(checks.iter().any(|check| check["account_name"] == "Verification relay" && check["protocol"]["converted"] == false));
+    assert_eq!(chat_seen.lock().unwrap().len(), 5);
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    let catalog = read_body_string(get("/api/public/catalog").await.unwrap()).await;
+    assert!(!catalog.contains("Chat relay") && !catalog.contains("Verification relay"));
+    let catalog: Value = serde_json::from_str(&catalog).unwrap();
+    let public = catalog["groups"].as_array().unwrap().iter().find(|g| g["id"] == group_id).unwrap();
+    assert!(public["model_protocols"]["public-model"].as_array().unwrap().iter().any(|entry|
+        entry["protocol"] == "open_ai_responses" && entry["mixed"] == true));
+    let response = call(&endpoint, json!({"model":"second-alias", "targets":[{
+        "account_id":"chat-fixture", "model":"mapped-model", "protocol":"open_ai_chat"
+    }]})).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(chat_seen.lock().unwrap().len(), 6);
+    assert_eq!(seen.lock().unwrap().len(), 4);
     upstream.abort();
 }
 
@@ -2506,4 +2555,115 @@ async fn synchronous_requests_learn_stream_only_and_bill_once_per_logical_call()
     assert!(!res.status().is_success());
     assert_eq!(seen.lock().unwrap().len(), 4);
     upstream.abort();
+}
+
+#[tokio::test]
+async fn manual_probes_switch_only_the_mapped_responses_route_and_restore_on_success() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+    let online = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let responses_online = online.clone();
+    let responses_count = attempts.clone();
+    let chat_count = chat_calls.clone();
+    let mock = Router::new()
+        .route("/v1/responses", post(move |Json(body): Json<Value>| {
+            let ok = responses_online.load(Ordering::SeqCst);
+            responses_count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(body["model"], "mapped-model");
+                if !ok {
+                    let status = if body["instructions"] == "Reply briefly." {
+                        StatusCode::BAD_GATEWAY
+                    } else {
+                        StatusCode::GATEWAY_TIMEOUT
+                    };
+                    return (status, Json(json!({
+                        "error":{"type":"upstream_error","message":"Upstream request failed"}
+                    }))).into_response();
+                }
+                let data = json!({"type":"response.completed","response":{
+                    "id":"resp_direct","status":"completed","model":"mapped-model",
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]
+                }});
+                ([("content-type","text/event-stream")],format!("data: {data}\n\n")).into_response()
+            }
+        }))
+        .route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            chat_count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(body["model"], "mapped-model");
+                assert!(body["messages"].is_array());
+                if body["stream"] == true {
+                    return ([("content-type", "text/event-stream")], concat!(
+                        "data: {\"id\":\"chat_1\",\"model\":\"mapped-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )).into_response();
+                }
+                Json(json!({"id":"chat_2","model":"mapped-model","choices":[
+                    {"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}
+                ]})).into_response()
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app = build_app(AppState::new_local("admin-secret"));
+    let group = "01930000-0000-7000-8000-000000000001";
+    let group_probe = format!("/admin/groups/{group}/model-protocols");
+    let channel_probe = "/admin/accounts/verify-routing/probe-protocols";
+    let send = |uri: &str, payload: Value| {
+        let key = if uri.starts_with("/admin/") { "admin-secret" } else { DEFAULT_LOCAL_DEV_KEY };
+        app.clone().oneshot(Request::post(uri)
+            .header("Authorization",format!("Bearer {key}")).header("Content-Type","application/json")
+            .body(Body::from(payload.to_string())).unwrap())
+    };
+    for (uri,payload) in [
+        ("/admin/groups",json!({"id":group,"name":"Test","slug":"test","category":"open_ai",
+            "rate_multiplier_bps":10000,"restrict_models":true,"supported_models":["client-model"],
+            "model_mapping":{"client-model":"mapped-model"},"fallback_protocols":["open_ai_chat","open_ai_responses"]})),
+        ("/admin/accounts",json!({"id":"verify-routing","name":"Verify","group_id":group,"role":"primary","priority":0,
+            "base_url":format!("http://{address}"),"enabled_protocols":["open_ai_chat","open_ai_responses"],
+            "upstream_models":["mapped-model"],"credential":{"kind":"api_key","key":"fixture"}})),
+        ("/admin/prices",json!({"model_id":"client-model","enabled":true,
+            "mode":{"mode":"per_token","input_per_m_nano":0,"output_per_m_nano":0}})),
+    ] {
+        let res = send(uri,payload).await.unwrap();
+        assert_eq!(res.status(),StatusCode::OK,"{}",read_body_string(res).await);
+    }
+
+    for verify in [group_probe.as_str(),channel_probe] {
+        for direct in [false,true] {
+            online.store(direct, Ordering::SeqCst);
+            let before = chat_calls.load(Ordering::SeqCst);
+            let res = send(verify,json!({"model":"client-model","whitelist_only":true})).await.unwrap();
+            assert_eq!(res.status(),StatusCode::OK,"{}",read_body_string(res).await);
+            let result: Value = serde_json::from_str(&read_body_string(res).await).unwrap();
+            assert_eq!(chat_calls.load(Ordering::SeqCst), before+1);
+            if verify == group_probe {
+                let check = result["checks"].as_array().unwrap().iter()
+                    .find(|c| c["protocol"]["protocol"]=="open_ai_responses").unwrap();
+                assert_eq!(check["protocol"]["probe"], "supported", "{result}");
+                assert_eq!(check["protocol"]["converted"], !direct);
+                if !direct { assert_eq!(check["protocol"]["upstream_protocol"], "open_ai_chat"); }
+            } else {
+                assert_eq!(result["used_models"]["open_ai_responses"],"mapped-model");
+                assert_eq!(result["responses_via_chat"], !direct);
+            }
+            let before = attempts.load(Ordering::SeqCst);
+            for stream in [true,false] {
+                let res = send("/v1/responses",json!({"model":"client-model","input":"ping","stream":stream})).await.unwrap();
+                assert_eq!(res.status(),StatusCode::OK,"{}",read_body_string(res).await);
+                assert_eq!(res.headers()["x-refract-path"],if direct {"fast_path"} else {"ir_path"});
+                let body = read_body_string(res).await;
+                assert!(body.contains("OK"),"{body}");
+                if stream { assert!(body.contains("response.completed"),"{body}"); }
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst)-before, if direct {2} else {0});
+        }
+    }
+    server.abort();
 }

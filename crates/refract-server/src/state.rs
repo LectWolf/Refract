@@ -492,6 +492,7 @@ impl AccountAdminRecord {
                 stream: observed.stream.or(previous.stream),
                 sync: observed.sync.or(previous.sync),
             },
+            ProtocolProbeStatus::Inconclusive { .. } if protocol == Protocol::OpenAiResponses.id() => previous,
             ProtocolProbeStatus::Unsupported { reason } if is_confirmed_protocol_rejection(reason) => {
                 ProtocolModes::default()
             }
@@ -552,6 +553,16 @@ impl AccountAdminRecord {
                 && (!stream || self.protocol_modes(upstream_model, protocol.id()).stream != Some(false))
                 && !self.model_protocol_rejected(upstream_model, protocol.id())
         };
+        // Only a manual probe can set this soft preference. Never route a real request
+        // through an unverified alternative just because a probe timed out.
+        if ingress == Protocol::OpenAiResponses
+            && matches!(status(ingress), Some(ProtocolProbeStatus::Inconclusive { .. }))
+            && fallback.contains(&Protocol::OpenAiChat)
+            && convertible(Protocol::OpenAiChat)
+            && matches!(status(Protocol::OpenAiChat), Some(ProtocolProbeStatus::Supported))
+        {
+            return Some((Protocol::OpenAiChat, ExecutionPath::IrPath));
+        }
         if let Some((preferred, path)) = endpoint.select_model_upstream_protocol(ingress, fallback, upstream_model)
             && (path == ExecutionPath::FastPath || (preferred == Protocol::GeminiImage && ingress == Protocol::OpenAiImage))
             && convertible(preferred)
@@ -2312,7 +2323,11 @@ impl AppState {
             }
             let rejected = rejected_protocols.and_then(|protocols| protocols.get(&slot.id))
                 .map_or(&[][..], Vec::as_slice);
-            let fallback = if path_suffix == Some("/compact") { &[][..] } else { &group.fallback_protocols };
+            let fallback = if path_suffix == Some("/compact") || request.required_account_id.is_some() {
+                &[][..]
+            } else {
+                &group.fallback_protocols
+            };
             account.select_available_model_protocol(request.ingress_protocol, fallback, upstream_model, rejected, stream)
         })
     }

@@ -1,5 +1,5 @@
 import { paginate } from '../lib/pagination';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
 import {
   ArrowRight,
@@ -23,7 +23,7 @@ import {
   resolvePlatformKey,
   type PlatformKey,
 } from '../components/PlatformIcon';
-import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { HoverCard } from '../components/HoverCard';
 import { Dialog } from '../components/ui/Dialog';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
@@ -38,6 +38,7 @@ import {
   adminGroupModelProtocols,
   adminVerifyGroupModel,
   type GroupModelCheck,
+  type ProbeTarget,
   type GroupModelProtocolItem,
 } from '../lib/api';
 import { formatCnyShort, formatMultiplier } from '../lib/format';
@@ -51,6 +52,41 @@ import type {
 } from '../lib/types';
 import { ENDPOINT_KINDS } from '../lib/types';
 import { FormInput, FormTextarea } from '../components/ui/FormField';
+
+type VerificationPlan = {
+  action: string;
+  groupId: string;
+  whitelistOnly: boolean;
+  items: GroupModelProtocolItem[];
+  channels: number;
+  targets: number;
+};
+
+function probeKey(target: ProbeTarget) {
+  return JSON.stringify([target.account_id, target.model, target.protocol]);
+}
+
+function ChannelProtocolChecks({ checks }: { checks: GroupModelCheck[] }) {
+  const channels = new Map<string, GroupModelCheck[]>();
+  for (const check of checks) {
+    const rows = channels.get(check.account_id) ?? [];
+    rows.push(check);
+    channels.set(check.account_id, rows);
+  }
+  return (
+    <div className="max-h-[55dvh] space-y-3 overflow-y-auto overscroll-contain">
+      {Array.from(channels, ([id, rows]) => (
+        <div key={id} className="space-y-1.5">
+          <div className="wrap-anywhere font-medium">{rows[0].account_name}</div>
+          <ModelProtocolBadges items={rows.map((row) => row.protocol)} showVerification />
+          {Array.from(new Set(rows.map((row) => row.error).filter(Boolean))).map((error) => (
+            <div key={error} className="wrap-anywhere text-[11px] text-amber-600 dark:text-amber-400">{error}</div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 interface ToastAction {
   label: string;
@@ -136,7 +172,20 @@ export function GroupsPage({
     error?: string;
   }>>({});
   const [manualTestModel, setManualTestModel] = useState('');
-  const [batchConfirmation, setBatchConfirmation] = useState<{ groupId: string; models: string[] } | null>(null);
+  const [confirmation, setConfirmation] = useState<VerificationPlan | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const previewRun = useRef(0);
+  useEffect(() => {
+    if (!confirmation) return;
+    const timer = window.setTimeout(() => setConfirmation(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [confirmation]);
+
+  function resetConfirmation() {
+    previewRun.current += 1;
+    setPreviewing(false);
+    setConfirmation(null);
+  }
   const [gFallbackGroupId, setGFallbackGroupId] = useState('');
   const [gModelRoutingRows, setGModelRoutingRows] = useState<ModelRoutingRow[]>([]);
   const [reordering, setReordering] = useState(false);
@@ -316,6 +365,7 @@ export function GroupsPage({
   useEffect(() => {
     const groupId = priceModalGroup?.id;
     if (!groupId) return;
+    setVerifiedModels({});
     let cancelled = false;
     adminGroupModelProtocols(groupId)
       .then((items) => {
@@ -327,16 +377,72 @@ export function GroupsPage({
     return () => { cancelled = true; };
   }, [priceModalGroup?.id]);
 
-  async function verifyGroupModels(groupId: string, models: string[], whitelistOnly: boolean) {
-    if (verification || models.length === 0) return;
+  async function confirmVerification(action: string, models: string[], whitelistOnly: boolean) {
+    if (!priceModalGroup || verification || previewing || !models.length) return;
+    const groupId = priceModalGroup.id;
+    if (confirmation?.action === action && confirmation.groupId === groupId) {
+      resetConfirmation();
+      await verifyGroupModels(confirmation);
+      return;
+    }
+    resetConfirmation();
+    const run = previewRun.current;
+    setPreviewing(true);
+    try {
+      const existing = groupModelMatrix?.groupId === groupId ? groupModelMatrix.items : [];
+      const wanted = new Set(models);
+      let items = existing.filter((item) => wanted.has(item.model));
+      if (!whitelistOnly && !items.length) {
+        items = await adminGroupModelProtocols(groupId, models[0]);
+      }
+      if (previewRun.current !== run) return;
+      const targets = items.flatMap((item) => item.targets ?? []);
+      if (!targets.length) {
+        onNotify('没有匹配该模型的可验证渠道', 'info');
+        return;
+      }
+      setConfirmation({
+        action, groupId, whitelistOnly, items,
+        channels: new Set(targets.map((target) => target.account_id)).size,
+        targets: new Set(targets.map(probeKey)).size,
+      });
+    } catch (error) {
+      if (previewRun.current === run) onNotify(normalizeErrorMessage((error as Error).message), 'error');
+    } finally {
+      if (previewRun.current === run) setPreviewing(false);
+    }
+  }
+
+  async function verifyGroupModels({ groupId, items, whitelistOnly }: VerificationPlan) {
+    const seen = new Map<string, GroupModelCheck[] | string>();
     let passed = 0;
     try {
-      for (const [index, model] of models.entries()) {
-        setVerification({ groupId, model, done: index, total: models.length });
-        const key = `${groupId}:${model}`;
+      for (const [index, planned] of items.entries()) {
+        const { model } = planned;
+        const targets = planned.targets.filter((target) => !seen.has(probeKey(target)));
+        setVerification({ groupId, model, done: index, total: items.length });
+        const key = groupId + ':' + model;
         try {
-          const { item, checks } = await adminVerifyGroupModel(groupId, model, whitelistOnly);
-          if (checks.length > 0 && checks.every((check) => check.protocol.probe === 'supported')) passed += 1;
+          // Aliases of the same upstream model reuse the results already saved by the server.
+          const result = targets.length
+            ? await adminVerifyGroupModel(groupId, model, whitelistOnly, targets)
+            : null;
+          const item = result?.item ?? (await adminGroupModelProtocols(groupId, model))[0];
+          if (!item) throw new Error('该模型已移出分组');
+          const checks = (result?.checks ?? item.checks).map((check) => {
+            const target = planned.targets.find((candidate) => candidate.account_id === check.account_id
+              && candidate.protocol === check.protocol.upstream_protocol);
+            const previous = target && seen.get(probeKey(target));
+            if (typeof previous === 'string') {
+              return { ...check, protocol: { ...check.protocol, probe: 'inconclusive' as const }, error: previous };
+            }
+            return previous?.find((row) => row.protocol.protocol === check.protocol.protocol) ?? check;
+          });
+          for (const target of targets) {
+            seen.set(probeKey(target), checks.filter((row) => row.account_id === target.account_id
+              && row.protocol.upstream_protocol === target.protocol));
+          }
+          if (checks.length && checks.every((check) => check.protocol.probe === 'supported')) passed += 1;
           setVerifiedModels((current) => ({ ...current, [key]: { checks } }));
           setGroupModelMatrix((current) => current?.groupId !== groupId ? current : {
             groupId,
@@ -345,14 +451,15 @@ export function GroupsPage({
           });
         } catch (error) {
           const detail = normalizeErrorMessage((error as Error).message);
+          for (const target of targets) seen.set(probeKey(target), detail);
           setVerifiedModels((current) => ({ ...current, [key]: { error: detail } }));
-          if (models.length === 1) {
+          if (items.length === 1) {
             onNotify(detail, 'error');
             return;
           }
         }
       }
-      onNotify(`协议验证完成，${passed}/${models.length} 个模型全部通过`, passed === models.length ? 'success' : 'info');
+      onNotify('协议验证完成，' + passed + '/' + items.length + ' 个模型全部通过', passed === items.length ? 'success' : 'info');
     } finally {
       setVerification(null);
     }
@@ -905,6 +1012,8 @@ export function GroupsPage({
                     type="button"
                     onClick={() => {
                       setGroupModelSearch('');
+                      setManualTestModel('');
+                      setGroupModelMatrix(null);
                       setPriceModalGroup(grp);
                     }}
                     className="rounded-md bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-600 transition hover:bg-emerald-500/20 dark:text-emerald-400"
@@ -1516,7 +1625,7 @@ export function GroupsPage({
       {/* Group Available Models & Final Price Dialog */}
       <Dialog
         open={Boolean(priceModalGroup)}
-        onClose={() => setPriceModalGroup(null)}
+        onClose={() => { resetConfirmation(); setPriceModalGroup(null); }}
         title={
           priceModalGroup
             ? `分组可用模型与最终价格 · ${priceModalGroup.name}`
@@ -1532,6 +1641,8 @@ export function GroupsPage({
         {priceModalGroup && (() => {
           const mulRatio = priceModalGroup.rate_multiplier_bps / 10000;
           const groupId = priceModalGroup.id;
+          const pending = confirmation?.groupId === groupId ? confirmation : null;
+          const verifying = !!verification || previewing || priceModalGroup.enabled === false;
           const matrix = groupModelMatrix?.groupId === groupId ? groupModelMatrix : null;
           const items = matrix?.items ?? null;
           const allModels = items?.map((item) => item.model) ?? [];
@@ -1548,7 +1659,7 @@ export function GroupsPage({
                   <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
                   <FormInput
                     value={groupModelSearch}
-                    onChange={(e) => setGroupModelSearch(e.target.value)}
+                    onChange={(e) => { resetConfirmation(); setGroupModelSearch(e.target.value); }}
                     placeholder={`搜索该分组下的 ${allModels.length} 个模型...`}
                     className="input-field h-9 pr-3 pl-8 text-xs"
                   />
@@ -1561,29 +1672,35 @@ export function GroupsPage({
               <div className="flex flex-wrap items-center justify-between gap-2 border-y border-neutral-200/80 py-2.5 dark:border-white/10">
                 <form className="flex min-w-0 flex-1 flex-wrap items-center gap-2" onSubmit={(event) => {
                   event.preventDefault();
-                  if (manualTestModel.trim()) void verifyGroupModels(groupId, [manualTestModel.trim()], false);
+                  if (manualTestModel.trim()) void confirmVerification('manual', [manualTestModel.trim()], false);
                 }}>
                   <FormInput
                     value={manualTestModel}
-                    onChange={(event) => setManualTestModel(event.target.value)}
+                    onChange={(event) => { resetConfirmation(); setManualTestModel(event.target.value); }}
                     aria-label="手动验证的模型 ID"
                     placeholder="输入模型 ID"
                     className="input-field h-8 w-44 min-w-0 text-xs"
                   />
-                  <button type="submit" disabled={!!verification || !manualTestModel.trim() || priceModalGroup.enabled === false}
+                  <button type="submit" disabled={verifying || !manualTestModel.trim()}
                     className="btn-secondary h-8 px-2.5 text-[11px] disabled:opacity-50">
-                    验证指定模型
+                    {pending?.action === 'manual' ? '确认验证' : '验证指定模型'}
                   </button>
                 </form>
                 <button
                   type="button"
-                  disabled={!!verification || batchModels.length === 0 || priceModalGroup.enabled === false}
-                  onClick={() => setBatchConfirmation({ groupId, models: batchModels })}
+                  disabled={verifying || batchModels.length === 0}
+                  onClick={() => void confirmVerification('batch', batchModels, true)}
                   className="btn-secondary h-8 px-2.5 text-[11px] disabled:opacity-50"
                 >
-                  验证白名单{batchModels.length > 0 && `（${batchModels.length}）`}
+                  {pending?.action === 'batch' ? '确认验证' : '验证白名单'}{batchModels.length > 0 && `（${batchModels.length}）`}
                 </button>
               </div>
+              {pending && (
+                <p role="status" className="wrap-anywhere rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                  {pending.items.length === 1 ? pending.items[0].model : pending.items.length + ' 个模型'}
+                  {' · '}{pending.channels} 个渠道 · 预计 {pending.targets} 项探测，可能产生费用。6 秒内再点一次确认。
+                </p>
+              )}
               {verification?.groupId === groupId && (
                 <p role="status" className="wrap-anywhere text-neutral-500 dark:text-neutral-400">
                   正在验证 {verification.done + 1}/{verification.total} · {verification.model}
@@ -1613,11 +1730,11 @@ export function GroupsPage({
                         const item = itemsByModel.get(m);
                         const protocols = item?.protocols ?? [];
                         const last = verifiedModels[`${groupId}:${m}`];
-                        const checks = last?.checks?.map((check) => check.protocol) ?? protocols;
-                        const verified = checks.filter((protocol) => protocol.probe === 'supported').length;
-                        const tested = checks.some((protocol) => protocol.probe !== 'untested');
-                        const resultDetails = last?.checks?.filter((check) => check.error)
-                          .map((check) => check.error).filter((message, index, messages) => messages.indexOf(message) === index);
+                        const checks = last?.checks ?? item?.checks ?? [];
+                        const verified = checks.filter((check) => check.protocol.probe === 'supported').length;
+                        const tested = checks.some((check) => check.protocol.probe !== 'untested');
+                        const action = 'row:' + m;
+                        const confirming = pending?.action === action;
                         return (
                           <tr key={m} className="hover:bg-neutral-50/70 dark:hover:bg-white/[0.02]">
                             <td className="px-3.5 py-2.5">
@@ -1729,25 +1846,25 @@ export function GroupsPage({
                             <td className="px-3.5 py-2.5">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 {(last || tested || protocols.length > 0) && (
-                                  <Tooltip content={
-                                    <div className="space-y-1.5">
-                                      <ModelProtocolBadges items={checks} showVerification />
-                                      {(last?.error || resultDetails?.length) ? <div>{last?.error ?? resultDetails?.join('\n')}</div> : null}
-                                    </div>
-                                  }>
-                                    <span className={`whitespace-nowrap text-[10px] ${verified > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-neutral-500 dark:text-neutral-400'}`}>
-                                      {last?.error ? '未完成' : tested ? `${verified}/${checks.length} 通过` : '未验证'}
-                                    </span>
-                                  </Tooltip>
+                                  <HoverCard interactive align="right" widthClass="w-[26rem] max-w-[calc(100vw-24px)]"
+                                    trigger={
+                                      <button type="button" aria-label={'查看渠道协议 ' + m}
+                                        className="whitespace-nowrap text-[10px] text-emerald-600 dark:text-emerald-400">
+                                        {last?.error ? '未完成' : tested ? verified + '/' + checks.length + ' 通过' : '未验证'}
+                                      </button>
+                                    }>
+                                    {last?.error && <div className="mb-2 wrap-anywhere">{last.error}</div>}
+                                    <ChannelProtocolChecks checks={checks} />
+                                  </HoverCard>
                                 )}
                                 {item?.batch_eligible && protocols.length === 0 && !last && (
                                   <span className="text-[10px] text-neutral-500 dark:text-neutral-400">无可用协议</span>
                                 )}
                                 {item?.batch_eligible && (
-                                  <button type="button" aria-label={`验证 ${m}`} disabled={!!verification || priceModalGroup.enabled === false}
-                                    className="btn-secondary h-6 px-1.5 text-[10px] disabled:opacity-50"
-                                    onClick={() => void verifyGroupModels(groupId, [m], true)}>
-                                    {verification?.groupId === groupId && verification.model === m ? '验证中' : '验证'}
+                                  <button type="button" aria-label={(confirming ? '确认验证 ' : '验证 ') + m} disabled={verifying}
+                                    className="btn-secondary h-6 whitespace-nowrap px-1.5 text-[10px] disabled:opacity-50"
+                                    onClick={() => void confirmVerification(action, [m], true)}>
+                                    {verification?.groupId === groupId && verification.model === m ? '验证中' : confirming ? '确认验证' : '验证'}
                                   </button>
                                 )}
                               </div>
@@ -1763,17 +1880,6 @@ export function GroupsPage({
           );
         })()}
       </Dialog>
-      <ConfirmDialog
-        open={batchConfirmation !== null}
-        onClose={() => setBatchConfirmation(null)}
-        onConfirm={() => {
-          if (batchConfirmation) void verifyGroupModels(batchConfirmation.groupId, batchConfirmation.models, true);
-        }}
-        title="验证分组白名单"
-        description={`将依次验证 ${batchConfirmation?.models.length ?? 0} 个模型。验证会向上游发送请求，可能产生费用。`}
-        confirmLabel="开始验证"
-        danger={false}
-      />
     </div>
   );
 }

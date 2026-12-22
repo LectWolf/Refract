@@ -1,3 +1,4 @@
+import { ResponsesFallbackBadge } from './ModelProtocolBadges';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { CheckCircle2, Copy, Info, Loader2, Play, RefreshCw, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -797,7 +798,9 @@ export function ChannelTestModal({
                         <span className="font-medium text-neutral-800 dark:text-neutral-200">
                           {PROTOCOL_SHORT_LABELS[proto as Protocol] ?? proto}
                         </span>
-                        {supported ? (
+                        {proto === 'open_ai_responses' && result.responses_via_chat ? (
+                          <ResponsesFallbackBadge reason={st && 'reason' in st ? st.reason : undefined} />
+                        ) : supported ? (
                           <span className="rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-300">
                             支持直通
                           </span>

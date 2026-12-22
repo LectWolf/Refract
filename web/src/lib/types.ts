@@ -48,6 +48,7 @@ export interface ModelProtocolSupport {
   endpoint: EndpointKind;
   /** true = the gateway translates this protocol to the channel's protocol. */
   converted: boolean;
+  mixed?: boolean;
   upstream_protocol?: string;
   /** `supported` = confirmed by a stored upstream probe, `untested` = config only. */
   probe?: 'supported' | 'untested' | string;
@@ -426,6 +427,7 @@ export interface AntigravityUsageSnapshot {
 }
 
 export interface AccountWithHealth {
+  responses_chat_fallbacks?: string[];
   exhausted_provider_windows?: (string | null)[];
   monthly_cost?: boolean;
   a6_actual_cost?: boolean;
@@ -1446,6 +1448,7 @@ export interface AccountTestResult {
   image_data_url?: string | null;
   error?: string | null;
   protocol_results?: Partial<Record<Protocol, ProtocolProbeStatus>>;
+  responses_via_chat?: boolean;
 }
 
 export interface UserAnalyticsData {

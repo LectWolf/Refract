@@ -16,6 +16,7 @@ interface HoverCardProps {
   side?: 'top' | 'bottom';
   widthClass?: string;
   className?: string;
+  interactive?: boolean;
 }
 
 export function HoverCard({
@@ -25,6 +26,7 @@ export function HoverCard({
   side = 'bottom',
   widthClass = 'w-72',
   className = '',
+  interactive = false,
 }: HoverCardProps) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLDivElement>(null);
@@ -98,8 +100,29 @@ export function HoverCard({
 
   const handleLeave = () => {
     clearTimers();
-    setOpen(false);
+    if (interactive) {
+      openTimer.current = window.setTimeout(() => setOpen(false), 180);
+    } else {
+      setOpen(false);
+    }
   };
+
+  useEffect(() => {
+    if (!interactive || !open) return;
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !triggerRef.current?.contains(event.target)
+        && !cardRef.current?.contains(event.target)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [interactive, open]);
 
   return (
     <div
@@ -107,6 +130,8 @@ export function HoverCard({
       className={`inline-flex ${className}`}
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
+      onFocus={interactive ? handleEnter : undefined}
+      onBlur={interactive ? handleLeave : undefined}
     >
       <div className="inline-flex w-full cursor-default">{trigger}</div>
       {typeof document !== 'undefined' &&
@@ -125,6 +150,7 @@ export function HoverCard({
                   top: coords.top,
                   left: coords.left,
                   zIndex: 90,
+                  pointerEvents: interactive ? 'auto' : undefined,
                 }}
                 className={`tooltip-surface ${widthClass} p-3.5 text-left text-xs`}
               >

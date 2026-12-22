@@ -605,10 +605,16 @@ impl ProbeAttempt {
     fn into_status(self) -> ProtocolProbeStatus {
         match self {
             Self::Supported => ProtocolProbeStatus::Supported,
-            Self::HttpError { reason, .. } | Self::Failed { reason } => {
-                ProtocolProbeStatus::Unsupported { reason }
-            }
+            Self::HttpError { status, reason } => failed_protocol_probe(status, reason),
+            Self::Failed { reason } => ProtocolProbeStatus::Inconclusive { reason },
         }
+    }
+}
+
+pub fn failed_protocol_probe(status: u16, reason: String) -> ProtocolProbeStatus {
+    match status {
+        408 | 500 | 502..=504 => ProtocolProbeStatus::Inconclusive { reason },
+        _ => ProtocolProbeStatus::Unsupported { reason },
     }
 }
 
@@ -722,7 +728,7 @@ async fn send_protocol_probe_request(
             }
         }
         Err(e) => ProbeAttempt::Failed {
-            reason: format!("request failed: {}", e.without_url()),
+            reason: if e.is_timeout() { "验证超时".into() } else { format!("request failed: {}", e.without_url()) },
         },
     }
 }
