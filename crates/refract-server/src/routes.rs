@@ -234,6 +234,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/user/redeem", post(user_redeem))
         .route("/api/user/aff", get(user_get_aff))
         .route("/api/user/aff/transfer", post(user_transfer_aff))
+        .route("/api/studio/estimate", post(studio_estimate))
         .route("/api/studio/jobs", get(studio_list_jobs).post(studio_create_job))
         .route("/api/studio/jobs/{id}/ack", post(studio_ack_job))
         .route("/api/channel-monitor", get(legacy_channel_monitor))
@@ -4180,6 +4181,89 @@ async fn studio_ack_job(
     Json(json!({ "deleted": id, "removed": removed })).into_response()
 }
 
+async fn resolve_studio_key(
+    state: &AppState,
+    tenant_id: Uuid,
+    api_key: Option<&str>,
+) -> Result<ApiKeySnapshot, Response> {
+    let explicit_raw_key = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let key_snap = if let Some(raw_k) = explicit_raw_key {
+        match state.authenticate_api_key(&raw_k).await {
+            Ok(s) if s.tenant_id == tenant_id => s,
+            Ok(_) => {
+                return Err(error_to_http_response(
+                    &CanonicalError::new(ErrorKind::Forbidden, 403, "无权使用该 API 密钥"),
+                    Protocol::OpenAiChat,
+                ));
+            }
+            Err(e) => return Err(error_to_http_response(&e, Protocol::OpenAiChat)),
+        }
+    } else {
+        let fallback_raw = {
+            let guard = state.records.read().await;
+            guard
+                .api_keys
+                .values()
+                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active && !k.reward_key)
+                .max_by_key(|k| k.name == "创作工作台专用 Key")
+                .and_then(|k| k.raw_key.clone())
+        };
+        let Some(raw_k) = fallback_raw else {
+            return Err(error_to_http_response(
+                &CanonicalError::bad_request("未找到可用的生图 API 密钥，请先授权创建"),
+                Protocol::OpenAiChat,
+            ));
+        };
+        match state.authenticate_api_key(&raw_k).await {
+            Ok(s) => s,
+            Err(e) => return Err(error_to_http_response(&e, Protocol::OpenAiChat)),
+        }
+    };
+    Ok(key_snap)
+}
+
+#[derive(Deserialize)]
+struct StudioEstimateReq {
+    api_key: Option<String>,
+    model: String,
+    size: String,
+    quality: String,
+    n: u32,
+    reference_image_count: u32,
+}
+
+async fn studio_estimate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StudioEstimateReq>,
+) -> Response {
+    let tenant_id = match resolve_studio_session_tenant(&state, &headers).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let key = match resolve_studio_key(&state, tenant_id, req.api_key.as_deref()).await {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if req.model.trim().is_empty() {
+        return error_to_http_response(&CanonicalError::bad_request("请选择图像模型"), Protocol::OpenAiChat);
+    }
+    let billing = refract_ir::ImageBillingDetail {
+        count: req.n.clamp(1, 4),
+        size: Some(req.size),
+        quality: Some(req.quality),
+        reference_image_count: req.reference_image_count,
+    };
+    match crate::pipeline::estimate_studio_image(&state, &key, req.model.trim(), billing).await {
+        Ok(estimate) => Json(estimate).into_response(),
+        Err(error) => error_to_http_response(&error, Protocol::OpenAiChat),
+    }
+}
+
 async fn studio_create_job(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4198,44 +4282,9 @@ async fn studio_create_job(
         );
     }
 
-    let explicit_raw_key = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let key_snap = if let Some(raw_k) = explicit_raw_key {
-        match state.authenticate_api_key(&raw_k).await {
-            Ok(s) if s.tenant_id == tenant_id => s,
-            Ok(_) => {
-                return error_to_http_response(
-                    &CanonicalError::new(ErrorKind::Forbidden, 403, "无权使用该 API 密钥"),
-                    Protocol::OpenAiChat,
-                );
-            }
-            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
-        }
-    } else {
-        let fallback_raw = {
-            let guard = state.records.read().await;
-            guard
-                .api_keys
-                .values()
-                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active && !k.reward_key)
-                .max_by_key(|k| k.name == "创作工作台专用 Key")
-                .and_then(|k| k.raw_key.clone())
-        };
-        let Some(raw_k) = fallback_raw else {
-            return error_to_http_response(
-                &CanonicalError::bad_request("未找到可用的生图 API 密钥，请先授权创建"),
-                Protocol::OpenAiChat,
-            );
-        };
-        match state.authenticate_api_key(&raw_k).await {
-            Ok(s) => s,
-            Err(e) => return error_to_http_response(&e, Protocol::OpenAiChat),
-        }
+    let key_snap = match resolve_studio_key(&state, tenant_id, req.api_key.as_deref()).await {
+        Ok(key) => key,
+        Err(response) => return response,
     };
 
     let started = std::time::Instant::now();

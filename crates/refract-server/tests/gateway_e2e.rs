@@ -190,6 +190,25 @@ async fn multipart_image_edits_route_and_bill_the_requested_model() {
     let fixture_group = catalog["groups"].as_array().unwrap()
         .iter().find(|group| group["slug"] == "gpt").unwrap();
     assert_eq!(fixture_group["available_models"], json!(["edit-fixture"]));
+    let estimate = |size: &str, n, reference_image_count| {
+        app.clone().oneshot(Request::post("/api/studio/estimate")
+            .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "model": "edit-fixture", "size": size, "quality": "high", "n": n,
+                "reference_image_count": reference_image_count
+            }).to_string())).unwrap())
+    };
+    for (size, n, refs, expected) in [("1024x1024", 1, 2, 2_000_000), ("3k", 2, 1, 9_000_000)] {
+        let response = estimate(size, n, refs).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let quote: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+        assert_eq!(quote["estimated_nano_cny"], expected);
+        assert_eq!(quote["token_usage_extra"], false);
+    }
+    assert_eq!(estimate("1024x1024", 1, 0).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert!(state.records.read().await.studio_jobs.is_empty());
+
     for (path, size, with_reference, expected) in [
         ("/v1/images/generations", "1K", false, "仅支持图生图"),
         ("/v1/images/edits", "4K", true, "支持的 size"),

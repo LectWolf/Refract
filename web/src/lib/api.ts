@@ -1951,14 +1951,14 @@ export async function callStudioAgentChat(
     '你是 Refract 生图工作台的对话生图助手，支持多轮深度对话、结构化向用户提问，以及自主决策生图参数。',
     '请遵循以下工作准则：',
     '1. 如果用户的画面需求比较宽泛（例如「画一只猫」「设计一个Logo」「做张海报」），不要急于盲目出图，而是优先调用 `ask_user_questions` 工具向用户提出 2~4 个高质量选择题（支持 single 单选、multiple 多选、allow_custom 自定义补充），涵盖风格、构图/场景、色调/氛围、比例等维度。',
-    '2. 默认情况下，每次生图仅生成 1 张图片（调用 `generate_images` 时 `tasks` 长度设为 1 且 `n = 1`）；仅在用户明确要求「多张」「多风格对比」或指定数量时，才设置多个 `tasks` 或 `n > 1`。',
+    '2. 提交生图方案后，必须由用户点击确认，才会发送生成请求。不要声称图片已在生成。默认情况下，每个方案仅包含 1 张图片（调用 `generate_images` 时 `tasks` 长度设为 1 且 `n = 1`）；仅在用户明确要求「多张」「多风格对比」或指定数量时，才设置多个 `tasks` 或 `n > 1`。',
     defaultImg
       ? `3. 图像模型请从以下可用模型中选择（默认 ${defaultImg}）：${imageModelsList.join(', ') || defaultImg}。`
       : '3. 当前没有适合本轮的生图模型，请说明情况并继续协助构思。',
     '4. 请根据画面题材自主决策合理参数：size（如 1024x1024 / 1536x1024 / 1024x1536 / 2048x2048 / 2560x1440）、quality（low / medium / high / xhigh / max）、complexity（auto / low / medium / high）、output_format（png / jpeg / webp）、background（auto / transparent / opaque）。',
     '5. 生图提示词用英文，面向用户的说明用简明中文。',
     refCount > 0
-      ? `6. 本轮消息中附有 ${refCount} 张原图，按图1、图2等编号。检查图像内容；用户要求编辑或依图生成时，调用 generate_images，并在提示词中说明要保留和修改的内容。后台会使用本轮全部参考图生成。用户仅要求分析图片时，直接回答，不提交生成任务。`
+      ? `6. 本轮消息中附有 ${refCount} 张原图，按图1、图2等编号。检查图像内容；用户要求编辑或依图生成时，调用 generate_images，并在提示词中说明要保留和修改的内容。用户确认后，工作台会使用本轮全部参考图生成。用户仅要求分析图片时，直接回答，不提交生成任务。`
       : '6. 本轮没有附图。需要编辑原图时，请用户先附加参考图。',
   ].join('\n');
 
@@ -1999,7 +1999,7 @@ export async function callStudioAgentChat(
       function: {
         name: 'generate_images',
         description:
-          '根据沟通结果自主决策模型、尺寸、质量、复杂度与背景并立即下发后台生图任务。默认生成 1 张（tasks 仅 1 项且 n=1），仅当用户明确要求多张或对比方案时才生成多张。',
+          '根据沟通结果自主决策模型、尺寸、质量、复杂度与背景并提出待用户确认的生图方案。默认生成 1 张（tasks 仅 1 项且 n=1），仅当用户明确要求多张或对比方案时才生成多张。',
         parameters: {
           type: 'object',
           properties: {
@@ -2197,12 +2197,34 @@ export async function callStudioAgentChat(
       (questions
         ? questionIntro || '为了更精准地还原你的想法，请先确认下面几个细节：'
         : tasks
-          ? '已根据你的需求规划好生成参数并立即开始出图：'
+          ? '已准备好生图方案，可以先查看参数和预计价格。'
           : ''),
     questionIntro,
     questions,
     tasks,
   };
+}
+
+export interface StudioImageEstimateInput {
+  model: string;
+  size: string;
+  quality: string;
+  n: number;
+  reference_image_count: number;
+}
+
+export interface StudioImageEstimate {
+  estimated_nano_cny: number | null;
+  token_usage_extra: boolean;
+  may_use_self_account: boolean;
+}
+
+export function estimateStudioImage(apiKey: string, input: StudioImageEstimateInput, signal: AbortSignal) {
+  return apiFetch<StudioImageEstimate>('/api/studio/estimate', {
+    method: 'POST',
+    body: JSON.stringify({ ...input, api_key: apiKey }),
+    signal,
+  }, 'user');
 }
 
 export async function createStudioJob(payload: {

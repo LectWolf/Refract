@@ -41,6 +41,7 @@ import {
   ackStudioJob,
   callStudioAgentChat,
   createStudioJob,
+  estimateStudioImage,
   createUserKey,
   getPublicCatalog,
   getSessionToken,
@@ -53,8 +54,10 @@ import {
   setStudioApiKey,
   type StudioAgentQuestion,
   type StudioAgentTaskSpec,
+  type StudioImageEstimate,
+  type StudioImageEstimateInput,
 } from '../lib/api';
-import { formatDuration } from '../lib/format';
+import { formatCnyShort, formatDuration } from '../lib/format';
 import {
   SIZE_RATIOS,
   SIZE_TIERS,
@@ -97,13 +100,110 @@ interface AgentMessage {
   content: string;
   questions?: StudioAgentQuestion[];
   questionIntro?: string;
-  tasks?: StudioAgentTaskSpec[];
+  tasks?: AgentImageTask[];
+  plan?: 'pending' | 'cancelled';
+  taskReferenceIds?: string[];
   jobIds?: string[];
   referenceIds?: string[];
   answersSubmitted?: boolean;
   selectedAnswers?: Record<string, string[]>;
   customAnswers?: Record<string, string>;
   loading?: boolean;
+}
+
+type AgentImageTask = StudioAgentTaskSpec & {
+  moderation?: string;
+  thinking_level?: string;
+};
+
+function useStudioEstimates(apiKey: string, inputs: StudioImageEstimateInput[]) {
+  const [attempt, setAttempt] = useState(0);
+  const [state, setState] = useState<{
+    apiKey: string;
+    request: string;
+    attempt: number;
+    values?: StudioImageEstimate[];
+    error?: string;
+  }>();
+  const request = JSON.stringify(inputs);
+  const active = !!apiKey && request !== '[]';
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const items = JSON.parse(request) as StudioImageEstimateInput[];
+      Promise.all(items.map((item) => estimateStudioImage(apiKey, item, controller.signal)))
+        .then((values) => {
+          if (!controller.signal.aborted) setState({ apiKey, request, attempt, values });
+        }, (err: Error) => {
+          if (!controller.signal.aborted) setState({ apiKey, request, attempt, error: normalizeErrorMessage(err.message) });
+        });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [active, apiKey, request, attempt]);
+
+  const current = active && state?.apiKey === apiKey && state.request === request && state.attempt === attempt ? state : undefined;
+  return { pending: active && !current, values: current?.values, error: current?.error, retry: () => setAttempt((n) => n + 1) };
+}
+
+function StudioEstimateLabel({ quote }: { quote: ReturnType<typeof useStudioEstimates> }) {
+  const values = quote.values;
+  const hasVariableCost = values?.some((value) => value.token_usage_extra);
+  const hasKnownCost = values?.some((value) => value.estimated_nano_cny !== null);
+  const total = values?.reduce((sum, value) => sum + (value.estimated_nano_cny ?? 0), 0) ?? 0;
+  const selfAccount = values?.some((value) => value.may_use_self_account);
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]" aria-live="polite">
+      <span className="shrink-0 text-neutral-500 dark:text-neutral-400">预计费用</span>
+      {quote.pending ? <Loader2 className="h-3 w-3 animate-spin text-neutral-400" aria-label="正在计算费用" />
+        : quote.error ? (
+          <>
+            <span className="text-amber-700 dark:text-amber-300">{quote.error}</span>
+            <button type="button" className="underline" onClick={quote.retry}>重新估价</button>
+          </>
+        ) : (
+          <span className="font-mono-num text-xs font-semibold text-neutral-900 dark:text-neutral-50">
+            {hasKnownCost ? formatCnyShort(total) : values ? '按实际用量计费' : '—'}
+            {hasKnownCost && hasVariableCost ? ' + 实际 Token 费用' : ''}
+          </span>
+        )}
+      {selfAccount && <span className="text-neutral-500 dark:text-neutral-400">走自建账号时平台不扣费</span>}
+    </div>
+  );
+}
+
+function AgentImageConfirmation({ apiKey, tasks, referenceCount, submitting, anotherPlanSubmitting, onConfirm, onCancel }: {
+  apiKey: string;
+  tasks: AgentImageTask[];
+  referenceCount: number;
+  submitting: boolean;
+  anotherPlanSubmitting: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const quote = useStudioEstimates(apiKey, tasks.map((task) => ({
+    model: task.model ?? '', size: task.size ?? '1024x1024', quality: task.quality ?? 'high',
+    n: task.n ?? 1, reference_image_count: referenceCount,
+  })));
+  const count = tasks.reduce((sum, task) => sum + (task.n ?? 1), 0);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3">
+      <div className="space-y-1">
+        <div className="font-medium text-neutral-800 dark:text-neutral-200">待确认 · {count} 张图{referenceCount > 0 ? ` · ${referenceCount} 张参考图` : ''}</div>
+        <StudioEstimateLabel quote={quote} />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className="btn-secondary h-8 px-2.5 text-[11px]" disabled={submitting} onClick={onCancel}>取消方案</button>
+        <button type="button" className="btn-primary h-8 px-2.5 text-[11px]" disabled={submitting || anotherPlanSubmitting || !quote.values} onClick={onConfirm}>
+          {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+          {submitting ? '正在提交' : '确认生成'}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 interface StudioReferenceImage {
@@ -184,7 +284,7 @@ const DEFAULT_AGENT_WELCOME: AgentMessage = {
   id: 'welcome',
   role: 'assistant',
   content:
-    '你好！我是对话生图助手。你可以直接描述画面灵感或上传/拖入参考图；需求宽泛时我会先发出选择题确认风格、构图与比例等细节，确认后默认为你生成 1 张成品（如需多张可在对话中直接说明）。',
+    '你好！我是对话生图助手。你可以直接描述画面灵感或上传/拖入参考图；需求宽泛时我会先发出选择题。方案准备好后，你可以查看生图参数和预计费用，再确认提交。',
 };
 
 function StudioReferencePreviews({ images, label, onPreview }: {
@@ -341,6 +441,8 @@ export function StudioPage({ notify }: Props) {
   // Agent state (persisted across page refresh)
   const [agentInput, setAgentInput] = useState(persistedInit.agentInput);
   const [agentSending, setAgentSending] = useState(false);
+  const [submittingPlanId, setSubmittingPlanId] = useState<string | null>(null);
+  const submittingPlan = useRef(false);
   const [agentDragActive, setAgentDragActive] = useState(false);
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>(persistedInit.agentMessages);
   const [agentReferences, setAgentReferences] = useState<Record<string, StudioWorkRefImage>>({});
@@ -372,7 +474,7 @@ export function StudioPage({ notify }: Props) {
 
   useEffect(() => {
     let active = true;
-    const ids = [...new Set(persistedInit.agentMessages.flatMap((message) => message.referenceIds ?? []))];
+    const ids = [...new Set(persistedInit.agentMessages.flatMap((message) => [...(message.referenceIds ?? []), ...(message.taskReferenceIds ?? [])]))];
     void listStudioAgentReferences(ids).then((images) => {
       if (!active) return;
       setAgentReferences((current) => ({
@@ -403,6 +505,10 @@ export function StudioPage({ notify }: Props) {
     if (sizeMode === 'tier_ratio') return sizeRatio;
     return sizeToRatio(size);
   }, [sizeMode, sizeRatio, size]);
+
+  const galleryQuote = useStudioEstimates(studioKey, tab === 'gallery' && model && !checkingKey ? [{
+    model, size: effectiveSize, quality, n: Number(count) || 1, reference_image_count: refImages.length,
+  }] : []);
 
   const normalizedCustomPreview = useMemo(() => {
     const w = Number(customWidth);
@@ -734,9 +840,11 @@ export function StudioPage({ notify }: Props) {
     return () => window.clearTimeout(t);
   }, [pendingDeleteId]);
 
+  const lastAgentMessage = agentMessages.at(-1);
   useEffect(() => {
-    agentBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [agentMessages.length]);
+    const conversation = agentBottomRef.current?.parentElement;
+    conversation?.scrollTo({ top: conversation.scrollHeight, behavior: 'smooth' });
+  }, [tab, agentMessages.length, lastAgentMessage?.loading, lastAgentMessage?.jobIds?.length]);
 
   const handleConsentCreateKey = async () => {
     setAuthorizingKey(true);
@@ -759,7 +867,7 @@ export function StudioPage({ notify }: Props) {
   };
 
   const handleGenerate = async () => {
-    if (!studioKey) return;
+    if (!studioKey || generating || readingReferenceBatches > 0) return;
     if (!model) {
       notify('暂无可用图像模型，请先在平台模型定价中配置并启用图像模型', 'error');
       return;
@@ -874,10 +982,9 @@ export function StudioPage({ notify }: Props) {
     const loadingMsgId = `a-${Date.now() + 1}`;
     const historyForApi = [...agentMessages.filter((m) => m.id !== 'welcome'), userMsg].map(
       (m) => {
-        const taskNote =
-          m.tasks && m.tasks.length > 0
-            ? `\n[本轮已下发 ${m.tasks.length} 组生图任务]`
-            : '';
+        const taskNote = m.tasks?.length
+          ? `\n[生图方案：${m.jobIds?.length ?? 0} / ${m.tasks.length} 组已提交${m.plan === 'cancelled' ? '，剩余任务已取消' : ''}]`
+          : '';
         return {
           role: m.role,
           content: `${m.content}${taskNote}`,
@@ -901,12 +1008,11 @@ export function StudioPage({ notify }: Props) {
       setAgentInput('');
     }
     setAgentSending(true);
-    const createdJobIds: string[] = [];
-    const submittedTasks: StudioAgentTaskSpec[] = [];
+    const plannedTasks: AgentImageTask[] = [];
 
     try {
       const retainedReferenceIds = [
-        ...agentMessages.slice(-(MAX_AGENT_MESSAGES - 2)).flatMap((message) => message.referenceIds ?? []),
+        ...agentMessages.slice(-(MAX_AGENT_MESSAGES - 2)).flatMap((message) => [...(message.referenceIds ?? []), ...(message.taskReferenceIds ?? [])]),
         ...referenceIds,
       ];
       if (retainedReferenceIds.length) {
@@ -924,8 +1030,6 @@ export function StudioPage({ notify }: Props) {
         defaultImageModel,
       });
 
-      let extraReply = '';
-
       if (chatRes.tasks && chatRes.tasks.length > 0) {
         if (!defaultImageModel) {
           throw new Error(turnReferences.length
@@ -938,7 +1042,12 @@ export function StudioPage({ notify }: Props) {
               ? taskSpec.model
               : defaultImageModel;
           const taskCaps = resolveImageCapabilities(chosenModel);
-          const chosenSize = taskSpec.size || effectiveSize || '1024x1024';
+          const firstTier = imagePolicies[chosenModel]?.tiers?.[0];
+          const requestedSize = taskSpec.size || effectiveSize;
+          const preferredRatio = SIZE_RATIOS.find((ratio) => ratio === taskSpec.aspect_ratio) ?? sizeRatio;
+          const chosenSize = requestedSize === 'auto' && firstTier
+            ? calculateImageSize(firstTier, preferredRatio).size
+            : requestedSize;
           const chosenQuality =
             taskSpec.quality && taskCaps.qualities.includes(taskSpec.quality)
               ? taskSpec.quality
@@ -964,9 +1073,8 @@ export function StudioPage({ notify }: Props) {
                 ? bgMode
                 : undefined;
           const chosenN = Math.max(1, Math.min(4, Math.round(taskSpec.n ?? 1)));
-          const chosenRatio = taskSpec.aspect_ratio || sizeToRatio(chosenSize);
-          const job = await createStudioJob({
-            api_key: studioKey,
+          plannedTasks.push({
+            title: taskSpec.title,
             model: chosenModel,
             prompt: taskSpec.prompt,
             size: chosenSize,
@@ -976,20 +1084,10 @@ export function StudioPage({ notify }: Props) {
             output_format: chosenFormat,
             background: chosenBg,
             moderation: taskCaps.supportsModeration ? moderation : undefined,
-            aspect_ratio: chosenRatio,
+            aspect_ratio: taskSpec.aspect_ratio || sizeToRatio(chosenSize),
             thinking_level: taskCaps.supportsThinkingLevel ? thinkingLevel : undefined,
-            source: 'agent',
-            reference_images: turnReferences.map(({ name, src }) => ({ name, src })),
           });
-          createdJobIds.push(job.id);
-          submittedTasks.push({ ...taskSpec, model: job.model, size: job.size, quality: job.quality, n: job.n });
-          trackSubmittedJob(job);
         }
-        const totalImages = chatRes.tasks.reduce(
-          (sum, t) => sum + Math.max(1, Math.min(4, Math.round(t.n ?? 1))),
-          0,
-        );
-        extraReply = `\n\n已将 ${chatRes.tasks.length} 组任务（共 ${totalImages} 张图）加入后台队列，生成后将在对话与画廊同步展示。`;
       }
 
       const initialSelected: Record<string, string[]> = {};
@@ -1004,11 +1102,12 @@ export function StudioPage({ notify }: Props) {
           m.id === loadingMsgId
             ? {
                 ...m,
-                content: `${chatRes.reply}${extraReply}`,
+                content: chatRes.reply,
                 questions: chatRes.questions,
                 questionIntro: chatRes.questionIntro,
-                tasks: submittedTasks,
-                jobIds: createdJobIds.length > 0 ? createdJobIds : undefined,
+                tasks: plannedTasks,
+                plan: plannedTasks.length ? 'pending' : undefined,
+                taskReferenceIds: plannedTasks.length ? referenceIds : undefined,
                 selectedAnswers: chatRes.questions ? initialSelected : undefined,
                 customAnswers: chatRes.questions ? initialCustom : undefined,
                 answersSubmitted: false,
@@ -1022,13 +1121,50 @@ export function StudioPage({ notify }: Props) {
       setAgentMessages((prev) =>
         prev.map((m) =>
           m.id === loadingMsgId
-            ? { ...m, content: `对话出错：${msg}`, loading: false, tasks: submittedTasks, jobIds: createdJobIds }
+            ? { ...m, content: `对话出错：${msg}`, loading: false }
             : m,
         ),
       );
       notify(msg, 'error');
     } finally {
       setAgentSending(false);
+    }
+  };
+
+  const confirmAgentPlan = async (message: AgentMessage) => {
+    if (!studioKey || message.plan !== 'pending' || !message.tasks || submittingPlan.current) return;
+    const referenceImages = (message.taskReferenceIds ?? []).map((id) => agentReferences[id]);
+    if (referenceImages.some((image) => !image)) {
+      notify('方案参考图尚未加载，请稍后重试', 'error');
+      return;
+    }
+    submittingPlan.current = true;
+    setSubmittingPlanId(message.id);
+    const jobIds = [...(message.jobIds ?? [])];
+    try {
+      for (const task of message.tasks.slice(jobIds.length)) {
+        const job = await createStudioJob({
+          ...task,
+          api_key: studioKey,
+          model: task.model ?? '',
+          size: task.size ?? '1024x1024',
+          quality: task.quality ?? 'high',
+          n: task.n ?? 1,
+          source: 'agent',
+          reference_images: referenceImages,
+        });
+        jobIds.push(job.id);
+        trackSubmittedJob(job);
+        setAgentMessages((previous) => previous.map((msg) => msg.id === message.id
+          ? { ...msg, jobIds: [...jobIds], plan: jobIds.length === message.tasks?.length ? undefined : 'pending' }
+          : msg));
+      }
+      notify('已提交生成任务，可在对话和画廊查看', 'success');
+    } catch (error) {
+      notify(normalizeErrorMessage((error as Error).message), 'error');
+    } finally {
+      submittingPlan.current = false;
+      setSubmittingPlanId(null);
     }
   };
 
@@ -1086,10 +1222,11 @@ export function StudioPage({ notify }: Props) {
     setAgentMessages((prev) =>
       prev.map((m) => (m.id === msg.id ? { ...m, answersSubmitted: true } : m)),
     );
-    await runAgentTurn(`这是我的偏好选择，请据此推进或直接调用 generate_images 生图：\n${lines.join('\n')}`);
+    await runAgentTurn(`这是我的偏好选择，请据此推进并准备待确认的生图方案：\n${lines.join('\n')}`);
   };
 
   const handleResetAgentChat = () => {
+    if (submittingPlan.current) return;
     setAgentReferences({});
     void saveStudioAgentReferences([], []).catch(() => {});
     setAgentMessages([
@@ -2235,7 +2372,7 @@ export function StudioPage({ notify }: Props) {
                                         m.id === msg.id ? { ...m, answersSubmitted: true } : m,
                                       ),
                                     );
-                                    void runAgentTurn('请按你最推荐的默认创意方案和最佳参数直接调用 generate_images 生图。');
+                                    void runAgentTurn('请按你最推荐的创意和参数准备待确认的生图方案。');
                                   }}
                                   className="btn-secondary h-8 px-3 text-[11px]"
                                 >
@@ -2262,7 +2399,9 @@ export function StudioPage({ notify }: Props) {
                             const jobId = msg.jobIds?.[idx];
                             const job = linkedPending.find(({ id }) => id === jobId);
                             const work = jobId ? linkedWorks.find(({ id }) => id.startsWith(`${jobId}-`)) : undefined;
-                            const references = job?.reference_images ?? work?.referenceImages ?? [];
+                            const references = job?.reference_images ?? work?.referenceImages ?? (idx === 0
+                              ? (msg.taskReferenceIds ?? []).flatMap((id) => agentReferences[id] ? [agentReferences[id]] : [])
+                              : []);
                             return <div
                               key={idx}
                               className="rounded-xl border border-neutral-200/70 bg-white/80 p-2.5 text-[11px] text-neutral-600 dark:border-white/8 dark:bg-black/30 dark:text-neutral-300"
@@ -2279,7 +2418,7 @@ export function StudioPage({ notify }: Props) {
                                     t.complexity && t.complexity !== 'auto'
                                       ? `复杂度 ${t.complexity}`
                                       : null,
-                                    t.n && t.n > 1 ? `${t.n}张` : null,
+                                    `${t.n ?? 1} 张`,
                                   ]
                                     .filter(Boolean)
                                     .join(' · ')}
@@ -2297,6 +2436,21 @@ export function StudioPage({ notify }: Props) {
                           })}
                         </div>
                       )}
+
+                      {msg.plan === 'pending' && msg.tasks && (
+                        <AgentImageConfirmation
+                          apiKey={studioKey}
+                          tasks={msg.tasks.slice(msg.jobIds?.length ?? 0)}
+                          referenceCount={msg.taskReferenceIds?.length ?? 0}
+                          submitting={submittingPlanId === msg.id}
+                          anotherPlanSubmitting={submittingPlanId !== null && submittingPlanId !== msg.id}
+                          onConfirm={() => void confirmAgentPlan(msg)}
+                          onCancel={() => setAgentMessages((previous) => previous.map((current) => current.id === msg.id
+                            ? { ...current, plan: 'cancelled' }
+                            : current))}
+                        />
+                      )}
+                      {msg.plan === 'cancelled' && <p className="text-neutral-500">未提交的任务已取消</p>}
 
                       {/* Live Pending Jobs inside Agent Bubble */}
                       {linkedPending.length > 0 && (
@@ -3016,7 +3170,8 @@ export function StudioPage({ notify }: Props) {
                 <Tooltip content="立即生成">
                   <button
                     type="button"
-                    disabled={generating}
+                    aria-label="生成图片"
+                    disabled={generating || readingReferenceBatches > 0}
                     onClick={() => void handleGenerate()}
                     className="flex h-8 w-10 items-center justify-center rounded-xl bg-sky-500 text-white shadow-sm transition hover:bg-sky-400 disabled:opacity-50"
                   >
@@ -3028,6 +3183,9 @@ export function StudioPage({ notify }: Props) {
                   </button>
                 </Tooltip>
               </div>
+            </div>
+            <div className="mt-2 flex justify-end">
+              <StudioEstimateLabel quote={galleryQuote} />
             </div>
           </div>
         </div>

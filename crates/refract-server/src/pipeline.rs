@@ -293,6 +293,34 @@ struct ImageRequestBillingMeta {
     quality: Option<String>,
 }
 
+impl ImageRequestBillingMeta {
+    fn validate_pricing(&self, mode: &PricingMode, edit: bool) -> Result<Option<&'static str>, CanonicalError> {
+        let Some(price) = mode.image_price() else { return Ok(None); };
+        match price.image_operation {
+            Some(ImageOperation::Generate) if edit || self.reference_image_count > 0 => {
+                return Err(CanonicalError::bad_request("此模型仅支持文生图，请移除参考图并调用 /v1/images/generations"));
+            }
+            Some(ImageOperation::Edit) if self.reference_image_count == 0 => {
+                return Err(CanonicalError::bad_request("此模型仅支持图生图，请上传参考图并调用 /v1/images/edits"));
+            }
+            _ => {}
+        }
+        if !price.strict_resolution {
+            return Ok(None);
+        }
+        self.size.as_deref().and_then(classify_image_resolution_tier)
+            .filter(|tier| price.resolution_price(tier).is_some())
+            .map(Some)
+            .ok_or_else(|| CanonicalError::bad_request(format!(
+                "请指定此模型支持的 size（{}）",
+                ["1k", "1.5k", "2k", "3k", "4k"].into_iter()
+                    .filter(|tier| price.resolution_price(tier).is_some())
+                    .map(str::to_uppercase).collect::<Vec<_>>().join("、")
+            )))
+    }
+
+}
+
 fn count_multipart_reference_images(raw_body: &[u8]) -> u32 {
     let mut count = 0u32;
     let mut line_start = 0usize;
@@ -4816,31 +4844,6 @@ impl ImageRequest {
         self
     }
 
-    fn validate_pricing(&self, mode: &PricingMode) -> Result<Option<&'static str>, CanonicalError> {
-        let Some(price) = mode.image_price() else { return Ok(None); };
-        match price.image_operation {
-            Some(ImageOperation::Generate) if self.edit || self.billing.reference_image_count > 0 => {
-                return Err(CanonicalError::bad_request("此模型仅支持文生图，请移除参考图并调用 /v1/images/generations"));
-            }
-            Some(ImageOperation::Edit) if self.billing.reference_image_count == 0 => {
-                return Err(CanonicalError::bad_request("此模型仅支持图生图，请上传参考图并调用 /v1/images/edits"));
-            }
-            _ => {}
-        }
-        if !price.strict_resolution {
-            return Ok(None);
-        }
-        self.billing.size.as_deref().and_then(classify_image_resolution_tier)
-            .filter(|tier| price.resolution_price(tier).is_some())
-            .map(Some)
-            .ok_or_else(|| CanonicalError::bad_request(format!(
-                "请指定此模型支持的 size（{}）",
-                ["1k", "1.5k", "2k", "3k", "4k"].into_iter()
-                    .filter(|tier| price.resolution_price(tier).is_some())
-                    .map(str::to_uppercase).collect::<Vec<_>>().join("、")
-            )))
-    }
-
     async fn upstream_call(
         &self,
         ingress: Protocol,
@@ -5032,6 +5035,98 @@ pub async fn execute_image_internal_with_ip(
     execute_prepared_image_with_ip(state, key_snap, ingress, request, client_ip).await
 }
 
+struct ImagePricing<'a> {
+    group_id: Uuid,
+    group_bps: u32,
+    user_bps: u32,
+    billing_model: String,
+    rule: &'a refract_store::ModelPriceRule,
+}
+
+async fn select_image_pricing<'a>(
+    state: &AppState,
+    key_snap: &ApiKeySnapshot,
+    ingress: Protocol,
+    model: &str,
+    catalog: &'a refract_store::PricingCatalog,
+) -> Result<ImagePricing<'a>, CanonicalError> {
+    let (eff_group_id, eff_group_bps, eff_user_bps) = if key_snap.routing_mode == "auto_best_value" {
+        let (gid, _slug, g_bps, u_bps) = state
+            .select_best_value_group(key_snap.tenant_id, model, ingress)
+            .await?;
+        (gid, g_bps, u_bps)
+    } else {
+        (
+            key_snap.group_id,
+            key_snap.group_multiplier_bps,
+            key_snap.user_multiplier_bps,
+        )
+    };
+
+    state.require_platform_group(key_snap.tenant_id, eff_group_id, key_snap.reward_key).await?;
+    let billing_group = eff_group_id.to_string();
+    let billing_model = billing_model_for_group(state, catalog, &billing_group, model).await?;
+    let price_rule = catalog.resolve_user_rule(&billing_model, Some(&billing_group))?;
+    Ok(ImagePricing { group_id: eff_group_id, group_bps: eff_group_bps,
+        user_bps: eff_user_bps, billing_model, rule: price_rule })
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct StudioImageQuote {
+    estimated_nano_cny: Option<i64>,
+    token_usage_extra: bool,
+    may_use_self_account: bool,
+}
+
+pub(crate) async fn estimate_studio_image(
+    state: &AppState,
+    key: &ApiKeySnapshot,
+    model: &str,
+    billing: ImageBillingDetail,
+) -> Result<StudioImageQuote, CanonicalError> {
+    if key.reward_key {
+        return Err(CanonicalError::bad_request("签到专用 Key 仅用于对话"));
+    }
+    check_key_policies(key, model)?;
+    let may_use_self_account = key.allow_self_accounts
+        && matches!(key.routing_mode.as_str(), "self_only" | "self_first");
+    if may_use_self_account && key.routing_mode == "self_only" {
+        return Ok(StudioImageQuote {
+            estimated_nano_cny: Some(0), token_usage_extra: false, may_use_self_account,
+        });
+    }
+    let catalog = state.cache.pricing_snapshot().await;
+    let pricing = select_image_pricing(state, key, Protocol::OpenAiImage, model, &catalog).await?;
+    let mode = &pricing.rule.mode;
+    let meta = ImageRequestBillingMeta {
+        reference_image_count: billing.reference_image_count,
+        size: billing.size.clone(),
+        quality: billing.quality.clone(),
+    };
+    let tier = meta.validate_pricing(mode, false)?;
+    let mut billing = billing;
+    if let Some(tier) = tier {
+        billing.size = Some(tier.to_owned());
+    }
+    let zero = pricing.group_bps == 0 || pricing.user_bps == 0 || is_explicit_zero_price(mode);
+    let estimated_nano_cny = if zero {
+        Some(0)
+    } else if mode.image_price().is_some() {
+        let usage = NormalizedUsage { image_count: billing.count, image_billing: Some(billing), ..Default::default() };
+        Some(catalog.calculate_cost_for_group(
+            &pricing.billing_model, &usage, Some(&pricing.group_id.to_string()),
+            pricing.group_bps, pricing.user_bps,
+        )?.total_nano_cny)
+    } else {
+        None
+    };
+    Ok(StudioImageQuote {
+        estimated_nano_cny,
+        token_usage_extra: !zero && !matches!(mode, PricingMode::PerImage(_)),
+        may_use_self_account,
+    })
+}
+
 pub(crate) async fn execute_prepared_image_with_ip(
     state: AppState,
     key_snap: ApiKeySnapshot,
@@ -5106,25 +5201,10 @@ pub(crate) async fn execute_prepared_image_with_ip(
         }
     }
 
-    let (eff_group_id, eff_group_bps, eff_user_bps) = if key_snap.routing_mode == "auto_best_value" {
-        let (gid, _slug, g_bps, u_bps) = state
-            .select_best_value_group(key_snap.tenant_id, &model, ingress)
-            .await?;
-        (gid, g_bps, u_bps)
-    } else {
-        (
-            key_snap.group_id,
-            key_snap.group_multiplier_bps,
-            key_snap.user_multiplier_bps,
-        )
-    };
-
-    state.require_platform_group(key_snap.tenant_id, eff_group_id, key_snap.reward_key).await?;
     let catalog = state.cache.pricing_snapshot().await;
-    let billing_group = eff_group_id.to_string();
-    let billing_model = billing_model_for_group(&state, &catalog, &billing_group, &model).await?;
-    let price_rule = catalog.resolve_user_rule(&billing_model, Some(&billing_group))?;
-    let resolution_tier = request.validate_pricing(&price_rule.mode)?;
+    let selection = select_image_pricing(&state, &key_snap, ingress, &model, &catalog).await?;
+    let ImagePricing { group_id: eff_group_id, group_bps: eff_group_bps, user_bps: eff_user_bps, billing_model, rule: price_rule } = selection;
+    let resolution_tier = request.billing.validate_pricing(&price_rule.mode, request.edit)?;
     let edit_only = price_rule.mode.image_price()
         .is_some_and(|price| price.image_operation == Some(ImageOperation::Edit));
     if !is_explicit_zero_price(&price_rule.mode)
