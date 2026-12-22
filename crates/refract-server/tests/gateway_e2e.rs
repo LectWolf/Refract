@@ -1023,8 +1023,7 @@ async fn command_code_uses_the_configured_responses_endpoint_for_deepseek() {
             }
         }).await.expect("normal streaming request did not verify the mapped model");
     }
-    state.records.write().await.accounts.get_mut("command-code-fixture").unwrap()
-        .model_protocol_checks.get_mut(upstream_model).unwrap().remove(Protocol::OpenAiResponses.id());
+    // A previous successful observation must not pin a route after the endpoint disappears.
     let recovered = app.clone().oneshot(request("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
         "model": model, "input": "reject-endpoint", "stream": true,
         "prompt_cache_key": "test-session", "prompt_cache_retention": "24h"
@@ -2415,4 +2414,96 @@ fn embeddings_url_joining_never_doubles_the_version_segment() {
     ] {
         assert_eq!(refract_server::routes::embeddings_upstream_url(base), expected, "{base}");
     }
+}
+
+#[tokio::test]
+async fn synchronous_requests_learn_stream_only_and_bill_once_per_logical_call() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let mock = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            let streaming = body["stream"] == true;
+            captured.lock().unwrap().push(streaming);
+            if !streaming {
+                return (StatusCode::BAD_REQUEST, Json(json!({
+                    "error":{"type":"invalid_request_error","message":"请求被拒绝"}
+                }))).into_response();
+            }
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert!(body.get("tools").is_none());
+            if body["messages"][0]["content"].is_array() {
+                assert_eq!(body["messages"][0]["content"][1]["file"]["filename"], "test.pdf");
+                assert_eq!(body["messages"][0]["content"][1]["file"]["file_data"], "data:application/pdf;base64,SGk=");
+            }
+            ([("content-type", "text/event-stream")],
+                concat!(
+                    "data: {\"id\":\"chat_a\",\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"O\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"K\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n",
+                    "data: [DONE]\n\n"
+                )).into_response()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    let app = build_app(state.clone());
+    let send = |path: &str, key: &str, payload: Value| {
+        app.clone().oneshot(Request::post(path)
+            .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
+            .body(Body::from(payload.to_string())).unwrap())
+    };
+    for (path, body) in [
+        ("/admin/accounts", json!({
+            "id":"stream-only","name":"stream-only","group_id":"01930000-0000-7000-8000-000000000001",
+            "base_url":format!("http://{addr}"),"role":"primary","priority":0,
+            "enabled_protocols":["open_ai_chat"],"allowed_models":["mock-model"],
+            "credential":{"kind":"api_key","key":"fixture"}
+        })),
+        ("/admin/prices",json!({"model_id":"mock-model","enabled":true,
+            "mode":{"mode":"per_token","input_per_m_nano":1000000,"output_per_m_nano":1000000,"cache_read_per_m_nano":0}
+        })),
+    ] {
+        let res = send(path, "admin-secret", body).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK,"{}",read_body_string(res).await);
+    }
+    let chat = json!({"model":"mock-model","messages":[{"role":"user","content":"Hi"}]});
+    for _ in 0..2 {
+        let res = send("/v1/chat/completions", DEFAULT_LOCAL_DEV_KEY, chat.clone()).await.unwrap();
+        let response: Value = serde_json::from_str(&read_body_string(res).await).unwrap();
+        assert_eq!(response["choices"][0]["message"]["content"], "OK", "{response}");
+        assert_eq!(response["usage"]["prompt_tokens_details"]["cached_tokens"], 10);
+    }
+    let res = send("/v1/responses", DEFAULT_LOCAL_DEV_KEY, json!({
+        "model":"mock-model","tools":[{"type":"web_search"}],
+        "input":[{"role":"user","content":[{"type":"input_text","text":"read"},
+            {"type":"input_file","filename":"test.pdf","file_data":"data:application/pdf;base64,SGk="}]}]
+    })).await.unwrap();
+    assert_eq!(res.headers()["x-refract-path"], "ir_path");
+    assert!(read_body_string(res).await.contains("OK"));
+    assert_eq!(*seen.lock().unwrap(), [false, true, true, true]);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let (session, _, _) = state.login_with_password("admin", "refract123456", false).await.unwrap();
+    let response = app.clone().oneshot(Request::get("/api/user/usage?scope=all&view=details")
+        .header("Authorization", format!("Bearer {session}")).body(Body::empty()).unwrap()).await.unwrap();
+    let logs: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let items = logs["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    for item in items {
+        assert_eq!(item["status_code"], 200);
+        assert_eq!(item["cache_read_tokens"], 10);
+        assert_eq!(item["output_tokens"], 2);
+        assert_eq!(item["cost_nano_cny"], 12);
+        assert_eq!(item["request_mode"], "sync");
+        assert_eq!(item["aggregated_stream"], true);
+    }
+    let res = send("/v1/responses/compact", DEFAULT_LOCAL_DEV_KEY, json!({"model":"mock-model","input":"hi"})).await.unwrap();
+    assert!(!res.status().is_success());
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    upstream.abort();
 }

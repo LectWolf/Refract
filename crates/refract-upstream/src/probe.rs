@@ -472,6 +472,17 @@ pub async fn probe_single_protocol(
     model: &str,
     auth_headers: &[(String, String)],
 ) -> ProtocolProbeStatus {
+    probe_protocol_mode(client, endpoint, protocol, model, auth_headers).await.0
+}
+
+/// Return the successful wire mode without making a second paid probe on success.
+pub async fn probe_protocol_mode(
+    client: &reqwest::Client,
+    endpoint: &ProtocolEndpointConfig,
+    protocol: Protocol,
+    model: &str,
+    auth_headers: &[(String, String)],
+) -> (ProtocolProbeStatus, Option<bool>) {
     let is_codex = is_codex_backend_url(&endpoint.base_url);
     if is_codex
         && matches!(
@@ -480,9 +491,9 @@ pub async fn probe_single_protocol(
         )
         && !endpoint.overrides.contains_key(&protocol)
     {
-        return ProtocolProbeStatus::Unsupported {
+        return (ProtocolProbeStatus::Unsupported {
             reason: "ChatGPT Codex OAuth 仅原生支持 Responses 与 Images 协议".to_string(),
-        };
+        }, None);
     }
 
     if protocol == Protocol::OpenAiResponses {
@@ -505,7 +516,7 @@ pub async fn probe_single_protocol(
         )
         .await;
         if let ProbeAttempt::Supported = primary {
-            return ProtocolProbeStatus::Supported;
+            return (ProtocolProbeStatus::Supported, Some(true));
         }
         if !is_codex
             && matches!(primary, ProbeAttempt::HttpError { status: 400 | 405, .. })
@@ -528,10 +539,10 @@ pub async fn probe_single_protocol(
             )
             .await
             {
-                return ProtocolProbeStatus::Supported;
+                return (ProtocolProbeStatus::Supported, Some(false));
             }
         }
-        return primary.into_status();
+        return (primary.into_status(), None);
     }
 
     let stream = matches!(
@@ -577,10 +588,11 @@ pub async fn probe_single_protocol(
         )
         .await
         {
-            return ProtocolProbeStatus::Supported;
+            return (ProtocolProbeStatus::Supported, Some(false));
         }
     }
-    primary.into_status()
+    let mode = (protocol.supports_streaming() && matches!(primary, ProbeAttempt::Supported)).then_some(stream);
+    (primary.into_status(), mode)
 }
 
 enum ProbeAttempt {
@@ -598,6 +610,38 @@ impl ProbeAttempt {
             }
         }
     }
+}
+
+fn valid_probe_response(protocol: Protocol, bytes: &[u8]) -> bool {
+    let valid = |value: &Value| {
+        if value.get("error").is_some_and(|v| !v.is_null()) { return false; }
+        match protocol {
+            Protocol::OpenAiChat => value.pointer("/choices/0/message").is_some()
+                || value.pointer("/choices/0/delta").is_some(),
+            Protocol::OpenAiResponses => value["output"].is_array()
+                || matches!(value["type"].as_str(), Some("response.completed" | "response.done" | "response.output_text.delta")),
+            Protocol::AnthropicMessages => value["content"].is_array()
+                || matches!(value["type"].as_str(), Some("content_block_delta" | "message_stop")),
+            Protocol::GeminiGenAi => value.pointer("/candidates/0/content").is_some(),
+            _ => false,
+        }
+    };
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+        return valid(&value);
+    }
+    let mut parser = refract_codec::sse::SseParser::new();
+    let mut supported = false;
+    for event in parser.feed(bytes).into_iter().chain(parser.finish()) {
+        let refract_codec::sse::SseEvent::Frame(frame) = event else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&frame.data) else { continue };
+        if value.get("error").is_some_and(|v| !v.is_null())
+            || matches!(value["type"].as_str(), Some("error" | "response.failed"))
+        {
+            return false;
+        }
+        supported |= valid(&value);
+    }
+    supported
 }
 
 async fn send_protocol_probe_request(
@@ -638,7 +682,19 @@ async fn send_protocol_probe_request(
     }
 
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => ProbeAttempt::Supported,
+        Ok(resp) if resp.status().is_success() => {
+            if protocol.is_image() {
+                return ProbeAttempt::Supported;
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                return ProbeAttempt::Failed { reason: "读取上游响应失败".into() };
+            };
+            if valid_probe_response(protocol, &bytes) {
+                ProbeAttempt::Supported
+            } else {
+                ProbeAttempt::Failed { reason: "上游未返回有效协议数据".into() }
+            }
+        }
         Ok(resp) => {
             let status = resp.status();
             let snippet = resp.text().await.unwrap_or_default();
@@ -666,7 +722,7 @@ async fn send_protocol_probe_request(
             }
         }
         Err(e) => ProbeAttempt::Failed {
-            reason: format!("request failed: {e}"),
+            reason: format!("request failed: {}", e.without_url()),
         },
     }
 }
@@ -859,7 +915,12 @@ mod tests {
                 assert!(request.starts_with(&format!("post {path} http/1.1\r\n")));
                 assert!(request.contains(&format!("accept: {accept}\r\n")));
                 assert!(request.contains("\"max_tokens\":32"));
-                let response = format!("HTTP/1.1 {response}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                let body = if streaming {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}"
+                };
+                let response = format!("HTTP/1.1 {response}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 sock.write_all(response.as_bytes()).await.unwrap();
             }
         });

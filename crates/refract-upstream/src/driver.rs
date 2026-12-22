@@ -208,6 +208,7 @@ pub fn compute_rate_limit_retry_after_ms(
 
 #[derive(Debug, Clone)]
 pub struct NonStreamOutcome {
+    pub aggregated_stream: bool,
     pub body: Bytes,
     pub usage: NormalizedUsage,
     pub metrics: RequestMetrics,
@@ -363,6 +364,23 @@ fn validate_converted_request(raw: &[u8], ingress: Protocol, upstream: Protocol)
         .map_err(|error| CanonicalError::bad_request(format!("invalid JSON body: {error}")))?;
     let gemini_config = value.get("generationConfig").or_else(|| value.get("generation_config"));
     let non_null = |key: &str| value.get(key).is_some_and(|value| !value.is_null());
+    if ingress == Protocol::OpenAiResponses && value.get("tools").and_then(Value::as_array)
+        .into_iter().flatten().any(|tool| {
+            let kind = tool["type"].as_str().unwrap_or_default();
+            kind != "function" && kind != "web_search" && !kind.starts_with("web_search_")
+        })
+    {
+        return Err(CanonicalError::capability_unsupported("该原生工具需要 Responses 直连"));
+    }
+    if matches!(upstream, Protocol::GeminiGenAi | Protocol::AnthropicMessages) {
+        for item in ["input", "messages"].iter().filter_map(|name| value.get(name).and_then(Value::as_array)).flatten() {
+            if item["content"].as_array().into_iter().flatten()
+                .any(|part| part.get("file_id").is_some() || part["file"].get("file_id").is_some())
+            {
+                return Err(CanonicalError::capability_unsupported("目标协议无法使用原平台的 file_id"));
+            }
+        }
+    }
     let feature = match ingress {
         Protocol::GeminiGenAi if upstream != Protocol::GeminiGenAi => {
             if non_null("cachedContent") || non_null("cached_content") { Some("Gemini cachedContent") }
@@ -519,6 +537,16 @@ impl UpstreamDriver {
         call: UpstreamCall,
         decode_ctx: &DecodeContext,
     ) -> Result<NonStreamOutcome, CanonicalError> {
+        self.send_chat_sync(account, call, decode_ctx, false).await
+    }
+
+    pub async fn send_chat_sync(
+        &self,
+        account: &UpstreamAccountRuntime,
+        call: UpstreamCall,
+        decode_ctx: &DecodeContext,
+        prefer_stream: bool,
+    ) -> Result<NonStreamOutcome, CanonicalError> {
         let started = Instant::now();
         if let Some(tool) = call.path_suffix.as_deref().and_then(NativeWebTool::from_suffix) {
             let url = tool.upstream_url(&account.endpoint.base_url)
@@ -540,6 +568,7 @@ impl UpstreamDriver {
             }
             let elapsed = started.elapsed().as_millis() as u64;
             return Ok(NonStreamOutcome {
+            aggregated_stream: false,
                 body, usage: NormalizedUsage { web_search_calls: 1, ..Default::default() },
                 metrics: RequestMetrics { ttft_ms: Some(elapsed), total_duration_ms: elapsed },
                 warnings: Vec::new(), execution_path: call.execution_path,
@@ -547,6 +576,7 @@ impl UpstreamDriver {
             });
         }
         let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
+        let mut extra_headers = call.extra_headers;
         let (outbound_body, warnings) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new()),
             ExecutionPath::IrPath => {
@@ -556,6 +586,11 @@ impl UpstreamDriver {
                 let mut ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
                 ir.stream = false;
                 let enc = out_codec.encode_request(&ir, &account.capabilities)?;
+                for (key, value) in enc.extra_headers {
+                    if !extra_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(&key)) {
+                        extra_headers.push((key, value));
+                    }
+                }
                 (enc.body, enc.warnings)
             }
         };
@@ -587,15 +622,9 @@ impl UpstreamDriver {
         let codex_force_stream = is_codex_backend_url(&url)
             && call.upstream == Protocol::OpenAiResponses
             && call.path_suffix.as_deref() != Some("/compact");
-        let outbound_body = if codex_force_stream
-            && let Ok(mut val) = serde_json::from_slice::<Value>(&outbound_body)
-            && let Some(obj) = val.as_object_mut()
-        {
-            obj.insert("stream".to_string(), Value::Bool(true));
-            serde_json::to_vec(&val).map(Bytes::from).unwrap_or(outbound_body)
-        } else {
-            outbound_body
-        };
+        let can_aggregate = call.path_suffix.is_none() && antigravity.is_none() && call.upstream.supports_streaming();
+        let mut aggregate = codex_force_stream || (prefer_stream && can_aggregate);
+        let mut retried_mode = false;
         // Antigravity expects a Gemini body wrapped into the `v1internal` envelope
         // (`project` / `requestId` / `model` / `request`).
         let outbound_body = match &antigravity {
@@ -612,16 +641,39 @@ impl UpstreamDriver {
             None => outbound_body,
         };
 
-        let resp = self
-            .send_with_auth_retry_timeout(
-                account,
-                (call.ingress, call.upstream),
-                &url,
-                outbound_body,
-                call.extra_headers,
+        let resp = loop {
+            let (body, mut headers) = (outbound_body.clone(), extra_headers.clone());
+            let body = if aggregate {
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("accept"));
+                headers.push(("accept".into(), "text/event-stream".into()));
+                if call.upstream == Protocol::GeminiGenAi {
+                    url = account.endpoint.resolve_url(call.upstream, Some(&call.model), true);
+                    body
+                } else {
+                    streaming_body(body, call.upstream)?
+                }
+            } else {
+                body
+            };
+            let result = self.send_with_auth_retry_timeout(
+                account, (call.ingress, call.upstream), &url, body, headers,
                 (Some(Duration::from_secs(120)), call.receipt_hook.as_ref()),
-            )
-            .await?;
+            ).await;
+            match result {
+                Err(error) if can_aggregate && !retried_mode && !aggregate && requires_stream(&error) => {
+                    retried_mode = true;
+                    aggregate = true;
+                }
+                Err(error) if prefer_stream && aggregate && !codex_force_stream && !retried_mode
+                    && stream_rejected(&error) =>
+                {
+                    retried_mode = true;
+                    aggregate = false;
+                    url = account.endpoint.resolve_url(call.upstream, Some(&call.model), false);
+                }
+                other => break other?,
+            }
+        };
 
         let rate_limits = parse_rate_limit_headers(resp.headers());
         let codex_turn_state = read_codex_turn_state(&url, resp.headers());
@@ -637,12 +689,12 @@ impl UpstreamDriver {
                 format!("failed reading upstream response body: {e}"),
             )
         })?;
+        let aggregated_stream = (is_sse_ct || aggregate) && (can_aggregate || codex_force_stream)
+            && !raw_bytes.trim_ascii_start().starts_with(b"{");
         let raw_resp = if antigravity.is_some() {
             crate::antigravity::unwrap_response(&raw_bytes)
-        } else if (codex_force_stream || is_sse_ct)
-            && call.upstream == Protocol::OpenAiResponses
-        {
-            extract_completed_response_from_sse(&raw_bytes).unwrap_or(raw_bytes)
+        } else if aggregated_stream {
+            crate::aggregate::aggregate(&raw_bytes, call.upstream)?
         } else {
             raw_bytes
         };
@@ -658,6 +710,7 @@ impl UpstreamDriver {
         };
 
         Ok(NonStreamOutcome {
+            aggregated_stream,
             body: final_body,
             usage,
             metrics: RequestMetrics {
@@ -955,6 +1008,7 @@ impl UpstreamDriver {
         };
 
         Ok(NonStreamOutcome {
+            aggregated_stream: false,
             body: final_body,
             usage,
             metrics: RequestMetrics {
@@ -1219,6 +1273,41 @@ fn read_codex_turn_state(url: &str, headers: &reqwest::header::HeaderMap) -> Opt
     headers.get("x-codex-turn-state").and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim().is_empty() && value.len() <= 8192)
         .map(str::to_owned)
+}
+
+pub fn stream_rejected(error: &CanonicalError) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    matches!(error.http_status, 400 | 406 | 422)
+        && ["streaming is not supported", "streaming not supported", "stream must be false",
+            "does not support streaming", "不支持流式"].iter().any(|s| message.contains(s))
+}
+
+fn requires_stream(error: &CanonicalError) -> bool {
+    if !matches!(error.http_status, 400 | 422)
+        || error.upstream_param.as_deref().is_some_and(|p| p != "stream")
+    {
+        return false;
+    }
+    let message = error.message.trim().to_ascii_lowercase();
+    if ["policy", "safety", "moderation", "审核", "安全策略"].iter().any(|s| message.contains(s)) {
+        return false;
+    }
+    // Some relays respond to every synchronous request with this exact generic 400.
+    (message == "请求被拒绝" && error.upstream_type.as_deref() == Some("invalid_request_error")
+        && error.upstream_code.is_none() && error.upstream_param.is_none())
+        || ["stream must be true", "stream must be set to true", "streaming is required",
+            "only supports streaming", "only streaming", "non-streaming is not supported",
+            "stream=true is required", "仅支持流式", "只支持流式"]
+            .iter().any(|pattern| message.contains(pattern))
+}
+
+fn streaming_body(body: Bytes, protocol: Protocol) -> Result<Bytes, CanonicalError> {
+    let mut payload: Value = serde_json::from_slice(&body)
+        .map_err(|_| CanonicalError::bad_request("流式转换需要 JSON 请求"))?;
+    let obj = payload.as_object_mut().ok_or_else(|| CanonicalError::bad_request("请求体应为对象"))?;
+    obj.insert("stream".into(), Value::Bool(true));
+    let bytes = Bytes::from(payload.to_string());
+    Ok(if protocol == Protocol::OpenAiChat { request_chat_stream_usage(bytes) } else { bytes })
 }
 
 fn request_chat_stream_usage(body: Bytes) -> Bytes {
@@ -1615,13 +1704,32 @@ pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Bytes> {
     use refract_codec::sse::{SseEvent, SseParser};
     let mut parser = SseParser::new();
     let mut best: Option<Value> = None;
+    let mut items = std::collections::BTreeMap::new();
+    let mut text = String::new();
     for event in parser.feed(raw).into_iter().chain(parser.finish()) {
         let SseEvent::Frame(frame) = event else { continue };
         let Ok(val) = serde_json::from_str::<Value>(&frame.data) else { continue };
         let ev_type = val.get("type").and_then(Value::as_str).or(frame.event.as_deref()).unwrap_or("");
         match ev_type {
+            "response.output_text.delta" => {
+                if let Some(delta) = val["delta"].as_str() { text.push_str(delta); }
+            }
+            "response.output_item.done" if val["item"].is_object() => {
+                let index = val["output_index"].as_u64().unwrap_or(items.len() as u64);
+                items.insert(index, val["item"].clone());
+            }
             "response.completed" | "response.done" | "response.incomplete" => {
-                best = Some(val.get("response").cloned().unwrap_or(val));
+                let mut response = val.get("response").cloned().unwrap_or(val);
+                if response.is_object() && response["output"].as_array().is_none_or(Vec::is_empty) {
+                    if !items.is_empty() {
+                        response["output"] = Value::Array(std::mem::take(&mut items).into_values().collect());
+                    } else if !text.is_empty() {
+                        response["output"] = serde_json::json!([{
+                            "type":"message","role":"assistant","content":[{"type":"output_text","text":text}]
+                        }]);
+                    }
+                }
+                best = Some(response);
             }
             "response.failed" if best.is_none() => {
                 best = Some(val.get("response").cloned().unwrap_or(val));
@@ -1860,6 +1968,28 @@ mod tests {
         assert_eq!(val["id"], "resp_1");
         assert_eq!(val["model"], "gpt-6.2-sol");
         assert_eq!(val["output"][0]["content"][0]["text"], "OK");
+    }
+
+    #[test]
+    fn only_mode_errors_trigger_a_stream_retry() {
+        assert!(requires_stream(&map_http_error(400, "streaming is required", None)));
+        for reason in ["invalid max_tokens", "Input is too long", "invalid prompt: content safety review", "unsupported model"] {
+            assert!(!requires_stream(&map_http_error(400, reason, None)));
+        }
+        assert!(!requires_stream(&map_http_error(400, r#"{"error":{"param":"input","message":"stream must be true"}}"#, None)));
+        assert!(!requires_stream(&map_http_error(429, "stream must be true", None)));
+    }
+
+    #[test]
+    fn responses_aggregation_keeps_deltas_when_terminal_omits_output() {
+        let raw = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"output_tokens\":1}}}\n\n"
+        );
+        let bytes = extract_completed_response_from_sse(raw.as_bytes()).unwrap();
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["output"][0]["content"][0]["text"], "OK");
+        assert_eq!(response["usage"]["output_tokens"], 1);
     }
 
     #[test]

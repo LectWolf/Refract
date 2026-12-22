@@ -1,3 +1,4 @@
+import { protocolModesLabel } from '../components/ModelProtocolBadges';
 import { FingerprintMonitorStatus } from '../components/FingerprintMonitorStatus';
 import { AccountRecoveryButton } from '../components/AccountRecoveryButton';
 import { AccountAssignmentDialog } from '../components/AccountAssignmentDialog';
@@ -4359,6 +4360,7 @@ export function ChannelsPage({
                       const enabled = acc.runtime.endpoint.enabled_protocols.includes(proto);
                       const ok = st?.status === 'supported';
                       const fail = st?.status === 'unsupported';
+                      const modes = acc.model_protocol_modes?.[detailProbeModel]?.[proto];
                       return (
                         <div
                           key={proto}
@@ -4370,12 +4372,17 @@ export function ChannelsPage({
                             </span>
                             <span className="block text-[10px] text-neutral-500 dark:text-neutral-400">
                               {enabled ? '渠道已启用' : '渠道未启用'}
+                              {modes && <span className="block">{protocolModesLabel(modes)}</span>}
                             </span>
                           </div>
                           {ok ? (
                             <span className="rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                               支持直通
                             </span>
+                          ) : st?.status === 'inconclusive' ? (
+                            <Tooltip content={st.reason}>
+                              <span className="text-[10px] text-amber-600 dark:text-amber-400">验证异常</span>
+                            </Tooltip>
                           ) : fail ? (
                             <Tooltip content={st.reason || '上游暂不支持该协议'}>
                               {st.reason?.includes('不适用') ? (
@@ -4385,7 +4392,7 @@ export function ChannelsPage({
                                 </span>
                               ) : (
                                 <span className="inline-flex cursor-help items-center gap-1 rounded bg-rose-500/12 px-2 py-0.5 text-[10px] font-medium text-rose-500 dark:text-rose-300">
-                                  <span>检测未通过</span>
+                                  <span>不支持直连</span>
                                   <Info className="h-3 w-3 opacity-80" />
                                 </span>
                               )}

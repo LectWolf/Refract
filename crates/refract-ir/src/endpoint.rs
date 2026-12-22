@@ -35,6 +35,7 @@ pub enum ProtocolProbeStatus {
     #[default]
     Untested,
     Supported,
+    Inconclusive { reason: String },
     Unsupported {
         reason: String,
     },

@@ -1,3 +1,4 @@
+import { protocolLabel } from '../components/ModelProtocolBadges';
 import { PriceComparison } from '../components/PriceComparison';
 import { pageBounds } from '../lib/pagination';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -151,8 +152,17 @@ function formatRequestModeLabel(item: UsageRecordItem): string {
   if (mode === 'compact') return '压缩';
   if (mode === 'native_search') return '原生搜索';
   if (mode === 'native_fetch') return '网页读取';
-  if (mode === 'sync') return '同步';
+  if (mode === 'sync') return item.aggregated_stream ? '同步 · 流式聚合' : '同步';
   return '流式';
+}
+
+function formatProtocolRoute(item: UsageRecordItem) {
+  if (!item.ingress_protocol || !item.upstream_protocol || item.execution_path !== 'ir_path') return null;
+  return (
+    <span className="text-[10px] text-violet-600 dark:text-violet-300">
+      {protocolLabel(item.ingress_protocol)} → {protocolLabel(item.upstream_protocol)}
+    </span>
+  );
 }
 
 function formatReasoningEffortLabel(effort: string | null | undefined): string {
@@ -1159,6 +1169,9 @@ export function UsageRecordsPage({
                             <span className="rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
                               {modeLabel}
                             </span>
+                            {showAdminScopeCols && item.execution_path === 'ir_path' && (
+                              <div className="mt-1">{formatProtocolRoute(item)}</div>
+                            )}
                           </td>
                           <td className="whitespace-nowrap px-2 py-2.5">
                             <HoverCard
@@ -1491,6 +1504,7 @@ export function UsageRecordsPage({
                             <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
                               {formatRequestModeLabel(item)}
                             </span>
+                            {showAdminScopeCols && formatProtocolRoute(item)}
                             {item.reasoning_effort && (
                               <span className="font-mono-num rounded bg-neutral-100 px-1.5 py-0.5 text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                                 {formatReasoningEffortLabel(item.reasoning_effort)}
@@ -1830,6 +1844,7 @@ export function UsageRecordsPage({
                 <div className="text-[10px] text-neutral-400">请求类型 / 耗时</div>
                 <div className="font-mono-num mt-0.5 text-neutral-800 dark:text-neutral-200">
                   {formatRequestModeLabel(selectedError)} · {formatLatencyFigure(selectedError.total_duration_ms)}
+                  {showAdminScopeCols && formatProtocolRoute(selectedError)}
                 </div>
                 {selectedError.reasoning_effort && (
                   <div className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">

@@ -288,17 +288,8 @@ impl OutboundCodec for OpenAiResponsesCodec {
                                     content.push(Value::Object(obj));
                                 }
                             }
-                            ContentPart::Document { .. } => {
-                                if req.degrade_policy == DegradePolicy::Strict {
-                                    return Err(CanonicalError::capability_unsupported(
-                                        "OpenAI Responses inline document conversion is not supported",
-                                    ));
-                                }
-                                warnings.push(DegradeWarning::new(
-                                    "document_part_dropped",
-                                    "input",
-                                    "dropped document block for OpenAI Responses",
-                                ));
+                            ContentPart::Document { source, filename, .. } => {
+                                content.push(crate::common::encode_openai_file(source, filename.as_deref(), true)?);
                             }
                             _ => {}
                         }
@@ -1386,17 +1377,22 @@ fn decode_input_item(
                                             });
                                         }
                                     }
+                                    "input_file" => parts.push(crate::common::openai_file_part(c)?),
                                     "input_image" => {
                                         if let Some(url) = c.get("image_url").and_then(Value::as_str)
                                         {
                                             parts.push(ContentPart::Image {
                                                 source: parse_image_url_source(url),
-                                                detail: None,
+                                                detail: c.get("detail").and_then(|d| serde_json::from_value(d.clone()).ok()),
                                                 cache_hint: None,
                                             });
+                                        } else {
+                                            return Err(CanonicalError::capability_unsupported("图片转换需要 image_url"));
                                         }
                                     }
-                                    _ => {}
+                                    _ => return Err(CanonicalError::capability_unsupported(
+                                        format!("跨协议转换无法保留内容类型 {ctype}"),
+                                    )),
                                 }
                             }
                         }
@@ -1479,7 +1475,10 @@ fn decode_input_item(
                 },
             );
         }
-        _ => {}
+        "web_search_call" => {}
+        _ => return Err(CanonicalError::capability_unsupported(
+            format!("该输入项需要 Responses 直连：{item_type}"),
+        )),
     }
     Ok(())
 }

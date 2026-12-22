@@ -37,7 +37,13 @@ export type GroupCategory =
   | { custom: string };
 
 /** One client-facing protocol a model can be called on (from `/v1/models`). */
+export interface ProtocolModes {
+  stream: boolean | null;
+  sync: boolean | null;
+}
+
 export interface ModelProtocolSupport {
+  modes?: ProtocolModes;
   protocol: Protocol | string;
   endpoint: EndpointKind;
   /** true = the gateway translates this protocol to the channel's protocol. */
@@ -196,6 +202,7 @@ export interface BalanceProbeResult {
 export type ProtocolProbeStatus =
   | { status: 'untested' }
   | { status: 'supported' }
+  | { status: 'inconclusive'; reason: string }
   | { status: 'unsupported'; reason: string };
 
 export interface ProtocolEndpointConfig {
@@ -347,6 +354,7 @@ export interface AccountAdminRecord {
   last_balance: BalanceProbeResult | null;
   probe_results: Partial<Record<Protocol, ProtocolProbeStatus>>;
   protocol_probe_models?: Partial<Record<Protocol, string>>;
+  model_protocol_modes?: Record<string, Partial<Record<Protocol, ProtocolModes>>>;
   model_protocol_checks?: Record<string, Partial<Record<Protocol, ProtocolProbeStatus>>>;
   cost_multiplier_bps?: number;
   declared_multiplier_bps?: number | null;
@@ -1224,6 +1232,7 @@ export interface UsageRecordItem {
   upstream_protocol?: string;
   execution_path?: 'fast_path' | 'ir_path' | string;
   billing_type?: 'token' | 'image' | string;
+  aggregated_stream?: boolean;
   request_mode?: 'stream' | 'sync' | 'compact' | 'image' | string;
   reasoning_effort?: string | null;
   status_code: number;

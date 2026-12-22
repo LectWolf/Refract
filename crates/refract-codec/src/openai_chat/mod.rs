@@ -321,7 +321,7 @@ impl OutboundCodec for OpenAiChatCodec {
         for msg in &req.messages {
             match msg.role {
                 Role::User => {
-                    let content = encode_user_parts(&msg.parts, req.degrade_policy, &mut warnings)?;
+                    let content = encode_user_parts(&msg.parts)?;
                     wire_messages.push(json!({
                         "role": "user",
                         "content": content,
@@ -1300,6 +1300,7 @@ fn parse_user_content(content: Option<&Value>) -> Result<Vec<ContentPart>, Canon
                             });
                         }
                     }
+                    "file" => parts.push(crate::common::openai_file_part(&item["file"])?),
                     "image_url" => {
                         let url_obj = item.get("image_url").ok_or_else(|| {
                             CanonicalError::bad_request("image_url part missing 'image_url'")
@@ -1555,11 +1556,7 @@ pub(crate) fn parse_openai_response_format(val: Option<&Value>) -> Option<Respon
     }
 }
 
-fn encode_user_parts(
-    parts: &[ContentPart],
-    policy: DegradePolicy,
-    warnings: &mut Vec<DegradeWarning>,
-) -> Result<Value, CanonicalError> {
+fn encode_user_parts(parts: &[ContentPart]) -> Result<Value, CanonicalError> {
     let all_text = parts
         .iter()
         .all(|p| matches!(p, ContentPart::Text { .. }));
@@ -1596,17 +1593,8 @@ fn encode_user_parts(
                     arr.push(json!({ "type": "image_url", "image_url": Value::Object(img_obj) }));
                 }
             }
-            ContentPart::Document { .. } => {
-                if policy == DegradePolicy::Strict {
-                    return Err(CanonicalError::capability_unsupported(
-                        "OpenAI Chat Completions does not support inline document blocks",
-                    ));
-                }
-                warnings.push(DegradeWarning::new(
-                    "document_part_dropped",
-                    "messages.content",
-                    "dropped document part incompatible with OpenAI Chat Completions",
-                ));
+            ContentPart::Document { source, filename, .. } => {
+                arr.push(crate::common::encode_openai_file(source, filename.as_deref(), false)?);
             }
             _ => {}
         }

@@ -1,3 +1,4 @@
+mod aggregate;
 pub mod antigravity;
 pub mod auth;
 pub mod transport;

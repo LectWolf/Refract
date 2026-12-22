@@ -325,6 +325,22 @@ pub struct ClashSubscriptionRecord {
     pub remaining_bytes_hint: Option<u64>,
 }
 
+/// Unknown modes stay unset, including observations saved by older versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolModes {
+    pub stream: Option<bool>,
+    pub sync: Option<bool>,
+}
+
+impl ProtocolModes {
+    pub(crate) fn successful(stream: Option<bool>) -> Self {
+        Self {
+            stream: (stream == Some(true)).then_some(true),
+            sync: (stream == Some(false)).then_some(true),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountAdminRecord {
     pub id: String,
@@ -355,6 +371,8 @@ pub struct AccountAdminRecord {
     pub protocol_probe_models: BTreeMap<Protocol, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_protocol_checks: BTreeMap<String, BTreeMap<String, ProtocolProbeStatus>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_protocol_modes: BTreeMap<String, BTreeMap<String, ProtocolModes>>,
     #[serde(default = "default_bps")]
     pub cost_multiplier_bps: u32,
     #[serde(default)]
@@ -460,13 +478,37 @@ impl AccountAdminRecord {
             && (self.owner_tenant_id == Some(tenant_id) || self.member_tenant_ids.contains(&tenant_id))
     }
 
-    fn protocol_observation_needed(&self, model: &str, protocol: &str) -> bool {
-        self.enabled
-            && match self.model_protocol_status(model, protocol) {
-                None | Some(ProtocolProbeStatus::Untested) => true,
-                Some(ProtocolProbeStatus::Unsupported { reason }) => !is_confirmed_protocol_rejection(reason),
-                Some(ProtocolProbeStatus::Supported) => false,
+    pub(crate) fn protocol_modes(&self, model: &str, protocol: &str) -> ProtocolModes {
+        self.model_protocol_modes.get(model)
+            .and_then(|modes| modes.get(protocol)).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn record_protocol(
+        &mut self, model: &str, protocol: &str, status: ProtocolProbeStatus, observed: ProtocolModes,
+    ) -> bool {
+        let previous = self.protocol_modes(model, protocol);
+        let modes = match &status {
+            ProtocolProbeStatus::Supported | ProtocolProbeStatus::Untested => ProtocolModes {
+                stream: observed.stream.or(previous.stream),
+                sync: observed.sync.or(previous.sync),
+            },
+            ProtocolProbeStatus::Unsupported { reason } if is_confirmed_protocol_rejection(reason) => {
+                ProtocolModes::default()
             }
+            _ => return false,
+        };
+        if modes != previous {
+            self.model_protocol_modes.entry(model.to_owned()).or_default().insert(protocol.into(), modes);
+        }
+        if status == ProtocolProbeStatus::Untested {
+            return modes != previous;
+        }
+        let checks = self.model_protocol_checks.entry(model.to_owned()).or_default();
+        if checks.get(protocol) == Some(&status) {
+            return modes != previous;
+        }
+        checks.insert(protocol.to_owned(), status);
+        true
     }
 
     pub(crate) fn model_protocol_status(&self, model: &str, protocol: &str) -> Option<&ProtocolProbeStatus> {
@@ -489,15 +531,16 @@ impl AccountAdminRecord {
         fallback: &[Protocol],
         upstream_model: &str,
     ) -> Option<(Protocol, ExecutionPath)> {
-        self.select_available_model_protocol(ingress, fallback, upstream_model, &[])
+        self.select_available_model_protocol(ingress, fallback, upstream_model, &[], false)
     }
 
-    fn select_available_model_protocol(
+    pub(crate) fn select_available_model_protocol(
         &self,
         ingress: Protocol,
         fallback: &[Protocol],
         upstream_model: &str,
         rejected_protocols: &[Protocol],
+        stream: bool,
     ) -> Option<(Protocol, ExecutionPath)> {
         let endpoint = &self.runtime.endpoint;
         let status = |protocol: Protocol| self.model_protocol_status(upstream_model, protocol.id());
@@ -506,6 +549,7 @@ impl AccountAdminRecord {
                 && (ingress != Protocol::GeminiImage || protocol == Protocol::GeminiImage)
                 && endpoint.enabled_protocols.contains(&protocol)
                 && !rejected_protocols.contains(&protocol)
+                && (!stream || self.protocol_modes(upstream_model, protocol.id()).stream != Some(false))
                 && !self.model_protocol_rejected(upstream_model, protocol.id())
         };
         if let Some((preferred, path)) = endpoint.select_model_upstream_protocol(ingress, fallback, upstream_model)
@@ -577,23 +621,18 @@ impl AccountAdminRecord {
 }
 
 pub(crate) fn is_confirmed_protocol_rejection(reason: &str) -> bool {
-    let status = reason.strip_prefix("HTTP ")
-        .and_then(|rest| rest.get(..3)).and_then(|code| code.parse::<u16>().ok());
-    let lower = reason.to_ascii_lowercase();
-    if refract_codec::is_context_limit_error(&lower, None) {
-        return false;
-    }
-    let model_rejected = crate::pipeline::is_model_unsupported_error(status.unwrap_or(0), reason);
-    let protocol_rejected = lower.contains("unsupported protocol")
-        || lower.contains("protocol not supported")
-        || lower.contains("unsupported endpoint")
-        || lower.contains("endpoint not supported");
-    matches!(status, Some(404 | 405 | 415 | 501))
-        || (matches!(status, Some(400 | 403 | 422)) && (model_rejected || protocol_rejected))
+    let Some(head) = reason.strip_prefix("HTTP ") else { return false };
+    let Some(status) = head.get(..3).and_then(|s| s.parse::<u16>().ok()) else { return false };
+    let message = head.split_once(':').map_or(head[3..].trim(), |(_, text)| text.trim());
+    is_explicit_endpoint_rejection(&refract_upstream::map_http_error(status, message, None))
 }
 
+pub(crate) use refract_upstream::driver::stream_rejected;
+
 pub(crate) fn is_explicit_endpoint_rejection(error: &CanonicalError) -> bool {
-    if !matches!(error.http_status, 400 | 403 | 404 | 405 | 422 | 501) {
+    if !matches!(error.http_status, 400 | 403 | 404 | 405 | 415 | 422 | 501)
+        || refract_codec::is_context_limit_error(&error.message, error.upstream_code.as_deref())
+    {
         return false;
     }
     if error.upstream_code.as_deref().is_some_and(|code| {
@@ -606,6 +645,12 @@ pub(crate) fn is_explicit_endpoint_rejection(error: &CanonicalError) -> bool {
         return false;
     }
     let message = error.message.to_ascii_lowercase();
+    if matches!(error.http_status, 405 | 415 | 501)
+        || (error.http_status == 404 && (matches!(message.trim(), "" | "404 page not found" | "not found" | "404 not found" | "upstream http error")
+            || message.contains("未找到接口路径") || message.contains("cannot post /")))
+    {
+        return true;
+    }
     [
         "unsupported protocol", "protocol not supported", "unsupported endpoint",
         "endpoint not supported", "not supported on this endpoint", "not available on this endpoint",
@@ -618,33 +663,63 @@ pub(crate) struct ProtocolObservation {
     credential: AccountCredential,
     model: String,
     protocol: &'static str,
+    stream: Option<bool>,
+    previous: Option<ProtocolProbeStatus>,
+    modes: ProtocolModes,
 }
 
 impl ProtocolObservation {
+    pub(crate) fn prefer_stream(&self) -> bool {
+        self.modes.stream == Some(true) && self.modes.sync == Some(false)
+    }
+
+    pub(crate) async fn finish_sync(self, state: &AppState, aggregated: bool) {
+        self.record(state, Ok(()), aggregated).await;
+    }
+
     pub(crate) async fn finish(self, state: &AppState, result: Result<(), &CanonicalError>) {
-        let status = match result {
-            Ok(()) => ProtocolProbeStatus::Supported,
-            Err(error) if is_explicit_endpoint_rejection(error) => ProtocolProbeStatus::Unsupported {
-                reason: format!("HTTP {}: unsupported endpoint", error.http_status),
-            },
+        self.record(state, result, false).await;
+    }
+
+    async fn record(self, state: &AppState, result: Result<(), &CanonicalError>, aggregated: bool) {
+        let (status, modes) = match result {
+            Ok(()) if aggregated => (
+                ProtocolProbeStatus::Supported,
+                ProtocolModes { stream: Some(true), sync: Some(false) },
+            ),
+            Ok(()) => (ProtocolProbeStatus::Supported, ProtocolModes::successful(self.stream)),
+            Err(error) if self.stream == Some(true) && stream_rejected(error) => (
+                ProtocolProbeStatus::Untested, ProtocolModes { stream: Some(false), sync: None },
+            ),
+            Err(error) if is_explicit_endpoint_rejection(error) => (
+                ProtocolProbeStatus::Unsupported {
+                    reason: format!("HTTP {}: unsupported endpoint", error.http_status),
+                }, ProtocolModes::default(),
+            ),
             Err(_) => return,
         };
+        if self.previous.as_ref() == Some(&status)
+            && modes.sync.is_none_or(|ok| self.modes.sync == Some(ok))
+            && modes.stream.is_none_or(|ok| self.modes.stream == Some(ok))
+        {
+            return;
+        }
         if state.creds.get(&self.runtime.account_id).await.as_ref() != Some(&self.credential) {
             return;
         }
         let mut records = state.records.write().await;
-        if let Some(account) = records.accounts.get_mut(&self.runtime.account_id).filter(|account| {
-            account.runtime.endpoint == self.runtime.endpoint
+        let Some(account) = records.accounts.get_mut(&self.runtime.account_id).filter(|account| {
+            account.enabled && account.runtime.endpoint == self.runtime.endpoint
                 && account.runtime.proxy == self.runtime.proxy
                 && account.runtime.profile == self.runtime.profile
-                && account.protocol_observation_needed(&self.model, self.protocol)
-        }) {
-            if matches!(status, ProtocolProbeStatus::Unsupported { .. })
-                && !account_supports_model(account, &self.model)
-            {
-                return;
-            }
-            account.model_protocol_checks.entry(self.model).or_default().insert(self.protocol.into(), status);
+                && (account.model_protocol_status(&self.model, self.protocol) == self.previous.as_ref()
+                    || (status == ProtocolProbeStatus::Supported
+                        && account.model_protocol_status(&self.model, self.protocol) == Some(&status)))
+        }) else { return };
+        if result.is_err() && !account_supports_model(account, &self.model) {
+            return;
+        }
+        if account.record_protocol(&self.model, self.protocol, status, modes) {
             state.model_protocols_dirty.store(true, Ordering::Release);
         }
     }
@@ -2190,16 +2265,18 @@ impl AppState {
         runtime: &UpstreamAccountRuntime,
         model: &str,
         protocol: &'static str,
+        stream: Option<bool>,
     ) -> Option<ProtocolObservation> {
         if model.is_empty() || model.len() > 256 || model.contains('*') {
             return None;
         }
-        if !self.records.read().await.accounts.get(&runtime.account_id)
-            .is_some_and(|account| account.protocol_observation_needed(model, protocol))
-        {
-            return None;
-        }
+        let (previous, modes) = {
+            let guard = self.records.read().await;
+            let account = guard.accounts.get(&runtime.account_id)?;
+            (account.model_protocol_status(model, protocol).cloned(), account.protocol_modes(model, protocol))
+        };
         Some(ProtocolObservation {
+            previous, modes, stream,
             runtime: runtime.clone(),
             credential: self.creds.get(&runtime.account_id).await?,
             model: model.into(),
@@ -2213,6 +2290,7 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_route_account(
         &self,
         request: &RouteRequest,
@@ -2221,6 +2299,7 @@ impl AppState {
         sticky: Option<&str>,
         path_suffix: Option<&str>,
         rejected_protocols: Option<&HashMap<String, Vec<Protocol>>>,
+        stream: bool,
     ) -> Result<RouteDecision, CanonicalError> {
         let records = self.records.read().await;
         self.router.select_account_with_protocols(request, excluded, now, sticky, |slot, group| {
@@ -2233,7 +2312,8 @@ impl AppState {
             }
             let rejected = rejected_protocols.and_then(|protocols| protocols.get(&slot.id))
                 .map_or(&[][..], Vec::as_slice);
-            account.select_available_model_protocol(request.ingress_protocol, &group.fallback_protocols, upstream_model, rejected)
+            let fallback = if path_suffix == Some("/compact") { &[][..] } else { &group.fallback_protocols };
+            account.select_available_model_protocol(request.ingress_protocol, fallback, upstream_model, rejected, stream)
         })
     }
 
@@ -4388,6 +4468,7 @@ mod tests {
                     probe_results: BTreeMap::new(),
                     protocol_probe_models: BTreeMap::new(),
                     model_protocol_checks: BTreeMap::new(),
+                    model_protocol_modes: BTreeMap::new(),
                     cost_multiplier_bps: 10000,
                     declared_multiplier_bps: None,
                     model_cost_multipliers_bps: BTreeMap::new(),
@@ -4453,6 +4534,7 @@ mod tests {
                     probe_results: BTreeMap::new(),
                     protocol_probe_models: BTreeMap::new(),
                     model_protocol_checks: BTreeMap::new(),
+                    model_protocol_modes: BTreeMap::new(),
                     cost_multiplier_bps: 10000,
                     declared_multiplier_bps: None,
                     model_cost_multipliers_bps: BTreeMap::new(),
@@ -4655,6 +4737,23 @@ mod tests {
         order.id = Uuid::now_v7();
         assert_eq!(credit_payment_commission(&mut records, &order), 0);
         assert_eq!(records.tenants[&inviter_id].aff_balance_nano_cny, 15 * NANO_PER_CNY);
+    }
+
+    #[test]
+    fn probe_rejections_match_live_endpoint_errors() {
+        for (status, message, rejected) in [
+            (404, "404 page not found", true),
+            (405, "Method Not Allowed", true),
+            (400, "Unsupported endpoint", true),
+            (400, "请求被拒绝", false),
+            (404, "model not found", false),
+            (503, "Service temporarily unavailable", false),
+        ] {
+            let error = refract_upstream::map_http_error(status, message, None);
+            assert_eq!(is_explicit_endpoint_rejection(&error), rejected);
+            assert_eq!(is_confirmed_protocol_rejection(&format!("HTTP {status}: {message}")), rejected);
+        }
+        assert!(!is_confirmed_protocol_rejection("request failed: error sending request"));
     }
 
     #[test]

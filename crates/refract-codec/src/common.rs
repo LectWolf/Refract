@@ -34,6 +34,52 @@ pub(crate) fn media_source_to_url(source: &MediaSource) -> Option<String> {
     }
 }
 
+pub(crate) fn openai_file_part(file: &Value) -> Result<refract_ir::ContentPart, CanonicalError> {
+    let filename = file.get("filename").and_then(Value::as_str).map(str::to_string);
+    let field = |name: &str| file.get(name).and_then(Value::as_str).filter(|v| !v.trim().is_empty());
+    let source = match (field("file_data"), field("file_url"), field("file_id")) {
+        (Some(data), None, None) => match parse_image_url_source(data) {
+            MediaSource::Base64 { media_type, data } => MediaSource::Base64 { media_type, data },
+            _ if !data.starts_with("data:") => MediaSource::Base64 {
+                media_type: "application/octet-stream".into(), data: data.into(),
+            },
+            _ => return Err(CanonicalError::bad_request("文件数据需要使用 base64 编码")),
+        },
+        (None, Some(url), None) => MediaSource::Url { url: url.into() },
+        (None, None, Some(id)) => MediaSource::FileId { id: id.into() },
+        _ => return Err(CanonicalError::bad_request("文件需要指定 file_data、file_url 或 file_id 中的一项")),
+    };
+    let media_type = match &source {
+        MediaSource::Base64 { media_type, .. } => media_type.clone(),
+        _ => "application/octet-stream".into(),
+    };
+    Ok(refract_ir::ContentPart::Document { source, media_type, filename, cache_hint: None })
+}
+
+pub(crate) fn encode_openai_file(
+    source: &MediaSource,
+    filename: Option<&str>,
+    responses: bool,
+) -> Result<Value, CanonicalError> {
+    let mut file = match source {
+        MediaSource::Base64 { .. } => serde_json::json!({"file_data": media_source_to_url(source)}),
+        MediaSource::FileId { id } => serde_json::json!({"file_id": id}),
+        MediaSource::Url { url } if responses => serde_json::json!({"file_url": url}),
+        MediaSource::Url { .. } => return Err(CanonicalError::capability_unsupported(
+            "Chat 转换无法保留 file_url，请使用文件数据或原生协议",
+        )),
+    };
+    if let Some(name) = filename {
+        file["filename"] = Value::String(name.into());
+    }
+    if responses {
+        file["type"] = Value::String("input_file".into());
+        Ok(file)
+    } else {
+        Ok(serde_json::json!({"type": "file", "file": file}))
+    }
+}
+
 /// Serializes any JSON-compatible value into `Bytes` with `CanonicalError::codec` mapping.
 pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Bytes, CanonicalError> {
     serde_json::to_vec(value)

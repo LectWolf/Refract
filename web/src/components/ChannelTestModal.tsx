@@ -801,6 +801,10 @@ export function ChannelTestModal({
                           <span className="rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-300">
                             支持直通
                           </span>
+                        ) : st?.status === 'inconclusive' ? (
+                          <Tooltip content={st.reason}>
+                            <span className="text-[10px] text-amber-600 dark:text-amber-400">验证异常</span>
+                          </Tooltip>
                         ) : unsupported ? (
                           <Tooltip content={st.reason || '上游暂不支持该协议'}>
                             <span className="inline-flex cursor-help items-center gap-1 rounded bg-rose-500/12 px-2 py-0.5 text-[10px] font-medium text-rose-500 dark:text-rose-300">

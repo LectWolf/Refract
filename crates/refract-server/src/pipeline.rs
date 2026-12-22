@@ -1303,6 +1303,12 @@ pub(crate) fn should_fail_over(error: &CanonicalError) -> bool {
         || error.retry_disposition(FirstByteBarrier::PreFirstByte) == RetryDisposition::FailoverNextAccount
 }
 
+fn retry_with_other_protocol(err: &CanonicalError, stream: bool, path: ExecutionPath) -> bool {
+    is_explicit_endpoint_rejection(err)
+        || (stream && crate::state::stream_rejected(err))
+        || (path == ExecutionPath::IrPath && err.kind == ErrorKind::CapabilityUnsupported)
+}
+
 fn pool_retry_delay(
     error: &CanonicalError,
     allowed_statuses: &[u16],
@@ -1948,6 +1954,10 @@ pub fn detect_request_mode(raw: &[u8], stream: bool, is_image: bool) -> String {
     }
     let parsed = serde_json::from_slice::<Value>(raw).ok();
     request_mode_from_json(parsed.as_ref(), stream).to_owned()
+}
+
+fn sync_log_mode(mode: &str, aggregated: bool) -> String {
+    if aggregated && mode == "sync" { "sync_aggregated".into() } else { mode.into() }
 }
 
 fn request_mode_from_json(parsed: Option<&Value>, stream: bool) -> &'static str {
@@ -2778,6 +2788,7 @@ async fn self_account_candidates(
     model: &str,
     ingress: Protocol,
     fallback_protocols: &[Protocol],
+    stream: bool,
     required_account: Option<&str>,
     trace: &mut SelfRouteTrace,
 ) -> Vec<(crate::state::AccountAdminRecord, Protocol, ExecutionPath)> {
@@ -2801,8 +2812,8 @@ async fn self_account_candidates(
                 return None;
             }
             let target = refract_router::resolve_wildcard_map(&a.model_mapping, model);
-            let Some((protocol, path)) = a.select_model_protocol(
-                ingress, fallback_protocols, target.map(String::as_str).unwrap_or(model),
+            let Some((protocol, path)) = a.select_available_model_protocol(
+                ingress, fallback_protocols, target.map(String::as_str).unwrap_or(model), &[], stream,
             ) else {
                 trace.skipped(&a.id, "protocol_unsupported");
                 return None;
@@ -2886,7 +2897,7 @@ async fn try_self_accounts_chat(
     trace: &mut SelfRouteTrace,
 ) -> Result<Response, Option<SelfAccountFailure>> {
     let candidates = self_account_candidates(
-        state, key_snap, model, ingress, &SELF_CHAT_PROTOCOLS, required_account_id, trace,
+        state, key_snap, model, ingress, if path_suffix == Some("/compact") { &[] } else { &SELF_CHAT_PROTOCOLS }, stream, required_account_id, trace,
     ).await;
     let sticky_key = sticky_key.filter(|_| required_account_id.is_none());
     let sticky = self_sticky_account(state, sticky_key.as_deref()).await;
@@ -2896,7 +2907,9 @@ async fn try_self_accounts_chat(
     let mut last_err = None;
     let mut saw_pool_overload = false;
     let mut sticky_spillover = false;
-    for (acc, upstream_protocol, execution_path) in candidates {
+    let mut candidates = std::collections::VecDeque::from(candidates);
+    let mut rejected = HashMap::<String, Vec<Protocol>>::new();
+    while let Some((acc, upstream_protocol, execution_path)) = candidates.pop_front() {
         let mapped = refract_router::resolve_wildcard_map(&acc.model_mapping, model).cloned();
         let sticky_hit = bound_account == Some(acc.id.as_str());
         let conc_guard = if sticky_hit {
@@ -2965,7 +2978,7 @@ async fn try_self_accounts_chat(
             let upstream_websocket = websocket.filter(|_| acc.responses_websocket
                 && ingress == Protocol::OpenAiResponses && upstream_protocol == ingress && path_suffix.is_none() && stream);
             let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() {
-                state.observe_model_protocol(&runtime, &upstream_model, upstream_protocol.id()).await
+                state.observe_model_protocol(&runtime, &upstream_model, upstream_protocol.id(), Some(stream)).await
             } else {
                 None
             };
@@ -3106,12 +3119,12 @@ async fn try_self_accounts_chat(
             } else {
                 match state
                     .driver
-                    .send_chat_non_stream(&runtime, call, &decode_ctx)
+                    .send_chat_sync(&runtime, call, &decode_ctx, observation.as_ref().is_some_and(ProtocolObservation::prefer_stream))
                     .await
                 {
                     Ok(mut outcome) => {
                         if let Some(observation) = observation.take() {
-                            observation.finish(state, Ok(())).await;
+                            observation.finish_sync(state, outcome.aggregated_stream).await;
                         }
                         if track && let Ok(value) = serde_json::from_slice::<Value>(&outcome.body)
                             && let Some(id) = stored_response_id(&value)
@@ -3155,7 +3168,7 @@ async fn try_self_accounts_chat(
                                 a6_cost_pending: false,
                                 profit_nano_cny: 0,
                                 error_kind: None,
-                                request_mode: Some(request_mode.to_string()),
+                                request_mode: Some(sync_log_mode(request_mode, outcome.aggregated_stream)),
                                 reasoning_effort: reasoning_effort.map(str::to_string),
                                 upstream_status_code: None,
                                 upstream_error_message: None,
@@ -3264,6 +3277,18 @@ async fn try_self_accounts_chat(
                         pool_retries_done += 1;
                         tokio::time::sleep(delay).await;
                         continue;
+                    }
+                    if required_account_id.is_none() && path_suffix.is_none() && upstream_websocket.is_none()
+                        && retry_with_other_protocol(&err, stream, execution_path)
+                    {
+                        let rejected = rejected.entry(acc.id.clone()).or_default();
+                        rejected.push(upstream_protocol);
+                        if let Some((protocol, path)) = acc.select_available_model_protocol(
+                            ingress, &SELF_CHAT_PROTOCOLS, &upstream_model, rejected, stream,
+                        ) {
+                            candidates.push_front((acc.clone(), protocol, path));
+                            break;
+                        }
                     }
                     let (isolated, _) = handle_upstream_account_failure(state, &acc.id, model, &err).await;
                     saw_pool_overload |= !isolated && is_upstream_overload(&err);
@@ -3869,7 +3894,7 @@ async fn execute_chat_request_inner(
             .or_else(|| redis_sticky_account.clone()));
         let decision = match state.select_route_account(
             &route_req, &failover.excluded, now, redis_sticky_account.as_deref(),
-            path_suffix.as_deref(), Some(&failover.rejected_protocols),
+            path_suffix.as_deref(), Some(&failover.rejected_protocols), stream,
         ).await {
             Ok(d) => d,
             Err(_) if failover.last_upstream_failure.is_some() => break,
@@ -4148,7 +4173,7 @@ async fn execute_chat_request_inner(
                 && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
                 && path_suffix.is_none() && stream);
             let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() {
-                state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id()).await
+                state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id(), Some(stream)).await
             } else {
                 None
             };
@@ -4332,12 +4357,12 @@ async fn execute_chat_request_inner(
             } else {
                 match state
                     .driver
-                    .send_chat_non_stream(&runtime, call, &decode_ctx)
+                    .send_chat_sync(&runtime, call, &decode_ctx, observation.as_ref().is_some_and(ProtocolObservation::prefer_stream))
                     .await
                 {
                     Ok(mut outcome) => {
                         if let Some(observation) = observation.take() {
-                            observation.finish(&state, Ok(())).await;
+                            observation.finish_sync(&state, outcome.aggregated_stream).await;
                         }
                         if track && let Ok(value) = serde_json::from_slice::<Value>(&outcome.body)
                             && let Some(id) = stored_response_id(&value)
@@ -4410,7 +4435,7 @@ async fn execute_chat_request_inner(
                                 a6_cost_pending: use_a6_cost,
                                 profit_nano_cny: profit_nano,
                                 error_kind: None,
-                                request_mode: Some(request_mode.clone()),
+                                request_mode: Some(sync_log_mode(&request_mode, outcome.aggregated_stream)),
                                 reasoning_effort: reasoning_effort.clone(),
                                 upstream_status_code: None,
                                 upstream_error_message: None,
@@ -4546,7 +4571,8 @@ async fn execute_chat_request_inner(
                     }
 
                     if path_suffix.is_none() && upstream_websocket.is_none()
-                        && required_account.is_none() && is_explicit_endpoint_rejection(&err)
+                        && required_account.is_none()
+                        && retry_with_other_protocol(&err, stream, decision.execution_path)
                     {
                         failover.rejected_protocols.entry(decision.account_id.clone()).or_default()
                             .push(decision.upstream_protocol);
@@ -4875,7 +4901,7 @@ async fn try_self_accounts_image(
 ) -> Result<(Bytes, &'static str), Option<SelfAccountFailure>> {
     let model = request.model.as_str();
     let candidates = self_account_candidates(
-        state, key_snap, model, ingress, &SELF_IMAGE_PROTOCOLS, None, trace,
+        state, key_snap, model, ingress, &SELF_IMAGE_PROTOCOLS, false, None, trace,
     ).await;
     let sticky_key = self_sticky_key(key_snap, request.session_signal.as_deref());
     let sticky = self_sticky_account(state, sticky_key.as_deref()).await;
@@ -4908,7 +4934,7 @@ async fn try_self_accounts_image(
         let call_started = Instant::now();
         let outcome = match request.upstream_call(ingress, upstream_protocol, execution_path, upstream_model, false, None).await {
             Ok(call) => {
-                let observation = state.observe_model_protocol(&runtime, &call.model, upstream_protocol.id()).await;
+                let observation = state.observe_model_protocol(&runtime, &call.model, upstream_protocol.id(), None).await;
                 let outcome = state.driver.send_image(&runtime, call).await;
                 if let Some(observation) = observation {
                     observation.finish(state, outcome.as_ref().map(|_| ())).await;
@@ -5136,7 +5162,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         let now = Instant::now();
         let previous_binding = sticky_key.as_deref().and_then(|key| state.router.session_account(key, now));
         let decision = match state.select_route_account(
-            &route_req, &excluded, now, persisted_sticky.as_deref(), None, None,
+            &route_req, &excluded, now, persisted_sticky.as_deref(), None, None, false,
         ).await {
             Ok(d) => d,
             Err(e) if last_upstream_failure.is_none()
@@ -5249,7 +5275,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         let call_started = Instant::now();
         let upstream_model_c = upstream_model.clone();
         let eff_group_str = eff_group_id.to_string();
-        let observation = state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id()).await;
+        let observation = state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id(), None).await;
         let outcome = state.driver.send_image(&runtime, call).await;
         if let Some(observation) = observation {
             observation.finish(&state, outcome.as_ref().map(|_| ())).await;
@@ -5593,7 +5619,17 @@ pub fn error_to_http_response(err: &CanonicalError, ingress: Protocol) -> Respon
 }
 
 /// Formats `NormalizedUsage` + `RequestMetrics` + `CostBreakdown` into user-readable summary JSON.
+pub(crate) fn request_mode_for_display(ev: &RequestChargeEvent) -> (&str, bool) {
+    match ev.request_mode.as_deref() {
+        Some("sync_aggregated") => ("sync", true),
+        Some(mode) => (mode, false),
+        None if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 => ("image", false),
+        None => ("stream", false),
+    }
+}
+
 pub fn summarize_charge_event(ev: &RequestChargeEvent) -> Value {
+    let (request_mode, aggregated_stream) = request_mode_for_display(ev);
     let created_at = ev
         .request_id
         .get_timestamp()
@@ -5638,9 +5674,8 @@ pub fn summarize_charge_event(ev: &RequestChargeEvent) -> Value {
         "total_duration_ms": ev.metrics.total_duration_ms,
         "tps": ev.metrics.tps(&ev.usage),
         "error_kind": ev.error_kind,
-        "request_mode": ev.request_mode.clone().unwrap_or_else(|| {
-            if ev.usage.image_count > 0 { "image".to_string() } else { "stream".to_string() }
-        }),
+        "request_mode": request_mode,
+        "aggregated_stream": aggregated_stream,
         "reasoning_effort": ev.reasoning_effort,
     });
     if let Some(map) = out.as_object_mut() {
@@ -5921,6 +5956,7 @@ mod tests {
             probe_results: std::collections::BTreeMap::new(),
             protocol_probe_models: std::collections::BTreeMap::new(),
             model_protocol_checks: std::collections::BTreeMap::new(),
+            model_protocol_modes: std::collections::BTreeMap::new(),
             cost_multiplier_bps: 10000,
             declared_multiplier_bps: None,
             model_cost_multipliers_bps: std::collections::BTreeMap::new(),

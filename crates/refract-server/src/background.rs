@@ -265,7 +265,7 @@ pub fn spawn_failback_probe_loop(state: AppState) {
                     let model = account.model_mapping.get(&model).unwrap_or(&model);
                     match probe_single_protocol(&client, &rt.endpoint, probe_proto, model, &auth_headers).await {
                         ProtocolProbeStatus::Supported => Ok(()),
-                        ProtocolProbeStatus::Unsupported { reason } => Err(reason),
+                        ProtocolProbeStatus::Unsupported { reason } | ProtocolProbeStatus::Inconclusive { reason } => Err(reason),
                         ProtocolProbeStatus::Untested => Err("未完成探测".to_string()),
                     }
                 }.await.err().map(|reason| crate::pipeline::redact_sensitive_text(&reason));

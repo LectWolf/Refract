@@ -1122,6 +1122,8 @@ struct ModelProtocolSupport {
     upstream_protocol: &'static str,
     /// Upstream verification outcome for the selected path.
     probe: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modes: Option<crate::state::ProtocolModes>,
 }
 
 fn group_model_accounts<'a>(
@@ -1168,7 +1170,9 @@ impl ModelProtocolRoute<'_> {
     fn status(&self) -> &'static str {
         match self.account.model_protocol_status(self.upstream_model, self.upstream_id()) {
             Some(ProtocolProbeStatus::Supported) => "supported",
-            Some(ProtocolProbeStatus::Unsupported { .. }) => "failed",
+            Some(ProtocolProbeStatus::Inconclusive { .. }) => "inconclusive",
+            Some(ProtocolProbeStatus::Unsupported { reason }) =>
+                if crate::state::is_confirmed_protocol_rejection(reason) { "failed" } else { "inconclusive" },
             _ => "untested",
         }
     }
@@ -1180,6 +1184,7 @@ impl ModelProtocolRoute<'_> {
             converted: self.ingress != self.upstream,
             upstream_protocol: self.upstream_id(),
             probe: self.status(),
+            modes: None,
         }
     }
 }
@@ -1226,7 +1231,7 @@ fn model_protocol_routes<'a>(
                 return None;
             }
             let (upstream, _) = if for_verification {
-                endpoint.select_upstream_protocol(ingress, &group.fallback_protocols)
+                endpoint.select_model_upstream_protocol(ingress, &group.fallback_protocols, upstream_model)
             } else {
                 account.select_model_protocol(ingress, &group.fallback_protocols, upstream_model)
             }?;
@@ -1258,13 +1263,18 @@ fn model_protocol_support(
     summarize_model_protocol_routes(model_protocol_routes(group, accounts, catalog, model, false))
 }
 
-fn summarize_model_protocol_routes(mut routes: Vec<ModelProtocolRoute<'_>>) -> Vec<ModelProtocolSupport> {
+fn preferred_protocol_routes(mut routes: Vec<ModelProtocolRoute<'_>>) -> Vec<ModelProtocolRoute<'_>> {
     routes.sort_by_key(|route| {
-        (route.ingress, route.ingress != route.upstream, route.status() != "supported",
-            route.status() == "failed", route.upstream)
+        (route.ingress, route.account.role == AccountRole::Backup, route.account.priority,
+            route.ingress != route.upstream, route.status() != "supported",
+            route.status() == "failed", route.account.id.as_str())
     });
     routes.dedup_by_key(|route| route.ingress);
-    routes.into_iter().map(|route| route.support()).collect()
+    routes
+}
+
+fn summarize_model_protocol_routes(routes: Vec<ModelProtocolRoute<'_>>) -> Vec<ModelProtocolSupport> {
+    preferred_protocol_routes(routes).into_iter().map(|route| route.support()).collect()
 }
 
 fn merge_model_protocols(current: &mut Vec<ModelProtocolSupport>, incoming: Vec<ModelProtocolSupport>) {
@@ -3188,7 +3198,7 @@ async fn handle_openai_embeddings(
         for (k, v) in auth {
             rb = rb.header(k, v);
         }
-        let observation = state.observe_model_protocol(&runtime, mapped_model, EMBEDDINGS_PROTOCOL).await;
+        let observation = state.observe_model_protocol(&runtime, mapped_model, EMBEDDINGS_PROTOCOL, None).await;
         let Ok(resp) = rb.send().await else {
             continue;
         };
@@ -5831,14 +5841,8 @@ fn serialize_usage_row(
     } else {
         "token"
     };
-    let request_mode = ev.request_mode.clone().unwrap_or_else(|| {
-        if billing_type == "image" {
-            "image".to_string()
-        } else {
-            "stream".to_string()
-        }
-    });
-    ep = match request_mode.as_str() {
+    let (request_mode, aggregated_stream) = crate::pipeline::request_mode_for_display(ev);
+    ep = match request_mode {
         "native_search" => "/v1/tools/search",
         "native_fetch" => "/v1/tools/fetch",
         _ => ep,
@@ -5955,6 +5959,9 @@ fn serialize_usage_row(
         map.insert("email".to_string(), json!(email));
         map.insert("account_id".to_string(), json!(acc_id));
         map.insert("account_name".to_string(), json!(acc_name));
+        if aggregated_stream {
+            map.insert("aggregated_stream".to_string(), json!(true));
+        }
         map.insert(
             "upstream_cost_nano_cny".to_string(),
             json!(ev.upstream_cost_nano_cny),
@@ -8500,6 +8507,21 @@ struct GroupModelProtocolItem {
     batch_eligible: bool,
 }
 
+fn admin_protocols(
+    group: &GroupConfig,
+    accounts: &[&AccountAdminRecord],
+    catalog: &refract_store::PricingCatalog,
+    model: &str,
+) -> Vec<ModelProtocolSupport> {
+    let routes = model_protocol_routes(group, accounts, catalog, model, false);
+    preferred_protocol_routes(routes).into_iter().map(|route| {
+        let mut item = route.support();
+        let modes = route.account.protocol_modes(route.upstream_model, route.upstream_id());
+        if modes != Default::default() { item.modes = Some(modes); }
+        item
+    }).collect()
+}
+
 fn group_model_protocol_item(
     group: &GroupConfig,
     accounts: &[&AccountAdminRecord],
@@ -8507,7 +8529,7 @@ fn group_model_protocol_item(
     model: String,
 ) -> GroupModelProtocolItem {
     GroupModelProtocolItem {
-        protocols: model_protocol_support(group, accounts, catalog, &model),
+        protocols: admin_protocols(group, accounts, catalog, &model),
         endpoints: group.effective_model_endpoints(&model),
         batch_eligible: in_group_protocol_whitelist(group, &model),
         model,
@@ -8598,16 +8620,8 @@ async fn verify_group_model(
         account.auth_error.is_none()
             && state.router.get_account(&account.id).is_some_and(|slot| slot.is_routable(now))
     }).collect();
-    let rank = |route: &ModelProtocolRoute<'_>| {
-        (route.ingress, route.account.role == AccountRole::Backup, route.account.priority,
-            route.ingress != route.upstream, state.active_account_conc(&route.account.id))
-    };
-    let mut routes = model_protocol_routes(&group, &active_accounts, &catalog, model, true);
-    routes.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.account.id.cmp(&b.account.id)));
-    routes.dedup_by_key(|route| route.ingress);
-    let mut fallback_routes = model_protocol_routes(&group, &active_accounts, &catalog, model, false);
-    fallback_routes.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.account.id.cmp(&b.account.id)));
-    fallback_routes.dedup_by_key(|route| route.ingress);
+    let mut routes = preferred_protocol_routes(model_protocol_routes(&group, &active_accounts, &catalog, model, true));
+    let mut fallback_routes = preferred_protocol_routes(model_protocol_routes(&group, &active_accounts, &catalog, model, false));
     fallback_routes.retain(|candidate| !routes.iter().any(|route| {
         route.ingress == candidate.ingress && route.upstream == candidate.upstream
             && route.upstream_model == candidate.upstream_model && route.account.id == candidate.account.id
@@ -8624,7 +8638,7 @@ async fn verify_group_model(
     let driver = refract_upstream::UpstreamDriver::new(state.clients.clone(), state.creds.clone());
     for route in routes {
         let key = (route.account.id.as_str(), route.upstream_model, route.upstream_id());
-        let (status, error) = if let Some(outcome) = outcomes.get(&key) {
+        let (status, error, sample) = if let Some(outcome) = outcomes.get(&key) {
             outcome
         } else {
             let credential = state.creds.get(&route.account.id).await;
@@ -8635,28 +8649,23 @@ async fn verify_group_model(
                     let result = tokio::time::timeout(std::time::Duration::from_secs(timeout),
                         verify_group_model_upstream(state, &driver, route, mode)).await;
                     match result {
-                        Ok(Ok(())) => (ProtocolProbeStatus::Supported, None),
+                        Ok(Ok(sample)) => (ProtocolProbeStatus::Supported, None, sample),
                         Ok(Err(error)) => {
                             let reason = crate::pipeline::redact_sensitive_text(&error.message)
                                 .chars().take(240).collect::<String>();
-                            let status = if crate::state::is_confirmed_protocol_rejection(&reason)
-                                || crate::state::is_confirmed_protocol_rejection(&format!("HTTP {}: {reason}", error.http_status))
-                            {
-                                let reason = if reason.starts_with("HTTP ") {
-                                    reason.clone()
-                                } else {
-                                    format!("HTTP {}: {reason}", error.http_status)
-                                };
-                                ProtocolProbeStatus::Unsupported { reason }
+                            let status = if crate::state::is_explicit_endpoint_rejection(&error) {
+                                ProtocolProbeStatus::Unsupported {
+                                    reason: format!("HTTP {}: unsupported endpoint", error.http_status)
+                                }
                             } else {
                                 ProtocolProbeStatus::Untested
                             };
-                            (status, Some(reason))
+                            (status, Some(reason), None)
                         }
-                        Err(_) => (ProtocolProbeStatus::Untested, Some("验证超时".into())),
+                        Err(_) => (ProtocolProbeStatus::Untested, Some("验证超时".into()), None),
                     }
                 }
-                None => (ProtocolProbeStatus::Untested, Some("渠道并发已满，请稍后验证".into())),
+                None => (ProtocolProbeStatus::Untested, Some("渠道并发已满，请稍后验证".into()), None),
             };
             if !matches!(outcome.0, ProtocolProbeStatus::Untested)
                 && state.creds.get(&route.account.id).await == credential
@@ -8667,9 +8676,10 @@ async fn verify_group_model(
                         && account.runtime.profile == route.account.runtime.profile
                         && account.runtime.proxy == route.account.runtime.proxy
                 }) {
-                    account.model_protocol_checks.entry(route.upstream_model.to_owned()).or_default()
-                        .insert(route.upstream_id().to_owned(), outcome.0.clone());
-                    changed = true;
+                    changed |= account.record_protocol(
+                        route.upstream_model, route.upstream_id(), outcome.0.clone(),
+                        outcome.2.as_ref().map(|(_, modes)| *modes).unwrap_or_default(),
+                    );
                 }
             }
             outcomes.entry(key).or_insert(outcome)
@@ -8678,12 +8688,16 @@ async fn verify_group_model(
         protocol.probe = match status {
             ProtocolProbeStatus::Supported => "supported",
             ProtocolProbeStatus::Unsupported { .. } => "failed",
-            ProtocolProbeStatus::Untested => "untested",
+            ProtocolProbeStatus::Untested | ProtocolProbeStatus::Inconclusive { .. } => "inconclusive",
         };
-        checks.push(GroupModelCheck {
-            protocol,
-            error: error.clone(),
-        });
+        let mut error = error.clone();
+        if protocol.converted && let Some((response, _)) = sample
+            && let Err(err) = verify_conversion(route, response)
+        {
+            protocol.probe = "inconclusive";
+            error = Some(crate::pipeline::redact_sensitive_text(&err.message));
+        }
+        checks.push(GroupModelCheck { protocol, error });
     }
     if changed {
         state.persist_site_state().await;
@@ -8692,7 +8706,22 @@ async fn verify_group_model(
     let group = guard.groups.iter().find(|group| group.id == id).unwrap_or(&group);
     let accounts: Vec<_> = group_model_accounts(group, &guard.accounts).collect();
     let item = group_model_protocol_item(group, &accounts, &catalog, model.to_owned());
-    Ok(json!({ "item": item, "checks": checks }))
+    // A failed direct probe can change the chosen path during this very check.
+    // Return one effective path per ingress, retaining the direct failure as a diagnostic.
+    let mut effective = Vec::new();
+    for protocol in &item.protocols {
+        let matching = checks.iter().find(|c| c.protocol.protocol == protocol.protocol
+            && c.protocol.upstream_protocol == protocol.upstream_protocol);
+        let mut current = protocol.clone();
+        if let Some(check) = matching {
+            current.probe = check.protocol.probe;
+        }
+        let error = checks.iter().find(|c| c.protocol.protocol == protocol.protocol && c.error.is_some())
+            .and_then(|c| c.error.clone());
+        effective.push(GroupModelCheck { protocol: current, error });
+    }
+    effective.extend(checks.into_iter().filter(|c| !item.protocols.iter().any(|p| p.protocol == c.protocol.protocol)));
+    Ok(json!({ "item": item, "checks": effective }))
 }
 
 
@@ -8701,7 +8730,7 @@ async fn verify_group_model_upstream(
     driver: &refract_upstream::UpstreamDriver,
     route: ModelProtocolRoute<'_>,
     mode: Option<&PricingMode>,
-) -> Result<(), CanonicalError> {
+) -> Result<Option<(Bytes, crate::state::ProtocolModes)>, CanonicalError> {
     let runtime = route.account.upstream_runtime();
     let model = route.upstream_model;
     let invalid_response = || CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "上游未返回有效的模型结果");
@@ -8723,22 +8752,8 @@ async fn verify_group_model_upstream(
         }
         let body: Value = response.json().await.map_err(request_failed)?;
         return body.pointer("/data/0/embedding").and_then(Value::as_array)
-            .filter(|values| !values.is_empty()).map(|_| ()).ok_or_else(invalid_response);
+            .filter(|values| !values.is_empty()).map(|_| None).ok_or_else(invalid_response);
     };
-
-    if runtime.profile == ProfileKind::Generic
-        && matches!(protocol, Protocol::OpenAiChat | Protocol::AnthropicMessages)
-        && matches!(state.creds.get(&route.account.id).await, Some(AccountCredential::ApiKey { .. }))
-    {
-        let client = runtime.client(&state.clients).await?;
-        let headers = state.creds.resolve_auth_headers(&route.account.id, protocol, false).await?;
-        return match probe_single_protocol(&client, &runtime.endpoint, protocol, model, &headers).await {
-            ProtocolProbeStatus::Supported => Ok(()),
-            ProtocolProbeStatus::Unsupported { reason } =>
-                Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, reason)),
-            ProtocolProbeStatus::Untested => Err(invalid_response()),
-        };
-    }
 
     let mut call = refract_upstream::UpstreamCall {
         receipt_hook: None,
@@ -8795,32 +8810,52 @@ async fn verify_group_model_upstream(
         }
         let outcome = driver.send_image(&runtime, call).await?;
         let image = refract_codec::registry::image_codec(Protocol::OpenAiImage)?.decode_image_response(&outcome.body)?;
-        return (!image.images.is_empty()).then_some(()).ok_or_else(invalid_response);
+        return (!image.images.is_empty()).then_some(None).ok_or_else(invalid_response);
     }
 
-    let prompt = "Reply with exactly OK.";
-    let body = match protocol {
-        Protocol::OpenAiChat => json!({"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 32}),
-        Protocol::OpenAiResponses => {
-            let codex = is_codex_backend_url(&runtime.endpoint.base_url);
-            let mut body = json!({"model": model, "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
-                "instructions": "Reply briefly.", "store": false, "stream": true});
-            if !codex {
-                body["max_output_tokens"] = json!(32);
-            }
-            body
-        }
-        Protocol::AnthropicMessages => json!({"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 32}),
-        Protocol::GeminiGenAi => json!({"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": {"maxOutputTokens": 64}}),
-        _ => unreachable!("image protocols are handled above"),
-    };
-    call.raw_body = Bytes::from(body.to_string());
+    let stream = protocol == Protocol::OpenAiResponses
+        || (runtime.profile == ProfileKind::Generic && matches!(protocol, Protocol::OpenAiChat | Protocol::AnthropicMessages));
+    call.raw_body = verification_body(protocol, model, is_codex_backend_url(&runtime.endpoint.base_url));
     if protocol == Protocol::OpenAiResponses && (route.account.platform == "deepseek" || model.to_ascii_lowercase().contains("deepseek")) {
         call.raw_body = crate::pipeline::normalize_deepseek_responses_body(&call.raw_body);
     }
-    let outcome = driver.send_chat_non_stream(&runtime, call, &Default::default()).await?;
+    let outcome = driver.send_chat_sync(&runtime, call, &Default::default(), stream).await?;
     let response = refract_codec::registry::outbound_codec(protocol)?.decode_response(&outcome.body)?;
-    account_test_reply_text(response).map(|_| ()).ok_or_else(invalid_response)
+    let mut modes = crate::state::ProtocolModes::successful(Some(outcome.aggregated_stream));
+    if !outcome.aggregated_stream && stream { modes.stream = Some(false); }
+    if outcome.aggregated_stream && !stream { modes.sync = Some(false); }
+    account_test_reply_text(response).map(|_| Some((outcome.body, modes))).ok_or_else(invalid_response)
+}
+
+fn verification_body(protocol: Protocol, model: &str, codex: bool) -> Bytes {
+    let prompt = "Reply with exactly OK.";
+    let body = match protocol {
+        Protocol::OpenAiChat | Protocol::AnthropicMessages => json!({
+            "model":model, "stream":false, "messages":[{"role":"user","content":prompt}], "max_tokens":32
+        }),
+        Protocol::OpenAiResponses => {
+            let mut body = json!({"model": model, "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+                "instructions": "Reply briefly.", "store": false, "stream": false});
+            if !codex { body["max_output_tokens"] = json!(32); }
+            body
+        }
+        Protocol::GeminiGenAi => json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"maxOutputTokens":64}}),
+        _ => unreachable!("image protocols are handled above"),
+    };
+    Bytes::from(body.to_string())
+}
+
+// Exercise both codecs with the same probe reply, without another upstream generation.
+fn verify_conversion(route: ModelProtocolRoute<'_>, reply: &Bytes) -> Result<(), CanonicalError> {
+    let (Some(ingress), Some(upstream)) = (route.ingress, route.upstream) else { return Ok(()) };
+    let body = verification_body(ingress, route.upstream_model, false);
+    let ctx = refract_codec::DecodeContext {
+        request_model_override: Some(route.upstream_model.to_owned()), ..Default::default()
+    };
+    refract_codec::registry::translate_request(ingress, upstream, &body, &ctx, &route.account.runtime.capabilities)?;
+    let response = refract_codec::registry::outbound_codec(upstream)?.decode_response(reply)?;
+    refract_codec::registry::inbound_codec(ingress)?.encode_response(&response)?;
+    Ok(())
 }
 
 fn deserialize_web_fetch_price<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<i64>>, D::Error> {
@@ -9244,7 +9279,21 @@ fn exhausted_provider_windows(account: &AccountAdminRecord, now: DateTime<Utc>) 
         .collect()
 }
 
+fn classify_probe_for_view(status: &mut ProtocolProbeStatus) {
+    if let ProtocolProbeStatus::Unsupported { reason } = status
+        && !crate::state::is_confirmed_protocol_rejection(reason)
+        && !reason.contains("不适用") && !reason.starts_with("ChatGPT Codex OAuth")
+    {
+        *status = ProtocolProbeStatus::Inconclusive { reason: crate::pipeline::redact_sensitive_text(reason) };
+    }
+}
+
 fn clear_expired_account_blocks_for_view(account: &mut AccountAdminRecord, now: DateTime<Utc>) {
+    for status in account.probe_results.values_mut().chain(
+        account.model_protocol_checks.values_mut().flat_map(|checks| checks.values_mut())
+    ) {
+        classify_probe_for_view(status);
+    }
     account.model_rate_limits.retain(|_, until| *until > now);
     account.temp_unschedulable_until = account.temp_unschedulable_until.filter(|until| *until > now);
     account.rate_limit_reset_at = account.rate_limit_reset_at.filter(|until| *until > now);
@@ -9776,6 +9825,10 @@ async fn admin_upsert_account(
             .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
                 && account.runtime.proxy == resolved_proxy && account.runtime.profile == req.profile)
             .map(|account| account.model_protocol_checks.clone()).unwrap_or_default(),
+        model_protocol_modes: existing.as_ref()
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
+                && account.runtime.proxy == resolved_proxy && account.runtime.profile == req.profile)
+            .map(|account| account.model_protocol_modes.clone()).unwrap_or_default(),
         cost_multiplier_bps: req.cost_multiplier_bps,
         declared_multiplier_bps: req.declared_multiplier_bps,
         model_cost_multipliers_bps: req.model_cost_multipliers_bps,
@@ -10208,6 +10261,7 @@ async fn admin_import_accounts(
             probe_results: item.probe_results,
             protocol_probe_models: item.protocol_probe_models,
             model_protocol_checks: BTreeMap::new(),
+            model_protocol_modes: BTreeMap::new(),
             cost_multiplier_bps: item.cost_multiplier_bps,
             declared_multiplier_bps: item.declared_multiplier_bps,
             model_cost_multipliers_bps: item.model_cost_multipliers_bps,
@@ -10814,7 +10868,7 @@ async fn run_single_channel_check(state: &AppState, id: &str) -> Result<Value, C
     let latency = started.elapsed().as_millis() as u64;
     let (ok, code, err_msg) = match &st {
         ProtocolProbeStatus::Supported => (true, 200u16, None),
-        ProtocolProbeStatus::Unsupported { reason } => (false, 503u16, Some(reason.clone())),
+        ProtocolProbeStatus::Unsupported { reason } | ProtocolProbeStatus::Inconclusive { reason } => (false, 503u16, Some(reason.clone())),
         ProtocolProbeStatus::Untested => (false, 500u16, Some("未完成探测".to_string())),
     };
     state
@@ -11251,6 +11305,8 @@ async fn probe_account_protocols_internal(
 
     let mut results = BTreeMap::new();
     let mut used_models = BTreeMap::new();
+    let mut modes = BTreeMap::new();
+    let tested_credential = state.creds.get(id).await;
     for proto in targets {
         if pure_image_channel && proto != Protocol::OpenAiImage {
             results.insert(
@@ -11285,28 +11341,29 @@ async fn probe_account_protocols_internal(
             .resolve_auth_headers(id, proto, false)
             .await
             .unwrap_or_default();
-        let status =
-            probe_single_protocol(&client, &runtime.endpoint, proto, &model, &auth_headers).await;
+        let (status, mode) = refract_upstream::probe::probe_protocol_mode(
+            &client, &runtime.endpoint, proto, &model, &auth_headers,
+        ).await;
+        modes.insert(proto, mode);
         results.insert(proto, status);
     }
 
+    if state.creds.get(id).await != tested_credential {
+        return Err(CanonicalError::bad_request("验证期间渠道凭据已变更，请重新验证"));
+    }
     let mut updated_endpoint = None;
     {
         let mut guard = state.records.write().await;
         if let Some(rec) = guard.accounts.get_mut(id)
             && rec.runtime.endpoint == runtime.endpoint
+            && rec.runtime.profile == acc.runtime.profile && rec.runtime.proxy == acc.runtime.proxy
         {
             rec.probe_results = results.clone();
             rec.protocol_probe_models = used_models.clone();
             for (&protocol, model) in &used_models {
                 let Some(status) = results.get(&protocol) else { continue; };
-                if matches!(status, ProtocolProbeStatus::Supported)
-                    || matches!(status, ProtocolProbeStatus::Unsupported { reason }
-                        if crate::state::is_confirmed_protocol_rejection(reason))
-                {
-                    rec.model_protocol_checks.entry(model.clone()).or_default()
-                        .insert(protocol.id().to_string(), status.clone());
-                }
+                let observed = crate::state::ProtocolModes::successful(modes.get(&protocol).copied().flatten());
+                rec.record_protocol(model, protocol.id(), status.clone(), observed);
             }
             if auto_enable_supported {
                 for (proto, st) in &results {
@@ -11337,6 +11394,7 @@ async fn probe_account_protocols_internal(
     }
 
     state.persist_site_state().await;
+    results.values_mut().for_each(classify_probe_for_view);
     Ok((results, used_models))
 }
 
@@ -11892,10 +11950,9 @@ async fn test_account_connection_inner(
                 && record.runtime.proxy == acc.runtime.proxy
                 && record.runtime.profile == acc.runtime.profile
         }) {
-            let previous = record.model_protocol_checks.entry(effective_model.clone()).or_default()
-                .insert(used_proto.id().to_string(), ProtocolProbeStatus::Supported);
+            let changed = record.record_protocol(&effective_model, used_proto.id(), ProtocolProbeStatus::Supported, Default::default());
             drop(guard);
-            if previous != Some(ProtocolProbeStatus::Supported) {
+            if changed {
                 state.persist_site_state().await;
             }
         }
@@ -19617,6 +19674,10 @@ async fn user_upsert_account(
             .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
                 && account.runtime.profile == req.profile)
             .map(|account| account.model_protocol_checks.clone()).unwrap_or_default(),
+        model_protocol_modes: existing.as_ref()
+            .filter(|account| !cred_supplied && account.runtime.endpoint.same_protocol_routes(&endpoint)
+                && account.runtime.profile == req.profile)
+            .map(|account| account.model_protocol_modes.clone()).unwrap_or_default(),
         cost_multiplier_bps: 10000,
         declared_multiplier_bps: None,
         model_cost_multipliers_bps: BTreeMap::new(),
