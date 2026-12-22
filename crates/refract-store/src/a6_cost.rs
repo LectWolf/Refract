@@ -124,7 +124,15 @@ impl PgStore {
                     UPDATE request_logs r SET
                         upstream_cost_nano_cny=r.upstream_cost_nano_cny-coalesce(r.a6_cost_nano_cny,0)+n.cost,
                         profit_nano_cny=r.cost_nano_cny-(r.upstream_cost_nano_cny-coalesce(r.a6_cost_nano_cny,0)+n.cost),
-                        a6_cost_nano_cny=n.cost, a6_cost_pending=n.pending
+                        a6_cost_nano_cny=n.cost,
+                        a6_cost_pending=n.pending AND NOT (
+                            r.status_code=400 AND r.upstream_status_code IS NOT DISTINCT FROM 400
+                            AND r.error_kind IS NOT DISTINCT FROM 'content_policy'
+                            AND r.cost_nano_cny=0 AND r.upstream_cost_nano_cny=0 AND n.cost=0
+                            AND r.uncached_input_tokens=0 AND r.cache_read_tokens=0
+                            AND r.cache_write_5m_tokens=0 AND r.cache_write_1h_tokens=0
+                            AND r.output_tokens=0 AND r.reasoning_tokens=0 AND r.image_count=0
+                            AND r.web_search_calls=0)
                     FROM new_cost n WHERE r.id=n.request_id
                     AND r.created_at>=NOW()-INTERVAL '15 days' RETURNING r.id
                  )

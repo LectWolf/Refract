@@ -13336,9 +13336,7 @@ async fn admin_set_account_balance_probe(
         return error_to_http_response(&CanonicalError::bad_request("Command Code 额度由渠道自动管理"), Protocol::OpenAiChat);
     }
     if cfg.as_ref().is_some_and(|cfg| cfg.template.as_deref() == Some("a6api"))
-        && let Err(error) = validate_a6_balance_channel(
-            &rec.runtime.endpoint.base_url, rec.owner_tenant_id.is_some(), monthly,
-        )
+        && let Err(error) = validate_a6_balance_channel(rec.owner_tenant_id.is_some(), monthly)
     {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
@@ -13366,14 +13364,9 @@ async fn admin_set_account_balance_probe(
     Json(record).into_response()
 }
 
-fn validate_a6_balance_channel(
-    base_url: &str,
-    self_account: bool,
-    monthly: bool,
-) -> Result<(), CanonicalError> {
-    if !base_url.parse().is_ok_and(|url| refract_upstream::probe::is_a6_endpoint(&url)) {
-        return Err(CanonicalError::bad_request("A6API 余额协议需要使用 A6API 官方 HTTPS 接入地址"));
-    }
+fn validate_a6_balance_channel(self_account: bool, monthly: bool) -> Result<(), CanonicalError> {
+    // The wallet probe always uses the A6 control plane, independent of where
+    // the account sends inference requests. Receipt trust is checked separately.
     if self_account {
         return Err(CanonicalError::bad_request("A6API 余额协议仅支持平台渠道"));
     }
@@ -13599,7 +13592,7 @@ pub async fn probe_single_account_balance(
         None => configured_cfg.ok_or_else(|| CanonicalError::bad_request("该账户尚未配置余额查询模板"))?,
     };
     let client = if raw_cfg.template.as_deref() == Some("a6api") {
-        validate_a6_balance_channel(&runtime.endpoint.base_url, self_account, monthly)?;
+        validate_a6_balance_channel(self_account, monthly)?;
         state.clients.client_for_oauth(&runtime.proxy).await?
     } else if runtime.public_only && !matches!(raw_cfg.template.as_deref(), Some("command_code" | "open_design")) {
         state.clients.client_for_public().await?
@@ -21021,6 +21014,52 @@ mod tests {
         let cleared = app.oneshot(request("PUT", &uri, Value::Null)).await.unwrap();
         assert_eq!(cleared.status(), StatusCode::OK);
         assert!(state.records.read().await.accounts[id].balance_probe.is_none());
+    }
+
+    #[tokio::test]
+    async fn a6_balance_can_be_configured_independently_of_the_inference_host() {
+        use super::{AppState, balance_probe_preset, build_app};
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        let state = AppState::new_local("adm-secret");
+        let app = build_app(state.clone());
+        let request = |method: &str, uri: &str, payload: Value| {
+            Request::builder().method(method).uri(uri)
+                .header("Authorization", "Bearer adm-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(payload.to_string())).unwrap()
+        };
+        for (id, base_url, expects_receipts) in [
+            ("a6-mirror", "https://api-a6api.asia", true),
+            ("a6-custom", "https://gateway.example.test/v1", false),
+        ] {
+            let response = app.clone().oneshot(request("POST", "/admin/accounts", json!({
+                "id": id, "name": id, "role": "primary", "priority": 0,
+                "base_url": base_url, "enabled": false,
+                "credential": {"kind": "api_key", "key": "inference-fixture"}
+            }))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let mut config = balance_probe_preset("a6api").unwrap();
+            config.extra_headers = vec![
+                ("Authorization".into(), "wallet-fixture-token".into()),
+                ("New-Api-User".into(), "123".into()),
+            ];
+            let response = app.clone().oneshot(request(
+                "PUT", &format!("/admin/accounts/{id}/balance-probe"), json!(config),
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 32_768).await.unwrap();
+            let view: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(view["balance_probe"]["url_template"], "https://a6api.vip/api/user/self");
+            assert!(!String::from_utf8_lossy(&body).contains("wallet-fixture-token"));
+
+            let records = state.records.read().await;
+            let account = &records.accounts[id];
+            assert_eq!(crate::a6_reconciliation::uses_actual_cost(account), expects_receipts);
+        }
     }
 
     #[test]

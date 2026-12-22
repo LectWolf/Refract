@@ -1058,7 +1058,11 @@ impl LedgerSink for PgLedgerSink {
                     $27, $28, $29, $30, $31, \
                     $32, $33, $34, \
                     $35, $36, $37, $38, $39, \
-                    $40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1), $41 \
+                    ($40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1))
+                    AND NOT ($11=400 AND $31 IS NOT DISTINCT FROM 400
+                        AND $28 IS NOT DISTINCT FROM 'content_policy'
+                        AND $12::bigint=0 AND $13::bigint=0 AND $17::bigint=0 AND $18::bigint=0 AND $19::bigint=0
+                        AND $20::bigint=0 AND $21::bigint=0 AND $22::bigint=0 AND $23=0 AND $34=0), $41 \
                  ) ON CONFLICT DO NOTHING",
             )
             .bind(ev.request_id)

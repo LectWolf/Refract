@@ -20,7 +20,7 @@ pub fn is_a6_endpoint(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
         && matches!(
             url.host_str(),
-            Some("a6api.vip" | "a6api.cc" | "a6api666.top" | "cf.a6api.net" | "media.a6api.net")
+            Some("a6api.vip" | "a6api.cc" | "a6api666.top" | "cf.a6api.net" | "media.a6api.net" | "api-a6api.asia")
         )
         && url.port_or_known_default() == Some(443)
 }
@@ -786,6 +786,7 @@ mod tests {
             "https://a6api666.top/v1",
             "https://cf.a6api.net:443/v1",
             "https://media.a6api.net/v1",
+            "https://api-a6api.asia/v1",
         ] {
             assert!(is_a6_endpoint(&url.parse().unwrap()), "{url}");
         }
@@ -794,6 +795,7 @@ mod tests {
             "https://a6api666.top:8443/v1",
             "https://a6api666.top.example.test/v1",
             "https://a6api.vip@example.test/v1",
+            "https://api-a6api.asia.example.test/v1",
         ] {
             assert!(!is_a6_endpoint(&url.parse().unwrap()), "{url}");
         }
