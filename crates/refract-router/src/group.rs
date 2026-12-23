@@ -109,6 +109,19 @@ pub struct WebToolChannels {
     pub fetch: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeepSeekChatCompatibility {
+    pub enabled: bool,
+    pub reference_fingerprints: BTreeMap<String, String>,
+}
+
+impl DeepSeekChatCompatibility {
+    pub fn is_default(&self) -> bool {
+        !self.enabled && self.reference_fingerprints.is_empty()
+    }
+}
+
 impl WebToolChannels {
     fn is_empty(&self) -> bool {
         self.search.is_none() && self.fetch.is_none()
@@ -156,6 +169,8 @@ pub struct GroupConfig {
     pub web_fetch_price_per_call_nano: Option<i64>,
     #[serde(default, skip_serializing_if = "WebToolChannels::is_empty")]
     pub web_tool_channels: WebToolChannels,
+    #[serde(default, skip_serializing_if = "DeepSeekChatCompatibility::is_default")]
+    pub deepseek_chat_compatibility: DeepSeekChatCompatibility,
     /// Group-level model pattern -> ordered preferred account IDs (Layer 1 pinning).
     #[serde(default)]
     pub model_routing: BTreeMap<String, Vec<String>>,
@@ -197,6 +212,7 @@ mod tests {
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
             web_tool_channels: Default::default(),
+            deepseek_chat_compatibility: Default::default(),
             model_routing: Default::default(),
             fallback_group_id: None,
             model_endpoints: policy

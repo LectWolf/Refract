@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashMap, time::{Duration, Instant}};
 use axum::{
     Json,
     body::Body,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use bytes::{Bytes, BytesMut};
@@ -262,24 +262,34 @@ fn sanitize_sse_failure(frame: Bytes, ingress: Protocol) -> Bytes {
 fn sanitize_chat_stream(
     stream: impl futures_util::Stream<Item = Result<Bytes, CanonicalError>>,
     ingress: Protocol,
+    deepseek_chat: bool,
+    fingerprint_reference: Option<String>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, CanonicalError>> {
-    futures_util::stream::unfold((Box::pin(stream), BytesMut::new(), 0, None), move |(mut stream, mut buf, mut scanned, mut line_end)| async move {
+    let format_frame = move |frame| {
+        let frame = sanitize_sse_failure(frame, ingress);
+        if deepseek_chat {
+            crate::deepseek_chat::normalize_frame(frame, fingerprint_reference.as_deref())
+        } else {
+            frame
+        }
+    };
+    futures_util::stream::unfold((Box::pin(stream), BytesMut::new(), 0, None, format_frame), |(mut stream, mut buf, mut scanned, mut line_end, format_frame)| async move {
         loop {
             for index in scanned..buf.len() {
                 if buf[index] != b'\n' { continue; }
                 let standalone = line_end.is_none() && (buf[0] == b':' || matches!(&buf[..index], b"" | b"\r"));
                 if standalone || line_end.is_some_and(|last| matches!(&buf[last + 1..index], b"" | b"\r")) {
-                    let frame = sanitize_sse_failure(buf.split_to(index + 1).freeze(), ingress);
-                    return Some((Ok(frame), (stream, buf, 0, None)));
+                    let frame = format_frame(buf.split_to(index + 1).freeze());
+                    return Some((Ok(frame), (stream, buf, 0, None, format_frame)));
                 }
                 line_end = Some(index);
             }
             scanned = buf.len();
             match stream.next().await {
                 Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
-                Some(Err(error)) => return Some((Err(error), (stream, BytesMut::new(), 0, None))),
+                Some(Err(error)) => return Some((Err(error), (stream, BytesMut::new(), 0, None, format_frame))),
                 None if buf.is_empty() => return None,
-                None => return Some((Ok(sanitize_sse_failure(buf.split().freeze(), ingress)), (stream, buf, 0, None))),
+                None => return Some((Ok(format_frame(buf.split().freeze())), (stream, buf, 0, None, format_frame))),
             }
         }
     })
@@ -3131,7 +3141,7 @@ async fn try_self_accounts_chat(
                             state.clone(), key_snap.clone(), key_snap.group_id, acc.id.clone(), track,
                         ));
                         let stream = track_response_stream(outcome.stream, binding, websocket.cloned());
-                        let mapped_stream = sanitize_chat_stream(stream, ingress).map(move |res| match res {
+                        let mapped_stream = sanitize_chat_stream(stream, ingress, false, None).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -3907,6 +3917,11 @@ async fn execute_chat_request_inner(
 
     let mut failover = PlatformFailover::default();
     let mut saw_model_unsupported = false;
+    let deepseek_group = (ingress == Protocol::OpenAiChat && native_web_tool.is_none())
+        .then(|| state.router.group(&billing_group))
+        .flatten()
+        .map(|group| group.deepseek_chat_compatibility)
+        .filter(|settings| settings.enabled);
     let sticky_key = if native_web_tool.is_none() {
         scope_sticky_key(key_snap.api_key_id, eff_group_id, signal.as_deref())
     } else {
@@ -4166,10 +4181,28 @@ async fn execute_chat_request_inner(
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
-        let mut effective_body = if native_web_tool.is_none() && upstream_model != model {
-            rewrite_body_model(&raw_body, &upstream_model)
+        let deepseek_chat = deepseek_group.as_ref().filter(|_| {
+            acc_platform == "deepseek" || upstream_model.to_ascii_lowercase().starts_with("deepseek")
+        });
+        let compat_response = deepseek_chat.is_some() && decision.upstream_protocol == Protocol::OpenAiChat
+            && decision.execution_path == ExecutionPath::FastPath;
+        let fingerprint_reference = deepseek_chat.filter(|_| compat_response)
+            .and_then(|settings| settings.reference_fingerprints.get(&upstream_model));
+        let prepared_body = if deepseek_chat.is_some() {
+            match crate::deepseek_chat::prepare_request(&raw_body) {
+                Ok(body) => body,
+                Err(error) => {
+                    RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+                    return error_to_http_response(&error, ingress);
+                }
+            }
         } else {
             raw_body.clone()
+        };
+        let mut effective_body = if native_web_tool.is_none() && upstream_model != model {
+            rewrite_body_model(&prepared_body, &upstream_model)
+        } else {
+            prepared_body
         };
         if attempt > 0
             && (ingress == Protocol::GeminiGenAi
@@ -4402,7 +4435,7 @@ async fn execute_chat_request_inner(
                             state.clone(), key_snap.clone(), eff_group_id, decision.account_id.clone(), track,
                         ));
                         let stream = track_response_stream(outcome.stream, binding, websocket.cloned());
-                        let mapped_stream = sanitize_chat_stream(stream, ingress).map(move |res| match res {
+                        let mapped_stream = sanitize_chat_stream(stream, ingress, compat_response, fingerprint_reference.cloned()).map(move |res| match res {
                             Ok(bytes) => Ok::<Bytes, std::io::Error>(bytes),
                             Err(e) => Ok(format_mid_stream_sse_error(
                                 &e,
@@ -4422,6 +4455,9 @@ async fn execute_chat_request_inner(
                             .unwrap();
                         if let Some(completion) = billing_completion {
                             response.extensions_mut().insert(completion);
+                        }
+                        if fingerprint_reference.is_some() {
+                            response.headers_mut().insert("x-refract-fingerprint-source", HeaderValue::from_static("reference-if-missing"));
                         }
                         relay_turn_state(&mut response, &state, &key_snap, &decision.account_id,
                             ingress, outcome.codex_turn_state).await;
@@ -4532,9 +4568,14 @@ async fn execute_chat_request_inner(
                         drop(acc_conc_guard.take());
                         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
 
+                        let (body, inserted_reference) = if compat_response {
+                            crate::deepseek_chat::normalize_response(outcome.body, fingerprint_reference.map(String::as_str))
+                        } else {
+                            (outcome.body, false)
+                        };
                         let mut response = if is_compact_stream_bridge {
                             let sse_bytes =
-                                bridge_compact_json_to_sse(&outcome.body, request_id, &model);
+                                bridge_compact_json_to_sse(&body, request_id, &model);
                             Response::builder()
                                 .status(StatusCode::OK)
                                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -4550,9 +4591,12 @@ async fn execute_chat_request_inner(
                                 .header(header::CONTENT_TYPE, "application/json")
                                 .header("x-refract-path", path_label)
                                 .header("x-refract-request-id", request_id.to_string())
-                                .body(Body::from(outcome.body))
+                                .body(Body::from(body))
                                 .unwrap()
                         };
+                        if inserted_reference {
+                            response.headers_mut().insert("x-refract-fingerprint-source", HeaderValue::from_static("reference"));
+                        }
                         relay_turn_state(&mut response, &state, &key_snap, &decision.account_id,
                             ingress, outcome.codex_turn_state).await;
                         Ok(response)
@@ -6053,7 +6097,7 @@ mod tests {
             "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"error\":{\"message\":\"private details\",\"code\":\"server_is_overloaded\",\"other\":\"private\"}}}\n\n",
         );
         let fragments = futures_util::stream::iter(native.as_bytes().chunks(5).map(|fragment| Ok(Bytes::copy_from_slice(fragment))));
-        let frames: Vec<_> = sanitize_chat_stream(fragments, Protocol::OpenAiResponses).collect().await;
+        let frames: Vec<_> = sanitize_chat_stream(fragments, Protocol::OpenAiResponses, false, None).collect().await;
         assert_eq!(frames.len(), 2);
         assert!(native.as_bytes().starts_with(frames[0].as_ref().unwrap()));
         let failure = std::str::from_utf8(frames[1].as_ref().unwrap()).unwrap();

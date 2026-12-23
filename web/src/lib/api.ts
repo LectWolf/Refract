@@ -697,6 +697,7 @@ export async function upsertGroup(payload: {
   system_prompt?: string;
   enabled?: boolean;
   web_tool_channels?: GroupConfig["web_tool_channels"];
+  deepseek_chat_compatibility?: GroupConfig["deepseek_chat_compatibility"];
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
   model_endpoints?: Record<string, import('./types').EndpointKind[]>;
@@ -704,6 +705,13 @@ export async function upsertGroup(payload: {
   return apiFetch('/admin/groups', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function sampleDeepSeekFingerprint(accountId: string, model: string) {
+  return apiFetch<{ model: string; fingerprint: string }>('/admin/groups/deepseek-fingerprint', {
+    method: 'POST',
+    body: JSON.stringify({ account_id: accountId, model }),
   });
 }
 

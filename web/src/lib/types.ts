@@ -117,6 +117,10 @@ export interface GroupConfig {
   web_search_price_per_call_nano?: number | null;
   web_fetch_price_per_call_nano?: number | null;
   web_tool_channels?: { search?: string; fetch?: string };
+  deepseek_chat_compatibility?: {
+    enabled: boolean;
+    reference_fingerprints: Record<string, string>;
+  };
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
   /** Per-model endpoint allowlist (`model pattern -> allowed endpoints`). */

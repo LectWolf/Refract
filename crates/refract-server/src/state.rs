@@ -2818,6 +2818,73 @@ impl AppState {
         self.save_site_snapshot(&blob).await
     }
 
+    pub(crate) async fn edit_compensation_notes(
+        &self,
+        edits: &[crate::maintenance::CompensationNoteEdit],
+    ) -> Result<Vec<Uuid>, (axum::http::StatusCode, &'static str)> {
+        use axum::http::StatusCode;
+
+        let mut requested = HashMap::new();
+        if edits.is_empty() || edits.len() > 50 || edits.iter().any(|edit| {
+            edit.reason.trim().is_empty() || edit.reason.chars().count() > 120
+                || edit.reason.chars().any(char::is_control)
+                || requested.insert(edit.id, edit).is_some()
+        }) {
+            return Err((StatusCode::BAD_REQUEST, "请提交 1 到 50 条不同的记录及有效说明"));
+        }
+        let _persist = self.site_persist_lock.lock().await;
+        if !self.node_control.can_persist() || self.node_control.draining() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "本站当前没有维护写入权限"));
+        }
+        let credentials = self.creds.snapshot_all().await;
+        let pricing = self.cache.pricing_snapshot().await.list_rules();
+        let records = self.records.read().await;
+        let mut changes = HashMap::new();
+        let mut matched = 0;
+        for entry in &records.balance_ledger {
+            let Some(edit) = requested.get(&entry.id) else { continue; };
+            if entry.display_kind() != "compensation" || entry.delta_nano_cny <= 0 {
+                return Err((StatusCode::BAD_REQUEST, "只能修改已入账的补偿记录"));
+            }
+            matched += 1;
+            if entry.reason == edit.reason {
+                continue;
+            }
+            if entry.reason != edit.expected_reason {
+                return Err((StatusCode::CONFLICT, "原说明已变化，请核对后重试"));
+            }
+            changes.insert(entry.id, &edit.reason);
+        }
+        if matched != requested.len() {
+            return Err((StatusCode::NOT_FOUND, "未找到指定的补偿记录"));
+        }
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Keep the PostgreSQL snapshot and the live ledger in the same persistence order.
+        let mut snapshot = Self::site_snapshot(&records, credentials, pricing);
+        drop(records);
+        for entry in &mut snapshot.balance_ledger {
+            if let Some(reason) = changes.get(&entry.id) {
+                entry.reason.clone_from(reason);
+            }
+        }
+        if !self.save_site_snapshot(&snapshot).await {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "账单说明持久化失败"));
+        }
+        let mut records = self.records.write().await;
+        let mut updated = Vec::new();
+        for entry in &mut records.balance_ledger {
+            if let Some(reason) = changes.get(&entry.id) {
+                entry.reason.clone_from(reason);
+                updated.push(entry.id);
+            }
+        }
+        tracing::info!(ids = ?updated, "Updated compensation ledger notes via local maintenance");
+        Ok(updated)
+    }
+
     fn site_snapshot(
         guard: &LocalRuntimeRecords,
         account_credentials: HashMap<String, AccountCredential>,
@@ -4227,6 +4294,7 @@ fn seed_default_groups(router: &RouterEngine, records: &mut LocalRuntimeRecords)
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
             web_tool_channels: Default::default(),
+            deepseek_chat_compatibility: Default::default(),
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
         };
@@ -4709,6 +4777,7 @@ mod tests {
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
             web_tool_channels: Default::default(),
+            deepseek_chat_compatibility: Default::default(),
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
             model_endpoints: Default::default(),

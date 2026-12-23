@@ -801,6 +801,7 @@ mod tests {
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
             web_tool_channels: Default::default(),
+            deepseek_chat_compatibility: Default::default(),
             model_routing: Default::default(),
             fallback_group_id: None,
             model_endpoints: Default::default(),

@@ -63,6 +63,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr)
         .await
         .expect("failed to bind listen address");
+    let maintenance = refract_server::maintenance::start(state.clone(), cfg.node_control_dir.as_deref()).await;
 
     info!(listen = %cfg.listen_addr, "Refract gateway listening");
 
@@ -74,6 +75,9 @@ async fn main() {
     .await
     .expect("server exited with error");
 
+    if let Some(maintenance) = maintenance {
+        maintenance.abort();
+    }
     state.drain_active_generations().await;
     state.creds.shutdown_refreshes().await;
     state.shutdown_ledger().await;

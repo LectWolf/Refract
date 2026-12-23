@@ -26,7 +26,7 @@ use refract_ir::{
 };
 use refract_router::{
     AccountHealth, AccountRole, AccountSlot, FailbackPolicy, GroupCategory, GroupConfig,
-    GroupVisibility, group::WebToolChannels,
+    GroupVisibility, group::{DeepSeekChatCompatibility, WebToolChannels},
 };
 use refract_store::{
     ApiKeySnapshot, ModelPriceRule, NANO_PER_CNY, PricingMode, RequestChargeEvent,
@@ -260,6 +260,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/admin/subscription-costs/{id}/void", post(admin_void_subscription_cost))
         .route("/admin/accounts/{id}/cost-settings", get(admin_account_cost_settings).put(admin_save_account_cost_settings))
         .route("/admin/groups", get(admin_list_groups).post(admin_upsert_group))
+        .route("/admin/groups/deepseek-fingerprint", post(admin_sample_deepseek_fingerprint))
         .route("/admin/groups/{id}/reward-models", get(admin_reward_models))
         .route("/admin/groups/{id}/model-protocols", get(admin_group_model_protocols).post(admin_verify_group_model))
         .route("/admin/groups/reorder", post(admin_reorder_groups))
@@ -8566,6 +8567,8 @@ struct UpsertGroupReq {
     web_fetch_price_per_call_nano: Option<Option<i64>>,
     #[serde(default)]
     web_tool_channels: Option<WebToolChannels>,
+    #[serde(default)]
+    deepseek_chat_compatibility: Option<DeepSeekChatCompatibility>,
     /// Per-model endpoint allowlist (`model pattern -> [chat, embeddings, …]`).
     /// Omitted from a request keeps the stored value; `{}` clears it.
     #[serde(default)]
@@ -8987,6 +8990,70 @@ fn deserialize_web_fetch_price<'de, D: serde::Deserializer<'de>>(deserializer: D
     Option::<i64>::deserialize(deserializer).map(Some)
 }
 
+#[derive(Deserialize)]
+struct DeepSeekFingerprintSample {
+    account_id: String,
+    model: String,
+}
+
+async fn admin_sample_deepseek_fingerprint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<DeepSeekFingerprintSample>,
+) -> Response {
+    if let Err(response) = check_admin(&state, &headers).await {
+        return response;
+    }
+    let model = request.model.trim();
+    if !model.to_ascii_lowercase().starts_with("deepseek-") || model.len() > 128
+        || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return error_to_http_response(&CanonicalError::bad_request("请输入具体的 DeepSeek 模型 ID"), Protocol::OpenAiChat);
+    }
+    let official_account = {
+        let records = state.records.read().await;
+        records.accounts.get(&request.account_id).is_some_and(|account| {
+            account.enabled && account.can_serve_configured_web_tool(NativeWebTool::Search)
+                && NativeWebTool::Search.upstream_url(&account.runtime.endpoint.base_url)
+                    .as_deref() == Some("https://api.deepseek.com/v1/tools/search")
+        })
+    };
+    let credential = if official_account { state.creds.get(&request.account_id).await } else { None };
+    let Some(AccountCredential::ApiKey { key, .. }) = credential else {
+        return error_to_http_response(&CanonicalError::bad_request("请选择已启用的 DeepSeek 官方 API Key 渠道"), Protocol::OpenAiChat);
+    };
+    let probe = async {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?;
+        let response = client.post("https://api.deepseek.com/v1/chat/completions")
+            .bearer_auth(key)
+            .json(&json!({"model": model, "messages": [{"role": "user", "content": "Reply OK."}],
+                "max_tokens": 8, "stream": false, "thinking": {"type": "disabled"}}))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Ok::<_, reqwest::Error>((status, Value::Null));
+        }
+        Ok((status, response.json::<Value>().await?))
+    };
+    let (status, value) = match probe.await {
+        Ok(result) => result,
+        Err(_) => return error_to_http_response(&CanonicalError::new(ErrorKind::UpstreamUnavailable, 502,
+            "无法读取 DeepSeek 官方参考指纹"), Protocol::OpenAiChat),
+    };
+    if !status.is_success() {
+        return error_to_http_response(&CanonicalError::new(ErrorKind::UpstreamUnavailable, 502,
+            format!("DeepSeek 官方取样失败（HTTP {}），请检查官方密钥与模型 ID", status.as_u16())), Protocol::OpenAiChat);
+    }
+    let Some(fingerprint) = value["system_fingerprint"].as_str().filter(|value| crate::deepseek_chat::valid_reference_fingerprint(value)) else {
+        return error_to_http_response(&CanonicalError::bad_request("DeepSeek 官方本次响应缺少系统指纹"), Protocol::OpenAiChat);
+    };
+    Json(json!({"model": model, "fingerprint": fingerprint})).into_response()
+}
+
 async fn admin_upsert_group(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -9000,6 +9067,12 @@ async fn admin_upsert_group(
     }
     if req.web_fetch_price_per_call_nano.flatten().is_some_and(|price| price < 0) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "网页读取费不能为负数"}))).into_response();
+    }
+    if req.deepseek_chat_compatibility.as_ref().is_some_and(|settings| settings.reference_fingerprints.iter().any(|(model, value)| {
+        model.is_empty() || model.trim() != model || model.contains('*')
+            || !crate::deepseek_chat::valid_reference_fingerprint(value)
+    })) {
+        return error_to_http_response(&CanonicalError::bad_request("参考指纹须对应具体模型 ID，指纹只接受字母、数字、下划线或短横线"), Protocol::OpenAiChat);
     }
     let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let mut guard = state.records.write().await;
@@ -9071,6 +9144,10 @@ async fn admin_upsert_group(
             guard.groups.iter().find(|group| group.id == id).and_then(|group| group.web_fetch_price_per_call_nano)
         }),
         web_tool_channels,
+        deepseek_chat_compatibility: req.deepseek_chat_compatibility.unwrap_or_else(|| {
+            guard.groups.iter().find(|group| group.id == id)
+                .map(|group| group.deepseek_chat_compatibility.clone()).unwrap_or_default()
+        }),
         model_routing: req.model_routing,
         fallback_group_id: req.fallback_group_id.filter(|s| !s.trim().is_empty()),
     };

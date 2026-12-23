@@ -5,8 +5,10 @@ pub mod background;
 mod clash;
 mod fingerprint;
 pub mod config;
+mod deepseek_chat;
 mod group_cache;
 mod image_form;
+pub mod maintenance;
 mod node_control;
 pub mod oauth_lock;
 pub mod payment;
@@ -20,7 +22,7 @@ pub mod state;
 mod subscription_cost;
 pub mod wechat_payment;
 
-pub const APP_VERSION: &str = "0.1.2.88";
+pub const APP_VERSION: &str = "0.1.2.89";
 pub const REPO_URL: &str = "https://github.com/LectWolf/Refract";
 
 pub use config::ServerConfig;

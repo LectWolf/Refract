@@ -40,6 +40,67 @@ Cloudflare 租约为 75 秒，本地租约按发出请求时的 Linux 启动时�
 
 ## 主站数据库维护
 
+### 运行中调用 PostgreSQL
+
+两台服务器各自通过 SSH 设置本机密钥。现有 Compose 已将 `/data/refract/ha` 挂载到容器的 `/app/ha`。以下命令在 SSH 的 root 会话中执行，已有密钥会保留。
+
+```sh
+cd /data/refract/ha
+if [ ! -e maintenance.token ]; then
+  (umask 077; set -C; openssl rand -hex 32 > maintenance.token)
+fi
+chown root:10001 maintenance.token
+chmod 0640 maintenance.token
+```
+
+支持此功能的 Refract 在启动时读取密钥，监听容器内的 `127.0.0.1:5174`。通过 SSH 进入当前写入主站后，用 `docker exec` 调用。该端口无需发布，也无需在反代中配置。非 HA 实例可指定 `REFRACT_MAINTENANCE_TOKEN_FILE`。
+
+`POST /v1/postgresql/sql` 接收 `{"sql":"..."}`，使用 Refract 配置的 PostgreSQL 账号在独立连接执行 SQL。支持多条语句，不按关键字或表名筛选。执行权限由 PostgreSQL 账号的授权决定。可以按操作需要自行在 SQL 中写 `BEGIN` 和 `COMMIT`。
+
+```sh
+docker exec -i refract sh -c '
+  curl -fsSN --header "Content-Type: application/json" --header @/dev/fd/3 \
+    --data-binary @- http://127.0.0.1:5174/v1/postgresql/sql 3<<EOF
+Authorization: Bearer $(cat /app/ha/maintenance.token)
+EOF
+' <<'JSON'
+{"sql":"SELECT current_database(), current_user; SELECT count(*) FROM request_logs WHERE created_at >= now() - interval '10 minutes';"}
+JSON
+```
+
+结果逐行返回 NDJSON。`row` 含列信息及文本形式的 PostgreSQL 值，SQL NULL 返回 JSON null。`statement` 给出受影响的行数。脚本执行成功时最后一行是 `done`，执行失败时是含 SQLSTATE 的 `error`。自动化应读取结束帧来判断执行结果。
+
+对 PostgreSQL 直接查询的表，更新提交后即可读到新数据。应用内存持有的状态需要同步更新，例如 `runtime_v1` 中的补偿账本会由运行中的应用定期写回。已有运行中操作可用于保持内存和 PostgreSQL 一致。
+
+### 运行中修改补偿说明
+
+将目标记录的公开账单 ID、存储中的原说明和新说明保存为 `notes.json`。可一次提交多条。原说明可用同一密钥通过 `GET /v1/compensation/notes/{id}` 查询，用于检查记录有没有被其他操作修改。
+
+```json
+{
+  "edits": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "expected_reason": "低倍率补偿",
+      "reason": "低缓存补偿"
+    }
+  ]
+}
+```
+
+```sh
+docker exec -i refract sh -c '
+  curl -fsS --header "Content-Type: application/json" --header @/dev/fd/3 \
+    --data-binary @- http://127.0.0.1:5174/v1/compensation/notes 3<<EOF
+Authorization: Bearer $(cat /app/ha/maintenance.token)
+EOF
+' < notes.json
+```
+
+接口校验整批记录后保存，并返回 `updated_ids`。重试已完成的批次会返回空列表。原说明冲突时返回 HTTP 409，待命站或正在排空的主站返回 HTTP 503。账单金额、余额和入账时间照常保留。
+
+### 需要重载应用的数据库维护
+
 需要让应用重新加载数据库数据时，在持有写入租约的主站执行已核对的 SQL。两地的租约代理应使用同版本脚本。
 
 ```sh

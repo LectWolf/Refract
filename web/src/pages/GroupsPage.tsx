@@ -15,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ModelIcon } from '../components/ModelIcon';
+import { DeepSeekChatCompatibilityFields } from '../components/DeepSeekChatCompatibilityFields';
 import { ModelProtocolBadges } from '../components/ModelProtocolBadges';
 import {
   PLATFORM_CATALOG,
@@ -188,6 +189,9 @@ export function GroupsPage({
   }
   const [gFallbackGroupId, setGFallbackGroupId] = useState('');
   const [gWebToolChannels, setGWebToolChannels] = useState<NonNullable<GroupConfig['web_tool_channels']>>({});
+  const [gDeepSeekChat, setGDeepSeekChat] = useState<NonNullable<GroupConfig['deepseek_chat_compatibility']>>({
+    enabled: false, reference_fingerprints: {},
+  });
   const [gModelRoutingRows, setGModelRoutingRows] = useState<ModelRoutingRow[]>([]);
   const [reordering, setReordering] = useState(false);
   const [dragGroupId, setDragGroupId] = useState<string | null>(null);
@@ -503,6 +507,7 @@ export function GroupsPage({
     setGEndpointRows([]);
     setGFallbackGroupId('');
     setGWebToolChannels({});
+    setGDeepSeekChat({ enabled: false, reference_fingerprints: {} });
     setGModelRoutingRows([]);
     setModalOpen(true);
   }
@@ -548,6 +553,7 @@ export function GroupsPage({
     );
     setGFallbackGroupId(grp.fallback_group_id ?? '');
     setGWebToolChannels(grp.web_tool_channels ?? {});
+    setGDeepSeekChat(grp.deepseek_chat_compatibility ?? { enabled: false, reference_fingerprints: {} });
     setGModelRoutingRows(
       Object.entries(grp.model_routing ?? {}).map(([model, ids]) => ({
         id: model,
@@ -663,6 +669,7 @@ export function GroupsPage({
           : null,
         web_fetch_price_per_call_nano: fetchPriceNano,
         web_tool_channels: gWebToolChannels,
+        deepseek_chat_compatibility: gDeepSeekChat,
         model_mapping: modelMapping,
         model_endpoints: Object.fromEntries(
           gEndpointRows
@@ -1290,6 +1297,17 @@ export function GroupsPage({
               })}
             </div>
           </div>
+
+          {modalOpen && (
+            <DeepSeekChatCompatibilityFields
+              key={editingGroupId ?? 'new-group'}
+              value={gDeepSeekChat}
+              onChange={setGDeepSeekChat}
+              accounts={accounts}
+              preferredAccount={gWebToolChannels.search}
+              onNotify={onNotify}
+            />
+          )}
 
           {/* Group fallback and model routing */}
           <div className="surface-subtle space-y-3 rounded-xl p-3.5">
