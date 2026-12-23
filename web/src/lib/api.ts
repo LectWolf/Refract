@@ -696,6 +696,7 @@ export async function upsertGroup(payload: {
   system_prompt_enabled?: boolean;
   system_prompt?: string;
   enabled?: boolean;
+  web_tool_channels?: GroupConfig["web_tool_channels"];
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
   model_endpoints?: Record<string, import('./types').EndpointKind[]>;

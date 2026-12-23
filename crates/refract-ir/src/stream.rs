@@ -111,6 +111,10 @@ impl StreamStateMachine {
         matches!(self.phase, StreamPhase::Finished | StreamPhase::Errored)
     }
 
+    pub fn active_block_index(&self) -> Option<u32> {
+        self.active_block.as_ref().map(|(index, _)| *index)
+    }
+
     /// Pushes one raw IR event and returns a normalized, invariant-preserving event sequence.
     pub fn push(&mut self, event: IrStreamEvent) -> Result<Vec<IrStreamEvent>, CanonicalError> {
         if matches!(event, IrStreamEvent::KeepAlive) {

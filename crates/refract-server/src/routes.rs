@@ -26,7 +26,7 @@ use refract_ir::{
 };
 use refract_router::{
     AccountHealth, AccountRole, AccountSlot, FailbackPolicy, GroupCategory, GroupConfig,
-    GroupVisibility,
+    GroupVisibility, group::WebToolChannels,
 };
 use refract_store::{
     ApiKeySnapshot, ModelPriceRule, NANO_PER_CNY, PricingMode, RequestChargeEvent,
@@ -60,7 +60,7 @@ use crate::{
         extract_bearer_or_api_key, image_http_response, summarize_charge_event,
     },
     state::{
-        AccountAdminRecord, AccountRuntimeDto, AdminSiteSettingsView, AffTransferRecord,
+        AccountAdminRecord, AccountRuntimeDto, AdminSiteSettingsView, AffTransferRecord, WebToolCosts,
         AnnouncementRecord, ApiEndpointConfig, ApiKeyRecord, AppState, AsyncImageTaskRecord,
         ClashSubscriptionRecord, EmailTemplateConfig, EmailVerifyCodeEntry, ErrorPassthroughRule, GeminiProxyWarning,
         ImageBatchItemState, ImageBatchRecord, ManagedProxyRecord, OAuthPkceSession,
@@ -7965,7 +7965,13 @@ async fn admin_account_cost_settings(
         .filter(|_| plan.is_none_or(|plan| plan.auto_renew) && account.enabled)
         .filter(|(_, end)| *end > now)
         .map(|(start, end)| json!({"starts_at": start.or_else(|| end.checked_sub_months(chrono::Months::new(1))), "ends_at": end}));
-    Json(json!({"plan": plan, "latest": latest, "detected_period": observation})).into_response()
+    Json(json!({"plan": plan, "latest": latest, "detected_period": observation,
+        "web_tool_costs": account.web_tool_costs,
+        "effective_web_tool_costs": {
+            "search": account.web_tool_cost_nano(NativeWebTool::Search),
+            "fetch": account.web_tool_cost_nano(NativeWebTool::Fetch)
+        }
+    })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -7977,6 +7983,7 @@ struct AccountCostPeriod {
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 enum SaveAccountCostSettings {
+    WebTools { web_tool_costs: WebToolCosts },
     Multiplier { cost_multiplier_bps: u32, model_cost_multipliers_bps: std::collections::BTreeMap<String, u32> },
     Monthly { amount_nano_cny: i64, auto_renew: bool, new_period: Option<AccountCostPeriod> },
 }
@@ -7991,10 +7998,20 @@ async fn admin_save_account_cost_settings(
     let Some(account) = guard.accounts.get_mut(&id).filter(|a| a.owner_tenant_id.is_none()) else {
         return bad("未找到该平台渠道");
     };
+    if let SaveAccountCostSettings::WebTools { web_tool_costs } = req {
+        if !web_tool_costs.validate() {
+            return bad("请输入有效的联网工具单次成本");
+        }
+        account.web_tool_costs = web_tool_costs;
+        drop(guard);
+        state.persist_site_state().await;
+        return Json(json!({"ok": true})).into_response();
+    }
     if state.pg.is_some() && crate::a6_reconciliation::uses_actual_cost(account) {
         return bad("此渠道已使用 A6API 实扣成本，可在余额协议中管理");
     }
     match req {
+        SaveAccountCostSettings::WebTools { .. } => unreachable!(),
         SaveAccountCostSettings::Multiplier { cost_multiplier_bps, model_cost_multipliers_bps } => {
             account.cost_multiplier_bps = cost_multiplier_bps;
             account.model_cost_multipliers_bps = model_cost_multipliers_bps;
@@ -8547,6 +8564,8 @@ struct UpsertGroupReq {
     web_search_price_per_call_nano: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_web_fetch_price")]
     web_fetch_price_per_call_nano: Option<Option<i64>>,
+    #[serde(default)]
+    web_tool_channels: Option<WebToolChannels>,
     /// Per-model endpoint allowlist (`model pattern -> [chat, embeddings, …]`).
     /// Omitted from a request keeps the stored value; `{}` clears it.
     #[serde(default)]
@@ -8976,6 +8995,9 @@ async fn admin_upsert_group(
     if let Err(r) = check_admin(&state, &headers).await {
         return r;
     }
+    if req.web_search_price_per_call_nano.is_some_and(|price| price < 0) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "联网搜索费不能为负数"}))).into_response();
+    }
     if req.web_fetch_price_per_call_nano.flatten().is_some_and(|price| price < 0) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "网页读取费不能为负数"}))).into_response();
     }
@@ -8994,6 +9016,26 @@ async fn admin_upsert_group(
                 .unwrap_or(0)
         }
     });
+    let existing_channels = guard.groups.iter().find(|group| group.id == id)
+        .map(|group| &group.web_tool_channels);
+    let web_tool_channels = if let Some(mut channels) = req.web_tool_channels {
+        for (tool, setting, previous) in [
+            (NativeWebTool::Search, &mut channels.search, existing_channels.and_then(|channels| channels.search.as_deref())),
+            (NativeWebTool::Fetch, &mut channels.fetch, existing_channels.and_then(|channels| channels.fetch.as_deref())),
+        ] {
+            *setting = setting.take().map(|id| id.trim().to_owned()).filter(|id| !id.is_empty());
+            if let Some(account_id) = setting.as_deref()
+                && Some(account_id) != previous
+                && !guard.accounts.get(account_id).is_some_and(|account| account.can_serve_configured_web_tool(tool))
+            {
+                let error = CanonicalError::bad_request(format!("{}须选择使用公网 HTTPS 地址的 API Key 平台渠道", tool.label()));
+                return error_to_http_response(&error, Protocol::OpenAiChat);
+            }
+        }
+        channels
+    } else {
+        existing_channels.cloned().unwrap_or_default()
+    };
     let grp = GroupConfig {
         id: id.clone(),
         slug: req.slug,
@@ -9028,6 +9070,7 @@ async fn admin_upsert_group(
         web_fetch_price_per_call_nano: req.web_fetch_price_per_call_nano.unwrap_or_else(|| {
             guard.groups.iter().find(|group| group.id == id).and_then(|group| group.web_fetch_price_per_call_nano)
         }),
+        web_tool_channels,
         model_routing: req.model_routing,
         fallback_group_id: req.fallback_group_id.filter(|s| !s.trim().is_empty()),
     };
@@ -9519,6 +9562,8 @@ struct UpsertAccountReq {
     #[serde(default)]
     model_cost_multipliers_bps: BTreeMap<String, u32>,
     #[serde(default)]
+    web_tool_costs: Option<WebToolCosts>,
+    #[serde(default)]
     allowed_models: Vec<String>,
     #[serde(default)]
     upstream_models: Vec<String>,
@@ -9812,6 +9857,9 @@ async fn admin_upsert_account(
     if let Err(error) = validate_new_account_credential(req.credential.as_ref()) {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
+    if req.web_tool_costs.as_ref().is_some_and(|costs| !costs.validate()) {
+        return error_to_http_response(&CanonicalError::bad_request("请输入有效的联网工具单次成本"), Protocol::OpenAiChat);
+    }
     let id = req.id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let mut endpoint = ProtocolEndpointConfig::new(req.base_url);
     for (p, u) in req.protocol_overrides {
@@ -9957,6 +10005,8 @@ async fn admin_upsert_account(
         cost_multiplier_bps: req.cost_multiplier_bps,
         declared_multiplier_bps: req.declared_multiplier_bps,
         model_cost_multipliers_bps: req.model_cost_multipliers_bps,
+        web_tool_costs: req.web_tool_costs.or_else(|| existing.as_ref().map(|account| account.web_tool_costs.clone()))
+            .unwrap_or_default(),
         allowed_models: req.allowed_models,
         upstream_models,
         model_mapping: req.model_mapping,
@@ -10267,6 +10317,7 @@ async fn admin_export_accounts(
             "cost_multiplier_bps": acc.cost_multiplier_bps,
             "declared_multiplier_bps": acc.declared_multiplier_bps,
             "model_cost_multipliers_bps": acc.model_cost_multipliers_bps,
+            "web_tool_costs": acc.web_tool_costs,
             "allowed_models": acc.allowed_models,
             "upstream_models": acc.upstream_models,
             "model_mapping": acc.model_mapping,
@@ -10301,6 +10352,9 @@ async fn admin_import_accounts(
         return r;
     }
     for item in &req.items {
+        if item.web_tool_costs.as_ref().is_some_and(|costs| !costs.validate()) {
+            return error_to_http_response(&CanonicalError::bad_request("请输入有效的联网工具单次成本"), Protocol::OpenAiChat);
+        }
         if let Err(error) = saved_codex_service_tier(item.codex_service_tier.as_deref(), None) {
             return error_to_http_response(&error, Protocol::OpenAiChat);
         }
@@ -10390,6 +10444,7 @@ async fn admin_import_accounts(
             cost_multiplier_bps: item.cost_multiplier_bps,
             declared_multiplier_bps: item.declared_multiplier_bps,
             model_cost_multipliers_bps: item.model_cost_multipliers_bps,
+            web_tool_costs: item.web_tool_costs.unwrap_or_default(),
             allowed_models: item.allowed_models,
             upstream_models: item.upstream_models,
             model_mapping: item.model_mapping,
@@ -19820,6 +19875,7 @@ async fn user_upsert_account(
         cost_multiplier_bps: 10000,
         declared_multiplier_bps: None,
         model_cost_multipliers_bps: BTreeMap::new(),
+        web_tool_costs: WebToolCosts::default(),
         allowed_models: req.allowed_models,
         upstream_models,
         model_mapping: req.model_mapping,
@@ -20746,12 +20802,14 @@ mod tests {
         .route(
             "/v1/messages",
             post(|Json(body): Json<Value>| async move {
-                let stop_index = if body["messages"][0]["content"] == "late-stop" { 0 } else { 2 };
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or_default();
+                let stop_index = if matches!(prompt, "late-stop" | "ignored-stop") { 0 } else { 2 };
+                let kind = if prompt == "ignored-stop" { "web_search_tool_result" } else { "thinking" };
                 (
                     [("Content-Type", "text/event-stream")],
                     format!(concat!(
                         "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"fixture\"}}}}\n\n",
-                        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\"}}}}\n\n",
+                        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"{}\"}}}}\n\n",
                         "data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"text\"}}}}\n\n",
                         "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"text_delta\",\"text\":\"184, 77, \"}}}}\n\n",
                         "data: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n",
@@ -20759,7 +20817,7 @@ mod tests {
                         "data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
                         "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\n",
                         "data: {{\"type\":\"message_stop\"}}\n\n",
-                    ), stop_index),
+                    ), kind, stop_index),
                 )
             }),
         );
@@ -20860,7 +20918,7 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let text = std::str::from_utf8(&body).unwrap();
         assert!(text.contains("complete reply") && text.contains("\"ok\":true"));
-        for (prompt, expected) in [("late-stop", "\"ok\":true"), ("unknown-stop", "expected 1, got 2")] {
+        for (prompt, expected) in [("late-stop", "\"ok\":true"), ("ignored-stop", "\"ok\":true"), ("unknown-stop", "expected 1, got 2")] {
             let proto = refract_ir::Protocol::AnthropicMessages;
             let (_, builder) = super::account_test_request(
                 &client, &runtime, &[], proto, "fixture", super::AccountTestPrompt::new(prompt, None),
@@ -20873,7 +20931,7 @@ mod tests {
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let text = std::str::from_utf8(&body).unwrap();
             assert!(text.contains(expected), "{text}");
-            if prompt == "late-stop" {
+            if matches!(prompt, "late-stop" | "ignored-stop") {
                 assert!(text.contains("184, 77, ") && text.contains("312"), "{text}");
             }
         }
@@ -21175,6 +21233,66 @@ mod tests {
             super::extract_upstream_multiplier_from_json(&sample),
             Some(0.06)
         );
+    }
+
+    #[tokio::test]
+    async fn configured_web_tools_select_channels_independently_of_chat() {
+        use super::*;
+        use axum::body::Body;
+        use refract_router::RouteRequest;
+        use tower::ServiceExt;
+
+        let state = AppState::new_local("tool-route-test");
+        let app = build_app(state.clone());
+        let main_group = "01930000-0000-7000-8000-000000000001";
+        let tools_group = "01930000-0000-7000-8000-000000000002";
+        let post = |path: &str, payload: Value| {
+            app.clone().oneshot(Request::post(path).header("Authorization", "Bearer tool-route-test")
+                .header("Content-Type", "application/json").body(Body::from(payload.to_string())).unwrap())
+        };
+        for (id, group, url) in [
+            ("chat", main_group, "https://model.example.test"),
+            ("search", tools_group, "https://search.example.test/compat/v1"),
+            ("fetch", tools_group, "https://fetch.example.test"),
+        ] {
+            let response = post("/admin/accounts", json!({
+                "id": id, "name": id, "group_id": group, "role": "primary", "priority": 0,
+                "base_url": url, "enabled_protocols": ["open_ai_chat"],
+                "allowed_models": [if group == main_group { "deepseek-flash" } else { "other-chat-model" }],
+                "credential": {"kind": "api_key", "key":"fixture"}
+            })).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let mut group = json!({
+            "id":main_group, "name":"High cache", "slug":"high-cache", "category":"open_ai",
+            "rate_multiplier_bps":10000, "supported_models":["deepseek-flash"],
+            "restrict_models":true, "fallback_protocols":["open_ai_chat"],
+            "web_tool_channels":{"search":"search","fetch":"fetch"}
+        });
+        assert_eq!(post("/admin/groups",group.clone()).await.unwrap().status(),StatusCode::OK);
+        let request = RouteRequest {
+            group_id: main_group.into(), ingress_protocol: Protocol::OpenAiChat,
+            requested_model: "deepseek-flash".into(), sticky_key: None,
+            required_account_id: None, require_thinking: false, require_vision: false, require_image: false,
+        };
+        let select = |suffix, excluded| state.select_route_account(
+            &request, excluded, std::time::Instant::now(), None, suffix, None, false,
+        );
+        for (suffix, account) in [(None, "chat"), (Some("/tools/search"), "search"), (Some("/tools/fetch"), "fetch")] {
+            let result = select(suffix, &[]).await.unwrap();
+            assert_eq!(result.account_id, account);
+            assert_eq!(result.group_id, main_group);
+        }
+        let excluded = ["fetch".to_owned()];
+        assert_eq!(select(Some("/tools/fetch"), &excluded).await.unwrap_err().http_status, 503);
+
+        group.as_object_mut().unwrap().remove("web_tool_channels");
+        assert_eq!(post("/admin/groups",group.clone()).await.unwrap().status(),StatusCode::OK);
+        assert_eq!(select(Some("/tools/search"), &[]).await.unwrap().account_id,"search");
+        group["web_tool_channels"]=json!({});
+        assert_eq!(post("/admin/groups",group).await.unwrap().status(),StatusCode::OK);
+        assert_eq!(select(Some("/tools/search"), &[]).await.unwrap_err().http_status,503);
     }
 
     #[tokio::test]

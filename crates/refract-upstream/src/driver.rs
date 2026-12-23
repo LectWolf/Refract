@@ -351,12 +351,58 @@ impl NativeWebTool {
         Some(url.into())
     }
 
-    fn accepts_response(self, value: &Value) -> bool {
+    pub fn configured_upstream_url(self, base: &str) -> Option<String> {
+        crate::proxy::validate_public_url(base).ok()?;
+        let mut url = reqwest::Url::parse(base).ok()?;
+        if url.scheme() != "https" || url.query().is_some() || url.fragment().is_some() {
+            return None;
+        }
+        let root = url.path().trim_end_matches('/');
+        let versioned = if root.ends_with("/v1") { root.to_owned() } else { format!("{root}/v1") };
+        url.set_path(&format!("{versioned}{}", self.suffix()));
+        Some(url.into())
+    }
+
+    fn billable_calls(self, value: &Value) -> Option<u32> {
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return None;
+        }
         match self {
-            Self::Search => value.get("results").is_some_and(Value::is_array),
-            Self::Fetch => value.get("content").is_some_and(Value::is_string),
+            Self::Search => value.get("results")?.as_array().map(|results| u32::from(!results.is_empty())),
+            Self::Fetch => value.get("content")?.as_str().map(|content| u32::from(!content.trim().is_empty())),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn configured_web_tools_accept_custom_https_origins() {
+    let tool = NativeWebTool::Fetch;
+    assert_eq!(tool.configured_upstream_url("https://example.com/compat/v1/").as_deref(),
+        Some("https://example.com/compat/v1/tools/fetch"));
+    assert_eq!(tool.configured_upstream_url("https://api.deepseek.com").as_deref(),
+        Some("https://api.deepseek.com/v1/tools/fetch"));
+    for url in [
+        "http://example.com", "https://localhost", "https://127.0.0.1",
+        "https://user@example.com", "https://example.com/v1?q=1",
+    ] {
+        assert!(tool.configured_upstream_url(url).is_none(), "{url}");
+    }
+    assert!(tool.upstream_url("https://example.com").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn native_web_tools_count_requests_with_results() {
+    use serde_json::json;
+    let search = NativeWebTool::Search;
+    let fetch = NativeWebTool::Fetch;
+    assert_eq!(search.billable_calls(&json!({"results": []})), Some(0));
+    assert_eq!(search.billable_calls(&json!({"results": [{}, {}, {}]})), Some(1));
+    assert_eq!(fetch.billable_calls(&json!({"content": "  "})), Some(0));
+    assert_eq!(fetch.billable_calls(&json!({"content": "text".repeat(5000)})), Some(1));
+    assert_eq!(search.billable_calls(&json!({"error": {"message": "bad"}, "results": []})), None);
+    assert_eq!(fetch.billable_calls(&json!({"data": "invalid"})), None);
 }
 
 fn validate_converted_request(raw: &[u8], ingress: Protocol, upstream: Protocol) -> Result<(), CanonicalError> {
@@ -540,6 +586,56 @@ impl UpstreamDriver {
         self.send_chat_sync(account, call, decode_ctx, false).await
     }
 
+    pub async fn send_native_web_tool(
+        &self,
+        account: &UpstreamAccountRuntime,
+        call: UpstreamCall,
+        tool: NativeWebTool,
+        configured: bool,
+    ) -> Result<NonStreamOutcome, CanonicalError> {
+        let started = Instant::now();
+        let url = if configured {
+            tool.configured_upstream_url(&account.endpoint.base_url)
+        } else {
+            tool.upstream_url(&account.endpoint.base_url)
+        }
+        .filter(|_| call.ingress == Protocol::OpenAiChat && call.upstream == Protocol::OpenAiChat
+            && call.execution_path == ExecutionPath::FastPath)
+        .ok_or_else(|| CanonicalError::capability_unsupported(format!("渠道未开放{}", tool.label())))?;
+        let public_runtime;
+        let account = if configured {
+            public_runtime = UpstreamAccountRuntime {
+                public_only: true,
+                endpoint: ProtocolEndpointConfig::new(&account.endpoint.base_url),
+                ..account.clone()
+            };
+            &public_runtime
+        } else {
+            account
+        };
+        let resp = self.send_with_auth_retry_timeout(
+            account, (call.ingress, call.upstream), &url, call.raw_body, Vec::new(),
+            (Some(Duration::from_secs(30)), call.receipt_hook.as_ref()),
+        ).await?;
+        let rate_limits = parse_rate_limit_headers(resp.headers());
+        let body = resp.bytes().await.map_err(|_| CanonicalError::new(
+            ErrorKind::StreamInterrupted, 502, format!("读取上游{}结果失败", tool.label()),
+        ))?;
+        let Some(calls) = serde_json::from_slice::<Value>(&body).ok()
+            .and_then(|value| tool.billable_calls(&value)) else
+        {
+            return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, format!("上游未返回有效的{}结果", tool.label())));
+        };
+        let elapsed = started.elapsed().as_millis() as u64;
+        Ok(NonStreamOutcome {
+            aggregated_stream: false,
+            body, usage: NormalizedUsage { web_search_calls: calls, ..Default::default() },
+            metrics: RequestMetrics { ttft_ms: Some(elapsed), total_duration_ms: elapsed },
+            warnings: Vec::new(), execution_path: call.execution_path,
+            upstream_protocol: call.upstream, rate_limits, codex_turn_state: None,
+        })
+    }
+
     pub async fn send_chat_sync(
         &self,
         account: &UpstreamAccountRuntime,
@@ -549,31 +645,7 @@ impl UpstreamDriver {
     ) -> Result<NonStreamOutcome, CanonicalError> {
         let started = Instant::now();
         if let Some(tool) = call.path_suffix.as_deref().and_then(NativeWebTool::from_suffix) {
-            let url = tool.upstream_url(&account.endpoint.base_url)
-                .filter(|_| call.ingress == Protocol::OpenAiChat && call.upstream == Protocol::OpenAiChat
-                    && call.execution_path == ExecutionPath::FastPath)
-                .ok_or_else(|| CanonicalError::capability_unsupported(format!("渠道未开放{}", tool.label())))?;
-            let resp = self.send_with_auth_retry_timeout(
-                account, (call.ingress, call.upstream), &url, call.raw_body, Vec::new(),
-                (Some(Duration::from_secs(30)), call.receipt_hook.as_ref()),
-            ).await?;
-            let rate_limits = parse_rate_limit_headers(resp.headers());
-            let body = resp.bytes().await.map_err(|_| CanonicalError::new(
-                ErrorKind::StreamInterrupted, 502, format!("读取上游{}结果失败", tool.label()),
-            ))?;
-            let valid = serde_json::from_slice::<Value>(&body).ok()
-                .is_some_and(|value| tool.accepts_response(&value));
-            if !valid {
-                return Err(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, format!("上游未返回有效的{}结果", tool.label())));
-            }
-            let elapsed = started.elapsed().as_millis() as u64;
-            return Ok(NonStreamOutcome {
-            aggregated_stream: false,
-                body, usage: NormalizedUsage { web_search_calls: 1, ..Default::default() },
-                metrics: RequestMetrics { ttft_ms: Some(elapsed), total_duration_ms: elapsed },
-                warnings: Vec::new(), execution_path: call.execution_path,
-                upstream_protocol: call.upstream, rate_limits, codex_turn_state: None,
-            });
+            return self.send_native_web_tool(account, call, tool, false).await;
         }
         let session_hint = crate::antigravity::session_hint_from_body(&call.raw_body);
         let mut extra_headers = call.extra_headers;

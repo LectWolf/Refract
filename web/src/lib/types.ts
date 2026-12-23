@@ -11,7 +11,14 @@ export interface SubscriptionCostPeriod {
   ends_at: string;
 }
 
+export interface WebToolCosts {
+  search: number | null;
+  fetch: number | null;
+}
+
 export interface AccountCostSettings {
+  web_tool_costs?: WebToolCosts;
+  effective_web_tool_costs?: WebToolCosts;
   plan: { amount_nano_cny: number; auto_renew: boolean } | null;
   latest: (SubscriptionCostPeriod & {
     amount_nano_cny: number;
@@ -26,6 +33,7 @@ export interface AccountCostSettings {
 }
 
 export type SaveAccountCostSettings =
+  | { mode: 'web_tools'; web_tool_costs: WebToolCosts }
   | { mode: 'multiplier'; cost_multiplier_bps: number; model_cost_multipliers_bps: Record<string, number> }
   | { mode: 'monthly'; amount_nano_cny: number; auto_renew: boolean; new_period?: SubscriptionCostPeriod };
 
@@ -108,6 +116,7 @@ export interface GroupConfig {
   sort_order?: number;
   web_search_price_per_call_nano?: number | null;
   web_fetch_price_per_call_nano?: number | null;
+  web_tool_channels?: { search?: string; fetch?: string };
   model_routing?: Record<string, string[]>;
   fallback_group_id?: string | null;
   /** Per-model endpoint allowlist (`model pattern -> allowed endpoints`). */

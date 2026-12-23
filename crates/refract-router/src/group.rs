@@ -101,6 +101,20 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebToolChannels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<String>,
+}
+
+impl WebToolChannels {
+    fn is_empty(&self) -> bool {
+        self.search.is_none() && self.fetch.is_none()
+    }
+}
+
 /// Routing group configuration combining multiple Primary/Backup upstream accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupConfig {
@@ -140,6 +154,8 @@ pub struct GroupConfig {
     /// Flat Fetch base price. Unset uses the effective search base price.
     #[serde(default)]
     pub web_fetch_price_per_call_nano: Option<i64>,
+    #[serde(default, skip_serializing_if = "WebToolChannels::is_empty")]
+    pub web_tool_channels: WebToolChannels,
     /// Group-level model pattern -> ordered preferred account IDs (Layer 1 pinning).
     #[serde(default)]
     pub model_routing: BTreeMap<String, Vec<String>>,
@@ -180,6 +196,7 @@ mod tests {
             sort_order: 0,
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
+            web_tool_channels: Default::default(),
             model_routing: Default::default(),
             fallback_group_id: None,
             model_endpoints: policy

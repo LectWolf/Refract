@@ -382,7 +382,7 @@ impl RouterEngine {
         now: Instant,
         persisted_sticky: Option<&str>,
     ) -> Result<RouteDecision, CanonicalError> {
-        self.select_account_with_protocols(req, excluded, now, persisted_sticky, |slot, group| {
+        self.select_account_with_protocols(req, excluded, now, persisted_sticky, None, |slot, group| {
             slot.endpoint.select_model_upstream_protocol(
                 req.ingress_protocol,
                 &group.fallback_protocols,
@@ -397,6 +397,7 @@ impl RouterEngine {
         excluded: &[String],
         now: Instant,
         persisted_sticky: Option<&str>,
+        tool_account: Option<&str>,
         select_protocol: impl Fn(&AccountSlot, &crate::group::GroupConfig) -> Option<(Protocol, ExecutionPath)>,
     ) -> Result<RouteDecision, CanonicalError> {
         let now_epoch = current_epoch_secs();
@@ -438,8 +439,25 @@ impl RouterEngine {
             ));
         }
 
+        if let Some(id) = tool_account {
+            return guard.accounts.get(id)
+                .filter(|slot| !excluded.contains(&slot.id) && slot_is_ready(&guard, slot, req, now, now_epoch, false))
+                .and_then(|slot| {
+                    let (upstream_protocol, execution_path) = select_protocol(slot, group)?;
+                    Some(RouteDecision {
+                        account_id: slot.id.clone(),
+                        group_id: group.id.clone(),
+                        role: slot.role,
+                        upstream_protocol,
+                        execution_path,
+                        sticky_hit: false,
+                    })
+                })
+                .ok_or_else(|| CanonicalError::new(ErrorKind::UpstreamUnavailable, 503, "指定的联网工具渠道暂不可用"));
+        }
         let is_slot_ready = |slot: &AccountSlot, allow_wait| -> bool {
-            !excluded.contains(&slot.id) && slot_is_ready(&guard, slot, req, now, now_epoch, allow_wait)
+            slot.belongs_to_group(&req.group_id) && !excluded.contains(&slot.id)
+                && slot_is_ready(&guard, slot, req, now, now_epoch, allow_wait)
         };
         let sequence = self.next_routing_sequence();
         let candidate = |slot: &AccountSlot| {
@@ -557,7 +575,8 @@ impl RouterEngine {
             guard.groups.get(&req.group_id).is_some_and(|group| {
                 group.enabled && group.supports_model(&req.requested_model)
                     && guard.accounts.get(account_id).is_some_and(|slot| {
-                        slot_is_ready(&guard, slot, req, now, current_epoch_secs(), true)
+                        slot.belongs_to_group(&req.group_id)
+                            && slot_is_ready(&guard, slot, req, now, current_epoch_secs(), true)
                             && slot.endpoint.select_model_upstream_protocol(
                                 req.ingress_protocol, &group.fallback_protocols,
                                 group.mapped_model(&req.requested_model).unwrap_or(&req.requested_model),
@@ -699,8 +718,7 @@ fn slot_is_ready(
     now_epoch: i64,
     allow_wait: bool,
 ) -> bool {
-    slot.belongs_to_group(&req.group_id)
-        && slot.is_routable(now)
+    slot.is_routable(now)
         && matches_capabilities(slot, req)
         && state.constraints.get(&slot.id).is_none_or(|constraints| {
             constraints.scheduling_block(&req.requested_model, now_epoch, allow_wait).is_none()
@@ -782,6 +800,7 @@ mod tests {
             sort_order: 0,
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
+            web_tool_channels: Default::default(),
             model_routing: Default::default(),
             fallback_group_id: None,
             model_endpoints: Default::default(),

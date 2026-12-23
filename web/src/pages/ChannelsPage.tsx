@@ -567,6 +567,7 @@ export function ChannelsPage({
   const [costTarget, setCostTarget] = useState<AccountWithHealth['account'] | null>(null);
   const [costSettings, setCostSettings] = useState<AccountCostSettings | null>(null);
   const [costMode, setCostMode] = useState('multiplier');
+  const [webToolCostDraft, setWebToolCostDraft] = useState({ search: '', fetch: '' });
   const [costLoadError, setCostLoadError] = useState('');
   const [costMulDraft, setCostMulDraft] = useState('1.000');
   const [costModelMulsDraft, setCostModelMulsDraft] = useState<Record<string, number>>({});
@@ -582,6 +583,11 @@ export function ChannelsPage({
     getAccountCostSettings(costAccountId).then((settings) => {
       if (!active) return;
       setCostSettings(settings);
+      const toDraft = (value: number | null | undefined) => value == null ? '' : String(value / 1_000_000_000);
+      setWebToolCostDraft({
+        search: toDraft(settings.web_tool_costs?.search),
+        fetch: toDraft(settings.web_tool_costs?.fetch),
+      });
       setCostMode(settings.plan ? 'monthly' : 'multiplier');
     }).catch((error: Error) => {
       if (active) setCostLoadError(normalizeErrorMessage(error.message));
@@ -1092,6 +1098,17 @@ export function ChannelsPage({
     } finally {
       setSavingCostMul(false);
     }
+  }
+
+  function saveWebToolCost() {
+    const parse = (value: string) => value.trim() ? Math.round(Number(value) * 1_000_000_000) : null;
+    const search = parse(webToolCostDraft.search);
+    const fetch = parse(webToolCostDraft.fetch);
+    if ([search, fetch].some((value) => value != null && (!Number.isSafeInteger(value) || value < 0))) {
+      onNotify('请输入有效的联网工具单次成本', 'error');
+      return;
+    }
+    void handleSaveCostModal({ mode: 'web_tools', web_tool_costs: { search, fetch } });
   }
 
   async function handleFetchModelsInModal() {
@@ -3811,8 +3828,39 @@ export function ChannelsPage({
             size="sm"
             value={costMode}
             onChange={(mode) => { if (!savingCostMul) setCostMode(mode); }}
-            options={[{ value: 'multiplier', label: '按倍率' }, { value: 'monthly', label: '包月成本' }]}
+            options={[
+              { value: 'multiplier', label: '按倍率' },
+              { value: 'monthly', label: '包月成本' },
+              { value: 'web_tools', label: '联网工具' },
+            ]}
           />
+        )}
+        {!a6CostTarget && costSettings && costMode === 'web_tools' && (
+          <div className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(['search', 'fetch'] as const).map((tool) => (
+                <label key={tool} className="space-y-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                  <span>{tool === 'search' ? 'Search 成本' : 'Fetch 成本'}（元/次）</span>
+                  <FormInput
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={webToolCostDraft[tool]}
+                    onChange={(event) => setWebToolCostDraft((draft) => ({ ...draft, [tool]: event.target.value }))}
+                    placeholder={costSettings.effective_web_tool_costs?.[tool] == null
+                      ? '沿用模型成本规则'
+                      : String(costSettings.effective_web_tool_costs[tool] / 1_000_000_000)}
+                    className="input-field h-9 font-mono-num text-xs"
+                  />
+                </label>
+              ))}
+            </div>
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">按有效调用记成本。填 0 表示免费，留空使用渠道默认规则。</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-secondary h-9 px-4 text-xs" onClick={() => setCostTarget(null)}>取消</button>
+              <button type="button" className="btn-primary h-9 px-4 text-xs" disabled={savingCostMul} onClick={saveWebToolCost}>保存成本</button>
+            </div>
+          </div>
         )}
         {!a6CostTarget && costSettings && costMode === 'monthly' && (
           <ChannelMonthlyCost settings={costSettings} saving={savingCostMul} onSave={handleSaveCostModal} onClose={() => setCostTarget(null)} />

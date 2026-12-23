@@ -380,6 +380,8 @@ pub struct AccountAdminRecord {
     #[serde(default)]
     pub model_cost_multipliers_bps: BTreeMap<String, u32>,
     #[serde(default)]
+    pub web_tool_costs: WebToolCosts,
+    #[serde(default)]
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub upstream_models: Vec<String>,
@@ -444,6 +446,19 @@ pub struct AccountAdminRecord {
     pub runtime: AccountRuntimeDto,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebToolCosts {
+    pub search: Option<i64>,
+    pub fetch: Option<i64>,
+}
+
+impl WebToolCosts {
+    pub fn validate(&self) -> bool {
+        [self.search, self.fetch].into_iter().flatten().all(|price| (0..=9_000_000_000_000_000).contains(&price))
+    }
+}
+
 impl AccountAdminRecord {
     pub(crate) fn apply_billing_cooldown(&mut self, now: DateTime<Utc>) {
         let until = now + chrono::Duration::minutes(10);
@@ -467,6 +482,25 @@ impl AccountAdminRecord {
             && self.credential_kind == "api_key"
             && self.runtime.endpoint.enabled_protocols.contains(&Protocol::OpenAiChat)
             && tool.upstream_url(&self.runtime.endpoint.base_url).is_some()
+    }
+
+    pub(crate) fn web_tool_cost_nano(&self, tool: NativeWebTool) -> Option<i64> {
+        let configured = match tool {
+            NativeWebTool::Search => self.web_tool_costs.search,
+            NativeWebTool::Fetch => self.web_tool_costs.fetch,
+        };
+        configured.or_else(|| {
+            let base = reqwest::Url::parse(&self.runtime.endpoint.base_url).ok()?;
+            (base.scheme() == "https" && base.host_str() == Some("api.deepseek.com")
+                && base.port_or_known_default() == Some(443))
+                .then_some(5_000_000)
+        })
+    }
+
+    pub(crate) fn can_serve_configured_web_tool(&self, tool: NativeWebTool) -> bool {
+        self.owner_tenant_id.is_none()
+            && self.credential_kind == "api_key"
+            && tool.configured_upstream_url(&self.runtime.endpoint.base_url).is_some()
     }
 
     pub(crate) fn fingerprint_paused(&self, upstream_model: &str) -> bool {
@@ -2324,8 +2358,17 @@ impl AppState {
         stream: bool,
     ) -> Result<RouteDecision, CanonicalError> {
         let records = self.records.read().await;
-        self.router.select_account_with_protocols(request, excluded, now, sticky, |slot, group| {
+        let tool = path_suffix.and_then(NativeWebTool::from_suffix);
+        let dedicated = tool.and_then(|tool| {
+            let group = records.groups.iter().find(|group| group.id == request.group_id)?;
+            configured_web_tool_account(group, tool)
+        });
+        self.router.select_account_with_protocols(request, excluded, now, sticky, dedicated, |slot, group| {
             let account = records.accounts.get(&slot.id)?;
+            if let Some(tool) = tool.filter(|_| dedicated.is_some()) {
+                return (account.enabled && account.auth_error.is_none() && account.can_serve_configured_web_tool(tool))
+                    .then_some((Protocol::OpenAiChat, ExecutionPath::FastPath));
+            }
             let upstream_model = account.upstream_model_for_group(Some(group), &request.requested_model, path_suffix == Some("/compact"));
             if account.owner_tenant_id.is_some() || account.fingerprint_paused(upstream_model) { return None; }
             if let Some(tool) = path_suffix.and_then(NativeWebTool::from_suffix) {
@@ -3654,6 +3697,26 @@ impl AppState {
             let eff_u32 = resolve_user_group_multiplier_bps(tenant, g);
             let eff_bps = u64::from(eff_u32);
 
+            if let Some((tool, id)) = native_web_tool.and_then(|tool| configured_web_tool_account(g, tool).map(|id| (tool, id))) {
+                let eligible = guard.accounts.get(id).is_some_and(|account| account.enabled
+                    && account.auth_error.is_none() && account.can_serve_configured_web_tool(tool))
+                    && self.router.get_account(id).is_some_and(|slot| slot.is_routable(Instant::now()));
+                if eligible {
+                    candidates.push(BestValueCandidate {
+                        unpriced: group_billing_model(&catalog, Some(g), &g.id, model).is_err(),
+                        no_proto_healthy: false,
+                        no_explicit_model: false,
+                        no_healthy: false,
+                        eff_bps,
+                        gid,
+                        slug: g.slug.clone(),
+                        rate_bps: eff_u32,
+                        user_bps: 10_000,
+                    });
+                }
+                continue;
+            }
+
             let mut has_supporting_account = false;
             let mut has_proto_healthy = false;
             let mapped_model = g.mapped_model(model);
@@ -3935,6 +3998,13 @@ pub fn account_supports_model(acc: &AccountAdminRecord, model: &str) -> bool {
     true
 }
 
+pub(crate) fn configured_web_tool_account(group: &GroupConfig, tool: NativeWebTool) -> Option<&str> {
+    match tool {
+        NativeWebTool::Search => group.web_tool_channels.search.as_deref(),
+        NativeWebTool::Fetch => group.web_tool_channels.fetch.as_deref(),
+    }
+}
+
 pub(crate) fn account_supports_group_model(
     account: &AccountAdminRecord,
     model: &str,
@@ -4156,6 +4226,7 @@ fn seed_default_groups(router: &RouterEngine, records: &mut LocalRuntimeRecords)
             sort_order: idx as i32,
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
+            web_tool_channels: Default::default(),
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
         };
@@ -4498,6 +4569,7 @@ mod tests {
                     cost_multiplier_bps: 10000,
                     declared_multiplier_bps: None,
                     model_cost_multipliers_bps: BTreeMap::new(),
+                    web_tool_costs: WebToolCosts::default(),
                     allowed_models: vec![],
                     upstream_models: vec!["gpt-4o".to_string()],
                     model_mapping: BTreeMap::new(),
@@ -4564,6 +4636,7 @@ mod tests {
                     cost_multiplier_bps: 10000,
                     declared_multiplier_bps: None,
                     model_cost_multipliers_bps: BTreeMap::new(),
+                    web_tool_costs: WebToolCosts::default(),
                     allowed_models: vec![],
                     upstream_models: vec!["gpt-image-2.6-sunburst".to_string()],
                     model_mapping: BTreeMap::new(),
@@ -4635,6 +4708,7 @@ mod tests {
             enabled: true,
             web_search_price_per_call_nano: None,
             web_fetch_price_per_call_nano: None,
+            web_tool_channels: Default::default(),
             model_routing: BTreeMap::new(),
             fallback_group_id: None,
             model_endpoints: Default::default(),

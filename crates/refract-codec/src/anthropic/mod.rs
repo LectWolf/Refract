@@ -567,6 +567,9 @@ impl AnthropicStreamDecoder {
                                     out.extend(
                                         self.sm.push(IrStreamEvent::BlockStart { index, kind: k })?,
                                     );
+                                } else {
+                                    // The converted stream has no IR block for this upstream item.
+                                    self.closed_blocks.insert(index);
                                 }
                             }
                         }

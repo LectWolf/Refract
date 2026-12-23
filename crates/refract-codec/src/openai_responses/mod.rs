@@ -805,7 +805,10 @@ impl OpenAiResponsesStreamDecoder {
                                     ),
                                 );
                             }
-                            if let Some((block_idx, kind)) = self.output_to_block.remove(&output_idx) {
+                            // Opening the next item can already have closed this block in the IR.
+                            if let Some((block_idx, kind)) = self.output_to_block.remove(&output_idx)
+                                && self.sm.active_block_index() == Some(block_idx)
+                            {
                                 if matches!(kind, BlockKind::Reasoning)
                                     && let Some(enc) = val
                                         .get("item")
@@ -1678,6 +1681,32 @@ fn count_responses_output_web_searches(
 #[cfg(test)]
 mod web_search_tests {
     use super::*;
+
+    #[test]
+    fn responses_late_item_stop_preserves_text_and_usage() {
+        let sse = concat!(
+            r#"data: {"type":"response.created","response":{"id":"r1"}}"#, "\n\n",
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}"#, "\n\n",
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}"#, "\n\n",
+            r#"data: {"type":"response.output_text.delta","output_index":1,"delta":"184, 77, "}"#, "\n\n",
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"fixture"}}"#, "\n\n",
+            r#"data: {"type":"response.output_text.delta","output_index":1,"delta":"312"}"#, "\n\n",
+            r#"data: {"type":"response.output_item.done","output_index":1}"#, "\n\n",
+            r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":120,"output_tokens":20}}}"#, "\n\n",
+        );
+        let mut decoder = OpenAiResponsesCodec.new_stream_decoder();
+        let events = decoder.feed(sse.as_bytes()).unwrap();
+        let text: String = events.iter().filter_map(|event| match event {
+            IrStreamEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(text, "184, 77, 312");
+        assert_eq!(events.iter().filter(|event| matches!(event, IrStreamEvent::BlockStop { index: 0 })).count(), 1);
+        assert!(events.iter().any(|event| matches!(event,
+            IrStreamEvent::UsageUpdate { usage, .. } if usage.uncached_input_tokens == 120 && usage.output_tokens == 20
+        )));
+        assert!(matches!(events.last(), Some(IrStreamEvent::MessageStop { .. })));
+    }
 
     #[test]
     fn responses_done_preserves_usage_for_passthrough_and_conversion() {

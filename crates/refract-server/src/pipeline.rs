@@ -26,16 +26,26 @@ use uuid::Uuid;
 
 use crate::{
     image_form::ImageForm,
-    state::{AppState, ProtocolObservation, account_supports_group_model, group_billing_model, is_explicit_endpoint_rejection, resolve_group_channel_mapping},
+    state::{AppState, ProtocolObservation, account_supports_group_model, configured_web_tool_account, group_billing_model, is_explicit_endpoint_rejection, resolve_group_channel_mapping},
 };
 
-fn group_web_call_price(group: Option<&GroupConfig>, tool: Option<NativeWebTool>) -> WebCallPrice {
-    if tool == Some(NativeWebTool::Fetch) && let Some(price) = group.and_then(|group| group.web_fetch_price_per_call_nano) {
-        return WebCallPrice::Override(price);
+fn standalone_web_tool_price(group: Option<&GroupConfig>, tool: NativeWebTool) -> i64 {
+    if let NativeWebTool::Fetch = tool
+        && let Some(price) = group.and_then(|group| group.web_fetch_price_per_call_nano)
+    {
+        return price;
     }
     group.and_then(|group| group.web_search_price_per_call_nano)
-        .or_else(|| tool.map(|_| DEFAULT_NATIVE_WEB_CALL_PRICE_NANO))
-        .map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback)
+        .unwrap_or(DEFAULT_NATIVE_WEB_CALL_PRICE_NANO)
+}
+
+fn standalone_web_tool_charge(unit_price: i64, calls: u32) -> CostBreakdown {
+    let total = unit_price.saturating_mul(i64::from(calls));
+    CostBreakdown {
+        base_nano_cny: total, total_nano_cny: total, web_search_calls: calls, web_search_nano_cny: total,
+        time_multiplier_bps: 10_000, group_multiplier_bps: 10_000, user_multiplier_bps: 10_000,
+        service_tier_multiplier_bps: 10_000, ..Default::default()
+    }
 }
 
 async fn finish_stream_protocol_observation(
@@ -3827,18 +3837,15 @@ async fn execute_chat_request_inner(
         );
     }
 
-    let is_zero_price = if native_web_tool.is_some() {
+    let native_web_unit_price = native_web_tool.map(|tool| {
         let group = state.router.group(&billing_group);
-        let configured_price = group_web_call_price(group.as_ref(), native_web_tool);
-        catalog.calculate_cost_for_group_with_web_price(
-            &billing_model, &NormalizedUsage { web_search_calls: 1, ..Default::default() },
-            Some(&billing_group), configured_price, eff_group_bps, eff_user_bps,
-        ).is_ok_and(|cost| cost.total_nano_cny == 0)
-    } else {
+        standalone_web_tool_price(group.as_ref(), tool)
+    });
+    let is_zero_price = native_web_unit_price.map_or_else(|| {
         eff_group_bps == 0 || eff_user_bps == 0
             || catalog.resolve_user_rule(&billing_model, Some(&billing_group))
                 .is_ok_and(|rule| is_explicit_zero_price(&rule.mode))
-    };
+    }, |price| price == 0);
     if !is_zero_price {
         if key_snap.balance_nano_cny <= 0 {
             RedisConcurrencyGuard::release(&mut redis_concurrency).await;
@@ -3900,7 +3907,11 @@ async fn execute_chat_request_inner(
 
     let mut failover = PlatformFailover::default();
     let mut saw_model_unsupported = false;
-    let sticky_key = scope_sticky_key(key_snap.api_key_id, eff_group_id, signal.as_deref());
+    let sticky_key = if native_web_tool.is_none() {
+        scope_sticky_key(key_snap.api_key_id, eff_group_id, signal.as_deref())
+    } else {
+        None
+    };
     let redis_sticky_key = sticky_key.as_ref().map(|key| format!("sticky:{eff_group_id}:{key}"));
     let redis_sticky_account = match (&state.redis, &redis_sticky_key) {
         (Some(redis), Some(key)) => redis.get_ephemeral(key).await.ok().flatten(),
@@ -3971,12 +3982,14 @@ async fn execute_chat_request_inner(
             mapped_model,
             acc_has_explicit_mapping,
             acc_supports_model_flag,
+            dedicated_web_tool,
             min_margin_bps,
             acc_allowed_models,
             acc_conc_limit,
             grp_sys_prompt,
             acc_platform,
             grp_web_call_price,
+            web_tool_cost_nano,
             acc_pool_mode,
             acc_pool_retry_count,
             acc_pool_retry_codes,
@@ -4005,7 +4018,9 @@ async fn execute_chat_request_inner(
                 account.upstream_model_for_group(grp_rec, &model, is_compact_req)
             });
             let mapped = (upstream != model).then(|| upstream.to_owned());
-            let acc_supports = acc_has_mapping || acc_rec.is_none_or(|account| {
+            let dedicated_web_tool = native_web_tool.and_then(|tool| configured_web_tool_account(grp_rec?, tool))
+                .is_some_and(|id| id == decision.account_id);
+            let acc_supports = dedicated_web_tool || acc_has_mapping || acc_rec.is_none_or(|account| {
                 account_supports_group_model(account, &model, group_target)
             });
             let effective_cost_bps = acc_rec
@@ -4029,18 +4044,21 @@ async fn execute_chat_request_inner(
             });
             (
                 rt,
-                acc_rec.is_some_and(|a| a.enabled && a.owner_tenant_id.is_none() && !a.fingerprint_paused(upstream)),
+                acc_rec.is_some_and(|a| a.enabled && a.owner_tenant_id.is_none()
+                    && (dedicated_web_tool || !a.fingerprint_paused(upstream))),
                 effective_cost_bps,
                 guard.subscription_cost_plans.contains_key(&decision.account_id),
                 mapped,
                 acc_has_mapping,
                 acc_supports,
+                dedicated_web_tool,
                 grp_rec.map(|g| g.min_profit_margin_bps).unwrap_or(0),
                 acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
                 acc_rec.and_then(|a| a.concurrency_limit),
                 sys_prompt,
                 acc_rec.map(|a| a.platform.clone()).unwrap_or_default(),
-                group_web_call_price(grp_rec, native_web_tool),
+                grp_rec.and_then(|g| g.web_search_price_per_call_nano).map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback),
+                native_web_tool.and_then(|tool| acc_rec.and_then(|account| account.web_tool_cost_nano(tool))),
                 acc_rec.is_some_and(|a| a.pool_mode),
                 acc_rec.map(|a| a.pool_mode_retry_count).unwrap_or(3),
                 acc_rec
@@ -4067,7 +4085,7 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "请求模型不在渠道配置或已同步模型范围内");
             continue;
         }
-        if !acc_has_explicit_mapping
+        if !dedicated_web_tool && !acc_has_explicit_mapping
             && !acc_allowed_models.is_empty()
             && !acc_allowed_models.iter().any(|m| {
                 refract_router::matches_model_pattern(m, &model)
@@ -4081,13 +4099,27 @@ async fn execute_chat_request_inner(
             continue;
         }
         if min_margin_bps > 0 && !key_snap.reward_key {
-            let sell_bps = (i64::from(eff_group_bps) * i64::from(eff_user_bps)) / 10_000;
-            let margin_bps = if sell_bps > 0 {
-                ((sell_bps - i64::from(cost_mult_bps)) * 10_000) / sell_bps
+            let margin_bps = if let Some(price) = native_web_unit_price {
+                let upstream_cost = web_tool_cost_nano.unwrap_or_else(|| platform_request_upstream_cost(
+                    &catalog, (mapped_model.as_deref().unwrap_or(&model), &model, true),
+                    &decision.account_id, &route_req.group_id,
+                    &NormalizedUsage { web_search_calls: 1, ..Default::default() },
+                    &standalone_web_tool_charge(price, 1), cost_mult_bps,
+                ));
+                if price > 0 {
+                    (i128::from(price) - i128::from(upstream_cost)) * 10_000 / i128::from(price)
+                } else {
+                    -10_000
+                }
             } else {
-                -10_000
+                let sell_bps = (i128::from(eff_group_bps) * i128::from(eff_user_bps)) / 10_000;
+                if sell_bps > 0 {
+                    (sell_bps - i128::from(cost_mult_bps)) * 10_000 / sell_bps
+                } else {
+                    -10_000
+                }
             };
-            if margin_bps < i64::from(min_margin_bps) {
+            if margin_bps < i128::from(min_margin_bps) {
                 failover.skip(&decision, "未达到分组最低毛利要求");
                 continue;
             }
@@ -4102,13 +4134,26 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "渠道并发已满或排队等待超时");
             continue;
         };
-        if !state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
-            account.enabled && account.owner_tenant_id.is_none()
-                && (account.group_id == route_req.group_id || account.group_ids.contains(&route_req.group_id))
-                && self_account_available(account, &model, Utc::now())
-                && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
-        }) || state.router.group(&route_req.group_id).is_none_or(|group| !group.enabled)
-            || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
+        let ready = {
+            let guard = state.records.read().await;
+            let group = guard.groups.iter().find(|group| group.id == route_req.group_id && group.enabled);
+            group.is_some_and(|group| guard.accounts.get(&decision.account_id).is_some_and(|account| {
+                if !account.enabled || account.owner_tenant_id.is_some() {
+                    return false;
+                }
+                if let Some(tool) = native_web_tool
+                    && let Some(id) = configured_web_tool_account(group, tool)
+                {
+                    return dedicated_web_tool && id == account.id && account.can_serve_configured_web_tool(tool)
+                        && state.router.get_account(id).is_some_and(|slot| slot.is_routable(Instant::now()))
+                        && self_account_available(account, &model, Utc::now());
+                }
+                !dedicated_web_tool && (account.group_id == route_req.group_id || account.group_ids.contains(&route_req.group_id))
+                    && self_account_available(account, &model, Utc::now())
+                    && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
+            }))
+        };
+        if !ready || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
             failover.skip(&decision, "渠道在派发前已不可调度");
             continue;
         };
@@ -4385,11 +4430,13 @@ async fn execute_chat_request_inner(
                     Err(e) => Err(e),
                 }
             } else {
-                match state
-                    .driver
-                    .send_chat_sync(&runtime, call, &decode_ctx, observation.as_ref().is_some_and(ProtocolObservation::prefer_stream))
-                    .await
-                {
+                let outcome = if let Some(tool) = native_web_tool {
+                    state.driver.send_native_web_tool(&runtime, call, tool, dedicated_web_tool).await
+                } else {
+                    state.driver.send_chat_sync(&runtime, call, &decode_ctx,
+                        observation.as_ref().is_some_and(ProtocolObservation::prefer_stream)).await
+                };
+                match outcome {
                     Ok(mut outcome) => {
                         if let Some(observation) = observation.take() {
                             observation.finish_sync(&state, outcome.aggregated_stream).await;
@@ -4405,17 +4452,25 @@ async fn execute_chat_request_inner(
                             ExecutionPath::IrPath => "ir_path",
                         };
                         let eff_group_str = eff_group_id.to_string();
-                        let cost = catalog
-                            .calculate_cost_for_group_with_web_price(
-                                &billing_model,
-                                &usage_for_customer_billing(&outcome.usage, requested_tier),
-                                Some(&eff_group_str),
-                                grp_web_call_price,
-                                eff_group_bps,
-                                eff_user_bps,
-                            )
-                            .unwrap_or_default();
-                        let upstream_cost_nano = if monthly_cost || use_a6_cost {
+                        let cost = if let Some(price) = native_web_unit_price {
+                            standalone_web_tool_charge(price, outcome.usage.web_search_calls)
+                        } else {
+                            catalog
+                                .calculate_cost_for_group_with_web_price(
+                                    &billing_model,
+                                    &usage_for_customer_billing(&outcome.usage, requested_tier),
+                                    Some(&eff_group_str),
+                                    grp_web_call_price,
+                                    eff_group_bps,
+                                    eff_user_bps,
+                                )
+                                .unwrap_or_default()
+                        };
+                        let upstream_cost_nano = if use_a6_cost {
+                            0
+                        } else if let Some(unit) = web_tool_cost_nano {
+                            unit.saturating_mul(i64::from(outcome.usage.web_search_calls))
+                        } else if monthly_cost {
                             0
                         } else {
                             platform_request_upstream_cost(
@@ -5785,6 +5840,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standalone_web_tools_use_the_final_unit_price() {
+        for (price, calls, total) in [(10_000_000, 1, 10_000_000), (10_000_000, 0, 0), (0, 1, 0)] {
+            let cost = standalone_web_tool_charge(price, calls);
+            assert_eq!(cost.total_nano_cny, total);
+            assert_eq!(cost.web_search_nano_cny, total);
+            assert_eq!(cost.web_search_calls, calls);
+            assert_eq!(cost.input_nano_cny + cost.output_nano_cny, 0);
+            assert_eq!((cost.group_multiplier_bps, cost.user_multiplier_bps), (10_000, 10_000));
+        }
+    }
+
+    #[test]
     fn billing_uses_callers_tier_independently_of_upstream_fast() {
         use refract_ir::OpenAiServiceTier;
         let usage = NormalizedUsage { service_tier: Some("ultrafast".into()), ..Default::default() };
@@ -6042,6 +6109,7 @@ mod tests {
             cost_multiplier_bps: 10000,
             declared_multiplier_bps: None,
             model_cost_multipliers_bps: std::collections::BTreeMap::new(),
+            web_tool_costs: Default::default(),
             allowed_models: vec![],
             upstream_models: vec![],
             model_mapping: std::collections::BTreeMap::new(),

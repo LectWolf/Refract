@@ -280,7 +280,7 @@ export function ConnectionDocs({ origin, siteName, signedIn, catalog, navigate }
               <div><dt className="font-semibold">对话与自定义函数</dt><dd>四种对话协议可转换文本、系统提示、流式输出和自定义函数调用。图片与文档作为输入时还取决于目标模型的能力。</dd></div>
               <div><dt className="font-semibold">原生字段与会话</dt><dd>Logprobs、系统指纹、原生缓存字段和 SSE 帧结构请选择同协议直连。提供方的缓存句柄、推理签名和服务端会话句柄只能交给对应服务。跨协议多轮请提交完整历史。</dd></div>
               <div><dt className="font-semibold">结构化输出与内置工具</dt><dd>JSON Schema、推理档位及原生联网搜索的语义会随目标协议和模型而变化。Gemini 的安全设置、缓存句柄和多候选，以及 Chat 的 Logprobs 和多候选，需要相应协议直连。</dd></div>
-              <div><dt className="font-semibold">图像、向量与联网工具</dt><dd>使用各自端点。DeepSeek <a href="/docs?page=reference-native-search" onClick={(event) => openChapter(event, 'reference-native-search')} className="text-emerald-700 underline dark:text-emerald-300">原生搜索</a>和<a href="/docs?page=reference-native-fetch" onClick={(event) => openChapter(event, 'reference-native-fetch')} className="text-emerald-700 underline dark:text-emerald-300">网页读取</a>需要分组内支持对应能力的渠道。Embeddings 走兼容接口直连。</dd></div>
+              <div><dt className="font-semibold">图像、向量与联网工具</dt><dd>使用各自端点。DeepSeek <a href="/docs?page=reference-native-search" onClick={(event) => openChapter(event, 'reference-native-search')} className="text-emerald-700 underline dark:text-emerald-300">原生搜索</a>和<a href="/docs?page=reference-native-fetch" onClick={(event) => openChapter(event, 'reference-native-fetch')} className="text-emerald-700 underline dark:text-emerald-300">网页读取</a>由分组指定的兼容渠道或分组内支持对应能力的渠道处理。Embeddings 走兼容接口直连。</dd></div>
             </dl>
           </>}
 

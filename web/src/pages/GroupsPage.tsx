@@ -187,6 +187,7 @@ export function GroupsPage({
     setConfirmation(null);
   }
   const [gFallbackGroupId, setGFallbackGroupId] = useState('');
+  const [gWebToolChannels, setGWebToolChannels] = useState<NonNullable<GroupConfig['web_tool_channels']>>({});
   const [gModelRoutingRows, setGModelRoutingRows] = useState<ModelRoutingRow[]>([]);
   const [reordering, setReordering] = useState(false);
   const [dragGroupId, setDragGroupId] = useState<string | null>(null);
@@ -216,6 +217,20 @@ export function GroupsPage({
     () => new Set(routingAccountOptions.map((option) => option.value)),
     [routingAccountOptions],
   );
+
+  const webToolChannelOptions = useMemo(() => [
+    { value: '', label: '沿用分组选路' },
+    ...accounts.map(({ account }) => account)
+      .filter((account) => !account.owner_tenant_id && account.credential_kind === 'api_key'
+        && account.runtime.endpoint.base_url.startsWith('https://'))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((account) => ({
+        value: account.id,
+        label: account.name,
+        desc: account.enabled === false ? '已停用' : undefined,
+        icon: <PlatformIcon platform={account.platform ?? 'custom'} size={16} />,
+      })),
+  ], [accounts]);
 
   const sortedGroups = useMemo(
     () =>
@@ -487,6 +502,7 @@ export function GroupsPage({
     setGMappingRows([]);
     setGEndpointRows([]);
     setGFallbackGroupId('');
+    setGWebToolChannels({});
     setGModelRoutingRows([]);
     setModalOpen(true);
   }
@@ -531,6 +547,7 @@ export function GroupsPage({
       })),
     );
     setGFallbackGroupId(grp.fallback_group_id ?? '');
+    setGWebToolChannels(grp.web_tool_channels ?? {});
     setGModelRoutingRows(
       Object.entries(grp.model_routing ?? {}).map(([model, ids]) => ({
         id: model,
@@ -645,6 +662,7 @@ export function GroupsPage({
           ? Math.max(0, Math.round((Number(gSearchPriceCny) || 0) * 1_000_000_000))
           : null,
         web_fetch_price_per_call_nano: fetchPriceNano,
+        web_tool_channels: gWebToolChannels,
         model_mapping: modelMapping,
         model_endpoints: Object.fromEntries(
           gEndpointRows
@@ -1174,10 +1192,10 @@ export function GroupsPage({
                 min="0"
                 value={gSearchPriceCny}
                 onChange={(e) => setGSearchPriceCny(e.target.value)}
-                placeholder="留空沿用模型定价"
+                placeholder="留空默认 0.01"
                 className="input-field font-mono-num h-9 text-xs"
               />
-              <p className="mt-1 text-[11px] text-neutral-500">模型已设搜索费时优先使用模型价格。均未设置时，独立搜索和网页读取的基础单价为 ¥0.01/次，对话内搜索按 Token 计费。</p>
+              <p className="mt-1 text-[11px] text-neutral-500">独立 Search 按有效调用收取最终单价，不乘分组或用户倍率。</p>
             </div>
             <div>
               <label htmlFor="group-fetch-price" className="mb-1.5 block text-[11px] font-medium text-neutral-500">
@@ -1193,7 +1211,7 @@ export function GroupsPage({
                 placeholder="留空沿用联网搜索费"
                 className="input-field font-mono-num h-9 text-xs"
               />
-              <p className="mt-1 text-[11px] text-neutral-500">填 0 免费，最终费用应用生效倍率。</p>
+              <p className="mt-1 text-[11px] text-neutral-500">独立 Fetch 按有效调用收取最终单价，填 0 免费。</p>
             </div>
           </div>
 
@@ -1242,6 +1260,35 @@ export function GroupsPage({
                 className="input-field text-xs leading-relaxed"
               />
             )}
+          </div>
+
+          <div className="surface-subtle space-y-2.5 rounded-xl p-3.5">
+            <div>
+              <div className="font-semibold text-neutral-800 dark:text-neutral-100">联网工具渠道</div>
+              <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                选择支持兼容接口的平台渠道，可以跨分组复用。独立工具调用按本分组的搜索费和网页读取费结算。
+              </p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {([['search', 'Search 渠道'], ['fetch', 'Fetch 渠道']] as const).map(([tool, label]) => {
+                const chosen = gWebToolChannels[tool] ?? '';
+                const options = webToolChannelOptions.some(({ value }) => value === chosen)
+                  ? webToolChannelOptions
+                  : [...webToolChannelOptions, { value: chosen, label: '所选渠道已不可用' }];
+                return (
+                  <div key={tool}>
+                    <div className="mb-1 text-[11px] font-medium text-neutral-500">{label}</div>
+                    <Select
+                      ariaLabel={label}
+                      value={chosen}
+                      options={options}
+                      searchable
+                      onChange={(value) => setGWebToolChannels((current) => ({ ...current, [tool]: value || undefined }))}
+                    />
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {/* Group fallback and model routing */}
