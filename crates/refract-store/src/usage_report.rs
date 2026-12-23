@@ -112,7 +112,8 @@ impl PgStore {
                                                THEN reasoning_tokens ELSE 0 END AS tokens,
                         (image_count > 0 OR ingress_protocol IN ('OpenAiImage', 'GeminiImage') OR
                          COALESCE((cost_breakdown->'image_nano_cny') > '0'::jsonb, false)) AS has_images,
-                        (web_search_calls > 0 OR web_search_nano_cny > 0) AS has_search
+                        (web_search_calls > 0 OR web_search_nano_cny > 0
+                         OR coalesce(cost_breakdown->>'web_fetch_calls', '0') <> '0') AS has_search
                  FROM request_logs
                  WHERE created_at BETWEEN $1 AND $2 AND {EVENT_TIME} BETWEEN $1 AND $2
                    AND group_id = ANY($3) AND NOT is_self_account

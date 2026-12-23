@@ -29,7 +29,7 @@ use crate::{
     state::{AppState, ProtocolObservation, account_supports_group_model, configured_web_tool_account, group_billing_model, is_explicit_endpoint_rejection, resolve_group_channel_mapping},
 };
 
-fn standalone_web_tool_price(group: Option<&GroupConfig>, tool: NativeWebTool) -> i64 {
+pub(crate) fn standalone_web_tool_price(group: Option<&GroupConfig>, tool: NativeWebTool) -> i64 {
     if let NativeWebTool::Fetch = tool
         && let Some(price) = group.and_then(|group| group.web_fetch_price_per_call_nano)
     {
@@ -2265,15 +2265,12 @@ fn sanitized_upstream_error(error: &CanonicalError) -> CanonicalError {
         return filtered_html_error(error);
     }
     let mut visible = error.clone();
-    let message = error.message.trim();
-    visible.message = if message.is_empty() || message.starts_with('<') {
-        "上游拒绝了请求".into()
-    } else {
-        redact_sensitive_text(message).chars().take(1024).collect()
-    };
+    visible.message = public_upstream_message(&error.message, "[upstream-url-redacted]")
+        .unwrap_or_else(|| "上游拒绝了请求".into());
     let metadata = |field: &Option<String>| field.as_deref().map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 256
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.[]".contains(&b))
+            && !public_error_redaction().is_match(s)
             && redact_sensitive_text(s) == *s).map(str::to_owned);
     visible.upstream_code = metadata(&error.upstream_code);
     visible.upstream_type = metadata(&error.upstream_type);
@@ -2375,7 +2372,8 @@ pub(crate) fn logged_failure_affects_availability(
     kind: Option<&str>,
     message: Option<&str>,
 ) -> bool {
-    account_id.is_some() && (matches!((status, kind), (401, Some("UpstreamAuthExpired")) | (402, Some("UpstreamUnavailable")) | (429, Some("RateLimited")))
+    account_id.is_some() && kind != Some("GatewayWebSearch")
+        && (matches!((status, kind), (401, Some("UpstreamAuthExpired")) | (402, Some("UpstreamUnavailable")) | (429, Some("RateLimited")))
         || !is_client_availability_ignored_error(status, kind, message))
 }
 
@@ -2420,14 +2418,43 @@ pub(crate) fn user_error_original(event: &RequestChargeEvent) -> Option<Value> {
     let gateway_selection = event.account_id.is_none() && status == 503
         && message.starts_with("未匹配到支持模型 ")
         && message.ends_with(" 的可用自建账号，请检查「我的账号」配置");
-    if message.is_empty() || message.contains('<') || message.contains('\n') || message.contains('\r')
-        || !(actionable || gateway_selection)
+    let upstream_status = event.upstream_status_code.unwrap_or(status);
+    let detail = event.upstream_error_detail.as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let known_source_error = proxy_error_code(message).is_some()
+        || detail.as_ref().and_then(|value| value["upstream_code"].as_str()).is_some_and(|code| {
+            matches!(code, "origin_bad_gateway" | "rate_limit_exceeded" | "server_is_overloaded"
+                | "upstream_timeout" | "service_unavailable" | "overloaded_error")
+        });
+    let public_upstream_failure = event.account_id.is_some()
+        && matches!(upstream_status, 429 | 500..=599)
+        && (known_source_error || upstream_status == 429)
+        && kind != Some(UPSTREAM_ACCOUNT_ERROR_KIND)
+        && !is_upstream_account_error(&CanonicalError::bad_request(message));
+    if !(actionable || gateway_selection || public_upstream_failure)
     {
         return None;
     }
 
+    let text = public_upstream_message(message, "***")?;
+    let field = |name: &str| detail.as_ref().and_then(|d| d.get(name))
+        .and_then(Value::as_str).filter(|value| {
+            !value.is_empty() && value.len() <= 128
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !public_error_redaction().is_match(value) && redact_sensitive_text(value) == *value
+        });
+    Some(json!({
+        "http_status": upstream_status,
+        "kind": field("kind").or_else(|| parameter_error.then_some("BadRequest")),
+        "message": text,
+        "upstream_code": field("upstream_code").or_else(|| proxy_error_code(message)),
+        "upstream_type": field("upstream_type"),
+    }))
+}
+
+fn public_error_redaction() -> &'static regex::Regex {
     static SENSITIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pattern = SENSITIVE.get_or_init(|| regex::Regex::new(concat!(
+    SENSITIVE.get_or_init(|| regex::Regex::new(concat!(
         r#"(?ix) (?:https?|wss?|socks5h?)://[^\s<>"'，。；、]+"#,
         r"| \b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
         r#"| \b(?:authorization|api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|client[_-]?secret|password)\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;<>]+)"#,
@@ -2436,28 +2463,56 @@ pub(crate) fn user_error_original(event: &RequestChargeEvent) -> Option<Value> {
         r"| \b(?:\d{1,3}\.){3}\d{1,3}\b(?::\d+)?",
         r"| (?:\[?[0-9a-f]{0,4}:)(?:[0-9a-f]{0,4}:)+[0-9a-f]{0,4}\]?(?::\d+)?",
         r#"| \b(?:[A-Z0-9-]+\.)+(?:[A-Z]{2}|com|net|org|cloud|dev|app|online|site|local|localhost|internal|invalid|example|test|xyz|tech|info|biz|top|shop|link|live|store|digital|network|services|pro|vip|fun|mobi|ai|xn--[a-z0-9-]+)\b(?::\d+)?(?:/[^\s<>"'，。；、]*)?"#,
-    )).expect("user error redaction pattern"));
-    let redacted = pattern.replace_all(message, "***");
+    )).expect("user error redaction pattern"))
+}
+
+fn proxy_error_code(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    ["origin_bad_gateway", "origin_connection_timeout", "origin_unreachable", "origin_connection_refused"]
+        .into_iter().find(|code| lower.contains(code))
+}
+
+fn public_upstream_message(message: &str, url_replacement: &str) -> Option<String> {
+    let message = message.trim();
+    if message.is_empty() || contains_html_error(message) || message.starts_with('<') {
+        return None;
+    }
+    // Public errors expose one message and known codes, never the provider's problem document.
+    let embedded = message.find('{').and_then(|start| serde_json::from_str::<Value>(&message[start..]).ok());
+    if proxy_error_code(message) == Some("origin_bad_gateway") {
+        return Some("The origin web server returned an invalid or incomplete response.".into());
+    }
+    let message = if let Some(value) = embedded.as_ref() {
+        value.pointer("/error/message").or_else(|| value.get("detail")).or_else(|| value.get("message"))
+            .and_then(Value::as_str)?
+    } else if message.starts_with('{') || message.contains("\"cloudflare_error\"")
+        || message.contains("\"zone\"") || message.contains("\"ray_id\"")
+    {
+        return None;
+    } else {
+        message
+    };
+    if message.contains('<') || contains_html_error(message) || message.trim_start().starts_with(['{', '['])
+        && serde_json::from_str::<Value>(message).is_ok()
+    {
+        return None;
+    }
+    let redacted = public_error_redaction().replace_all(message, |captures: &regex::Captures<'_>| {
+        let text = captures[0].to_ascii_lowercase();
+        if ["http://", "https://", "ws://", "wss://", "socks5h://"]
+            .iter().any(|scheme| text.starts_with(scheme))
+        {
+            url_replacement
+        } else {
+            "***"
+        }
+    });
     let redacted = redact_sensitive_text(&redacted);
     let mut text: String = redacted.chars().take(768).collect();
     if text.len() < redacted.len() {
         text.push('…');
     }
-    let detail = event.upstream_error_detail.as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-    let field = |name: &str| detail.as_ref().and_then(|d| d.get(name))
-        .and_then(Value::as_str).filter(|value| {
-            !value.is_empty() && value.len() <= 128
-                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                && !pattern.is_match(value) && redact_sensitive_text(value) == *value
-        });
-    Some(json!({
-        "http_status": event.upstream_status_code.unwrap_or(status),
-        "kind": field("kind").or_else(|| parameter_error.then_some("BadRequest")),
-        "message": text,
-        "upstream_code": field("upstream_code"),
-        "upstream_type": field("upstream_type"),
-    }))
+    (!text.is_empty()).then_some(text)
 }
 
 /// LinkSyncx-inspired error categorization and user-safe message sanitization.
@@ -2785,7 +2840,7 @@ impl SelfRouteTrace {
     }
 }
 
-fn self_account_available(account: &crate::state::AccountAdminRecord, model: &str, now: DateTime<Utc>) -> bool {
+pub(crate) fn self_account_available(account: &crate::state::AccountAdminRecord, model: &str, now: DateTime<Utc>) -> bool {
     self_account_unavailability(account, model, now).is_none()
 }
 
@@ -3499,6 +3554,8 @@ async fn execute_chat_request_inner(
         None => request_mode_from_json(Some(&parsed), stream),
     }.to_owned();
     let reasoning_effort = reasoning_effort_from_json(&parsed);
+    let requested_gateway_web = ingress == Protocol::OpenAiResponses && path_suffix.is_none()
+        && crate::responses_web::requested(&parsed);
     let signal = sticky_signal(client_headers, Some(&parsed), &model, sticky_key.as_deref());
     let cyber_keys = cyber_session_keys(key_snap.api_key_id, sticky_key.as_deref(), Some(&parsed));
     let req_img_meta = json_image_request_meta(&parsed);
@@ -3851,12 +3908,24 @@ async fn execute_chat_request_inner(
         let group = state.router.group(&billing_group);
         standalone_web_tool_price(group.as_ref(), tool)
     });
+    let web_group = requested_gateway_web.then(|| state.router.group(&billing_group)).flatten()
+        .filter(|group| group.web_tool_channels.responses);
+    if web_group.is_some() && (previous.is_some() || key_snap.reward_key) {
+        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+        return error_to_http_response(&CanonicalError::bad_request(
+            "网关联网搜索需要普通 API 密钥和完整的 Responses input",
+        ), ingress);
+    }
     let is_zero_price = native_web_unit_price.map_or_else(|| {
         eff_group_bps == 0 || eff_user_bps == 0
             || catalog.resolve_user_rule(&billing_model, Some(&billing_group))
                 .is_ok_and(|rule| is_explicit_zero_price(&rule.mode))
     }, |price| price == 0);
-    if !is_zero_price {
+    let has_paid_web = web_group.as_ref().is_some_and(|group| {
+        standalone_web_tool_price(Some(group), NativeWebTool::Search) > 0
+            || group.web_tool_channels.fetch.is_some() && standalone_web_tool_price(Some(group), NativeWebTool::Fetch) > 0
+    });
+    if !is_zero_price || has_paid_web {
         if key_snap.balance_nano_cny <= 0 {
             RedisConcurrencyGuard::release(&mut redis_concurrency).await;
             let err = CanonicalError::new(
@@ -4181,6 +4250,10 @@ async fn execute_chat_request_inner(
         }
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
+        if web_group.is_some() && decision.upstream_protocol != Protocol::OpenAiResponses {
+            failover.skip(&decision, "网关联网搜索需要支持原生 Responses 函数调用的渠道");
+            continue;
+        }
         let deepseek_chat = deepseek_group.as_ref().filter(|_| {
             acc_platform == "deepseek" || upstream_model.to_ascii_lowercase().starts_with("deepseek")
         });
@@ -4228,7 +4301,8 @@ async fn execute_chat_request_inner(
             request_model_override: Some(upstream_model.clone()),
             ..DecodeContext::default()
         };
-        let track = tracks_response(ingress, decision.upstream_protocol, store && !stateless_responses, path_suffix.as_deref());
+        let track = web_group.is_none()
+            && tracks_response(ingress, decision.upstream_protocol, store && !stateless_responses, path_suffix.as_deref());
         if required_account.is_some() && stateless_responses {
             failover.skip(&decision, "续接参数无法发送到原渠道");
             continue;
@@ -4277,15 +4351,16 @@ async fn execute_chat_request_inner(
                     None
                 },
             };
-            let upstream_websocket = websocket.filter(|_| !key_snap.reward_key && !use_a6_cost && acc_responses_websocket
+            let upstream_websocket = websocket.filter(|_| web_group.is_none() && !key_snap.reward_key && !use_a6_cost && acc_responses_websocket
                 && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
                 && path_suffix.is_none() && stream);
-            let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() {
+            let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() && web_group.is_none() {
                 state.observe_model_protocol(&runtime, &upstream_model, decision.upstream_protocol.id(), Some(stream)).await
             } else {
                 None
             };
-            let call_res: Result<Response, CanonicalError> = if stream && !is_compact_stream_bridge {
+            let mut web_run = crate::responses_web::WebRun::default();
+            let call_res: Result<Response, CanonicalError> = if stream && !is_compact_stream_bridge && web_group.is_none() {
                 let session = session_key.filter(|_| !failover.keep_existing_sticky).map(str::to_owned);
                 let pending = session.as_deref().and_then(|key| state.router.hold_pending_session(key, &decision.account_id));
                 let websocket = upstream_websocket;
@@ -4466,7 +4541,9 @@ async fn execute_chat_request_inner(
                     Err(e) => Err(e),
                 }
             } else {
-                let outcome = if let Some(tool) = native_web_tool {
+                let outcome = if let Some(group) = &web_group {
+                    web_run.execute(&state, group, &runtime, call, &decode_ctx, false).await
+                } else if let Some(tool) = native_web_tool {
                     state.driver.send_native_web_tool(&runtime, call, tool, dedicated_web_tool).await
                 } else {
                     state.driver.send_chat_sync(&runtime, call, &decode_ctx,
@@ -4488,7 +4565,7 @@ async fn execute_chat_request_inner(
                             ExecutionPath::IrPath => "ir_path",
                         };
                         let eff_group_str = eff_group_id.to_string();
-                        let cost = if let Some(price) = native_web_unit_price {
+                        let mut cost = if let Some(price) = native_web_unit_price {
                             standalone_web_tool_charge(price, outcome.usage.web_search_calls)
                         } else {
                             catalog
@@ -4502,7 +4579,7 @@ async fn execute_chat_request_inner(
                                 )
                                 .unwrap_or_default()
                         };
-                        let upstream_cost_nano = if use_a6_cost {
+                        let mut upstream_cost_nano = if use_a6_cost {
                             0
                         } else if let Some(unit) = web_tool_cost_nano {
                             unit.saturating_mul(i64::from(outcome.usage.web_search_calls))
@@ -4519,6 +4596,27 @@ async fn execute_chat_request_inner(
                                 cost_mult_bps,
                             )
                         };
+                        if web_group.is_some() {
+                            for usage in &web_run.prior_usage {
+                                let earlier_cost = catalog.calculate_cost_for_group_with_web_price(
+                                    &billing_model, &usage_for_customer_billing(usage, requested_tier),
+                                    Some(&eff_group_str), grp_web_call_price, eff_group_bps, eff_user_bps,
+                                ).unwrap_or_default();
+                                if !monthly_cost && !use_a6_cost {
+                                    upstream_cost_nano += platform_request_upstream_cost(
+                                        &catalog, (&upstream_model, &model, false), &decision.account_id,
+                                        &eff_group_str, usage, &earlier_cost, cost_mult_bps,
+                                    );
+                                }
+                                crate::responses_web::add_model_cost(&mut cost, &earlier_cost);
+                            }
+                            upstream_cost_nano += web_run.upstream_cost;
+                            web_run.combine_usage(&mut outcome.usage);
+                            web_run.add_fees(&mut cost, &mut outcome.usage);
+                            outcome.body = web_run.finish_body(&outcome.body, &outcome.usage);
+                            outcome.metrics.total_duration_ms = req_started.elapsed().as_millis() as u64;
+                            outcome.metrics.ttft_ms = Some(outcome.metrics.total_duration_ms);
+                        }
                         let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
                         if let Some(ref rl) = outcome.rate_limits {
@@ -4573,9 +4671,12 @@ async fn execute_chat_request_inner(
                         } else {
                             (outcome.body, false)
                         };
-                        let mut response = if is_compact_stream_bridge {
-                            let sse_bytes =
-                                bridge_compact_json_to_sse(&body, request_id, &model);
+                        let mut response = if is_compact_stream_bridge || (stream && web_group.is_some()) {
+                            let sse_bytes = if web_group.is_some() {
+                                crate::responses_web::to_sse(&body)
+                            } else {
+                                bridge_compact_json_to_sse(&body, request_id, &model)
+                            };
                             Response::builder()
                                 .status(StatusCode::OK)
                                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -4597,6 +4698,9 @@ async fn execute_chat_request_inner(
                         if inserted_reference {
                             response.headers_mut().insert("x-refract-fingerprint-source", HeaderValue::from_static("reference"));
                         }
+                        if web_group.is_some() {
+                            response.headers_mut().insert("x-refract-web-search-source", HeaderValue::from_static("gateway"));
+                        }
                         relay_turn_state(&mut response, &state, &key_snap, &decision.account_id,
                             ingress, outcome.codex_turn_state).await;
                         Ok(response)
@@ -4607,13 +4711,52 @@ async fn execute_chat_request_inner(
 
             match call_res {
                 Ok(resp) => {
-                    if (!stream || is_compact_stream_bridge) && !failover.keep_existing_sticky {
+                    if (!stream || is_compact_stream_bridge || web_group.is_some()) && !failover.keep_existing_sticky {
                         remember_routed_session(&state, session_key, redis_sticky_key.as_deref(),
                             previous_binding.as_deref(), &decision.account_id).await;
                     }
                     return resp;
                 }
                 Err(err) => {
+                    if !web_run.prior_usage.is_empty() {
+                        let mut cost = CostBreakdown::default();
+                        let mut usage = NormalizedUsage::default();
+                        let mut upstream_cost_nano = web_run.upstream_cost;
+                        for prior in &web_run.prior_usage {
+                            let earlier_cost = catalog.calculate_cost_for_group_with_web_price(
+                                &billing_model, &usage_for_customer_billing(prior, requested_tier),
+                                Some(&billing_group), grp_web_call_price, eff_group_bps, eff_user_bps,
+                            ).unwrap_or_default();
+                            if !monthly_cost && !use_a6_cost {
+                                upstream_cost_nano += platform_request_upstream_cost(
+                                    &catalog, (&upstream_model, &model, false), &decision.account_id,
+                                    &billing_group, prior, &earlier_cost, cost_mult_bps,
+                                );
+                            }
+                            crate::responses_web::add_model_cost(&mut cost, &earlier_cost);
+                        }
+                        web_run.combine_usage(&mut usage);
+                        web_run.add_fees(&mut cost, &mut usage);
+                        state.enqueue_charge(RequestChargeEvent {
+                            request_id, tenant_id: key_snap.tenant_id, api_key_id: key_snap.api_key_id,
+                            api_key_name: key_snap.api_key_name.clone(), group_id: eff_group_id,
+                            account_id: Uuid::parse_str(&decision.account_id).ok(), model: model.clone(),
+                            ingress_protocol: ingress, upstream_protocol: decision.upstream_protocol,
+                            execution_path: decision.execution_path, status_code: err.http_status,
+                            usage, metrics: RequestMetrics { ttft_ms: None, total_duration_ms: req_started.elapsed().as_millis() as u64 },
+                            profit_nano_cny: cost.total_nano_cny - upstream_cost_nano, cost, upstream_cost_nano_cny: upstream_cost_nano,
+                            a6_cost_pending: use_a6_cost, error_kind: Some("GatewayWebSearch".into()), request_mode: Some(request_mode),
+                            reasoning_effort, upstream_status_code: None, upstream_error_message: None,
+                            upstream_error_detail: None, is_self_account: false, client_ip,
+                        }).await;
+                        RedisConcurrencyGuard::release(&mut redis_concurrency).await;
+                        let visible = if err.http_status >= 500 {
+                            CanonicalError::new(err.kind, err.http_status, "网关联网搜索未完成，请稍后重试")
+                        } else {
+                            upstream_client_error(&err)
+                        };
+                        return error_to_http_response(&visible, ingress);
+                    }
                     if let Some(observation) = observation {
                         observation.finish(&state, Err(&err)).await;
                     }
@@ -5862,6 +6005,8 @@ pub fn summarize_charge_event(ev: &RequestChargeEvent) -> Value {
     if let Some(map) = out.as_object_mut() {
         map.insert("web_search_calls".to_string(), json!(ev.usage.web_search_calls));
         map.insert("web_search_cost_nano_cny".to_string(), json!(ev.cost.web_search_nano_cny));
+        map.insert("web_fetch_calls".to_string(), json!(ev.cost.web_fetch_calls));
+        map.insert("web_fetch_cost_nano_cny".to_string(), json!(ev.cost.web_fetch_nano_cny));
         map.insert("service_tier".to_string(), json!(ev.usage.service_tier));
         map.insert("is_self_account".to_string(), json!(ev.is_self_account));
         map.insert("client_ip".to_string(), json!(ev.client_ip));

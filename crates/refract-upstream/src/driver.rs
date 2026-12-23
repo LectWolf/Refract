@@ -1742,8 +1742,16 @@ fn upstream_timeout(timeout: Duration) -> CanonicalError {
 }
 
 pub fn map_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> CanonicalError {
-    let fields = serde_json::from_str::<Value>(body).ok()
-        .and_then(|value| refract_codec::upstream_error_fields(&value));
+    let value = serde_json::from_str::<Value>(body).ok();
+    if status == 502 && value.as_ref().is_some_and(|value| {
+        (value["cloudflare_error"] == true || value.get("ray_id").is_some())
+            && value["error_name"] == "origin_bad_gateway"
+    }) {
+        return CanonicalError::new(ErrorKind::UpstreamUnavailable, status,
+            "The origin web server returned an invalid or incomplete response.")
+            .with_upstream_meta(Some("origin_bad_gateway".into()), Some("upstream_error".into()), retry_after_ms);
+    }
+    let fields = value.as_ref().and_then(refract_codec::upstream_error_fields);
     let (message, upstream_code, upstream_type, upstream_param) = fields
         .map(|fields| (fields.message, fields.code, fields.error_type, fields.param))
         .unwrap_or_default();

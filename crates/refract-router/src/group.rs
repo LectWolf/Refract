@@ -107,6 +107,8 @@ pub struct WebToolChannels {
     pub search: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub responses: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +126,7 @@ impl DeepSeekChatCompatibility {
 
 impl WebToolChannels {
     fn is_empty(&self) -> bool {
-        self.search.is_none() && self.fetch.is_none()
+        self.search.is_none() && self.fetch.is_none() && !self.responses
     }
 }
 

@@ -16,13 +16,14 @@ pub mod pipeline;
 mod public_performance;
 pub mod routes;
 mod request_encoding;
+mod responses_web;
 mod redeem_secret;
 pub mod smtp;
 pub mod state;
 mod subscription_cost;
 pub mod wechat_payment;
 
-pub const APP_VERSION: &str = "0.1.2.89";
+pub const APP_VERSION: &str = "0.1.2.90";
 pub const REPO_URL: &str = "https://github.com/LectWolf/Refract";
 
 pub use config::ServerConfig;

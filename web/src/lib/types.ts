@@ -116,7 +116,7 @@ export interface GroupConfig {
   sort_order?: number;
   web_search_price_per_call_nano?: number | null;
   web_fetch_price_per_call_nano?: number | null;
-  web_tool_channels?: { search?: string; fetch?: string };
+  web_tool_channels?: { search?: string; fetch?: string; responses?: boolean };
   deepseek_chat_compatibility?: {
     enabled: boolean;
     reference_fingerprints: Record<string, string>;
@@ -1290,6 +1290,8 @@ export interface UsageRecordItem {
   image_cost_nano_cny: number;
   web_search_calls?: number;
   web_search_cost_nano_cny?: number;
+  web_fetch_calls?: number;
+  web_fetch_cost_nano_cny?: number;
   service_tier?: string | null;
   billing_service_tier?: string | null;
   service_tier_multiplier_bps?: number;

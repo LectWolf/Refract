@@ -374,6 +374,12 @@ pub struct CostBreakdown {
     pub web_search_calls: u32,
     #[serde(default)]
     pub web_search_nano_cny: i64,
+    #[serde(default)]
+    pub web_fetch_calls: u32,
+    #[serde(default)]
+    pub web_fetch_nano_cny: i64,
+    #[serde(default)]
+    pub standalone_search_nano_cny: i64,
 }
 
 impl CostBreakdown {
@@ -388,10 +394,11 @@ impl CostBreakdown {
             return None;
         }
         let base = self.base_nano_cny as f64;
-        let search = (self.web_search_nano_cny as f64 * f64::from(self.time_multiplier_bps)
+        let search = (self.web_search_nano_cny.saturating_sub(self.standalone_search_nano_cny) as f64 * f64::from(self.time_multiplier_bps)
             / BPS_DENOMINATOR as f64)
             .round();
-        Some(self.total_nano_cny as f64 * ((base - search).max(0.0) / base) * (component / subtotal))
+        let flat = self.standalone_search_nano_cny.saturating_add(self.web_fetch_nano_cny) as f64;
+        Some((self.total_nano_cny as f64 - flat).max(0.0) * ((base - search).max(0.0) / base) * (component / subtotal))
     }
 
     fn token_subtotal_nano(&self) -> f64 {
@@ -406,7 +413,8 @@ impl CostBreakdown {
         if self.total_nano_cny <= 0 {
             return None;
         }
-        if !has_images && !has_search && self.image_nano_cny == 0 && self.web_search_nano_cny == 0 {
+        if !has_images && !has_search && self.image_nano_cny == 0
+            && self.web_search_nano_cny == 0 && self.web_fetch_nano_cny == 0 {
             return Some(self.total_nano_cny as f64);
         }
         self.settled_component_nano(self.token_subtotal_nano())
@@ -843,6 +851,7 @@ impl PricingCatalog {
             image_nano_cny: image_nano as i64,
             web_search_calls: usage.web_search_calls,
             web_search_nano_cny: web_search_nano as i64,
+            ..Default::default()
         }
     }
 }

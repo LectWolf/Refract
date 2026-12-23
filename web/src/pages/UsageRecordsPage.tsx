@@ -1075,6 +1075,7 @@ export function UsageRecordsPage({
                       const totalCache = item.cache_read_tokens + cacheWriteTotal;
                       const webSearchCalls = item.web_search_calls ?? 0;
                       const webSearchCostNano = item.web_search_cost_nano_cny ?? 0;
+                      const webFetchCalls = item.web_fetch_calls ?? 0;
                       const nativeWebRequest = item.request_mode === 'native_search' || item.request_mode === 'native_fetch';
                       const webCallLabel = item.request_mode === 'native_fetch' ? '网页读取' : '联网搜索';
                       const hasUserOverride = item.user_multiplier_bps !== 10000;
@@ -1281,6 +1282,14 @@ export function UsageRecordsPage({
                                     </span>
                                   </div>
                                 )}
+                                {webFetchCalls > 0 && (
+                                  <div className="flex justify-between">
+                                    <span className="text-neutral-400">网页读取</span>
+                                    <span className="font-mono-num text-emerald-500">
+                                      {webFetchCalls} 次
+                                    </span>
+                                  </div>
+                                )}
                               </div>
                             </HoverCard>
                           </td>
@@ -1358,6 +1367,14 @@ export function UsageRecordsPage({
                                       {!nativeWebRequest && webSearchCostNano === 0
                                         ? "无额外按次费用"
                                         : `${formatCny(webSearchCostNano / webSearchCalls, 6)} × ${webSearchCalls} 次`}
+                                    </span>
+                                  </div>
+                                )}
+                                {webFetchCalls > 0 && (
+                                  <div className="flex justify-between gap-3">
+                                    <span className="text-neutral-400">网页读取费</span>
+                                    <span className="font-mono-num text-emerald-500">
+                                      {formatCny((item.web_fetch_cost_nano_cny ?? 0) / webFetchCalls, 6)} × {webFetchCalls} 次
                                     </span>
                                   </div>
                                 )}
@@ -1890,7 +1907,7 @@ export function UsageRecordsPage({
                   || (selectedError.error_category === 'route_failover' && selectedError.upstream_error_message)
                   || selectedError.user_error_message || '当前请求处理失败，未产生扣费，请稍后重试。'}
               </p>
-              {!isAdmin && selectedError.user_error_original && (
+              {selectedError.user_error_original && (
                 <div className="mt-3 space-y-1.5 border-t border-rose-500/15 pt-2.5">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
                     <span className="font-medium">错误原文</span>

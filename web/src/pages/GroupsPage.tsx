@@ -638,6 +638,11 @@ export function GroupsPage({
       return;
     }
 
+    const searchPriceNano = gSearchPriceCny.trim() ? Math.round(Number(gSearchPriceCny) * 1_000_000_000) : null;
+    if (searchPriceNano !== null && (!Number.isSafeInteger(searchPriceNano) || searchPriceNano < 0)) {
+      onNotify('请输入有效的联网搜索费，免费请填 0', 'error');
+      return;
+    }
     const fetchPriceNano = gFetchPriceCny.trim() ? Math.round(Number(gFetchPriceCny) * 1_000_000_000) : null;
     if (fetchPriceNano !== null && (!Number.isSafeInteger(fetchPriceNano) || fetchPriceNano < 0)) {
       onNotify('请输入有效的网页读取费，免费请填 0', 'error');
@@ -664,9 +669,7 @@ export function GroupsPage({
         failback_intervals_secs: existingGrp?.failback_policy.intervals_secs,
         visibility: gVisibility,
         min_profit_margin_bps: Math.max(0, Math.round((Number(gMinMarginPct) || 0) * 100)),
-        web_search_price_per_call_nano: gSearchPriceCny.trim()
-          ? Math.max(0, Math.round((Number(gSearchPriceCny) || 0) * 1_000_000_000))
-          : null,
+        web_search_price_per_call_nano: searchPriceNano,
         web_fetch_price_per_call_nano: fetchPriceNano,
         web_tool_channels: gWebToolChannels,
         deepseek_chat_compatibility: gDeepSeekChat,
@@ -1195,7 +1198,7 @@ export function GroupsPage({
               </label>
               <FormInput
                 type="number"
-                step="0.01"
+                step="0.000000001"
                 min="0"
                 value={gSearchPriceCny}
                 onChange={(e) => setGSearchPriceCny(e.target.value)}
@@ -1211,7 +1214,7 @@ export function GroupsPage({
               <FormInput
                 id="group-fetch-price"
                 type="number"
-                step="any"
+                step="0.000000001"
                 min="0"
                 value={gFetchPriceCny}
                 onChange={(e) => setGFetchPriceCny(e.target.value)}
@@ -1290,11 +1293,25 @@ export function GroupsPage({
                       value={chosen}
                       options={options}
                       searchable
-                      onChange={(value) => setGWebToolChannels((current) => ({ ...current, [tool]: value || undefined }))}
+                      onChange={(value) => setGWebToolChannels((current) => ({
+                        ...current, [tool]: value || undefined,
+                        responses: tool === 'search' && !value ? false : current.responses,
+                      }))}
                     />
                   </div>
                 );
               })}
+            </div>
+            <div className="flex items-center justify-between gap-3 border-t border-neutral-200/80 pt-2.5 dark:border-white/10">
+              <div>
+                <div className="text-xs font-medium">Responses 网关联网搜索</div>
+                <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                  接管 Responses 的 web_search，按本分组单价结算，和模型费合并到一条使用记录。
+                </p>
+              </div>
+              <Switch size="sm" checked={Boolean(gWebToolChannels.responses)} disabled={!gWebToolChannels.search}
+                label={gWebToolChannels.responses ? '已开启' : '已关闭'}
+                onChange={(responses) => setGWebToolChannels((current) => ({ ...current, responses }))} />
             </div>
           </div>
 

@@ -2011,7 +2011,7 @@ struct NativeFetchRequest {
     model: Option<String>,
 }
 
-fn prepare_native_web_request(tool: NativeWebTool, body: &[u8]) -> Result<(Bytes, String), CanonicalError> {
+pub(crate) fn prepare_native_web_request(tool: NativeWebTool, body: &[u8]) -> Result<(Bytes, String), CanonicalError> {
     let invalid_request = |error| CanonicalError::bad_request(format!("无效的{}请求：{error}", tool.label()));
     let (upstream, model) = match tool {
         NativeWebTool::Search => {
@@ -5977,6 +5977,8 @@ fn serialize_usage_row(
     obj["service_tier_multiplier_bps"] = json!(cost.service_tier_multiplier_bps);
     obj["web_search_calls"] = json!(ev.usage.web_search_calls);
     obj["web_search_cost_nano_cny"] = json!(cost.web_search_nano_cny);
+    obj["web_fetch_calls"] = json!(cost.web_fetch_calls);
+    obj["web_fetch_cost_nano_cny"] = json!(cost.web_fetch_nano_cny);
     if is_err {
         let kind = ev.error_kind.as_deref();
         let message = ev.upstream_error_message.as_deref();
@@ -9104,6 +9106,9 @@ async fn admin_upsert_group(
                 let error = CanonicalError::bad_request(format!("{}须选择使用公网 HTTPS 地址的 API Key 平台渠道", tool.label()));
                 return error_to_http_response(&error, Protocol::OpenAiChat);
             }
+        }
+        if channels.responses && channels.search.is_none() {
+            return error_to_http_response(&CanonicalError::bad_request("启用 Responses 网关联网搜索前，请先选择 Search 渠道"), Protocol::OpenAiChat);
         }
         channels
     } else {
@@ -22050,7 +22055,15 @@ mod tests {
         };
         let policy_id = policy_rejection.request_id.to_string();
         let blocked_id = blocked.request_id.to_string();
-        state.mem_logs.batches.lock().await.push(vec![rejected, blocked, policy_rejection]);
+        let proxy_failure = super::RequestChargeEvent {
+            request_id: uuid::Uuid::now_v7(), status_code: 502, upstream_status_code: Some(502),
+            error_kind: Some("UpstreamUnavailable".into()),
+            upstream_error_message: Some(r#"{"type":"[upstream-url-redacted] 502: Bad gateway","detail":"Internal response","error_name":"origin_bad_gateway","ray_id":"a6e6ca4d1f12d753","zone":"api.hyhawang.com","cloudflare_error":true}"#.into()),
+            upstream_error_detail: Some(r#"{"kind":"UpstreamUnavailable","upstream_type":"upstream_error","zone":"api.hyhawang.com"}"#.into()),
+            ..rejected.clone()
+        };
+        let proxy_id = proxy_failure.request_id.to_string();
+        state.mem_logs.batches.lock().await.push(vec![rejected, blocked, policy_rejection, proxy_failure]);
         let errors = read(app.clone().oneshot(request(
             "GET", "/api/user/usage?group_id=self_account&view=errors", Body::empty(),
         )).await.unwrap()).await;
@@ -22075,6 +22088,12 @@ mod tests {
         assert_eq!(policy["user_error_original"]["http_status"], 502);
         assert_eq!(policy["user_error_original"]["message"], "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: ***");
         assert!(policy["user_error_original"].get("internal").is_none());
+        let proxy = rows.iter().find(|row| row["id"] == proxy_id).unwrap();
+        assert_eq!(proxy["user_error_original"]["http_status"], 502);
+        assert_eq!(proxy["user_error_original"]["upstream_code"], "origin_bad_gateway");
+        assert_eq!(proxy["user_error_original"]["message"], "The origin web server returned an invalid or incomplete response.");
+        assert!(!proxy.to_string().contains("api.hyhawang.com"));
+        assert!(!proxy.to_string().contains("a6e6ca4d1f12d753"));
         let html = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(), status_code: 422,
             upstream_error_message: Some("HTTP 422: &lt;html&gt;private origin&lt;/html&gt;".into()),
