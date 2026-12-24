@@ -201,6 +201,7 @@ const ERROR_CATEGORY_LABELS: Record<string, string> = {
   quota: '余额与额度',
   auth: '权限鉴权',
   invalid_request: '参数异常',
+  cyber_policy: '网络安全策略',
   service_unavailable: '服务繁忙',
   upstream: '上游异常',
   internal: '内部错误',

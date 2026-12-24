@@ -482,6 +482,73 @@ async fn image_content_safety_rejection_keeps_channel_available() {
 }
 
 #[tokio::test]
+async fn cyber_rejection_after_responses_started_blocks_the_same_session() {
+    use axum::{Router, routing::post};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let upstream = Router::new().route("/v1/responses", post(move || {
+        let calls = upstream_calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ([("content-type", "text/event-stream")], concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+                "\"error\":{\"message\":\"This content was flagged for possible cybersecurity risk. See https://provider.example.com.\"}}}\n\n",
+            ))
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let state = AppState::new_local("admin-secret");
+    state.records.write().await.site_settings.risk_control.cyber_session_block_ttl_secs = 600;
+    let app = build_app(state.clone());
+    let group = "01930000-0000-7000-8000-000000000001";
+    let account = "01930000-0000-7000-8000-000000000081";
+    for (path, payload) in [
+        ("/admin/groups", json!({"id":group,"slug":"cyber","name":"Cyber","category":"open_ai",
+            "rate_multiplier_bps":0,"supported_models":["cyber-fixture"],"fallback_protocols":["open_ai_responses"]})),
+        ("/admin/accounts", json!({"id":account,"name":"primary","group_id":group,"base_url":format!("http://{addr}"),
+            "role":"primary","priority":0,"enabled_protocols":["open_ai_responses"],"upstream_models":["cyber-fixture"],
+            "credential":{"kind":"api_key","key":"fixture"}})),
+        ("/admin/prices", json!({"model_id":"cyber-fixture","enabled":true,"mode":{"mode":"per_token","input_per_m_nano":0,"output_per_m_nano":0}})),
+    ] {
+        let request = Request::post(path).header("Authorization","Bearer admin-secret")
+            .header("Content-Type","application/json").body(Body::from(payload.to_string())).unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::OK);
+    }
+    let request = |input| Request::post("/v1/responses")
+        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("x-refract-session","one-session")
+        .header("Content-Type","application/json")
+        .body(Body::from(json!({"model":"cyber-fixture","input":input,"stream":true}).to_string())).unwrap();
+    let first = app.clone().oneshot(request("first turn")).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let body = read_body_string(first).await;
+    assert!(body.contains("cyber_policy"));
+    assert!(!body.contains("provider.example.com"));
+    let blocks = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let blocks = state.list_cyber_blocks().await;
+            if !blocks.is_empty() {
+                break blocks;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!((blocks[0].expires_at - blocks[0].blocked_at).num_seconds(), 600);
+    let second = app.oneshot(request("different turn")).await.unwrap();
+    assert_eq!(second.status(), StatusCode::FORBIDDEN);
+    assert!(read_body_string(second).await.contains("session_blocked_by_cyber_policy"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!state.records.read().await.channel_stats.contains_key(account));
+    assert_eq!(state.list_cyber_blocks().await[0].expires_at, blocks[0].expires_at);
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn responses_continuation_stays_with_the_original_account() {
     use axum::{Json, Router, extract::Path, http::HeaderMap, response::IntoResponse, routing::post};
     use bytes::Bytes;

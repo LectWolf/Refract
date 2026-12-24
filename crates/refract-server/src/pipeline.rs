@@ -684,7 +684,7 @@ pub fn detect_cyber_policy(
     err_msg: &str,
     custom_keywords: &[String],
 ) -> Option<String> {
-    if err_code.is_some_and(|c| c.trim().eq_ignore_ascii_case("cyber_policy")) {
+    if err_code.is_some_and(is_cyber_policy_rejection) || is_cyber_policy_rejection(err_msg) {
         return Some(if err_msg.trim().is_empty() {
             "cyber_policy".to_string()
         } else {
@@ -692,9 +692,6 @@ pub fn detect_cyber_policy(
         });
     }
     let lower = err_msg.to_ascii_lowercase();
-    if lower.contains("cyber_policy") {
-        return Some(err_msg.trim().to_string());
-    }
     for kw in custom_keywords {
         let t = kw.trim();
         if !t.is_empty() && lower.contains(&t.to_ascii_lowercase()) {
@@ -702,6 +699,53 @@ pub fn detect_cyber_policy(
         }
     }
     None
+}
+
+fn is_cyber_policy_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["cyber_policy", "flagged for possible cybersecurity risk",
+        "session is blocked by cyber-security policy", "会话已被网络安全策略屏蔽",
+        "当前会话因触发网络安全策略已被临时屏蔽"]
+        .iter().any(|marker| lower.contains(marker))
+}
+
+fn upstream_cyber_rejection(error: &CanonicalError) -> bool {
+    error.upstream_code.as_deref().is_some_and(is_cyber_policy_rejection)
+        || error.upstream_type.as_deref().is_some_and(is_cyber_policy_rejection)
+        || is_cyber_policy_rejection(&error.message)
+}
+
+async fn apply_cyber_session_policy(
+    state: &AppState,
+    risk: &crate::state::RiskControlSettings,
+    key_id: Uuid,
+    keys: &[String],
+    error: &CanonicalError,
+) -> bool {
+    let confirmed = upstream_cyber_rejection(error);
+    if risk.enabled && risk.cyber_session_block_enabled
+        && let Some(reason) = detect_cyber_policy(
+            if confirmed { Some("cyber_policy") } else { None }, &error.message, &risk.cyber_keywords,
+        )
+    {
+        let reason = public_upstream_message(&reason, "[upstream-url-redacted]").unwrap_or_else(|| "cyber_policy".into());
+        for key in keys {
+            state.mark_cyber_session_blocked(key, key_id, &reason, risk.cyber_session_block_ttl_secs).await;
+        }
+        return true;
+    }
+    confirmed
+}
+
+fn cyber_policy_response(error: &CanonicalError) -> CanonicalError {
+    let mut visible = sanitized_upstream_error(error);
+    visible.kind = ErrorKind::Forbidden;
+    visible.http_status = 403;
+    if !visible.upstream_code.as_deref().is_some_and(is_cyber_policy_rejection) {
+        visible.upstream_code = Some("cyber_policy".into());
+    }
+    visible.upstream_type = Some("permission_error".into());
+    visible
 }
 
 pub fn derive_cyber_session_keys(
@@ -737,6 +781,9 @@ fn cyber_session_keys(api_key_id: Uuid, sticky_key: Option<&str>, parsed: Option
             candidates.push(format!("meta_uid:{}", uid.trim()));
         }
         // Fallback transcript prefix fingerprint across turns
+        if let Some(input) = val["input"].as_str().filter(|input| !input.trim().is_empty()) {
+            candidates.push(format!("transcript:{}", json_transcript_prefix(&json!({"role":"user","content":input}))));
+        }
         for key in ["messages", "input"] {
             if let Some(Value::Array(arr)) = val.get(key)
                 && let Some(first_user) = arr.iter().find(|m| {
@@ -1437,7 +1484,7 @@ async fn apply_account_failure_policy(
     if err.upstream_code.as_deref() == Some("oauth_refresh_unavailable") {
         return true;
     }
-    if is_request_body_buffer_capacity_error(err)
+    if is_request_body_buffer_capacity_error(err) || upstream_cyber_rejection(err)
         || (upstream_request_rejected(err) && !is_upstream_account_error(err)
             && !upstream_model_unsupported(err) && !is_upstream_overload(err))
         || is_explicit_endpoint_rejection(err)
@@ -2065,7 +2112,7 @@ pub const ROUTE_FAILOVER_KIND: &str = "RouteFailover";
 
 fn is_content_policy_error(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    [
+    is_cyber_policy_rejection(&text) || [
         "content policy",
         "content_policy",
         "content safety review",
@@ -2111,7 +2158,9 @@ fn upstream_request_rejected(error: &CanonicalError) -> bool {
 }
 
 fn request_log_error_kind(error: &CanonicalError, pool_overload: bool) -> String {
-    if pool_overload {
+    if upstream_cyber_rejection(error) {
+        "cyber_policy".into()
+    } else if pool_overload {
         POOL_OVERLOAD_KIND.to_string()
     } else if is_upstream_account_error(error)
         || (error.http_status == 403 && !upstream_request_rejected(error) && !upstream_model_unsupported(error))
@@ -2285,6 +2334,9 @@ pub(crate) fn upstream_client_error(error: &CanonicalError) -> CanonicalError {
     if is_request_body_buffer_capacity_error(error) {
         return error.clone();
     }
+    if upstream_cyber_rejection(error) {
+        return cyber_policy_response(error);
+    }
     let category = upstream_request_category(error);
     if matches!(category, Some("context_limit" | "content_policy")) || is_final_caller_error(error) {
         let mut visible = sanitized_upstream_error(error);
@@ -2323,7 +2375,7 @@ pub(crate) fn upstream_client_error(error: &CanonicalError) -> CanonicalError {
 }
 
 pub(crate) fn counts_for_upstream_availability(error: &CanonicalError) -> bool {
-    if is_request_body_buffer_capacity_error(error) {
+    if is_request_body_buffer_capacity_error(error) || upstream_cyber_rejection(error) {
         return false;
     }
     if is_upstream_account_error(error) || is_upstream_overload(error) {
@@ -2541,6 +2593,9 @@ pub fn sanitize_user_error(
     let kind_l = error_kind.unwrap_or("").to_ascii_lowercase();
     let msg_l = upstream_msg.unwrap_or("").to_ascii_lowercase();
 
+    if is_cyber_policy_rejection(&kind_l) || is_cyber_policy_rejection(&msg_l) {
+        return ("cyber_policy", "请求触发网络安全策略，当前会话可能已被临时屏蔽".into());
+    }
     if is_content_policy_error(&kind_l) || is_content_policy_error(&msg_l) {
         return (
             "invalid_request",
@@ -2679,7 +2734,7 @@ fn failed_charge_event(
             upstream_cost_nano_cny: 0,
             a6_cost_pending: false,
             profit_nano_cny: 0,
-            error_kind: Some(if account_id.is_some() {
+            error_kind: Some(if account_id.is_some() || upstream_cyber_rejection(err) {
                 request_log_error_kind(err, false)
             } else {
                 format!("{:?}", err.kind)
@@ -3110,6 +3165,8 @@ async fn try_self_accounts_chat(
                         let reasoning_effort_c = reasoning_effort.map(str::to_string);
                         let client_ip_c = client_ip.map(str::to_string);
                         let req_img_meta_c = req_img_meta.clone();
+                        let cyber_keys_c = cyber_keys.to_vec();
+                        let risk_cfg_c = risk_cfg.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
                         let observation = observation.take();
@@ -3154,7 +3211,13 @@ async fn try_self_accounts_chat(
                                     })
                                     .to_string()
                                 });
-                                let pool_overload = record_stream_account_outcome(
+                                let cyber_blocked = match err_ref {
+                                    Some(error) => apply_cyber_session_policy(
+                                        &state_c, &risk_cfg_c, key_snap_c.api_key_id, &cyber_keys_c, error,
+                                    ).await,
+                                    None => false,
+                                };
+                                let pool_overload = !cyber_blocked && record_stream_account_outcome(
                                     &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
                                     report.rate_limits.as_ref(),
                                 ).await;
@@ -3177,7 +3240,7 @@ async fn try_self_accounts_chat(
                                         upstream_cost_nano_cny: 0,
                                         a6_cost_pending: false,
                                         profit_nano_cny: 0,
-                                        error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
+                                        error_kind: err_ref.map(|error| if cyber_blocked { "cyber_policy".into() } else { request_log_error_kind(error, pool_overload) }),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: err_ref.map(|_| err_status),
@@ -3316,24 +3379,7 @@ async fn try_self_accounts_chat(
                     if let Some(observation) = observation {
                         observation.finish(state, Err(&err)).await;
                     }
-                    if risk_cfg.enabled
-                        && risk_cfg.cyber_session_block_enabled
-                        && let Some(reason) = detect_cyber_policy(
-                            err.upstream_code.as_deref(),
-                            &err.message,
-                            &risk_cfg.cyber_keywords,
-                        )
-                    {
-                        for ckey in cyber_keys {
-                            state
-                                .mark_cyber_session_blocked(
-                                    ckey,
-                                    key_snap.api_key_id,
-                                    &reason,
-                                    risk_cfg.cyber_session_block_ttl_secs,
-                                )
-                                .await;
-                        }
+                    if apply_cyber_session_policy(state, risk_cfg, key_snap.api_key_id, cyber_keys, &err).await {
                         RedisConcurrencyGuard::release(redis_concurrency).await;
                         enqueue_failed_charge_event(
                             state,
@@ -3353,7 +3399,7 @@ async fn try_self_accounts_chat(
                             client_ip,
                         )
                         .await;
-                        return Ok(error_to_http_response(&err, ingress));
+                        return Ok(error_to_http_response(&cyber_policy_response(&err), ingress));
                     }
                     if !did_rectify && err.http_status == 400 && rectifier_cfg.enabled {
                         let rectified = if rectifier_cfg.thinking_signature_enabled
@@ -3557,7 +3603,8 @@ async fn execute_chat_request_inner(
     let requested_gateway_web = ingress == Protocol::OpenAiResponses && path_suffix.is_none()
         && crate::responses_web::requested(&parsed);
     let signal = sticky_signal(client_headers, Some(&parsed), &model, sticky_key.as_deref());
-    let cyber_keys = cyber_session_keys(key_snap.api_key_id, sticky_key.as_deref(), Some(&parsed));
+    let header_session = signal.as_deref().and_then(|value| value.strip_prefix("hdr:"));
+    let cyber_keys = cyber_session_keys(key_snap.api_key_id, header_session, Some(&parsed));
     let req_img_meta = json_image_request_meta(&parsed);
     let store = !key_snap.reward_key && parsed["store"] != false;
     let previous = parsed["previous_response_id"].as_str()
@@ -3626,9 +3673,8 @@ async fn execute_chat_request_inner(
         && !cyber_keys.is_empty()
         && let Some(_blocked) = state.find_active_cyber_block(&cyber_keys).await
     {
-        let err = CanonicalError::bad_request(
-            "当前会话因触发安全风控已被临时屏蔽，请开启新对话后重试",
-        );
+        let err = CanonicalError::new(ErrorKind::Forbidden, 403, "当前会话因触发网络安全策略已被临时屏蔽")
+            .with_upstream_meta(Some("session_blocked_by_cyber_policy".into()), Some("permission_error".into()), None);
         enqueue_failed_charge_event(
             &state,
             request_id,
@@ -4390,6 +4436,8 @@ async fn execute_chat_request_inner(
                         let reasoning_effort_c = reasoning_effort.clone();
                         let client_ip_c = client_ip.clone();
                         let req_img_meta_c = req_img_meta.clone();
+                        let cyber_keys_c = cyber_keys.clone();
+                        let risk_cfg_c = risk_cfg.clone();
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
                         let observation = observation.take();
@@ -4467,7 +4515,13 @@ async fn execute_chat_request_inner(
                                 };
                                 let profit_nano = cost.total_nano_cny - upstream_cost_nano;
 
-                                let pool_overload = record_stream_account_outcome(
+                                let cyber_blocked = match err_ref {
+                                    Some(error) => apply_cyber_session_policy(
+                                        &state_c, &risk_cfg_c, key_snap_c.api_key_id, &cyber_keys_c, error,
+                                    ).await,
+                                    None => false,
+                                };
+                                let pool_overload = !cyber_blocked && record_stream_account_outcome(
                                     &state_c, &acc_id_str, &model_c, err_ref, report.metrics.total_duration_ms,
                                     report.rate_limits.as_ref(),
                                 ).await;
@@ -4491,7 +4545,7 @@ async fn execute_chat_request_inner(
                                         upstream_cost_nano_cny: upstream_cost_nano,
                                         a6_cost_pending: use_a6_cost,
                                         profit_nano_cny: profit_nano,
-                                        error_kind: err_ref.map(|error| request_log_error_kind(error, pool_overload)),
+                                        error_kind: err_ref.map(|error| if cyber_blocked { "cyber_policy".into() } else { request_log_error_kind(error, pool_overload) }),
                                         request_mode: Some(request_mode_c),
                                         reasoning_effort: reasoning_effort_c,
                                         upstream_status_code: err_ref.filter(|error| error.http_status != 499).map(|error| error.http_status),
@@ -4718,6 +4772,7 @@ async fn execute_chat_request_inner(
                     return resp;
                 }
                 Err(err) => {
+                    let cyber_blocked = apply_cyber_session_policy(&state, &risk_cfg, key_snap.api_key_id, &cyber_keys, &err).await;
                     if !web_run.prior_usage.is_empty() {
                         let mut cost = CostBreakdown::default();
                         let mut usage = NormalizedUsage::default();
@@ -4745,12 +4800,16 @@ async fn execute_chat_request_inner(
                             execution_path: decision.execution_path, status_code: err.http_status,
                             usage, metrics: RequestMetrics { ttft_ms: None, total_duration_ms: req_started.elapsed().as_millis() as u64 },
                             profit_nano_cny: cost.total_nano_cny - upstream_cost_nano, cost, upstream_cost_nano_cny: upstream_cost_nano,
-                            a6_cost_pending: use_a6_cost, error_kind: Some("GatewayWebSearch".into()), request_mode: Some(request_mode),
+                            a6_cost_pending: use_a6_cost,
+                            error_kind: Some(if cyber_blocked { "cyber_policy" } else { "GatewayWebSearch" }.into()),
+                            request_mode: Some(request_mode),
                             reasoning_effort, upstream_status_code: None, upstream_error_message: None,
                             upstream_error_detail: None, is_self_account: false, client_ip,
                         }).await;
                         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
-                        let visible = if err.http_status >= 500 {
+                        let visible = if cyber_blocked {
+                            cyber_policy_response(&err)
+                        } else if err.http_status >= 500 {
                             CanonicalError::new(err.kind, err.http_status, "网关联网搜索未完成，请稍后重试")
                         } else {
                             upstream_client_error(&err)
@@ -4761,24 +4820,7 @@ async fn execute_chat_request_inner(
                         observation.finish(&state, Err(&err)).await;
                     }
                     // Cyber policy session quarantine (no failover, no channel penalty, zero cost).
-                    if risk_cfg.enabled
-                        && risk_cfg.cyber_session_block_enabled
-                        && let Some(reason) = detect_cyber_policy(
-                            err.upstream_code.as_deref(),
-                            &err.message,
-                            &risk_cfg.cyber_keywords,
-                        )
-                    {
-                        for ckey in &cyber_keys {
-                            state
-                                .mark_cyber_session_blocked(
-                                    ckey,
-                                    key_snap.api_key_id,
-                                    &reason,
-                                    risk_cfg.cyber_session_block_ttl_secs,
-                                )
-                                .await;
-                        }
+                    if cyber_blocked {
                         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
                         enqueue_failed_charge_event(
                             &state,
@@ -4798,7 +4840,7 @@ async fn execute_chat_request_inner(
                             client_ip.as_deref(),
                         )
                         .await;
-                        return error_to_http_response(&err, ingress);
+                        return error_to_http_response(&cyber_policy_response(&err), ingress);
                     }
 
                     // Request rectifier: attempt one self-healing retry on 400 signature or budget constraint errors.
@@ -6120,6 +6162,17 @@ mod tests {
 
         assert!(detect_cyber_policy(Some("cyber_policy"), "blocked", &[]).is_some());
         assert!(detect_cyber_policy(None, "normal error", &[]).is_none());
+        let text = "This content was flagged for possible cybersecurity risk. Apply for Daybreak access via https://provider.example.com.";
+        let error = CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, text);
+        assert!(detect_cyber_policy(None, text, &[]).is_some());
+        assert!(detect_cyber_policy(Some("session_blocked_by_cyber_policy"), "blocked", &[]).is_some());
+        assert!(detect_cyber_policy(None, "A routine cybersecurity discussion", &[]).is_none());
+        assert!(!counts_for_upstream_availability(&error));
+        assert!(!logged_failure_affects_availability(Some(Uuid::nil()), 502, Some("UpstreamUnavailable"), Some(text)));
+        assert_eq!(request_log_error_kind(&error, false), "cyber_policy");
+        let visible = upstream_client_error(&error);
+        assert_eq!(visible.http_status, 403);
+        assert!(!visible.message.contains("provider.example.com"));
 
         let compact_raw = Bytes::from_static(
             br#"{"model":"gpt-5.4","stream":true,"input":[{"type":"compaction_trigger"},{"role":"user","content":"hi"}]}"#,
