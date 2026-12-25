@@ -254,7 +254,7 @@ export function ConnectionDocs({ origin, siteName, signedIn, catalog, navigate }
               <li>在站内「API 密钥」找到要使用的密钥，点击「使用密钥」，切到「CC-Switch / Magpie」。</li>
               <li>选择导入目标，确认地址、密钥、模型后，发送一条短消息验证。</li>
             </ol>
-            <p>导入到 CC Switch 的 Codex 配置会包含此密钥的模型目录地址。可在站内选择默认模型或复制模型列表。如果要把模型添加到 CC Switch 的供应商编辑页，打开该供应商并在「模型列表」中拉取、选择后保存。</p>
+            <p>导入到 CC Switch 时，Refract 会从此密钥可用的模型里自动填写一个 Codex 默认模型。导入后可在 Codex 中用 <code>/model</code> 切换。</p>
             <p>若浏览器没有唤起客户端，可复制导入链接，或复制 JSON 配置后在客户端中手动导入。导入链接包含密钥，请妥善保管。</p>
             <button type="button" onClick={() => navigate(keyPath)} className="btn-primary h-8 px-3 text-xs">前往 API 密钥<ArrowRight className="h-3.5 w-3.5" /></button>
           </>}

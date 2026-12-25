@@ -2,7 +2,7 @@ import { ArrowDown, ArrowRight, Check, ChevronDown, Clipboard, Download, Externa
 import { useState, type MouseEvent, type ReactNode } from 'react';
 import { ccSwitchImportUrl, importTargets, magpieImportUrl } from '../lib/clientConfig';
 import { preferredCodexModel, useCodexModels } from '../lib/useCodexModels';
-import { CodexModelSelect } from './CodexModelSelect';
+import { CodexModelField } from './CodexModelField';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { AgentConnectAction } from './AgentConnectAction';
 import { FormInput } from './ui/FormField';
@@ -53,13 +53,12 @@ export function AgentSetupGuide({ origin, siteName, secret, signedIn, isMobile, 
   const [step, setStep] = useState(0);
   const [target, setTarget] = useState('codex');
   const [model, setModel] = useState('');
-  const [selectedCodex, setSelectedCodex] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const steps = isMobile ? mobileSteps : desktopSteps;
   const selectedStep = steps[step];
   const app = importTargets.find(({ id }) => id === target)?.id ?? 'codex';
   const codex = useCodexModels(!isMobile && app === 'codex' ? secret : '');
-  const codexModel = codex.models.includes(selectedCodex) ? selectedCodex : preferredCodexModel(codex.models);
+  const codexModel = preferredCodexModel(codex.models);
   const canImportCcSwitch = Boolean(secret && (app !== 'codex' || codexModel));
 
   async function copy(value: string, label: string) {
@@ -144,11 +143,7 @@ export function AgentSetupGuide({ origin, siteName, secret, signedIn, isMobile, 
             <button type="button" className="btn-primary h-9 px-3 text-xs" disabled={!canImportCcSwitch} onClick={() => importConfig('ccSwitch')}>导入到 CC Switch<ExternalLink className="h-3.5 w-3.5" /></button>
             <button type="button" className="btn-secondary h-9 px-3 text-xs" disabled={!secret} onClick={() => importConfig('magpie')}>导入到 Magpie<ExternalLink className="h-3.5 w-3.5" /></button>
           </div>
-          {app === 'codex' && <>
-            <CodexModelSelect {...codex} model={codexModel ?? ''} onChange={setSelectedCodex} hasKey={Boolean(secret)}
-              copied={copyStatus === '已复制模型列表'} onCopy={() => void copy(codex.models.join('\n'), '模型列表')} />
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">导入 Codex 时会填入此密钥的模型目录地址。模型列表按密钥的分组和模型权限更新。</p>
-          </>}
+          {app === 'codex' && <CodexModelField {...codex} model={codexModel ?? ''} hasKey={Boolean(secret)} />}
           {secret && <div className="flex flex-wrap gap-3 text-xs text-emerald-700 dark:text-emerald-300">
             {canImportCcSwitch && <button type="button" className="inline-flex items-center gap-1.5 hover:underline" onClick={() => void copy(importUrl('ccSwitch'), 'CC Switch 导入链接')}><Clipboard className="h-3.5 w-3.5" />复制 CC Switch 导入链接</button>}
             <button type="button" className="inline-flex items-center gap-1.5 hover:underline" onClick={() => void copy(importUrl('magpie'), 'Magpie 导入链接')}><Clipboard className="h-3.5 w-3.5" />复制 Magpie 导入链接</button>

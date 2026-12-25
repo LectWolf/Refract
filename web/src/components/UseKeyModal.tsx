@@ -4,7 +4,7 @@ import { BookOpen, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-
 import { useEffect, useMemo, useState } from 'react';
 import type { UserApiKeyItem } from '../lib/types';
 import { preferredCodexModel, useCodexModels } from '../lib/useCodexModels';
-import { CodexModelSelect } from './CodexModelSelect';
+import { CodexModelField } from './CodexModelField';
 import { Dialog } from './ui/Dialog';
 import { FormInput } from './ui/FormField';
 
@@ -40,7 +40,8 @@ export function UseKeyModal({ keyItem, codexBaseUrl, open, onClose }: UseKeyModa
   const effectiveKey = rawKey || `${keyItem?.key_prefix || 'sk-refract'}...<替换为完整密钥>`;
   const codexKey = open && (tab === 'codex' || tab === 'import') && /^[\w.~/+=-]{8,}$/.test(rawKey) ? rawKey : '';
   const codex = useCodexModels(codexKey);
-  const codexModel = codex.models.includes(selectedCodexModel) ? selectedCodexModel : preferredCodexModel(codex.models);
+  const defaultCodexModel = preferredCodexModel(codex.models);
+  const codexModel = codex.models.includes(selectedCodexModel) ? selectedCodexModel : defaultCodexModel;
 
   const copyText = async (id: string, value: string) => {
     if (!await copyTextToClipboard(value)) return;
@@ -50,11 +51,8 @@ export function UseKeyModal({ keyItem, codexBaseUrl, open, onClose }: UseKeyModa
 
   const providerName = `Refract-${keyItem?.group_slug || 'default'}`;
   const buildCcSwitchUrl = (app: ImportTarget) => ccSwitchImportUrl(app, origin, providerName, effectiveKey,
-    { codexBaseUrl, model: app === 'codex' ? codexModel : undefined });
+    { codexBaseUrl, model: app === 'codex' ? defaultCodexModel : undefined });
   const buildMagpieUrl = () => magpieImportUrl(origin, providerName, effectiveKey);
-  const codexPicker = <CodexModelSelect {...codex} model={codexModel ?? ''} onChange={setSelectedCodexModel}
-    hasKey={Boolean(codexKey)} copied={copiedId === 'codex-models'}
-    onCopy={() => void copyText('codex-models', codex.models.join('\n'))} />;
 
   const geminiEnvSnippet = `# macOS / Linux\nexport GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\nexport GEMINI_API_KEY="${effectiveKey}"\n\n# Windows PowerShell\n$env:GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\n$env:GEMINI_API_KEY="${effectiveKey}"`;
 
@@ -216,7 +214,9 @@ export function UseKeyModal({ keyItem, codexBaseUrl, open, onClose }: UseKeyModa
                 '将配置合并到 ~/.codex/config.toml（Windows 为 %USERPROFILE%\\.codex\\config.toml）。已有同名设置时，请更新对应条目。',
                 '密钥直接写在此配置的 Refract 提供方中。保存后运行 codex，可通过 /model 切换发现的模型。',
               ])}
-              {codexPicker}
+              <CodexModelField {...codex} model={codexModel ?? ''} onChange={setSelectedCodexModel}
+                hasKey={Boolean(codexKey)} copied={copiedId === 'codex-models'}
+                onCopy={() => void copyText('codex-models', codex.models.join('\n'))} />
               {renderCopyBlock('codex-toml', '~/.codex/config.toml', codexConfigToml(codexBaseUrl, codexModel, { bearerToken: effectiveKey }))}
             </div>
           )}
@@ -257,13 +257,12 @@ export function UseKeyModal({ keyItem, codexBaseUrl, open, onClose }: UseKeyModa
                   <Sparkles className="h-4 w-4 text-emerald-500" />
                   <span>CC-Switch 一键导入</span>
                 </div>
-                <div className="mb-3 space-y-1.5">
-                  {codexPicker}
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400">导入 Codex 时会填入模型目录地址，列表随密钥的分组和模型权限更新。</p>
+                <div className="mb-3">
+                  <CodexModelField {...codex} model={defaultCodexModel ?? ''} hasKey={Boolean(codexKey)} />
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   {(['claude', 'codex', 'gemini'] as const).map((app) => {
-                    const url = app === 'codex' && !codexModel ? undefined : buildCcSwitchUrl(app);
+                    const url = app === 'codex' && !defaultCodexModel ? undefined : buildCcSwitchUrl(app);
                     const labelMap = {
                       claude: '导入到 Claude',
                       codex: '导入到 Codex',
