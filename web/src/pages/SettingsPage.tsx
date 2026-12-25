@@ -425,6 +425,17 @@ export function SettingsPage({
   const [probeEnabled, setProbeEnabled] = useState(true);
   const [probeIntervalMins, setProbeIntervalMins] = useState('30');
   const [channelCacheMinHitPct, setChannelCacheMinHitPct] = useState('10');
+  const [channelCacheExcludedUserIds, setChannelCacheExcludedUserIds] = useState<string[]>([]);
+  const channelCacheUserOptions = useMemo(() => {
+    const options = (settings?.channel_cache_users ?? []).map((user) => ({
+      value: user.id, label: user.username, desc: user.email ?? undefined,
+    }));
+    const known = new Set(options.map((option) => option.value));
+    for (const id of settings?.site?.channel_cache_excluded_user_ids ?? []) {
+      if (!known.has(id)) options.push({ value: id, label: '已删除用户', desc: id });
+    }
+    return options;
+  }, [settings]);
   const [channelBalanceUsdRate, setChannelBalanceUsdRate] = useState('6.7');
   const [probeMaxMul, setProbeMaxMul] = useState('100');
   const [probeStatus, setProbeStatus] = useState<UpstreamProbeRuntimeStatus | null>(null);
@@ -571,6 +582,7 @@ export function SettingsPage({
       setProbeMaxMul(String(s.upstream_rate_probe.max_auto_multiplier ?? 100));
     }
     setChannelCacheMinHitPct(String(s.channel_cache_min_hit_pct ?? 10));
+    setChannelCacheExcludedUserIds(s.channel_cache_excluded_user_ids ?? []);
 
     setCodexVersionOverride(s.openai_codex_client_version ?? '');
     setCodexVersionSynced(s.openai_codex_client_version_synced ?? '');
@@ -2938,15 +2950,18 @@ export function SettingsPage({
               onSubmit={(event) => {
                 event.preventDefault();
                 void savePartialSettings(
-                  { channel_cache_min_hit_pct: Number(channelCacheMinHitPct) },
-                  '渠道缓存率门槛已保存',
+                  {
+                    channel_cache_min_hit_pct: Number(channelCacheMinHitPct),
+                    channel_cache_excluded_user_ids: channelCacheExcludedUserIds,
+                  },
+                  '渠道统计设置已保存',
                 );
               }}
             >
               <div>
                 <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-50">渠道状态统计</h3>
                 <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                  渠道状态和 API 密钥分组选择共用此门槛。低于门槛的请求不参与缓存率计算，仍计入请求数、可用率和首字统计。设为 0% 可关闭过滤。
+                  低于门槛或来自已选用户的请求不参与缓存率计算，仍计入请求数、可用率和首字统计。设为 0% 可关闭门槛过滤。
                 </p>
               </div>
               <div className="flex flex-wrap items-end gap-3">
@@ -2963,7 +2978,15 @@ export function SettingsPage({
                     className="input-field font-mono-num h-9 text-xs"
                   />
                 </label>
-                <button type="submit" disabled={saving} className="btn-primary h-9 px-4 text-xs">
+                <div className="min-w-0 flex-1 space-y-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300 sm:min-w-56">
+                  <div>缓存率统计排除用户</div>
+                  <Select multiple searchable size="sm" ariaLabel="缓存率统计排除用户"
+                    searchPlaceholder="输入用户名或邮箱" placeholder="选择不计入缓存率的用户"
+                    emptyText="没有匹配的用户" disabled={saving || !settings?.site}
+                    value={channelCacheExcludedUserIds} onChange={setChannelCacheExcludedUserIds}
+                    options={channelCacheUserOptions} />
+                </div>
+                <button type="submit" disabled={saving || !settings?.site} className="btn-primary h-9 px-4 text-xs">
                   <Save className="h-3.5 w-3.5" />
                   保存统计设置
                 </button>

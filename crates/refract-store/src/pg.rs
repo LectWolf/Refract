@@ -53,6 +53,7 @@ pub struct PgStore {
 
 #[derive(FromRow)]
 pub struct GroupMonitorLog {
+    pub tenant_id: Uuid,
     pub group_id: Uuid,
     pub account_id: Option<Uuid>,
     pub is_self_account: bool,
@@ -88,6 +89,7 @@ pub struct AccountUsageLog {
 
 #[derive(FromRow)]
 pub struct PublicPerformanceLog {
+    pub tenant_id: Uuid,
     pub model: String,
     pub account_id: Option<Uuid>,
     pub request_at: DateTime<Utc>,
@@ -430,7 +432,7 @@ impl PgStore {
         mut visit: impl FnMut(GroupMonitorLog),
     ) -> Result<(), CanonicalError> {
         let mut rows = sqlx::query_as::<_, GroupMonitorLog>(
-            "SELECT group_id, account_id, is_self_account, created_at, status_code, error_kind,
+            "SELECT tenant_id, group_id, account_id, is_self_account, created_at, status_code, error_kind,
                     COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message,
                     COALESCE(cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens
                         + cache_write_5m_tokens + cache_write_1h_tokens, 0), 0) AS cache_hit_rate, ttft_ms
@@ -447,6 +449,7 @@ impl PgStore {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         min_hit_rate: f64,
+        excluded_users: &[Uuid],
     ) -> Result<Vec<GroupCacheMinute>, CanonicalError> {
         use crate::usage_report::EVENT_TIME;
         let query = format!(
@@ -455,7 +458,7 @@ impl PgStore {
              FROM request_logs
              WHERE created_at >= $1 AND {EVENT_TIME} >= $1 AND {EVENT_TIME} < $2 AND NOT is_self_account
                AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
-               AND cache_hit_rate >= $3
+               AND cache_hit_rate >= $3 AND tenant_id <> ALL($4)
                AND (uncached_input_tokens > 0 OR cache_read_tokens > 0
                     OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0)
              GROUP BY group_id, minute",
@@ -464,6 +467,7 @@ impl PgStore {
         .bind(start)
         .bind(end)
         .bind(min_hit_rate)
+        .bind(excluded_users)
         .fetch_all(&self.pool)
         .await
         .map_err(pg_err)
@@ -479,7 +483,7 @@ impl PgStore {
     ) -> Result<(), CanonicalError> {
         use crate::usage_report::EVENT_TIME;
         let query = format!(
-            "SELECT model, account_id, {EVENT_TIME} AS request_at, status_code, error_kind,
+            "SELECT tenant_id, model, account_id, {EVENT_TIME} AS request_at, status_code, error_kind,
                     COALESCE(upstream_error_message, upstream_error_detail) AS upstream_message,
                     cache_read_tokens::float8 / NULLIF(uncached_input_tokens + cache_read_tokens
                         + cache_write_5m_tokens + cache_write_1h_tokens, 0) AS cache_hit_rate,

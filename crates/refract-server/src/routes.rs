@@ -1025,6 +1025,7 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
 pub(crate) struct ModelTokenEstimateSnapshot {
     updated_at: std::time::Instant,
     min_hit_pct: u8,
+    excluded_users: BTreeSet<Uuid>,
     groups: Vec<Uuid>,
     estimates: refract_store::usage_report::GroupModelTokenEstimates,
 }
@@ -1034,7 +1035,7 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
 
     let mut cached = state.model_token_estimates.lock().await;
     let catalog = state.cache.pricing_snapshot().await;
-    let (min_hit_pct, public_models) = {
+    let (min_hit_pct, excluded_users, public_models) = {
         let records = state.records.read().await;
         let mut public_models = HashMap::new();
         for group in records.groups.iter().filter(|group| group.enabled && group.visibility == GroupVisibility::Public) {
@@ -1045,7 +1046,8 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
                 }
             }
         }
-        (records.site_settings.channel_cache_min_hit_pct, public_models)
+        (records.site_settings.channel_cache_min_hit_pct,
+            records.site_settings.channel_cache_excluded_user_ids.clone(), public_models)
     };
     let mut groups: Vec<_> = public_models.keys().copied().collect();
     groups.sort_unstable();
@@ -1055,6 +1057,7 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
 
     if !cached.as_ref().is_some_and(|snapshot| {
         snapshot.min_hit_pct == min_hit_pct
+            && snapshot.excluded_users == excluded_users
             && snapshot.groups == groups
             && snapshot.updated_at.elapsed() < std::time::Duration::from_secs(60)
     }) {
@@ -1062,7 +1065,8 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
         let start = end - chrono::Duration::days(7);
         let min_hit_rate = f64::from(min_hit_pct) / 100.0;
         let samples = if let Some(pg) = &state.pg {
-            match pg.model_token_samples(start, end, &groups, min_hit_rate).await {
+            let excluded_ids: Vec<_> = excluded_users.iter().copied().collect();
+            match pg.model_token_samples(start, end, &groups, min_hit_rate, &excluded_ids).await {
                 Ok(samples) => samples,
                 Err(error) => {
                     tracing::warn!(%error, "model token estimate query failed");
@@ -1074,6 +1078,7 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
             let batches = state.mem_logs.batches.lock().await;
             for event in batches.iter().flatten() {
                 if groups.binary_search(&event.group_id).is_ok()
+                    && !excluded_users.contains(&event.tenant_id)
                     && (start..=end).contains(&event_timestamp(event))
                 {
                     samples.record_event(event, min_hit_rate);
@@ -1084,6 +1089,7 @@ async fn public_model_token_estimates(State(state): State<AppState>) -> Response
         *cached = Some(ModelTokenEstimateSnapshot {
             updated_at: std::time::Instant::now(),
             min_hit_pct,
+            excluded_users,
             groups,
             estimates: samples.into_estimates(),
         });
@@ -4849,6 +4855,7 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
         .collect();
     accessible_groups.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
 
+    let excluded_users_hash = crate::group_cache::excluded_users_hash(&guard.site_settings.channel_cache_excluded_user_ids);
     let groups: Vec<Value> = accessible_groups
         .into_iter()
         .map(|g| {
@@ -4860,7 +4867,8 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
             let cache_sample = Uuid::parse_str(&g.id)
                 .ok()
                 .and_then(|id| cache_snapshots.get(&id))
-                .filter(|sample| sample.min_hit_pct == guard.site_settings.channel_cache_min_hit_pct);
+                .filter(|sample| sample.min_hit_pct == guard.site_settings.channel_cache_min_hit_pct
+                    && sample.excluded_users_hash == excluded_users_hash);
             let success_rate = agg
                 .filter(|a| a.total > 0)
                 .map(|a| (a.success as f64 / a.total as f64) * 100.0);
@@ -4903,7 +4911,10 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
                 "effective_multiplier_bps": eff_bps,
                 "sort_order": g.sort_order,
                 "recent_requests_24h": recent_requests,
-                "cache_hit_rate_sample": cache_sample,
+                "cache_hit_rate_sample": cache_sample.map(|sample| json!({
+                    "hit_rate": sample.hit_rate, "requests": sample.requests, "sampled_at": sample.sampled_at,
+                    "min_hit_pct": sample.min_hit_pct,
+                })),
                 "success_rate_24h": success_rate,
                 "account_count": acc_total,
                 "healthy_account_count": acc_healthy,
@@ -10774,6 +10785,7 @@ struct GroupAgg {
 pub(crate) struct GroupStatusSample {
     sampled_at: std::time::Instant,
     min_hit_pct: u8,
+    excluded_users: BTreeSet<Uuid>,
     cutoff: DateTime<Utc>,
     bucket_secs: i64,
     per_group: HashMap<String, GroupAgg>,
@@ -10877,9 +10889,13 @@ async fn group_status_sample(
     cache_secs: u64,
 ) -> Result<std::sync::Arc<GroupStatusSample>, CanonicalError> {
     let mut cache = state.group_status_samples.lock().await;
-    let min_hit_pct = state.records.read().await.site_settings.channel_cache_min_hit_pct;
+    let (min_hit_pct, excluded_users) = {
+        let records = state.records.read().await;
+        (records.site_settings.channel_cache_min_hit_pct, records.site_settings.channel_cache_excluded_user_ids.clone())
+    };
     if let Some(sample) = cache.get(range_key)
         && sample.min_hit_pct == min_hit_pct
+        && sample.excluded_users == excluded_users
         && sample.sampled_at.elapsed() < std::time::Duration::from_secs(cache_secs)
     {
         return Ok(sample.clone());
@@ -10893,7 +10909,7 @@ async fn group_status_sample(
     let mut per_node: HashMap<(Uuid, bool), GroupAgg> = HashMap::new();
     let mut add = |group_id: Uuid, account_id: Option<Uuid>, is_self_account: bool,
                    ts: DateTime<Utc>, status: u16, kind: Option<&str>,
-                   message: Option<&str>, hit: f64, ttft: Option<u64>| {
+                   message: Option<&str>, hit: Option<f64>, ttft: Option<u64>| {
         let ok = status < 400 && kind.is_none();
         if !ok && !crate::pipeline::logged_failure_affects_availability(account_id, status, kind, message) {
             return;
@@ -10911,7 +10927,7 @@ async fn group_status_sample(
             if ok {
                 entry.success += 1;
                 bucket.success += 1;
-                if hit >= f64::from(min_hit_pct) / 100.0 {
+                if let Some(hit) = hit.filter(|hit| *hit >= f64::from(min_hit_pct) / 100.0) {
                     entry.hit_sum += hit;
                     entry.hit_count += 1;
                     bucket.hit_sum += hit;
@@ -10935,7 +10951,8 @@ async fn group_status_sample(
     if let Some(pg) = &state.pg {
         pg.visit_group_monitor_logs(cutoff, end, |ev| add(
             ev.group_id, ev.account_id, ev.is_self_account, ev.created_at, ev.status_code as u16,
-            ev.error_kind.as_deref(), ev.upstream_message.as_deref(), ev.cache_hit_rate,
+            ev.error_kind.as_deref(), ev.upstream_message.as_deref(),
+            (!excluded_users.contains(&ev.tenant_id)).then_some(ev.cache_hit_rate),
             ev.ttft_ms.and_then(|ms| u64::try_from(ms).ok()),
         )).await.map_err(|_| {
             tracing::warn!(range = range_key, "group status log query failed");
@@ -10948,11 +10965,11 @@ async fn group_status_sample(
             if ts >= cutoff && ts <= end {
                 add(ev.group_id, ev.account_id, ev.is_self_account, ts, ev.status_code, ev.error_kind.as_deref(),
                     ev.upstream_error_message.as_deref().or(ev.upstream_error_detail.as_deref()),
-                    ev.usage.cache_hit_rate(), ev.metrics.ttft_ms);
+                    (!excluded_users.contains(&ev.tenant_id)).then(|| ev.usage.cache_hit_rate()), ev.metrics.ttft_ms);
             }
         }
     }
-    let sample = std::sync::Arc::new(GroupStatusSample { sampled_at, min_hit_pct, cutoff, bucket_secs, per_group, per_node });
+    let sample = std::sync::Arc::new(GroupStatusSample { sampled_at, min_hit_pct, excluded_users, cutoff, bucket_secs, per_group, per_node });
     cache.insert(range_key, sample.clone());
     Ok(sample)
 }
@@ -15178,6 +15195,16 @@ async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -
     let notification_admins: Vec<_> = notification_admins.into_iter()
         .map(|(id, username, email)| json!({"id": id, "username": username, "email": email}))
         .collect();
+    let mut channel_cache_users: Vec<_> = guard.tenants.values()
+        .chain(guard.deleted_tenants.values().filter(|tenant| {
+            guard.site_settings.channel_cache_excluded_user_ids.contains(&tenant.id)
+                && !guard.tenants.contains_key(&tenant.id)
+        }))
+        .collect();
+    channel_cache_users.sort_unstable_by_key(|tenant| (tenant.username.as_str(), tenant.id));
+    let channel_cache_users: Vec<_> = channel_cache_users.into_iter()
+        .map(|tenant| json!({"id": tenant.id, "username": tenant.username, "email": tenant.email}))
+        .collect();
     let log_retention_days = guard.log_retention_days;
     drop(guard);
     let pg_connected = if let Some(ref pg) = state.pg {
@@ -15203,6 +15230,7 @@ async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -
         "has_mihomo": state.mihomo.is_some(),
         "site": site_view,
         "notification_admins": notification_admins,
+        "channel_cache_users": channel_cache_users,
         "upstream_probe_status": probe_status,
     }))
     .into_response()
@@ -15310,6 +15338,7 @@ struct UpdateGeneralSettingsReq {
     channel_balance_alert: Option<crate::state::ChannelBalanceAlertSettings>,
     notification_admin_ids: Option<BTreeSet<Uuid>>,
     channel_cache_min_hit_pct: Option<u8>,
+    channel_cache_excluded_user_ids: Option<BTreeSet<Uuid>>,
     openai_codex_client_version: Option<String>,
     openai_codex_version_auto_sync_enabled: Option<bool>,
 }
@@ -15405,9 +15434,17 @@ async fn admin_set_general_settings(
                 Protocol::OpenAiChat,
             );
         }
+        if req.channel_cache_excluded_user_ids.as_ref().is_some_and(|ids| ids.iter().any(|id| {
+            !guard.tenants.contains_key(id) && !guard.site_settings.channel_cache_excluded_user_ids.contains(id)
+        })) {
+            return error_to_http_response(&CanonicalError::bad_request("请选择已有用户"), Protocol::OpenAiChat);
+        }
         let s = &mut guard.site_settings;
         if let Some(pct) = req.channel_cache_min_hit_pct {
             s.channel_cache_min_hit_pct = pct;
+        }
+        if let Some(ids) = req.channel_cache_excluded_user_ids {
+            s.channel_cache_excluded_user_ids = ids;
         }
         if let Some(v) = req.site_name {
             let clean = v.trim().to_string();
@@ -21937,22 +21974,32 @@ mod tests {
             is_self_account: true,
             client_ip: None,
         };
+        let excluded = uuid::Uuid::now_v7();
+        {
+            let mut records = state.records.write().await;
+            let mut tenant = records.tenants[&snap.tenant_id].clone();
+            tenant.id = excluded;
+            records.tenants.insert(excluded, tenant);
+        }
         let platform_event = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(), account_id: None, is_self_account: false,
+            tenant_id: excluded,
             usage: refract_ir::NormalizedUsage { uncached_input_tokens: 10, cache_read_tokens: 90, ..Default::default() },
             ..event.clone()
         };
         let low_cache_event = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(),
+            tenant_id: snap.tenant_id,
             usage: refract_ir::NormalizedUsage { uncached_input_tokens: 95, cache_read_tokens: 5, ..Default::default() },
             ..platform_event.clone()
         };
         let threshold_event = super::RequestChargeEvent {
             request_id: uuid::Uuid::now_v7(),
+            tenant_id: snap.tenant_id,
             usage: refract_ir::NormalizedUsage { uncached_input_tokens: 90, cache_read_tokens: 10, ..Default::default() },
             ..platform_event.clone()
         };
-        state.mem_logs.batches.lock().await.push(vec![event, platform_event, low_cache_event, threshold_event]);
+        state.mem_logs.batches.lock().await.push(vec![event, platform_event, low_cache_event.clone(), threshold_event]);
 
         let usage = read(app.clone().oneshot(request(
             "GET", "/api/user/usage?group_id=self_account", Body::empty(),
@@ -21975,7 +22022,25 @@ mod tests {
         let update = Request::builder().method("PUT").uri("/admin/settings/general")
             .header("Authorization", "Bearer adm-secret")
             .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"channel_cache_min_hit_pct":0}"#)).unwrap();
+            .body(Body::from(serde_json::json!({"channel_cache_excluded_user_ids": [excluded]}).to_string())).unwrap();
+        let settings = read(app.clone().oneshot(update).await.unwrap()).await;
+        assert_eq!(settings["site"]["channel_cache_excluded_user_ids"], serde_json::json!([excluded]));
+        let groups = read(app.clone().oneshot(request(
+            "GET", "/api/monitor/groups?range=90m", Body::empty(),
+        )).await.unwrap()).await;
+        let group = groups["items"].as_array().unwrap().iter().find(|item| item["id"] == group_id).unwrap();
+        let last_bucket = &group["buckets"][17];
+        assert_eq!(group["total_requests"], 3);
+        assert_eq!(group["success_count"], 3);
+        assert_eq!(group["avg_ttft_ms"], 200.0);
+        assert_eq!(group["cache_hit_rate"], 0.1);
+        assert_eq!(last_bucket["success"], 3);
+        assert_eq!(last_bucket["cache_hit_rate"], 0.1);
+
+        let update = Request::builder().method("PUT").uri("/admin/settings/general")
+            .header("Authorization", "Bearer adm-secret")
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"channel_cache_min_hit_pct":0,"channel_cache_excluded_user_ids":[]}"#)).unwrap();
         let settings = read(app.clone().oneshot(update).await.unwrap()).await;
         assert_eq!(settings["site"]["channel_cache_min_hit_pct"], 0);
         let groups = read(app.clone().oneshot(request(
@@ -22004,10 +22069,10 @@ mod tests {
         assert!(historical["filter_options"]["groups"].as_array().unwrap().iter()
             .any(|group| group["id"] == group_id && group["name"] == "DeepSeek-OD"));
         let items = historical["items"].as_array().unwrap();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 2);
         assert!(items.iter().all(|row| row["group_name"] == "DeepSeek-OD"));
 
-        let mut cancelled = state.mem_logs.batches.lock().await[0][1].clone();
+        let mut cancelled = low_cache_event;
         cancelled.request_id = uuid::Uuid::now_v7();
         cancelled.status_code = 499;
         cancelled.error_kind = Some("StreamInterrupted".to_string());

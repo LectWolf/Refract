@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -35,6 +35,7 @@ struct CachedPerformance {
     measured_at: Instant,
     models: Vec<String>,
     cache_threshold: u8,
+    excluded_users: BTreeSet<Uuid>,
     payload: Arc<PerformanceResponse>,
 }
 
@@ -195,7 +196,7 @@ pub(crate) async fn model_performance(
     Path(group_id): Path<Uuid>,
 ) -> Response {
     let catalog = state.cache.pricing_snapshot().await;
-    let (mut models, visible_groups, cache_threshold) = {
+    let (mut models, visible_groups, cache_threshold, excluded_users) = {
         let records = state.records.read().await;
         let public_groups: HashMap<_, _> = records
             .groups
@@ -212,6 +213,7 @@ pub(crate) async fn model_performance(
                 .into_keys()
                 .collect::<std::collections::HashSet<_>>(),
             records.site_settings.channel_cache_min_hit_pct,
+            records.site_settings.channel_cache_excluded_user_ids.clone(),
         )
     };
     models.sort_unstable();
@@ -225,6 +227,7 @@ pub(crate) async fn model_performance(
     if let Some(snapshot) = cached.as_ref().filter(|snapshot| {
         snapshot.measured_at.elapsed() < CACHE_TTL
             && snapshot.cache_threshold == cache_threshold
+            && snapshot.excluded_users == excluded_users
             && snapshot.models == models
     }) {
         return public_response(&snapshot.payload);
@@ -280,7 +283,7 @@ pub(crate) async fn model_performance(
                         row.status_code as u16,
                         row.error_kind.as_deref(),
                         row.upstream_message.as_deref(),
-                        row.cache_hit_rate,
+                        row.cache_hit_rate.filter(|_| !excluded_users.contains(&row.tenant_id)),
                         latency,
                     );
                 })
@@ -313,7 +316,8 @@ pub(crate) async fn model_performance(
                         .upstream_error_message
                         .as_deref()
                         .or(event.upstream_error_detail.as_deref()),
-                    (event.usage.total_input_tokens() > 0).then(|| event.usage.cache_hit_rate()),
+                    (event.usage.total_input_tokens() > 0 && !excluded_users.contains(&event.tenant_id))
+                        .then(|| event.usage.cache_hit_rate()),
                     latency,
                 );
             }
@@ -333,6 +337,7 @@ pub(crate) async fn model_performance(
         measured_at: Instant::now(),
         models,
         cache_threshold,
+        excluded_users,
         payload: payload.clone(),
     });
     public_response(&payload)

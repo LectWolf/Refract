@@ -1248,6 +1248,8 @@ pub struct SiteSettings {
     #[serde(default = "default_channel_cache_min_hit_pct")]
     pub channel_cache_min_hit_pct: u8,
     #[serde(default)]
+    pub(crate) channel_cache_excluded_user_ids: BTreeSet<Uuid>,
+    #[serde(default)]
     pub openai_codex_client_version: String,
     #[serde(default)]
     pub openai_codex_client_version_synced: String,
@@ -1289,6 +1291,7 @@ impl Default for SiteSettings {
             channel_balance_alert: ChannelBalanceAlertSettings::default(),
             notification_admin_ids: BTreeSet::new(),
             channel_cache_min_hit_pct: default_channel_cache_min_hit_pct(),
+            channel_cache_excluded_user_ids: BTreeSet::new(),
             openai_codex_client_version: String::new(),
             openai_codex_client_version_synced: String::new(),
             openai_codex_version_auto_sync_enabled: true,
@@ -1413,6 +1416,7 @@ pub struct AdminSiteSettingsView {
     pub(crate) channel_balance_alert: ChannelBalanceAlertSettings,
     pub(crate) notification_admin_ids: BTreeSet<Uuid>,
     pub channel_cache_min_hit_pct: u8,
+    pub(crate) channel_cache_excluded_user_ids: BTreeSet<Uuid>,
     pub openai_codex_client_version: String,
     pub openai_codex_client_version_synced: String,
     pub openai_codex_client_version_effective: String,
@@ -1483,6 +1487,7 @@ impl From<&SiteSettings> for AdminSiteSettingsView {
             channel_balance_alert: s.channel_balance_alert.clone(),
             notification_admin_ids: s.notification_admin_ids.clone(),
             channel_cache_min_hit_pct: s.channel_cache_min_hit_pct,
+            channel_cache_excluded_user_ids: s.channel_cache_excluded_user_ids.clone(),
             openai_codex_client_version: s.openai_codex_client_version.clone(),
             openai_codex_client_version_synced: s.openai_codex_client_version_synced.clone(),
             openai_codex_client_version_effective: effective_codex_client_version(s),

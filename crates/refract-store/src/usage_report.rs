@@ -103,6 +103,7 @@ impl PgStore {
         end: DateTime<Utc>,
         group_ids: &[Uuid],
         min_hit_rate: f64,
+        excluded_users: &[Uuid],
     ) -> Result<ModelTokenSamples, CanonicalError> {
         let query = format!(
             "WITH eligible AS (
@@ -118,7 +119,7 @@ impl PgStore {
                  WHERE created_at BETWEEN $1 AND $2 AND {EVENT_TIME} BETWEEN $1 AND $2
                    AND group_id = ANY($3) AND NOT is_self_account
                    AND status_code >= 200 AND status_code < 300 AND error_kind IS NULL
-                   AND cost_nano_cny > 0 AND cache_hit_rate >= $4
+                   AND cost_nano_cny > 0 AND cache_hit_rate >= $4 AND tenant_id <> ALL($5)
              )
              SELECT group_id, model, count(*) AS requests, sum(tokens)::bigint AS tokens,
                     sum(cost_nano_cny)::float8 AS cost_nano_cny,
@@ -130,7 +131,7 @@ impl PgStore {
              FROM eligible WHERE tokens > 0 AND (has_images OR has_search) AND cost_breakdown IS NOT NULL"
         );
         let mut rows = sqlx::query_as::<_, ModelTokenRow>(&query)
-            .bind(start).bind(end).bind(group_ids).bind(min_hit_rate).fetch(self.pool());
+            .bind(start).bind(end).bind(group_ids).bind(min_hit_rate).bind(excluded_users).fetch(self.pool());
         let mut samples = ModelTokenSamples::default();
         while let Some(row) = rows.try_next().await.map_err(pg_err)? {
             let charge = if row.has_images || row.has_search {

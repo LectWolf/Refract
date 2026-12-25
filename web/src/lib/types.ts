@@ -1008,6 +1008,7 @@ export interface SiteSettings {
   channel_balance_alert?: BalanceAlertConfig & { usd_to_cny: number };
   notification_admin_ids?: string[];
   channel_cache_min_hit_pct?: number;
+  channel_cache_excluded_user_ids?: string[];
   openai_codex_client_version?: string;
   openai_codex_client_version_synced?: string;
   openai_codex_client_version_effective?: string;
@@ -1493,6 +1494,7 @@ export interface NodeServiceStatus {
 
 export interface SettingsData {
   notification_admins?: { id: string; username: string; email: string }[];
+  channel_cache_users?: Pick<TenantRecord, 'id' | 'username' | 'email'>[];
   node_name?: string | null;
   log_retention_days: number;
   has_pg: boolean;
