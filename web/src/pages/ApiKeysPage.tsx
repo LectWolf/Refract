@@ -354,23 +354,6 @@ export function ApiKeysPage({ onNotify }: Props) {
       .sort((a, b) => Number(Boolean(b.isSelfFree)) - Number(Boolean(a.isSelfFree)) || a.modelId.localeCompare(b.modelId));
   }
 
-  function firstModelForKey(keyItem: UserApiKeyItem) {
-    if (keyItem.reward_key) return keyItem.allowed_models?.[0];
-    const group = currentGroupForKey(keyItem);
-    const candidates = getModelsForKey(keyItem).filter(({ rule, modelId }) =>
-      rule?.mode.mode !== 'per_image' && !modelId.includes('*'));
-    const candidateIds = new Set(candidates.map(({ modelId }) => modelId));
-    const allowed = new Set((keyItem.allowed_models ?? []).map((model) => model.trim()).filter(Boolean));
-    const accepts = (model: string) => model && !model.includes('*')
-      && (allowed.size === 0 || allowed.has('*') || allowed.has(model));
-    if (keyItem.routing_mode !== 'self_only' && keyItem.routing_mode !== 'auto_best_value') {
-      const model = group?.available_models?.find((modelId) => candidateIds.has(modelId));
-      if (model) return model;
-    }
-    return candidates[0]?.modelId ?? [...allowed].find((model) => accepts(model)
-      && !(group?.available_models ?? []).includes(model));
-  }
-
   function renderKeyRoutingBadges(k: UserApiKeyItem, compact = false) {
     const mode = k.routing_mode || 'fixed_group';
     const textCls = compact ? 'text-[10px]' : 'text-[11px]';
@@ -1198,7 +1181,6 @@ export function ApiKeysPage({ onNotify }: Props) {
 
       <UseKeyModal
         keyItem={useKeyTarget}
-        codexModel={useKeyTarget ? firstModelForKey(useKeyTarget) : undefined}
         codexBaseUrl={formatEndpointUrl(resolvedEndpoints[0].url, true)}
         open={Boolean(useKeyTarget)}
         onClose={() => setUseKeyTarget(null)}

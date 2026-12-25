@@ -3,12 +3,13 @@ import { ccSwitchImportUrl, claudeSettingsJson, codexConfigToml, magpieImportUrl
 import { BookOpen, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { UserApiKeyItem } from '../lib/types';
+import { preferredCodexModel, useCodexModels } from '../lib/useCodexModels';
+import { CodexModelSelect } from './CodexModelSelect';
 import { Dialog } from './ui/Dialog';
 import { FormInput } from './ui/FormField';
 
 interface UseKeyModalProps {
   keyItem: UserApiKeyItem | null;
-  codexModel?: string;
   codexBaseUrl: string;
   open: boolean;
   onClose: () => void;
@@ -16,15 +17,17 @@ interface UseKeyModalProps {
 
 type ClientTab = 'claude' | 'codex' | 'gemini' | 'openai' | 'import';
 
-export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }: UseKeyModalProps) {
+export function UseKeyModal({ keyItem, codexBaseUrl, open, onClose }: UseKeyModalProps) {
   const [tab, setTab] = useState<ClientTab>('claude');
   const [manualKey, setManualKey] = useState('');
   const [copiedId, setCopiedId] = useState('');
+  const [selectedCodexModel, setSelectedCodexModel] = useState('');
 
   useEffect(() => {
     if (open) {
-      setManualKey(keyItem?.raw_key || '');
+      setManualKey('');
       setCopiedId('');
+      setSelectedCodexModel('');
     }
   }, [open, keyItem]);
 
@@ -33,8 +36,11 @@ export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }
     return window.location.origin;
   }, []);
 
-  const effectiveKey =
-    manualKey.trim() || keyItem?.raw_key || `${keyItem?.key_prefix || 'sk-refract'}...<替换为完整密钥>`;
+  const rawKey = keyItem?.raw_key || manualKey.trim();
+  const effectiveKey = rawKey || `${keyItem?.key_prefix || 'sk-refract'}...<替换为完整密钥>`;
+  const codexKey = open && (tab === 'codex' || tab === 'import') && /^[\w.~/+=-]{8,}$/.test(rawKey) ? rawKey : '';
+  const codex = useCodexModels(codexKey);
+  const codexModel = codex.models.includes(selectedCodexModel) ? selectedCodexModel : preferredCodexModel(codex.models);
 
   const copyText = async (id: string, value: string) => {
     if (!await copyTextToClipboard(value)) return;
@@ -43,8 +49,12 @@ export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }
   };
 
   const providerName = `Refract-${keyItem?.group_slug || 'default'}`;
-  const buildCcSwitchUrl = (app: ImportTarget) => ccSwitchImportUrl(app, origin, providerName, effectiveKey, { codexBaseUrl });
+  const buildCcSwitchUrl = (app: ImportTarget) => ccSwitchImportUrl(app, origin, providerName, effectiveKey,
+    { codexBaseUrl, model: app === 'codex' ? codexModel : undefined });
   const buildMagpieUrl = () => magpieImportUrl(origin, providerName, effectiveKey);
+  const codexPicker = <CodexModelSelect {...codex} model={codexModel ?? ''} onChange={setSelectedCodexModel}
+    hasKey={Boolean(codexKey)} copied={copiedId === 'codex-models'}
+    onCopy={() => void copyText('codex-models', codex.models.join('\n'))} />;
 
   const geminiEnvSnippet = `# macOS / Linux\nexport GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\nexport GEMINI_API_KEY="${effectiveKey}"\n\n# Windows PowerShell\n$env:GOOGLE_GEMINI_BASE_URL="${origin}/v1beta"\n$env:GEMINI_API_KEY="${effectiveKey}"`;
 
@@ -206,6 +216,7 @@ export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }
                 '将配置合并到 ~/.codex/config.toml（Windows 为 %USERPROFILE%\\.codex\\config.toml）。已有同名设置时，请更新对应条目。',
                 '密钥直接写在此配置的 Refract 提供方中。保存后运行 codex，可通过 /model 切换发现的模型。',
               ])}
+              {codexPicker}
               {renderCopyBlock('codex-toml', '~/.codex/config.toml', codexConfigToml(codexBaseUrl, codexModel, { bearerToken: effectiveKey }))}
             </div>
           )}
@@ -246,9 +257,13 @@ export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }
                   <Sparkles className="h-4 w-4 text-emerald-500" />
                   <span>CC-Switch 一键导入</span>
                 </div>
+                <div className="mb-3 space-y-1.5">
+                  {codexPicker}
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">导入 Codex 时会填入模型目录地址，列表随密钥的分组和模型权限更新。</p>
+                </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   {(['claude', 'codex', 'gemini'] as const).map((app) => {
-                    const url = buildCcSwitchUrl(app);
+                    const url = app === 'codex' && !codexModel ? undefined : buildCcSwitchUrl(app);
                     const labelMap = {
                       claude: '导入到 Claude',
                       codex: '导入到 Codex',
@@ -261,15 +276,17 @@ export function UseKeyModal({ keyItem, codexModel, codexBaseUrl, open, onClose }
                       >
                         <a
                           href={url}
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                          aria-disabled={!url}
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 hover:underline aria-disabled:opacity-50 dark:text-emerald-400"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           <span>{labelMap[app]}</span>
                         </a>
                         <button
                           type="button"
-                          onClick={() => copyText(`cc-${app}`, url)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2 text-[11px] text-neutral-600 hover:bg-neutral-100 dark:border-white/10 dark:bg-white/6 dark:text-neutral-300"
+                          disabled={!url}
+                          onClick={() => { if (url) void copyText(`cc-${app}`, url); }}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2 text-[11px] text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-white/10 dark:bg-white/6 dark:text-neutral-300"
                         >
                           {copiedId === `cc-${app}` ? (
                             <Check className="h-3 w-3 text-emerald-500" />
