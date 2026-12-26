@@ -5,6 +5,7 @@ pub mod gemini;
 pub mod image;
 pub mod openai_chat;
 pub mod openai_responses;
+pub use common::fold_instruction_turns;
 pub mod registry;
 pub mod schema;
 pub mod sse;

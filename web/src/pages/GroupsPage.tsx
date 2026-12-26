@@ -1256,7 +1256,7 @@ export function GroupsPage({
               <div>
                 <div className="font-semibold text-neutral-800 dark:text-neutral-100">分组系统提示词 (System Prompt)</div>
                 <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  开启后将向命中该分组的上游对话请求自动前置注入系统指令
+                  自动追加到调用方的系统提示之后。Responses 续接已保存的对话时会跳过本次追加。
                 </div>
               </div>
               <Switch size="sm" checked={gSysPromptEnabled} onChange={setGSysPromptEnabled} />

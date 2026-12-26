@@ -652,12 +652,9 @@ impl UpstreamDriver {
         let (outbound_body, warnings) = match call.execution_path {
             ExecutionPath::FastPath => (call.raw_body, Vec::new()),
             ExecutionPath::IrPath => {
-                validate_converted_request(&call.raw_body, call.ingress, call.upstream)?;
-                let in_codec = inbound_codec(call.ingress)?;
-                let out_codec = outbound_codec(call.upstream)?;
-                let mut ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
-                ir.stream = false;
-                let enc = out_codec.encode_request(&ir, &account.capabilities)?;
+                let enc = encode_transcoded_request(
+                    account, call.ingress, call.upstream, &call.raw_body, decode_ctx, false,
+                )?;
                 for (key, value) in enc.extra_headers {
                     if !extra_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(&key)) {
                         extra_headers.push((key, value));
@@ -825,12 +822,9 @@ impl UpstreamDriver {
                 (body, Vec::new(), Vec::new())
             }
             ExecutionPath::IrPath => {
-                validate_converted_request(&call.raw_body, call.ingress, call.upstream)?;
-                let in_codec = inbound_codec(call.ingress)?;
-                let out_codec = outbound_codec(call.upstream)?;
-                let mut ir = in_codec.decode_request(&call.raw_body, decode_ctx)?;
-                ir.stream = true;
-                let enc = out_codec.encode_request(&ir, &account.capabilities)?;
+                let enc = encode_transcoded_request(
+                    account, call.ingress, call.upstream, &call.raw_body, decode_ctx, true,
+                )?;
                 (enc.body, enc.warnings, enc.extra_headers)
             }
         };
@@ -1397,6 +1391,28 @@ fn request_chat_stream_usage(body: Bytes) -> Bytes {
     serde_json::to_vec(&payload).map(Bytes::from).unwrap_or(body)
 }
 
+fn encode_transcoded_request(
+    account: &UpstreamAccountRuntime,
+    ingress: Protocol,
+    upstream: Protocol,
+    raw: &Bytes,
+    decode_ctx: &DecodeContext,
+    stream: bool,
+) -> Result<refract_codec::EncodedRequest, CanonicalError> {
+    validate_converted_request(raw, ingress, upstream)?;
+    let mut request = inbound_codec(ingress)?.decode_request(raw, decode_ctx)?;
+    request.stream = stream;
+    let request = if upstream == Protocol::OpenAiResponses
+        && ingress != Protocol::OpenAiResponses
+        && !is_codex_backend_url(&account.endpoint.resolve_url(upstream, Some(&request.model), stream))
+    {
+        refract_codec::fold_instruction_turns(&request)
+    } else {
+        std::borrow::Cow::Borrowed(&request)
+    };
+    outbound_codec(upstream)?.encode_request(&request, &account.capabilities)
+}
+
 fn prepare_responses_body(
     url: &str,
     ingress: Protocol,
@@ -1414,17 +1430,23 @@ fn prepare_responses_body(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let body = if is_codex && upstream_protocol == Protocol::OpenAiResponses {
+    let body = if upstream_protocol == Protocol::OpenAiResponses {
         if let Some(mut val) = parsed_body
             && let Some(obj) = val.as_object_mut()
         {
-            let mut changed = crate::apply_codex_instructions(obj, ingress);
-            if !is_compact {
+            let mut changed = if is_codex {
+                crate::apply_codex_instructions(obj)
+            } else if ingress != Protocol::OpenAiResponses {
+                crate::codex_instructions::move_responses_instructions(obj)
+            } else {
+                false
+            };
+            if is_codex && !is_compact {
                 changed |= normalize_responses_tool_messages(obj);
-            }
-            if !is_compact && !obj.contains_key("store") {
-                obj.insert("store".to_string(), Value::Bool(false));
-                changed = true;
+                if !obj.contains_key("store") {
+                    obj.insert("store".to_string(), Value::Bool(false));
+                    changed = true;
+                }
             }
             if changed {
                 serde_json::to_vec(&val).map(Bytes::from).unwrap_or(body)
@@ -1974,7 +1996,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_chat_conversion_keeps_caller_instructions_and_leaves_samples_empty() {
+    fn codex_chat_conversion_keeps_caller_and_base_instructions_separate() {
         let codec = inbound_codec(Protocol::OpenAiChat).unwrap();
         let responses = outbound_codec(Protocol::OpenAiResponses).unwrap();
         for with_system in [false, true] {
@@ -2003,14 +2025,36 @@ mod tests {
                 encoded.body,
             );
             let body: Value = serde_json::from_slice(&body).unwrap();
+            assert!(body.get("instructions").is_none());
+            assert_eq!(body["input"][0]["role"], "developer");
             if with_system {
-                assert_eq!(body["instructions"], "Use JSON.\n\nKeep it short.");
-                assert_eq!(body["input"][0]["role"], "developer");
+                assert_eq!(body["input"][1]["role"], "developer");
+                assert_eq!(body["input"][1]["content"][0]["text"], "Use JSON.\n\nKeep it short.");
+                assert_eq!(body["input"][2]["role"], "user");
             } else {
-                assert_eq!(body["instructions"], "");
-                assert_eq!(body["input"][0]["role"], "user");
+                assert_eq!(body["input"][1]["role"], "user");
             }
         }
+    }
+
+    #[test]
+    fn ordinary_responses_moves_instructions_only_when_rebuilding_the_request() {
+        let raw = Bytes::from(serde_json::json!({
+            "model":"gpt-6.3-astra","instructions":"Caller guidance",
+            "input":[{"role":"user","content":"example"}],
+        }).to_string());
+        let url = "https://api.example.test/v1/responses";
+        let (native, _) = prepare_responses_body(
+            url, Protocol::OpenAiResponses, Protocol::OpenAiResponses, raw.clone(),
+        );
+        assert_eq!(native, raw);
+        let (translated, _) = prepare_responses_body(
+            url, Protocol::OpenAiChat, Protocol::OpenAiResponses, raw,
+        );
+        let translated: Value = serde_json::from_slice(&translated).unwrap();
+        assert!(translated.get("instructions").is_none());
+        assert_eq!(translated["input"][0], refract_codec::openai_responses::developer_message("Caller guidance"));
+        assert_eq!(translated["input"][1]["role"], "user");
     }
 
     #[test]

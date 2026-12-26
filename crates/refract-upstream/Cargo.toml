@@ -22,4 +22,4 @@ tokio.workspace = true
 tokio-tungstenite = "0.29"
 tracing.workspace = true
 zstd.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }

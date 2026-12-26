@@ -882,52 +882,80 @@ fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
     };
     match ingress {
         Protocol::OpenAiChat => {
-            if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
-                msgs.insert(0, json!({ "role": "system", "content": prompt }));
+            let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
+                return raw.clone();
+            };
+            let leading = messages.iter().take_while(|item| is_system_instruction(item)).count();
+            if leading == 0 {
+                messages.insert(0, json!({ "role": "system", "content": prompt }));
+            } else if let Some(content) = messages[leading - 1].get_mut("content") {
+                match content {
+                    Value::Array(parts) => parts.push(json!({ "type": "text", "text": format!("\n\n{prompt}") })),
+                    Value::String(text) => append_system_paragraph(text, prompt),
+                    Value::Null => *content = json!(prompt),
+                    _ => return raw.clone(),
+                }
             } else {
-                obj.insert(
-                    "messages".to_string(),
-                    json!([{ "role": "system", "content": prompt }]),
-                );
+                return raw.clone();
             }
         }
         Protocol::OpenAiResponses => {
-            let next = match obj.get("instructions").and_then(Value::as_str) {
-                Some(existing) if !existing.trim().is_empty() => format!("{prompt}\n\n{existing}"),
-                _ => prompt.to_string(),
-            };
-            obj.insert("instructions".to_string(), Value::String(next));
+            if obj.get("previous_response_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) {
+                return raw.clone();
+            }
+            let instruction = refract_codec::openai_responses::developer_message(prompt);
+            match obj.get_mut("input") {
+                Some(Value::Array(items)) => {
+                    let leading = items.iter().take_while(|item| {
+                        is_system_instruction(item)
+                            && item.get("type").is_none_or(|kind| kind == "message")
+                    }).count();
+                    items.insert(leading, instruction);
+                }
+                Some(input @ Value::String(_)) => {
+                    *input = json!([instruction, {"role": "user", "content": input.as_str()}]);
+                }
+                _ => return raw.clone(),
+            }
         }
         Protocol::AnthropicMessages => match obj.get_mut("system") {
-            Some(Value::String(existing)) => {
-                *existing = if existing.trim().is_empty() {
-                    prompt.to_string()
-                } else {
-                    format!("{prompt}\n\n{existing}")
-                };
+            Some(Value::String(existing)) => append_system_paragraph(existing, prompt),
+            Some(Value::Array(parts)) if !parts.is_empty() => {
+                parts.push(json!({ "type": "text", "text": format!("\n\n{prompt}") }));
             }
-            Some(Value::Array(arr)) => {
-                arr.insert(0, json!({ "type": "text", "text": prompt }));
-            }
-            _ => {
+            None | Some(Value::Null | Value::Array(_)) => {
                 obj.insert("system".to_string(), Value::String(prompt.to_string()));
             }
+            _ => return raw.clone(),
         },
         Protocol::GeminiGenAi => {
-            if let Some(sys) = obj.get_mut("systemInstruction").and_then(Value::as_object_mut)
-                && let Some(Value::Array(parts)) = sys.get_mut("parts")
-            {
-                parts.insert(0, json!({ "text": prompt }));
+            let names = ["systemInstruction", "system_instruction"];
+            let key = names.into_iter().find(|key| obj.get(*key).is_some_and(|value| !value.is_null()));
+            if let Some(key) = key {
+                let Some(parts) = obj.get_mut(key).and_then(|value| value.get_mut("parts")).and_then(Value::as_array_mut) else {
+                    return raw.clone();
+                };
+                let text = if parts.is_empty() { prompt.to_owned() } else { format!("\n\n{prompt}") };
+                parts.push(json!({ "text": text }));
             } else {
-                obj.insert(
-                    "systemInstruction".to_string(),
-                    json!({ "parts": [{ "text": prompt }] }),
-                );
+                let key = names.into_iter().find(|key| obj.contains_key(*key)).unwrap_or(names[0]);
+                obj.insert(key.to_owned(), json!({ "parts": [{ "text": prompt }] }));
             }
         }
-        _ => {}
+        _ => return raw.clone(),
     }
     serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
+}
+
+fn is_system_instruction(item: &Value) -> bool {
+    matches!(item.get("role").and_then(Value::as_str), Some("system" | "developer"))
+}
+
+fn append_system_paragraph(text: &mut String, prompt: &str) {
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(prompt);
 }
 
 /// Detects `compaction_trigger` items inside Responses `input[]`, deduplicates them,
@@ -6069,6 +6097,43 @@ pub fn flatten_usage_preview(usage: &NormalizedUsage) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_system_prompt_stays_after_the_callers_prefix() {
+        let inject = |protocol, body: Value| {
+            serde_json::from_slice::<Value>(&inject_system_prompt(
+                &Bytes::from(body.to_string()), protocol, "Group note",
+            )).unwrap()
+        };
+        let chat = inject(Protocol::OpenAiChat, json!({"messages": [
+            {"role":"system","content":"Identity"}, {"role":"developer","content":"Guide"},
+            {"role":"user","content":"Question"}, {"role":"system","content":"Late note"},
+        ]}));
+        assert_eq!(chat["messages"][0]["content"], "Identity");
+        assert_eq!(chat["messages"][1]["content"], "Guide\n\nGroup note");
+        assert_eq!(chat["messages"][3]["content"], "Late note");
+        let responses = inject(Protocol::OpenAiResponses, json!({
+            "instructions":"Base","input":[{"role":"developer","content":"Guide"},{"role":"user","content":"Question"}],
+        }));
+        assert_eq!(responses["instructions"], "Base");
+        assert_eq!(responses["input"][0]["content"], "Guide");
+        assert_eq!(responses["input"][1], refract_codec::openai_responses::developer_message("Group note"));
+        assert_eq!(responses["input"][2]["role"], "user");
+        let string_input = inject(Protocol::OpenAiResponses, json!({"input":"Question"}));
+        assert_eq!(string_input["input"][1], json!({"role":"user","content":"Question"}));
+        let continuation = Bytes::from_static(br#"{"previous_response_id":"resp_1","input":"Question"}"#);
+        assert_eq!(inject_system_prompt(&continuation, Protocol::OpenAiResponses, "Group note"), continuation);
+
+        let anthropic = inject(Protocol::AnthropicMessages, json!({"system":[
+            {"type":"text","text":"Identity","cache_control":{"type":"ephemeral"}},
+        ]}));
+        assert_eq!(anthropic["system"][0]["text"], "Identity");
+        assert_eq!(anthropic["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(anthropic["system"][1]["text"], "\n\nGroup note");
+        let gemini = inject(Protocol::GeminiGenAi, json!({"system_instruction":{"parts":[{"text":"Identity"}]}}));
+        assert_eq!(gemini["system_instruction"]["parts"], json!([{"text":"Identity"},{"text":"\n\nGroup note"}]));
+        assert!(gemini.get("systemInstruction").is_none());
+    }
 
     #[test]
     fn standalone_web_tools_use_the_final_unit_price() {

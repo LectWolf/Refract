@@ -1,4 +1,4 @@
-use refract_ir::Protocol;
+use refract_codec::openai_responses::developer_message;
 use serde_json::{Map, Value, json};
 
 const GPT_5_5: &str = include_str!("codex_prompts/gpt-5.5.txt");
@@ -88,181 +88,301 @@ fn matches_model_alias(model: &str, base: &str) -> bool {
         })
 }
 
-/// Apply the Codex Responses instruction policy according to the original API protocol.
-pub fn apply_codex_instructions(body: &mut Map<String, Value>, ingress: Protocol) -> bool {
-    let native_responses = ingress == Protocol::OpenAiResponses;
-    let instructions = body.get("instructions").and_then(Value::as_str);
-    let mut changed = false;
-    if native_responses && instructions.is_none_or(|text| text.trim().is_empty()) {
-        let model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let instructions = default_instructions(model);
-        body.insert("instructions".into(), Value::String(instructions.into()));
-        changed = true;
-    }
-
-    // Direct Responses callers can supply system messages in addition to top-level instructions.
-    // Codex expects that text in instructions and JSON object mode also needs it in the input.
-    let json_object = body
-        .get("text")
-        .and_then(|text| text.pointer("/format/type"))
-        .and_then(Value::as_str)
-        .is_some_and(|format| format.trim().eq_ignore_ascii_case("json_object"));
-    // The Chat codec has already put its system messages in instructions.
-    let chat_json_instructions = (ingress == Protocol::OpenAiChat && json_object)
-        .then(|| body["instructions"].as_str())
-        .flatten()
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned);
-    let mut system = Vec::new();
-    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-        input.retain_mut(|item| {
-            if item.get("role").and_then(Value::as_str) != Some("system") {
-                return true;
-            }
-            changed = true;
-            let content = &item["content"];
-            let (text, lossless) = match content {
-                Value::String(text) => (text.trim().to_owned(), true),
-                Value::Array(parts) => {
-                    let mut lossless = true;
-                    let mut text = String::new();
-                    for part in parts {
-                        match (part["type"].as_str(), part["text"].as_str()) {
-                            (Some("input_text" | "output_text" | "text"), Some(value)) => {
-                                text.push_str(value);
-                            }
-                            _ => lossless = false,
-                        }
-                    }
-                    (text.trim().to_owned(), lossless)
-                }
-                _ => (String::new(), false),
-            };
-            if !text.is_empty() {
-                system.push(text);
-            }
-            if lossless && !json_object {
-                return false;
-            }
-            item["role"] = Value::String("developer".into());
-            true
-        });
-        if let Some(text) = chat_json_instructions {
-            input.insert(
-                0,
-                json!({
-                    "role": "developer",
-                    "content": [{"type": "input_text", "text": text}],
-                }),
-            );
+/// Prepare Codex-account instructions while leaving input messages in their turn.
+pub fn apply_codex_instructions(body: &mut Map<String, Value>) -> bool {
+    let mut changed = body.get("input").is_none_or(|value| !value.is_array());
+    let Some(mut input) = take_input(body) else {
+        return false;
+    };
+    for item in &mut input {
+        if item.get("role").is_some_and(|role| role == "system")
+            && item.get("type").is_none_or(|kind| kind == "message")
+        {
+            item["role"] = json!("developer");
             changed = true;
         }
-    }
-    let instructions = body.get("instructions").and_then(Value::as_str);
-    if !system.is_empty() {
-        if let Some(text) = instructions.filter(|text| !text.trim().is_empty()) {
-            system.push(text.to_owned());
-        }
-        body.insert("instructions".into(), Value::String(system.join("\n\n")));
-    } else if instructions.is_none() {
-        body.insert("instructions".into(), Value::String(String::new()));
-        changed = true;
     }
 
     let model = body
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let caller = body
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned);
+    let codex_client = body
+        .get("client_metadata")
+        .and_then(|metadata| metadata.get("x-codex-installation-id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let continuation = body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let lite = caller.is_none()
+        && (body
+            .get("reasoning")
+            .and_then(|r| r.get("context"))
+            .is_some_and(|c| c == "all_turns")
+            || input.iter().any(|item| {
+                item.get("type")
+                    .is_some_and(|kind| kind == "additional_tools")
+            }));
+    let baseline = default_instructions(model);
+    let mut prompt = None;
+    if let Some(caller) = caller {
+        if codex_client || first_line(&caller) == first_line(baseline) || continuation {
+            prompt = Some(caller);
+        } else {
+            input.insert(0, developer_message(&caller));
+            changed = true;
+            prompt = Some(baseline.to_owned());
+        }
+    } else if !continuation && !lite && !has_codex_prompt(body, &input, baseline, codex_client) {
+        prompt = Some(baseline.to_owned());
+    }
+
+    if !continuation && is_spark(model) {
+        append_spark_limit(prompt.get_or_insert_with(String::new));
+    }
+
+    if let Some(prompt) = prompt {
+        if instructions_after_input(model) {
+            input.insert(0, developer_message(&prompt));
+            body.remove("instructions");
+            changed = true;
+        } else if body.get("instructions").and_then(Value::as_str) != Some(&prompt) {
+            body.insert("instructions".into(), json!(prompt));
+            changed = true;
+        }
+    }
+    body.insert("input".into(), Value::Array(input));
+    changed
+}
+
+/// GPT-6.2 and later can cache instructions as the first developer input item.
+pub(crate) fn move_responses_instructions(body: &mut Map<String, Value>) -> bool {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !instructions_after_input(model) {
+        return false;
+    }
+    let Some(text) = body
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    let Some(mut input) = take_input(body) else {
+        return false;
+    };
+    input.insert(0, developer_message(&text));
+    body.remove("instructions");
+    body.insert("input".into(), Value::Array(input));
+    true
+}
+
+fn take_input(body: &mut Map<String, Value>) -> Option<Vec<Value>> {
+    match body.remove("input") {
+        Some(Value::Array(items)) => Some(items),
+        Some(Value::String(text)) => Some(vec![json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+        })]),
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(input) => {
+            body.insert("input".into(), input);
+            None
+        }
+    }
+}
+
+fn instructions_after_input(model: &str) -> bool {
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some(version) = model
+        .strip_prefix("gpt-")
+        .and_then(|suffix| suffix.split('-').next())
+    else {
+        return false;
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    matches!(
+        (major.parse::<u32>(), minor.parse::<u32>()),
+        (Ok(7..), Ok(_)) | (Ok(6), Ok(2..))
+    )
+}
+
+fn first_line(text: &str) -> &str {
+    text.trim().split('\n').next().unwrap_or_default()
+}
+
+fn has_codex_prompt(
+    body: &Map<String, Value>,
+    input: &[Value],
+    baseline: &str,
+    codex_client: bool,
+) -> bool {
+    let thread_namespace = body
+        .get("client_metadata")
+        .and_then(|meta| meta.get("thread_id"))
+        .and_then(Value::as_str)
+        .filter(|thread| !thread.is_empty())
+        .map(|thread| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, thread.as_bytes()));
+    input
+        .iter()
+        .filter(|item| {
+            item.get("type")
+                .is_none_or(|kind| kind != "additional_tools")
+        })
+        .take_while(|item| item.get("role").is_some_and(|role| role == "developer"))
+        .any(|item| {
+            let content = &item["content"];
+            let text = content.as_str().or_else(|| {
+                let parts = content.as_array()?;
+                let [part] = parts.as_slice() else {
+                    return None;
+                };
+                part["text"].as_str()
+            });
+            let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+                return false;
+            };
+            if first_line(text) == first_line(baseline) {
+                return true;
+            }
+            codex_client
+                && (item
+                    .pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|kinds| {
+                        kinds.iter().any(|kind| kind == "model.base_instructions")
+                    })
+                    || thread_namespace.is_some_and(|namespace| {
+                        let id = uuid::Uuid::new_v5(&namespace, text.as_bytes());
+                        item["id"]
+                            .as_str()
+                            .is_some_and(|actual| actual == format!("msg_{id}"))
+                    }))
+        })
+}
+
+fn is_spark(model: &str) -> bool {
     let model = model
         .rsplit('/')
         .next()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if matches_model_alias(&model, "gpt-5.3-codex-spark") {
-        let instructions = body["instructions"].as_str().unwrap_or_default();
-        if !instructions.contains(SPARK_IMAGE_LIMIT) {
-            let instructions = if instructions.trim().is_empty() {
-                SPARK_IMAGE_LIMIT.to_owned()
-            } else {
-                format!("{}\n\n{SPARK_IMAGE_LIMIT}", instructions.trim_end())
-            };
-            body.insert("instructions".into(), Value::String(instructions));
-            changed = true;
+    matches_model_alias(&model, "gpt-5.3-codex-spark")
+}
+
+fn append_spark_limit(prompt: &mut String) {
+    if !prompt.contains(SPARK_IMAGE_LIMIT) {
+        prompt.truncate(prompt.trim_end().len());
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
         }
+        prompt.push_str(SPARK_IMAGE_LIMIT);
     }
-    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn native_responses_fills_empty_instructions_with_mapped_model_template() {
-        let template = include_str!("codex_prompts/gpt-6.2-sol.txt").trim();
-        for instructions in [Value::Null, json!(""), json!(" \n"), json!(false)] {
+    fn newer_models_put_base_instructions_before_the_conversation() {
+        for model in ["gpt-6.2-sol", "openai/gpt-6.3-astra", "gpt-7"] {
             let mut body = json!({
-                "model": "openai/GPT-6.2_SOL-high",
-                "instructions": instructions,
-                "input": [{"role": "user", "content": "sample"}],
+                "model": model, "instructions": "",
+                "input": [{"role":"user","content":"example"}],
             });
-            assert!(apply_codex_instructions(
-                body.as_object_mut().unwrap(),
-                Protocol::OpenAiResponses
-            ));
-            assert_eq!(body["instructions"], template);
-            assert_eq!(body["input"][0]["role"], "user");
+            assert!(apply_codex_instructions(body.as_object_mut().unwrap()));
+            assert!(body.get("instructions").is_none());
+            assert_eq!(
+                body["input"][0],
+                developer_message(default_instructions(model))
+            );
+            assert_eq!(body["input"][1]["role"], "user");
         }
-        assert_eq!(default_instructions("unknown"), GPT_5_5.trim());
-        assert_eq!(
-            default_instructions("gpt-6.3-astra-2026-12-10"),
-            include_str!("codex_prompts/gpt-6.3-astra.txt").trim(),
-        );
+        let mut older = json!({"model": "gpt-5.5", "input": "example"});
+        assert!(apply_codex_instructions(older.as_object_mut().unwrap()));
+        assert_eq!(older["instructions"], default_instructions("gpt-5.5"));
+        assert_eq!(older["input"][0]["role"], "user");
     }
 
     #[test]
-    fn compatibility_requests_get_empty_instructions_and_keep_supplied_text() {
-        for ingress in [Protocol::OpenAiChat, Protocol::AnthropicMessages] {
-            let mut body = json!({"model": "gpt-6.2-sol"});
-            assert!(apply_codex_instructions(
-                body.as_object_mut().unwrap(),
-                ingress
-            ));
-            assert_eq!(body["instructions"], "");
-            body["instructions"] = json!("Caller guidance");
-            assert!(!apply_codex_instructions(
-                body.as_object_mut().unwrap(),
-                ingress
-            ));
-            assert_eq!(body["instructions"], "Caller guidance");
-        }
-    }
-
-    #[test]
-    fn responses_preserves_explicit_instructions_and_promotes_system_text() {
+    fn caller_and_turn_instructions_keep_their_own_positions() {
         let mut body = json!({
             "model": "gpt-6.2-sol", "instructions": "Caller guidance",
-            "input": [
-                {"role": "system", "content": "Use JSON"},
-                {"role": "user", "content": "sample"},
-            ],
+            "input": [{"role":"user","content":"request"},{"role":"assistant","content":"reply"},
+                      {"role":"system","content":"Update for this turn"}],
         });
-        let mut json_body = body.clone();
-        json_body["text"] = json!({"format": {"type": "json_object"}});
-        apply_codex_instructions(body.as_object_mut().unwrap(), Protocol::OpenAiResponses);
-        assert_eq!(body["instructions"], "Use JSON\n\nCaller guidance");
+        apply_codex_instructions(body.as_object_mut().unwrap());
+        assert!(body.get("instructions").is_none());
         assert_eq!(
-            body["input"],
-            json!([{"role": "user", "content": "sample"}])
+            body["input"][0],
+            developer_message(default_instructions("gpt-6.2-sol"))
         );
-        apply_codex_instructions(
-            json_body.as_object_mut().unwrap(),
-            Protocol::OpenAiResponses,
+        assert_eq!(body["input"][1], developer_message("Caller guidance"));
+        assert_eq!(
+            body["input"][4],
+            json!({"role":"developer","content":"Update for this turn"})
         );
-        assert_eq!(json_body["instructions"], body["instructions"]);
-        assert_eq!(json_body["input"][0]["role"], "developer");
+
+        let mut native = json!({
+            "model":"gpt-6.2-sol","instructions":"Original Codex guidance",
+            "client_metadata":{"x-codex-installation-id":"test"},
+            "input":[{"role":"user","content":"sample"}],
+        });
+        apply_codex_instructions(native.as_object_mut().unwrap());
+        assert_eq!(native["input"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            native["input"][0],
+            developer_message("Original Codex guidance")
+        );
     }
+
+    #[test]
+    fn skips_existing_codex_prefix_lite_and_stored_continuations() {
+        let mut prefixed = json!({
+            "model":"gpt-6.3-astra",
+            "input":[developer_message(default_instructions("gpt-6.3-astra")), {"role":"user","content":"example"}],
+        });
+        let orig = prefixed.clone();
+        assert!(!apply_codex_instructions(prefixed.as_object_mut().unwrap()));
+        assert_eq!(prefixed, orig);
+
+        let mut marked = json!({
+            "model":"gpt-6.3-astra", "client_metadata":{"x-codex-installation-id":"test"},
+            "input":[{"role":"developer","content":"Custom base","internal_chat_message_metadata_passthrough":{
+                "content_item_kinds":["model.base_instructions"]
+            }},{"role":"user","content":"example"}],
+        });
+        assert!(!apply_codex_instructions(marked.as_object_mut().unwrap()));
+
+        let mut lite = json!({
+            "model":"gpt-6.3-astra",
+            "input":[{"type":"additional_tools"},{"role":"developer","content":"Custom base"}],
+        });
+        assert!(!apply_codex_instructions(lite.as_object_mut().unwrap()));
+
+        let mut continuation = json!({
+            "model":"gpt-6.3-astra","previous_response_id":"resp_example",
+            "input":[{"role":"user","content":"example"}],
+        });
+        assert!(!apply_codex_instructions(
+            continuation.as_object_mut().unwrap()
+        ));
+    }
+
 }

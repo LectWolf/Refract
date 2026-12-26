@@ -258,6 +258,8 @@ impl OutboundCodec for GeminiCodec {
         req: &CanonicalRequest,
         _caps: &CapabilityFlags,
     ) -> Result<EncodedRequest, CanonicalError> {
+        let request = crate::fold_instruction_turns(req);
+        let req = request.as_ref();
         let mut warnings = Vec::new();
         let mut root = Map::new();
 
@@ -287,7 +289,7 @@ impl OutboundCodec for GeminiCodec {
         let mut contents: Vec<(String, Vec<Value>)> = Vec::new();
         for msg in &req.messages {
             let wire_role = match msg.role {
-                Role::User | Role::Tool => "user",
+                Role::User | Role::Tool | Role::System | Role::Developer => "user",
                 Role::Assistant => "model",
             };
             let parts = encode_gemini_message_parts(

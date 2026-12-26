@@ -57,6 +57,7 @@ impl InboundCodec for OpenAiChatCodec {
 
         let mut system = Vec::new();
         let mut messages = Vec::with_capacity(raw_messages.len());
+        let mut seen_reply = false;
 
         for msg_val in raw_messages {
             let msg_obj = msg_val.as_object().ok_or_else(|| {
@@ -69,7 +70,18 @@ impl InboundCodec for OpenAiChatCodec {
 
             match role_str {
                 "system" | "developer" => {
-                    extract_system_blocks(msg_obj.get("content"), &mut system)?;
+                    if seen_reply {
+                        let mut blocks = Vec::new();
+                        extract_system_blocks(msg_obj.get("content"), &mut blocks)?;
+                        messages.push(Message {
+                            role: if role_str == "system" { Role::System } else { Role::Developer },
+                            parts: blocks.into_iter().map(|block| ContentPart::Text {
+                                text: block.text, cache_hint: block.cache_hint,
+                            }).collect(),
+                        });
+                    } else {
+                        extract_system_blocks(msg_obj.get("content"), &mut system)?;
+                    }
                 }
                 "user" => {
                     let parts = parse_user_content(msg_obj.get("content"))?;
@@ -79,6 +91,7 @@ impl InboundCodec for OpenAiChatCodec {
                     });
                 }
                 "assistant" => {
+                    seen_reply = true;
                     let mut parts = Vec::new();
                     let reasoning_str = msg_obj
                         .get("reasoning_content")
@@ -142,6 +155,7 @@ impl InboundCodec for OpenAiChatCodec {
                     });
                 }
                 "tool" => {
+                    seen_reply = true;
                     let tool_call_id = msg_obj
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -302,6 +316,8 @@ impl OutboundCodec for OpenAiChatCodec {
         req: &CanonicalRequest,
         caps: &CapabilityFlags,
     ) -> Result<EncodedRequest, CanonicalError> {
+        let request = crate::fold_instruction_turns(req);
+        let req = request.as_ref();
         let mut warnings = Vec::new();
         let mut wire_messages = Vec::new();
 
@@ -320,7 +336,7 @@ impl OutboundCodec for OpenAiChatCodec {
 
         for msg in &req.messages {
             match msg.role {
-                Role::User => {
+                Role::User | Role::System | Role::Developer => {
                     let content = encode_user_parts(&msg.parts)?;
                     wire_messages.push(json!({
                         "role": "user",
@@ -1269,6 +1285,7 @@ fn extract_system_blocks(
                 }
             }
         }
+        Value::Null => {}
         _ => {
             return Err(CanonicalError::bad_request(
                 "system message content must be string or array",
@@ -1713,6 +1730,25 @@ fn stop_reason_to_chat_str(r: StopReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converted_responses_keeps_later_developer_guidance_after_the_reply() {
+        let incoming = json!({
+            "model":"example","instructions":"Base","input":[
+                {"role":"developer","content":"Early note"},
+                {"role":"user","content":"Question"},{"role":"assistant","content":"Answer"},
+                {"role":"developer","content":"Late note"},{"role":"user","content":"Follow-up"},
+            ],
+        });
+        let request = crate::openai_responses::OpenAiResponsesCodec
+            .decode_request(&serde_json::to_vec(&incoming).unwrap(), &DecodeContext::default()).unwrap();
+        let encoded = OpenAiChatCodec.encode_request(&request, &CapabilityFlags::default()).unwrap();
+        let output: Value = serde_json::from_slice(&encoded.body).unwrap();
+        assert_eq!(output["messages"][0], json!({"role":"system","content":"Base\n\nEarly note"}));
+        assert_eq!(output["messages"][2]["role"], "assistant");
+        assert_eq!(output["messages"][3], json!({"role":"user","content":"<system-reminder>\nLate note\n</system-reminder>"}));
+        assert_eq!(output["messages"][4]["content"], "Follow-up");
+    }
 
     #[test]
     fn decode_response_merges_multi_choice_text_and_tool_calls() {

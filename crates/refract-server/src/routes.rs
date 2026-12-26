@@ -12146,8 +12146,7 @@ async fn test_account_connection_inner(
     }
 
     let sample_system = req.system_prompt.as_deref().filter(|_| req.model_sample);
-    let mut test_prompt = AccountTestPrompt::new(prompt_text, sample_system);
-    test_prompt.chat_compat = mode == "chat";
+    let test_prompt = AccountTestPrompt::new(prompt_text, sample_system);
     if req.model_sample && req.stream_sample {
         let (_, builder) = account_test_request(
             &client, &runtime, &auth_headers, proto, &effective_model,
@@ -12405,7 +12404,6 @@ enum AccountTestKind {
 struct AccountTestPrompt<'a> {
     text: &'a str,
     system: Option<&'a str>,
-    chat_compat: bool,
 }
 
 impl<'a> AccountTestPrompt<'a> {
@@ -12413,7 +12411,6 @@ impl<'a> AccountTestPrompt<'a> {
         Self {
             text,
             system: system.filter(|value| !value.trim().is_empty()),
-            chat_compat: false,
         }
     }
 }
@@ -12429,13 +12426,13 @@ fn account_test_request(
 ) -> (String, reqwest::RequestBuilder) {
     use refract_upstream::probe::CONNECTION_TEST_OUTPUT_TOKENS;
 
-    let is_codex = is_codex_backend_url(&runtime.endpoint.base_url);
     let prompt_text = prompt.text;
     let model_sample = kind != AccountTestKind::Connection;
     let is_stream = kind == AccountTestKind::StreamingSample || proto == Protocol::OpenAiResponses;
     let url = runtime
         .endpoint
         .resolve_url(proto, Some(effective_model), is_stream);
+    let is_codex = is_codex_backend_url(&url);
     let mut payload = match proto {
         Protocol::OpenAiImage if is_codex => json!({
             "model": effective_model,
@@ -12507,13 +12504,8 @@ fn account_test_request(
         }
     }
     if model_sample && is_codex && proto == Protocol::OpenAiResponses {
-        let ingress = if prompt.chat_compat {
-            Protocol::OpenAiChat
-        } else {
-            Protocol::OpenAiResponses
-        };
         if let Some(body) = payload.as_object_mut() {
-            refract_upstream::apply_codex_instructions(body, ingress);
+            refract_upstream::apply_codex_instructions(body);
             if let Some(tier) = runtime.endpoint.codex_service_tier {
                 body.insert("service_tier".into(), json!(tier.as_str()));
             }
@@ -21086,11 +21078,22 @@ mod tests {
         let upstream = Router::new().route(
             "/backend-api/codex/responses",
             post(|Json(body): Json<serde_json::Value>| async move {
-                let instructions = body["instructions"].as_str().unwrap();
-                match body["input"][0]["content"][0]["text"].as_str() {
-                    Some("chat") => assert!(instructions.is_empty()),
-                    Some("responses") => assert!(instructions.len() > 1000),
-                    sample => panic!("unexpected OAuth model sample: {sample:?}"),
+                let input = body["input"].as_array().unwrap();
+                assert!(matches!(
+                    input.last().unwrap()["content"][0]["text"].as_str(),
+                    Some(" chat \n" | " responses \n")
+                ));
+                assert_eq!(input.last().unwrap()["role"], "user");
+                if body["model"] == "gpt-6.2-sol" {
+                    assert!(body.get("instructions").is_none());
+                    assert_eq!(input[0]["role"], "developer");
+                    assert!(input[0]["content"][0]["text"].as_str().unwrap().len() > 1000);
+                    assert_eq!(input[1]["role"], "developer");
+                    assert_eq!(input[1]["content"][0]["text"], "Use the sample format.");
+                    assert_eq!(input.len(), 3);
+                } else {
+                    assert!(body["instructions"].as_str().unwrap().len() > 1000);
+                    assert_eq!(input.len(), 1);
                 }
                 assert_eq!(body["stream"], true);
                 assert_eq!(body["store"], false);
@@ -21128,7 +21131,9 @@ mod tests {
         for mode in ["chat", "responses"] {
             for stream in [true, false] {
                 let response = app.clone().oneshot(request("/admin/accounts/oauth-test-fixture/test", json!({
-                    "mode":mode, "model":"fixture-gpt", "prompt":mode,
+                    "mode":mode, "model":if stream { "gpt-6.2-sol" } else { "gpt-5.5" },
+                    "prompt":format!(" {mode} \n"),
+                    "system_prompt":stream.then_some("Use the sample format."),
                     "model_sample":true, "stream_sample":stream
                 }))).await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK);

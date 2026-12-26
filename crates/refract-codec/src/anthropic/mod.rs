@@ -47,30 +47,7 @@ impl InboundCodec for AnthropicCodec {
 
         let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
-        let mut system = Vec::new();
-        if let Some(sys_val) = obj.get("system") {
-            match sys_val {
-                Value::String(s) => system.push(SystemBlock {
-                    text: s.clone(),
-                    cache_hint: None,
-                }),
-                Value::Array(arr) => {
-                    for block in arr {
-                        if let Some(text) = block.get("text").and_then(Value::as_str) {
-                            system.push(SystemBlock {
-                                text: text.to_string(),
-                                cache_hint: parse_cache_control(block.get("cache_control")),
-                            });
-                        }
-                    }
-                }
-                _ => {
-                    return Err(CanonicalError::bad_request(
-                        "Anthropic 'system' must be string or array",
-                    ));
-                }
-            }
-        }
+        let system = decode_system_blocks(obj.get("system"))?;
 
         let raw_messages = obj
             .get("messages")
@@ -88,6 +65,15 @@ impl InboundCodec for AnthropicCodec {
                 .ok_or_else(|| CanonicalError::bad_request("message missing 'role'"))?;
 
             match role_str {
+                "system" | "developer" => {
+                    let role = if role_str == "system" { Role::System } else { Role::Developer };
+                    messages.push(Message {
+                        role,
+                        parts: decode_system_blocks(msg_obj.get("content"))?.into_iter()
+                            .map(|block| ContentPart::Text { text: block.text, cache_hint: block.cache_hint })
+                            .collect(),
+                    });
+                }
                 "user" => decode_anthropic_user_message(msg_obj.get("content"), &mut messages)?,
                 "assistant" => {
                     let parts = decode_anthropic_assistant_content(msg_obj.get("content"))?;
@@ -244,6 +230,8 @@ impl OutboundCodec for AnthropicCodec {
         req: &CanonicalRequest,
         _caps: &CapabilityFlags,
     ) -> Result<EncodedRequest, CanonicalError> {
+        let request = crate::fold_instruction_turns(req);
+        let req = request.as_ref();
         let mut warnings = Vec::new();
         let mut root = Map::new();
         root.insert("model".to_string(), json!(req.model));
@@ -284,7 +272,7 @@ impl OutboundCodec for AnthropicCodec {
         let mut wire_messages: Vec<(String, Vec<Value>)> = Vec::new();
         for msg in &req.messages {
             let wire_role = match msg.role {
-                Role::User | Role::Tool => "user",
+                Role::User | Role::Tool | Role::System | Role::Developer => "user",
                 Role::Assistant => "assistant",
             };
             let encoded_blocks =
@@ -988,6 +976,20 @@ fn encode_cache_control(hint: &CacheHint) -> Value {
         Some(CacheTtl::Ephemeral1h) => json!({ "type": "ephemeral", "ttl": "1h" }),
         Some(CacheTtl::Ephemeral5m) => json!({ "type": "ephemeral", "ttl": "5m" }),
         None => json!({ "type": "ephemeral" }),
+    }
+}
+
+fn decode_system_blocks(content: Option<&Value>) -> Result<Vec<SystemBlock>, CanonicalError> {
+    match content {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(text)) => Ok(vec![SystemBlock { text: text.clone(), cache_hint: None }]),
+        Some(Value::Array(parts)) => Ok(parts.iter().filter_map(|part| {
+            Some(SystemBlock {
+                text: part["text"].as_str()?.to_owned(),
+                cache_hint: parse_cache_control(part.get("cache_control")),
+            })
+        }).collect()),
+        _ => Err(CanonicalError::bad_request("Anthropic 'system' must be string or array")),
     }
 }
 

@@ -1,10 +1,48 @@
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use refract_ir::{
-    CanonicalError, ErrorKind, MediaSource, ReasoningBlock, ReasoningRoundtripPolicy,
-    ResponseFormat, Protocol,
+    CanonicalError, CanonicalRequest, ContentPart, ErrorKind, MediaSource, Message,
+    ReasoningBlock, ReasoningRoundtripPolicy, ResponseFormat, Protocol, Role, SystemBlock,
 };
 use serde::Serialize;
 use serde_json::Value;
+
+pub fn fold_instruction_turns(request: &CanonicalRequest) -> Cow<'_, CanonicalRequest> {
+    if !request.messages.iter().any(|msg| msg.role.is_instruction()) {
+        return Cow::Borrowed(request);
+    }
+    let mut adapted = request.clone();
+    let mut seen_reply = false;
+    adapted.messages = std::mem::take(&mut adapted.messages).into_iter().filter_map(|message| {
+        if !message.role.is_instruction() {
+            seen_reply |= matches!(message.role, Role::Assistant | Role::Tool)
+                || message.parts.iter().any(|part| matches!(part,
+                    ContentPart::ToolCall { .. } | ContentPart::ToolResult { .. } | ContentPart::Reasoning(_)));
+            return Some(message);
+        }
+        let text = message.parts.iter().filter_map(|part| match part {
+            ContentPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<String>();
+        if text.is_empty() {
+            return None;
+        }
+        if seen_reply {
+            Some(Message {
+                role: Role::User,
+                parts: vec![ContentPart::Text {
+                    text: format!("<system-reminder>\n{text}\n</system-reminder>"),
+                    cache_hint: None,
+                }],
+            })
+        } else {
+            adapted.system.push(SystemBlock { text, cache_hint: None });
+            None
+        }
+    }).collect();
+    Cow::Owned(adapted)
+}
 
 /// Parses a `data:<media_type>;base64,<data>` URI or falls back to `MediaSource::Url`.
 pub(crate) fn parse_image_url_source(url: &str) -> MediaSource {

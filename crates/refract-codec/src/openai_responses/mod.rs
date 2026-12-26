@@ -26,6 +26,14 @@ use crate::{
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiResponsesCodec;
 
+pub fn developer_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": text}],
+    })
+}
+
 impl InboundCodec for OpenAiResponsesCodec {
     fn protocol(&self) -> Protocol {
         Protocol::OpenAiResponses
@@ -74,7 +82,7 @@ impl InboundCodec for OpenAiResponsesCodec {
                 }
                 Value::Array(items) => {
                     for item in items {
-                        decode_input_item(item, &mut system, &mut messages)?;
+                        decode_input_item(item, &mut messages)?;
                     }
                 }
                 _ => {
@@ -267,6 +275,14 @@ impl OutboundCodec for OpenAiResponsesCodec {
 
         for msg in &req.messages {
             match msg.role {
+                Role::System | Role::Developer => {
+                    let content = msg.parts.iter().filter_map(|part| match part {
+                        ContentPart::Text { text, .. } => Some(json!({"type": "input_text", "text": text})),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let role = if msg.role == Role::System { "system" } else { "developer" };
+                    input.push(json!({"type": "message", "role": role, "content": content}));
+                }
                 Role::User => {
                     let mut content = Vec::new();
                     for part in &msg.parts {
@@ -1325,7 +1341,6 @@ const KNOWN_RESPONSES_REQUEST_KEYS: &[&str] = &[
 
 fn decode_input_item(
     item: &Value,
-    system: &mut Vec<SystemBlock>,
     messages: &mut Vec<Message>,
 ) -> Result<(), CanonicalError> {
     let obj = item
@@ -1338,21 +1353,19 @@ fn decode_input_item(
             let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
             match role {
                 "system" | "developer" => {
-                    if let Some(s) = obj.get("content").and_then(Value::as_str) {
-                        system.push(SystemBlock {
-                            text: s.to_string(),
-                            cache_hint: None,
-                        });
-                    } else if let Some(arr) = obj.get("content").and_then(Value::as_array) {
-                        for c in arr {
-                            if let Some(t) = c.get("text").and_then(Value::as_str) {
-                                system.push(SystemBlock {
-                                    text: t.to_string(),
-                                    cache_hint: None,
-                                });
-                            }
-                        }
-                    }
+                    let content = &obj["content"];
+                    let texts = if let Some(text) = content.as_str() {
+                        vec![text]
+                    } else {
+                        content.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect()
+                    };
+                    let role = if role == "system" { Role::System } else { Role::Developer };
+                    messages.push(Message {
+                        role,
+                        parts: texts.into_iter().map(|text| ContentPart::Text {
+                            text: text.to_owned(), cache_hint: None,
+                        }).collect(),
+                    });
                 }
                 "user" | "assistant" => {
                     let parsed_role = if role == "user" {
