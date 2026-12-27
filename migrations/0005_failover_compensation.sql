@@ -1,0 +1,3 @@
+ALTER TABLE request_logs
+    ADD COLUMN IF NOT EXISTS failover_compensated BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS compensated_cost_nano_cny BIGINT NOT NULL DEFAULT 0;

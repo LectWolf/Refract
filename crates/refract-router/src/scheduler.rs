@@ -357,6 +357,69 @@ impl RouterEngine {
         }).collect()
     }
 
+    /// Checks whether the selected channel replaced an otherwise applicable primary.
+    pub fn replaced_unavailable_primary(
+        &self,
+        req: &RouteRequest,
+        selected: &RouteDecision,
+        failed_primaries: &[String],
+        previous_binding: Option<&str>,
+        now: Instant,
+        primary_record_blocked: impl Fn(&AccountSlot, &GroupConfig) -> Option<bool>,
+    ) -> bool {
+        let Ok(guard) = self.state.read() else { return false; };
+        let Some(group) = guard.groups.get(&req.group_id) else { return false; };
+        let Some(selected_slot) = guard.accounts.get(&selected.account_id) else { return false; };
+        let pins = resolve_wildcard_map(&group.model_routing, &req.requested_model);
+        let selected_pinned = pins.is_some_and(|ids| ids.contains(&selected.account_id));
+        if selected.role == AccountRole::Backup && selected_pinned && selected.sticky_hit {
+            return false;
+        }
+        let now_epoch = current_epoch_secs();
+        let mut blocked_primary = false;
+        let mut ready_primary = false;
+        for slot in guard.accounts.values().filter(|slot| {
+            slot.role == AccountRole::Primary && slot.id != selected.account_id && slot.belongs_to_group(&req.group_id)
+                && matches_capabilities(slot, req) && !matches!(slot.health, AccountHealth::Disabled { .. })
+        }) {
+            let pinned = pins.is_some_and(|ids| ids.contains(&slot.id));
+            if selected.role == AccountRole::Backup && selected_pinned
+                && (!pinned || slot.priority > selected_slot.priority)
+            {
+                continue;
+            }
+            let failed = failed_primaries.contains(&slot.id);
+            let was_bound = previous_binding == Some(slot.id.as_str());
+            // Without a binding, equal-priority peers can be selected by weight while healthy.
+            let would_precede = (pinned && !selected_pinned)
+                || (pinned == selected_pinned && slot.priority < selected_slot.priority);
+            if selected.role == AccountRole::Primary && !failed
+                && (selected.sticky_hit || (selected_pinned && !pinned)
+                    || (!was_bound && (!would_precede || (previous_binding.is_some() && !pinned))))
+            {
+                continue;
+            }
+            let Some(record_blocked) = primary_record_blocked(slot, group) else { continue; };
+            let blocked = failed || record_blocked || !slot.is_routable(now)
+                || guard.constraints.get(&slot.id).is_some_and(|constraints| {
+                    constraints.scheduling_block(&req.requested_model, now_epoch, true).is_some()
+                });
+            if selected.role == AccountRole::Primary {
+                // An actual failed attempt proves the switch, even between equal-priority channels.
+                if failed {
+                    return true;
+                }
+                if was_bound && blocked {
+                    return true;
+                }
+            }
+            ready_primary |= !blocked;
+            blocked_primary |= blocked && (selected.role == AccountRole::Primary
+                || !selected_pinned || slot.priority < selected_slot.priority);
+        }
+        blocked_primary && !ready_primary
+    }
+
     /// Read-only snapshot of a group, for handlers that must apply the same
     /// endpoint/model policy the scheduler enforces.
     pub fn group(&self, group_id: &str) -> Option<crate::group::GroupConfig> {
@@ -775,6 +838,98 @@ mod tests {
             },
             health: AccountHealth::Healthy,
         }
+    }
+
+    #[test]
+    fn backup_compensation_requires_an_applicable_primary_outage() {
+        let router = RouterEngine::default();
+        let mut group = GroupConfig {
+            id: "group".into(),
+            slug: "group".into(),
+            name: "Group".into(),
+            description: String::new(),
+            category: GroupCategory::OpenAi,
+            rate_multiplier_bps: 10_000,
+            supported_models: vec!["test-model".into()],
+            restrict_models: false,
+            fallback_protocols: vec![Protocol::OpenAiChat],
+            failback_policy: FailbackPolicy::default(),
+            visibility: GroupVisibility::Public,
+            min_profit_margin_bps: 0,
+            model_mapping: Default::default(),
+            system_prompt_enabled: false,
+            system_prompt: String::new(),
+            enabled: true,
+            sort_order: 0,
+            web_search_price_per_call_nano: None,
+            web_fetch_price_per_call_nano: None,
+            web_tool_channels: Default::default(),
+            deepseek_chat_compatibility: Default::default(),
+            model_routing: Default::default(),
+            fallback_group_id: None,
+            model_endpoints: Default::default(),
+        };
+        let model = "test-model";
+        router.register_group(group.clone());
+        for (id, role, priority) in [
+            ("primary", AccountRole::Primary, 0),
+            ("second", AccountRole::Primary, 0),
+            ("backup", AccountRole::Backup, 1),
+        ] {
+            router.upsert_account(make_slot(id, &group.id, role, priority, &[Protocol::OpenAiChat]));
+        }
+        let req = RouteRequest {
+            group_id: group.id.clone(),
+            requested_model: model.into(),
+            ingress_protocol: Protocol::OpenAiChat,
+            sticky_key: Some("unbound-session".into()),
+            required_account_id: None,
+            require_thinking: false,
+            require_vision: false,
+            require_image: false,
+        };
+        let now = Instant::now();
+        let primary_exclusions = ["primary".to_owned(), "second".to_owned()];
+        let backup = router.select_account(&req, &primary_exclusions, now).unwrap();
+        let qualifies = |failed: &[String]| router.replaced_unavailable_primary(
+            &req, &backup, failed, None, now, |_, _| Some(false),
+        );
+        assert!(!qualifies(&[]));
+        assert!(!qualifies(&primary_exclusions[..1]));
+        assert!(qualifies(&primary_exclusions));
+        router.set_account_auth_error("primary", true);
+        router.set_account_auth_error("second", true);
+        assert!(qualifies(&[]));
+        assert!(!router.replaced_unavailable_primary(
+            &req, &backup, &[], None, now, |_, _| None,
+        ));
+
+        group.model_routing.insert(model.into(), vec!["backup".into()]);
+        router.register_group(group.clone());
+        assert!(!qualifies(&primary_exclusions));
+        group.model_routing.insert(model.into(), vec!["primary".into(), "backup".into()]);
+        router.register_group(group.clone());
+        assert!(qualifies(&[]));
+        router.remember_session("unbound-session".into(), "backup".into(), now);
+        let sticky_backup = router.select_account(&req, &[], now).unwrap();
+        assert!(sticky_backup.sticky_hit);
+        assert!(!router.replaced_unavailable_primary(
+            &req, &sticky_backup, &[], None, now, |_, _| Some(false),
+        ));
+
+        group.model_routing.clear();
+        router.register_group(group);
+        router.set_account_auth_error("second", false);
+        let second = router.select_account(&req, &[], now).unwrap();
+        assert_eq!(second.account_id, "second");
+        let primary_switch = |failed: &[String], binding| router.replaced_unavailable_primary(
+            &req, &second, failed, binding, now, |_, _| Some(false),
+        );
+        assert!(!primary_switch(&[], None), "equal-priority selection without affinity");
+        assert!(primary_switch(&[], Some("primary")), "the bound primary is down");
+        router.set_account_auth_error("primary", false);
+        assert!(!primary_switch(&[], Some("primary")), "healthy affinity alone cannot waive billing");
+        assert!(primary_switch(&primary_exclusions[..1], None), "an attempted primary failed");
     }
 
     #[test]

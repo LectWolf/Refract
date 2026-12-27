@@ -3160,13 +3160,18 @@ async fn handle_openai_embeddings(
             .cloned()
             .collect::<Vec<_>>()
     };
-    // Prefer accounts the scheduler would use, then priority order.
+    let mut cooling_primary_priority = None;
     candidates.retain(|acc| {
+        let mapped_model = resolve_group_channel_mapping(acc, &model, target).or(target).unwrap_or(&model);
         state.router.get_account(&acc.id).is_none_or(|slot| {
-            !matches!(
-                &slot.health,
-                refract_router::AccountHealth::Cooldown { until, .. } if *until > route_now
-            ) && !matches!(slot.health, refract_router::AccountHealth::Disabled { .. })
+            let cooling = matches!(&slot.health,
+                refract_router::AccountHealth::Cooldown { until, .. } if *until > route_now);
+            if cooling && acc.role == AccountRole::Primary
+                && !acc.fingerprint_paused(mapped_model) && !acc.model_protocol_rejected(mapped_model, EMBEDDINGS_PROTOCOL)
+            {
+                cooling_primary_priority = Some(cooling_primary_priority.map_or(acc.priority, |priority: u32| priority.min(acc.priority)));
+            }
+            !cooling && !matches!(slot.health, refract_router::AccountHealth::Disabled { .. })
         })
     });
     candidates.sort_by_key(|a| a.priority);
@@ -3174,6 +3179,7 @@ async fn handle_openai_embeddings(
     let req_id = Uuid::now_v7();
     let started = std::time::Instant::now();
     let mut last_failure = None;
+    let mut primary_failed = false;
     for acc in candidates.into_iter().take(4) {
         let monthly = state.records.read().await.subscription_cost_plans.contains_key(&acc.id);
         let a6_receipt = crate::a6_reconciliation::receipt_hook(&state, Some(&acc), req_id, monthly);
@@ -3185,10 +3191,12 @@ async fn handle_openai_embeddings(
         }
         let runtime = acc.upstream_runtime();
         let Ok(client) = runtime.client(&state.clients).await else {
+            primary_failed |= acc.role == AccountRole::Primary;
             continue;
         };
         let url = embeddings_upstream_url(&acc.runtime.endpoint.base_url);
         if url.is_empty() {
+            primary_failed |= acc.role == AccountRole::Primary;
             continue;
         }
         let auth = state
@@ -3219,6 +3227,7 @@ async fn handle_openai_embeddings(
         }
         let observation = state.observe_model_protocol(&runtime, mapped_model, EMBEDDINGS_PROTOCOL, None).await;
         let Ok(resp) = rb.send().await else {
+            primary_failed |= acc.role == AccountRole::Primary;
             continue;
         };
         if let Some(hook) = &a6_receipt {
@@ -3240,24 +3249,24 @@ async fn handle_openai_embeddings(
                     || crate::pipeline::upstream_model_unsupported(&error)
                     || crate::pipeline::should_fail_over(&error)
             ) {
+                primary_failed |= acc.role == AccountRole::Primary && crate::pipeline::is_compensable_channel_failure(&error);
                 last_failure = Some(error);
                 continue;
             }
             return error_to_http_response(&crate::pipeline::upstream_client_error(&error), Protocol::OpenAiChat);
         }
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            if val.pointer("/data/0/embedding").and_then(Value::as_array).is_some_and(|values| !values.is_empty())
-                && let Some(observation) = observation
-            {
+            let has_embedding = val.pointer("/data/0/embedding").and_then(Value::as_array).is_some_and(|values| !values.is_empty());
+            if has_embedding && let Some(observation) = observation {
                 observation.finish(&state, Ok(())).await;
             }
-            let prompt_tokens = val
+            let reported_prompt_tokens = val
                 .pointer("/usage/prompt_tokens")
                 .or_else(|| val.pointer("/usage/total_tokens"))
                 .or_else(|| val.pointer("/usage/input_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| estimate_tokens_from_json(&body));
-            let usage = refract_ir::NormalizedUsage {
+                .and_then(Value::as_u64);
+            let prompt_tokens = reported_prompt_tokens.unwrap_or_else(|| estimate_tokens_from_json(&body));
+            let mut usage = refract_ir::NormalizedUsage {
                 uncached_input_tokens: prompt_tokens,
                 ..Default::default()
             };
@@ -3272,6 +3281,17 @@ async fn handle_openai_embeddings(
                 )
                 .unwrap_or_default();
             let profit_nano_cny = if a6_receipt.is_some() { cost.total_nano_cny } else { 0 };
+            let reported_cache = val.pointer("/usage/prompt_tokens_details/cached_tokens")
+                .or_else(|| val.pointer("/usage/input_tokens_details/cached_tokens"))
+                .or_else(|| val.pointer("/usage/prompt_cache_hit_tokens"))
+                .and_then(Value::as_u64);
+            let measured_cache = reported_prompt_tokens.zip(reported_cache).filter(|(total, cached)| cached <= total);
+            if let Some((total, cached)) = measured_cache {
+                usage.uncached_input_tokens = total - cached;
+                usage.cache_read_tokens = cached;
+            }
+            let require_low_cache = acc.role == AccountRole::Primary;
+            let switched = primary_failed || cooling_primary_priority.is_some_and(|priority| priority < acc.priority);
             state
                 .enqueue_charge(RequestChargeEvent {
                     request_id: req_id,
@@ -3293,6 +3313,8 @@ async fn handle_openai_embeddings(
                     cost,
                     upstream_cost_nano_cny: 0,
                     a6_cost_pending: a6_receipt.is_some(),
+                    failover_compensated: false,
+                    compensated_cost_nano_cny: 0,
                     profit_nano_cny,
                     error_kind: None,
                     request_mode: Some("embeddings".to_string()),
@@ -3302,10 +3324,12 @@ async fn handle_openai_embeddings(
                     upstream_error_detail: None,
                     is_self_account: false,
                     client_ip: Some(client_ip),
-                })
+                }.with_failover_compensation(has_embedding && switched && (!require_low_cache || measured_cache.is_some()),
+                    require_low_cache))
                 .await;
             return Json(val).into_response();
         }
+        primary_failed |= acc.role == AccountRole::Primary;
         last_failure = Some(CanonicalError::new(ErrorKind::UpstreamUnavailable, 502, "Embedding 上游返回不可解析的响应"));
     }
 
@@ -5984,6 +6008,8 @@ fn serialize_usage_row(
         "group_multiplier_bps": ev.cost.group_multiplier_bps,
         "user_multiplier_bps": ev.cost.user_multiplier_bps,
     });
+    obj["failover_compensated"] = json!(ev.failover_compensated);
+    obj["compensated_cost_nano_cny"] = json!(ev.compensated_cost_nano_cny);
     obj["billing_service_tier"] = json!(cost.billing_service_tier);
     obj["service_tier_multiplier_bps"] = json!(cost.service_tier_multiplier_bps);
     obj["web_search_calls"] = json!(ev.usage.web_search_calls);
@@ -20325,6 +20351,8 @@ mod tests {
                 cost: Default::default(),
                 upstream_cost_nano_cny,
                 a6_cost_pending: false,
+                failover_compensated: false,
+                compensated_cost_nano_cny: 0,
                 profit_nano_cny: 0,
                 error_kind: error_kind.map(str::to_owned),
                 request_mode: None,
@@ -21969,6 +21997,8 @@ mod tests {
             cost: Default::default(),
             upstream_cost_nano_cny: 0,
             a6_cost_pending: false,
+            failover_compensated: false,
+            compensated_cost_nano_cny: 0,
             profit_nano_cny: 0,
             error_kind: None,
             request_mode: None,

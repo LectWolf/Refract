@@ -1480,6 +1480,15 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     assert!(report["error_items"].as_array().unwrap().iter().all(|item| item["error_kind"] != "RouteFailover"));
     let personal = app.clone().oneshot(report_request("self")).await.unwrap();
     let personal: Value = serde_json::from_str(&read_body_string(personal).await).unwrap();
+    let compensated = personal["items"].as_array().unwrap().iter()
+        .find(|item| item["ingress_protocol"] == "anthropic_messages").unwrap();
+    assert_eq!(compensated["failover_compensated"], true);
+    assert_eq!(compensated["cost_nano_cny"], 0);
+    assert!(compensated["compensated_cost_nano_cny"].as_i64().unwrap() > 0);
+    let waived_log = billed_items.iter().find(|item| item["failover_compensated"] == true).unwrap();
+    let upstream_cost = waived_log["upstream_cost_nano_cny"].as_i64().unwrap();
+    assert!(upstream_cost > 0);
+    assert_eq!(waived_log["profit_nano_cny"], -upstream_cost);
     let personal_errors = personal["error_items"].as_array().unwrap();
     assert!(personal_errors.iter().all(|event| event["error_kind"] != "RouteFailover"));
     assert!(personal_errors.iter().any(|event| event["status_code"] == 403));
@@ -1506,7 +1515,13 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
     let errors = app.clone().oneshot(usage_view("scope=self&view=errors")).await.unwrap();
     let errors: Value = serde_json::from_str(&read_body_string(errors).await).unwrap();
     assert_eq!(errors["items"], personal["error_items"]);
-    assert!(billed_items[0]["cost_nano_cny"].as_i64().unwrap() > 0);
+    let normally_billed = billed_items.iter().find(|item| item["ingress_protocol"] == "open_ai_chat").unwrap();
+    assert_eq!(normally_billed["failover_compensated"], false);
+    let charge = normally_billed["cost_nano_cny"].as_i64().unwrap();
+    assert!(charge > 0);
+    let key = state.authenticate_api_key(DEFAULT_LOCAL_DEV_KEY).await.unwrap();
+    assert_eq!(key.spent_nano_cny, charge);
+    assert_eq!(key.balance_nano_cny, 100 * NANO_PER_CNY - charge);
     assert!((billed_items[0]["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 
     // 5. Generate redeem code and verify atomic single-use redemption.
@@ -1596,10 +1611,18 @@ async fn e2e_price_gate_503_failover_transcoding_fastpath_and_redeem() {
         .header("Authorization", "Bearer admin-secret").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(recovered.status(), StatusCode::OK);
     assert!(state.records.read().await.accounts["acc_pri_e2e"].overload_until.is_none());
-    let response = app.oneshot(over_capacity()).await.unwrap();
+    let response = app.clone().oneshot(over_capacity()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(read_body_string(response).await.contains("event: message_stop"));
     assert_eq!(overload_hits.load(Ordering::Relaxed), 4);
+
+    // All five later requests completed on backup, including one that skipped the cooling primary.
+    tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+    let response = app.oneshot(report_request("self")).await.unwrap();
+    let report: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|item| item["failover_compensated"] == true).count(), 6);
+    assert_eq!(items.iter().filter(|item| item["cost_nano_cny"].as_i64().unwrap() > 0).count(), 1);
 }
 
 #[tokio::test]
@@ -2212,6 +2235,10 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
                     Json(json!({"error": {"message": "input is too long", "type": "invalid_request_error"}})),
                 );
             }
+            if body["model"] == "provider/embed-outage" {
+                return (MockStatus::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"message": "Service temporarily unavailable", "type": "api_error"}})));
+            }
             assert_eq!(body["model"], "provider/embed-fixture");
             (
                 MockStatus::OK,
@@ -2251,13 +2278,14 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
             ],
             "model_mapping": {
                 "text-embedding-3-large*": "provider/embed-fixture",
+                "text-embedding-outage": "provider/embed-outage",
                 "embedding-reject": "provider/embed-reject"
             },
             "credential": {"kind": "api_key", "key": "fixture-key"}
         })),
         ("/admin/prices", json!({
             "model_id":"text-embedding-*", "enabled":true,
-            "mode":{"mode":"per_token", "input_per_m_nano":0, "output_per_m_nano":0}
+            "mode":{"mode":"per_token", "input_per_m_nano":1_000_000_000, "output_per_m_nano":0}
         })),
         ("/admin/prices", json!({
             "model_id":"embedding-reject", "enabled":true,
@@ -2379,7 +2407,7 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
             .unwrap(),
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let response = app.oneshot(
+    let response = app.clone().oneshot(
         Request::get("/api/public/catalog").body(Body::empty()).unwrap(),
     ).await.unwrap();
     let catalog: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
@@ -2388,6 +2416,32 @@ async fn embeddings_route_with_model_mapping_and_pass_upstream_errors_through() 
     assert_eq!(group["model_protocols"]["text-embedding-3-large"], embedding_protocol);
     assert!(group["unpriced_models"].as_array().unwrap().iter()
         .any(|model| model["model_id"] == "embedding-unpriced"));
+
+    let response = app.clone().oneshot(Request::post("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret").header("Content-Type", "application/json")
+        .body(Body::from(json!({
+            "id": "embedding-backup", "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Embedding backup", "role": "backup", "priority": 1,
+            "base_url": format!("http://{addr}"), "enabled_protocols": ["open_ai_chat"],
+            "model_mapping": {"text-embedding-outage": "provider/embed-fixture"},
+            "credential": {"kind": "api_key", "key": "fixture-key"}
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.clone().oneshot(Request::post("/v1/embeddings")
+        .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({"model": "text-embedding-outage", "input": "x"}).to_string()))
+        .unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", read_body_string(response).await);
+    tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+    let response = app.oneshot(Request::get("/admin/logs")
+        .header("Authorization", "Bearer admin-secret").body(Body::empty()).unwrap()).await.unwrap();
+    let logs: Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let waived = logs["items"].as_array().unwrap().iter()
+        .find(|item| item["model"] == "text-embedding-outage").unwrap();
+    assert_eq!(waived["failover_compensated"], true);
+    assert_eq!(waived["cost_nano_cny"], 0);
+    assert_eq!(waived["compensated_cost_nano_cny"], 3000);
     upstream.abort();
 }
 

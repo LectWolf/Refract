@@ -216,6 +216,15 @@ const ERROR_SOURCE_LABELS = {
   gateway: '网关',
 };
 
+function FailoverCompensationLabel({ item }: { item: UsageRecordItem }) {
+  if (!item.failover_compensated) return null;
+  return (
+    <span className="mt-0.5 block text-[10px] font-medium text-sky-600 dark:text-sky-400">
+      切换补偿 {formatCny(item.compensated_cost_nano_cny ?? 0, 6)}
+    </span>
+  );
+}
+
 function ErrorAvailability({ item }: { item: UsageRecordItem }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
@@ -1314,6 +1323,7 @@ export function UsageRecordsPage({
                                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                                         {formatCny(item.cost_nano_cny, 6)}
                                       </span>
+                                      <FailoverCompensationLabel item={item} />
                                       {showUpstreamCosts && item.upstream_cost_nano_cny !== undefined && (
                                         <span className="text-[10px] text-neutral-400 dark:text-neutral-500">
                                           {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}
@@ -1326,8 +1336,13 @@ export function UsageRecordsPage({
                             >
                               <div className="space-y-1.5 text-[11px]">
                                 <div className="border-b border-neutral-200/80 pb-1 font-semibold dark:border-white/10">
-                                  {item.is_self_account ? '自建账号直连免计费' : '计费计算方式'}
+                                  {item.is_self_account ? '自建账号直连免计费' : item.failover_compensated ? '切换补偿' : '计费计算方式'}
                                 </div>
+                                {item.failover_compensated && (
+                                  <div className="rounded-lg bg-sky-500/8 px-2.5 py-2 text-sky-700 dark:text-sky-300">
+                                    原渠道暂不可用，本次切换渠道后完成，已免除 {formatCny(item.compensated_cost_nano_cny ?? 0, 6)}。
+                                  </div>
+                                )}
                                 {!item.is_self_account && item.billing_type !== 'image' && !nativeWebRequest && (
                                   <div className="space-y-1 rounded-lg bg-neutral-100 px-2.5 py-1.5 dark:bg-white/5">
                                     {[
@@ -1420,7 +1435,7 @@ export function UsageRecordsPage({
                                     </div>
                                   )}
                                   <div className="mt-1 flex justify-between font-semibold text-emerald-600 dark:text-emerald-400">
-                                    <span>最终扣款</span>
+                                    <span>{item.failover_compensated ? '本次扣款' : '最终扣款'}</span>
                                     <span className="font-mono-num">
                                       {formatCny(item.cost_nano_cny, 6)}
                                     </span>
@@ -1541,6 +1556,7 @@ export function UsageRecordsPage({
                           <div className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
                             {formatCny(item.cost_nano_cny, 6)}
                           </div>
+                          <FailoverCompensationLabel item={item} />
                           {showUpstreamCosts && !item.is_self_account && item.upstream_cost_nano_cny !== undefined && (
                             <div className="font-mono-num mt-0.5 text-[10px] text-neutral-400">
                               {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}

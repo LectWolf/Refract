@@ -13,6 +13,10 @@ use uuid::Uuid;
 
 use crate::pricing::CostBreakdown;
 
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 /// Complete billing + latency/cache/TPS audit event produced after each request finishes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestChargeEvent {
@@ -35,6 +39,12 @@ pub struct RequestChargeEvent {
     pub upstream_cost_nano_cny: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub a6_cost_pending: bool,
+    /// The retail charge was waived after routing around an unavailable primary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failover_compensated: bool,
+    /// Retail charge waived for this request, in nano-CNY.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compensated_cost_nano_cny: i64,
     #[serde(default)]
     pub profit_nano_cny: i64,
     pub error_kind: Option<String>,
@@ -62,6 +72,19 @@ pub struct RequestChargeEvent {
 }
 
 impl RequestChargeEvent {
+    pub fn with_failover_compensation(mut self, eligible: bool, require_low_cache: bool) -> Self {
+        let total_input = u128::from(self.usage.total_input_tokens());
+        let low_cache = u128::from(self.usage.cache_read_tokens) * 2 < total_input;
+        if eligible && (!require_low_cache || low_cache)
+            && (200..300).contains(&self.status_code) && self.cost.total_nano_cny > 0
+        {
+            self.failover_compensated = true;
+            self.compensated_cost_nano_cny = std::mem::take(&mut self.cost.total_nano_cny);
+            self.profit_nano_cny = -self.upstream_cost_nano_cny;
+        }
+        self
+    }
+
     pub fn request_timestamp(&self) -> Option<DateTime<Utc>> {
         self.request_id.get_timestamp().and_then(|timestamp| {
             let (seconds, nanos) = timestamp.to_unix();
@@ -73,6 +96,7 @@ impl RequestChargeEvent {
         self.usage.total_input_tokens() > 0 || self.usage.billable_output_tokens() > 0
             || self.usage.image_count > 0 || self.usage.web_search_calls > 0
             || self.cost.total_nano_cny != 0 || self.upstream_cost_nano_cny != 0 || self.a6_cost_pending
+            || self.failover_compensated || self.compensated_cost_nano_cny != 0
     }
 }
 
@@ -307,6 +331,8 @@ mod tests {
             },
             upstream_cost_nano_cny: 600,
             a6_cost_pending: false,
+            failover_compensated: false,
+            compensated_cost_nano_cny: 0,
             profit_nano_cny: 400,
             error_kind: None,
             request_mode: Some("sync".to_string()),
@@ -316,6 +342,19 @@ mod tests {
             upstream_error_detail: None,
             is_self_account: false,
             client_ip: None,
+        }
+    }
+
+    #[test]
+    fn primary_switch_waives_only_observed_cache_rates_below_fifty_percent() {
+        for (prompt, cached, waived) in [(100, 0, true), (100, 49, true), (100, 50, false), (100, 51, false), (0, 0, false)] {
+            let mut event = dummy_event(1);
+            event.usage = NormalizedUsage::from_openai(prompt, cached, 50, 0);
+            let event = event.with_failover_compensation(true, true);
+            assert_eq!(event.failover_compensated, waived, "{cached}/{prompt}");
+            assert_eq!(event.cost.total_nano_cny, if waived { 0 } else { 1000 });
+            assert_eq!(event.compensated_cost_nano_cny, if waived { 1000 } else { 0 });
+            assert_eq!(event.profit_nano_cny, if waived { -600 } else { 400 });
         }
     }
 

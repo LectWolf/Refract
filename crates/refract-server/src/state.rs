@@ -2391,6 +2391,58 @@ impl AppState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn replaced_unavailable_primary(
+        &self,
+        request: &RouteRequest,
+        selected: &RouteDecision,
+        failed_primaries: &[String],
+        previous_binding: Option<&str>,
+        path_suffix: Option<&str>,
+        stream: bool,
+        requires_responses: bool,
+        sell_multiplier_bps: Option<i128>,
+    ) -> bool {
+        if selected.role == refract_router::AccountRole::Primary && selected.sticky_hit && failed_primaries.is_empty() {
+            return false;
+        }
+        let records = self.records.read().await;
+        let now = Utc::now();
+        self.router.replaced_unavailable_primary(request, selected, failed_primaries, previous_binding, Instant::now(), |slot, group| {
+            let account = records.accounts.get(&slot.id)?;
+            if !account.enabled || account.owner_tenant_id.is_some() {
+                return None;
+            }
+            let model = &request.requested_model;
+            let upstream = account.upstream_model_for_group(Some(group), model, path_suffix == Some("/compact"));
+            let blocked = || account.fingerprint_paused(upstream) || !crate::pipeline::self_account_available(account, model, now);
+            if let Some(tool) = path_suffix.and_then(NativeWebTool::from_suffix) {
+                return (configured_web_tool_account(group, tool).is_none()
+                    && account.supports_native_web_tool(tool, upstream)).then(blocked);
+            }
+            let group_target = group.mapped_model(model);
+            let compact = path_suffix == Some("/compact");
+            let explicitly_mapped = resolve_group_channel_mapping(account, model, group_target).is_some()
+                || (compact && refract_router::resolve_wildcard_map(&account.compact_model_mapping, model).is_some());
+            if !explicitly_mapped && !account_supports_group_model(account, model, group_target) {
+                return None;
+            }
+            if let Some(sell) = sell_multiplier_bps
+                && group.min_profit_margin_bps > 0
+            {
+                let cost = account.model_cost_multipliers_bps.get(model)
+                    .or_else(|| account.model_cost_multipliers_bps.get(upstream))
+                    .copied().unwrap_or(account.cost_multiplier_bps);
+                if sell <= 0 || (sell - i128::from(cost)) * 10_000 / sell < i128::from(group.min_profit_margin_bps) {
+                    return None;
+                }
+            }
+            let fallback = if compact { &[][..] } else { &group.fallback_protocols };
+            let (protocol, _) = account.select_available_model_protocol(request.ingress_protocol, fallback, upstream, &[], stream)?;
+            (!requires_responses || protocol == Protocol::OpenAiResponses).then(blocked)
+        })
+    }
+
     pub(crate) async fn require_platform_group(&self, tenant: Uuid, id: Uuid, reward_key: bool) -> Result<(), CanonicalError> {
         let records = self.records.read().await;
         let id = id.to_string();

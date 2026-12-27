@@ -2761,6 +2761,8 @@ fn failed_charge_event(
             cost: CostBreakdown::default(),
             upstream_cost_nano_cny: 0,
             a6_cost_pending: false,
+            failover_compensated: false,
+            compensated_cost_nano_cny: 0,
             profit_nano_cny: 0,
             error_kind: Some(if account_id.is_some() || upstream_cyber_rejection(err) {
                 request_log_error_kind(err, false)
@@ -2782,6 +2784,7 @@ struct PlatformFailover {
     excluded: Vec<String>,
     rejected_protocols: HashMap<String, Vec<Protocol>>,
     primary_failures: HashMap<String, String>,
+    failed_primaries: Vec<String>,
     last_upstream_failure: Option<PlatformUpstreamFailure>,
     keep_existing_sticky: bool,
     recorded: bool,
@@ -2794,12 +2797,33 @@ struct PlatformUpstreamFailure {
     passthrough: Option<CanonicalError>,
 }
 
+pub(crate) fn is_compensable_channel_failure(error: &CanonicalError) -> bool {
+    is_upstream_account_error(error)
+        || is_upstream_overload(error)
+        || (counts_for_upstream_availability(error)
+            && matches!(error.http_status, 403 | 408 | 429 | 500..=599))
+        || is_request_body_buffer_capacity_error(error)
+}
+
 impl PlatformFailover {
     fn skip(&mut self, decision: &RouteDecision, reason: impl Into<String>) {
         if decision.role == AccountRole::Primary {
             self.primary_failures.insert(decision.account_id.clone(), reason.into());
         }
         self.excluded.push(decision.account_id.clone());
+    }
+
+    fn skip_unavailable(&mut self, decision: &RouteDecision, reason: impl Into<String>) {
+        if decision.role == AccountRole::Primary {
+            self.failed_primaries.push(decision.account_id.clone());
+        }
+        self.skip(decision, reason);
+    }
+
+    fn record_upstream_failure(&mut self, decision: &RouteDecision, error: &CanonicalError) {
+        if decision.role == AccountRole::Primary && is_compensable_channel_failure(error) {
+            self.failed_primaries.push(decision.account_id.clone());
+        }
     }
 }
 
@@ -3267,6 +3291,8 @@ async fn try_self_accounts_chat(
                                         cost: CostBreakdown::default(),
                                         upstream_cost_nano_cny: 0,
                                         a6_cost_pending: false,
+                                        failover_compensated: false,
+                                        compensated_cost_nano_cny: 0,
                                         profit_nano_cny: 0,
                                         error_kind: err_ref.map(|error| if cyber_blocked { "cyber_policy".into() } else { request_log_error_kind(error, pool_overload) }),
                                         request_mode: Some(request_mode_c),
@@ -3362,6 +3388,8 @@ async fn try_self_accounts_chat(
                                 cost: CostBreakdown::default(),
                                 upstream_cost_nano_cny: 0,
                                 a6_cost_pending: false,
+                                failover_compensated: false,
+                                compensated_cost_nano_cny: 0,
                                 profit_nano_cny: 0,
                                 error_kind: None,
                                 request_mode: Some(sync_log_mode(request_mode, outcome.aggregated_stream)),
@@ -4230,10 +4258,6 @@ async fn execute_chat_request_inner(
                 ),
             )
         };
-        let Some(runtime) = runtime else {
-            failover.skip(&decision, "渠道连接配置不可用");
-            continue;
-        };
         if !acc_enabled {
             failover.skip(&decision, "渠道已禁用");
             continue;
@@ -4282,6 +4306,10 @@ async fn execute_chat_request_inner(
                 continue;
             }
         }
+        let Some(runtime) = runtime else {
+            failover.skip_unavailable(&decision, "渠道连接配置不可用");
+            continue;
+        };
         let conc_guard_opt = if decision.sticky_hit {
             AccountConcGuard::acquire_sticky(&state, &decision.account_id, acc_conc_limit).await
         } else {
@@ -4381,6 +4409,14 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "续接参数无法发送到原渠道");
             continue;
         }
+        let require_low_cache = decision.role == AccountRole::Primary;
+        let compensate_on_success = required_account.is_none()
+            && !key_snap.reward_key && state.replaced_unavailable_primary(
+                &route_req, &decision, &failover.failed_primaries, previous_binding.as_deref(), path_suffix.as_deref(), stream,
+                web_group.is_some(), native_web_tool.is_none().then(|| {
+                    i128::from(eff_group_bps) * i128::from(eff_user_bps) / 10_000
+                }),
+            ).await;
         if decision.role == AccountRole::Backup && required_account.is_none() && !failover.recorded {
             let blockers = state.router.primary_blockers(
                 &route_req, &failover.primary_failures, &decision.account_id, now,
@@ -4528,6 +4564,10 @@ async fn execute_chat_request_inner(
                                         )
                                         .unwrap_or_else(|_| CostBreakdown::default())
                                 };
+                                let failover_compensated = compensate_on_success
+                                    && billable
+                                    && err_ref.is_none()
+                                    && report.barrier == FirstByteBarrier::Committed;
                                 let upstream_cost_nano = if !billable || monthly_cost || use_a6_cost {
                                     0
                                 } else {
@@ -4572,6 +4612,8 @@ async fn execute_chat_request_inner(
                                         cost,
                                         upstream_cost_nano_cny: upstream_cost_nano,
                                         a6_cost_pending: use_a6_cost,
+                                        failover_compensated: false,
+                                        compensated_cost_nano_cny: 0,
                                         profit_nano_cny: profit_nano,
                                         error_kind: err_ref.map(|error| if cyber_blocked { "cyber_policy".into() } else { request_log_error_kind(error, pool_overload) }),
                                         request_mode: Some(request_mode_c),
@@ -4581,7 +4623,7 @@ async fn execute_chat_request_inner(
                                         upstream_error_detail: redacted_upstream_detail,
                                         is_self_account: false,
                                         client_ip: client_ip_c,
-                                    })
+                                    }.with_failover_compensation(failover_compensated, require_low_cache))
                                     .await;
                             }
                             RedisConcurrencyGuard::release(&mut stream_concurrency).await;
@@ -4734,6 +4776,8 @@ async fn execute_chat_request_inner(
                                 cost,
                                 upstream_cost_nano_cny: upstream_cost_nano,
                                 a6_cost_pending: use_a6_cost,
+                                failover_compensated: false,
+                                compensated_cost_nano_cny: 0,
                                 profit_nano_cny: profit_nano,
                                 error_kind: None,
                                 request_mode: Some(sync_log_mode(&request_mode, outcome.aggregated_stream)),
@@ -4743,7 +4787,7 @@ async fn execute_chat_request_inner(
                                 upstream_error_detail: None,
                                 is_self_account: false,
                                 client_ip: client_ip.clone(),
-                            })
+                            }.with_failover_compensation(compensate_on_success, require_low_cache))
                             .await;
                         drop(acc_conc_guard.take());
                         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
@@ -4829,6 +4873,8 @@ async fn execute_chat_request_inner(
                             usage, metrics: RequestMetrics { ttft_ms: None, total_duration_ms: req_started.elapsed().as_millis() as u64 },
                             profit_nano_cny: cost.total_nano_cny - upstream_cost_nano, cost, upstream_cost_nano_cny: upstream_cost_nano,
                             a6_cost_pending: use_a6_cost,
+                            failover_compensated: false,
+                            compensated_cost_nano_cny: 0,
                             error_kind: Some(if cyber_blocked { "cyber_policy" } else { "GatewayWebSearch" }.into()),
                             request_mode: Some(request_mode),
                             reasoning_effort, upstream_status_code: None, upstream_error_message: None,
@@ -4957,6 +5003,7 @@ async fn execute_chat_request_inner(
                     }
                     if isolated || (!upstream_request_rejected(&err) || is_upstream_overload(&err)) && should_fail_over(&err) {
                         failover.keep_existing_sticky |= !isolated;
+                        failover.record_upstream_failure(&decision, &err);
                         failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                         let passthrough = matched_rule.map(|rule| error_for_passthrough_rule(&err, rule));
                         failover.last_upstream_failure = Some(PlatformUpstreamFailure {
@@ -5300,6 +5347,8 @@ async fn try_self_accounts_image(
                         cost: CostBreakdown::default(),
                         upstream_cost_nano_cny: 0,
                         a6_cost_pending: false,
+                        failover_compensated: false,
+                        compensated_cost_nano_cny: 0,
                         profit_nano_cny: 0,
                         error_kind: None,
                         request_mode: Some("image".to_string()),
@@ -5531,7 +5580,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         ));
     }
 
-    let mut excluded = Vec::new();
+    let mut failover = PlatformFailover::default();
     let mut saw_model_unsupported = false;
     let mut last_upstream_failure = None;
     let mut saw_pool_overload = false;
@@ -5556,7 +5605,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         let now = Instant::now();
         let previous_binding = sticky_key.as_deref().and_then(|key| state.router.session_account(key, now));
         let decision = match state.select_route_account(
-            &route_req, &excluded, now, persisted_sticky.as_deref(), None, None, false,
+            &route_req, &failover.excluded, now, persisted_sticky.as_deref(), None, None, false,
         ).await {
             Ok(d) => d,
             Err(e) if last_upstream_failure.is_none()
@@ -5611,17 +5660,13 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 ),
             )
         };
-        let Some(runtime) = runtime else {
-            excluded.push(decision.account_id);
-            continue;
-        };
         if !acc_enabled {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道已禁用");
             continue;
         }
         if !acc_supports_model_flag {
             saw_model_unsupported = true;
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "请求模型不在渠道配置或已同步模型范围内");
             continue;
         }
         if !acc_has_explicit_mapping && !acc_allowed_models.is_empty()
@@ -5631,16 +5676,20 @@ pub(crate) async fn execute_prepared_image_with_ip(
             })
         {
             saw_model_unsupported = true;
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "模型不在渠道允许范围内");
             continue;
         }
+        let Some(runtime) = runtime else {
+            failover.skip_unavailable(&decision, "渠道连接配置不可用");
+            continue;
+        };
         let conc_guard = if decision.sticky_hit {
             AccountConcGuard::acquire_sticky(&state, &decision.account_id, acc_conc_limit).await
         } else {
             AccountConcGuard::acquire(&state, &decision.account_id, acc_conc_limit)
         };
         let Some(_acc_conc_guard) = conc_guard else {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道并发已满或排队等待超时");
             continue;
         };
         if !state.records.read().await.accounts.get(&decision.account_id).is_some_and(|account| {
@@ -5650,9 +5699,16 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 && !account.fingerprint_paused(mapped_model.as_deref().unwrap_or(&model))
         }) || state.router.group(&route_req.group_id).is_none_or(|group| !group.enabled)
             || (decision.sticky_hit && !state.router.can_dispatch(&route_req, &decision.account_id, Instant::now())) {
-            excluded.push(decision.account_id);
+            failover.skip(&decision, "渠道在派发前已不可调度");
             continue;
         }
+
+        let require_low_cache = decision.role == AccountRole::Primary;
+        let compensate_on_success = !key_snap.reward_key
+            && state.replaced_unavailable_primary(
+                &route_req, &decision, &failover.failed_primaries,
+                previous_binding.as_deref().or(persisted_sticky.as_deref()), None, false, false, None,
+            ).await;
 
         let upstream_model = mapped_model.unwrap_or_else(|| model.clone());
         let mut call = request.upstream_call(
@@ -5739,6 +5795,8 @@ pub(crate) async fn execute_prepared_image_with_ip(
                         cost,
                         upstream_cost_nano_cny: upstream_cost_nano,
                         a6_cost_pending: use_a6_cost,
+                        failover_compensated: false,
+                        compensated_cost_nano_cny: 0,
                         profit_nano_cny: profit_nano,
                         error_kind: None,
                         request_mode: Some("image".to_string()),
@@ -5748,7 +5806,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                         upstream_error_detail: None,
                         is_self_account: false,
                         client_ip: client_ip.clone(),
-                    })
+                    }.with_failover_compensation(compensate_on_success, require_low_cache))
                     .await;
                 return Ok((outcome.body, path_label));
             }
@@ -5758,7 +5816,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 ).await;
                 if upstream_model_unsupported(&err) || is_explicit_endpoint_rejection(&err) {
                     saw_model_unsupported = true;
-                    excluded.push(decision.account_id);
+                    failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                     continue;
                 }
                 let pool_overload = is_pool_overload(&state, &decision.account_id, &err).await;
@@ -5768,7 +5826,8 @@ pub(crate) async fn execute_prepared_image_with_ip(
                 }
                 if isolated || (!upstream_request_rejected(&err) || is_upstream_overload(&err)) && should_fail_over(&err) {
                     saw_pool_overload |= !isolated;
-                    excluded.push(decision.account_id.clone());
+                    failover.record_upstream_failure(&decision, &err);
+                    failover.skip(&decision, format!("HTTP {} · {}", err.http_status, err.message));
                     last_upstream_failure = Some((decision, err, call_started.elapsed().as_millis() as u64));
                     continue;
                 }
@@ -6073,6 +6132,8 @@ pub fn summarize_charge_event(ev: &RequestChargeEvent) -> Value {
         "reasoning_effort": ev.reasoning_effort,
     });
     if let Some(map) = out.as_object_mut() {
+        map.insert("failover_compensated".to_string(), json!(ev.failover_compensated));
+        map.insert("compensated_cost_nano_cny".to_string(), json!(ev.compensated_cost_nano_cny));
         map.insert("web_search_calls".to_string(), json!(ev.usage.web_search_calls));
         map.insert("web_search_cost_nano_cny".to_string(), json!(ev.cost.web_search_nano_cny));
         map.insert("web_fetch_calls".to_string(), json!(ev.cost.web_fetch_calls));

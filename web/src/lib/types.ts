@@ -698,6 +698,8 @@ export interface ChargeLogItem {
   cost_cny?: string;
   upstream_cost_nano_cny?: number;
   a6_cost_pending?: boolean;
+  failover_compensated?: boolean;
+  compensated_cost_nano_cny?: number;
   upstream_cost_cny?: string;
   profit_nano_cny?: number;
   profit_cny?: string;
@@ -1235,6 +1237,8 @@ export interface UsageHeatmapCell {
 
 export interface UsageRecordItem {
   a6_cost_pending?: boolean;
+  failover_compensated?: boolean;
+  compensated_cost_nano_cny?: number;
   original_price_display?: OriginalPriceDisplay | null;
   id: string;
   created_at: string;

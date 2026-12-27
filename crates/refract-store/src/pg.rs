@@ -144,7 +144,8 @@ macro_rules! request_event_columns {
                     output_tokens, reasoning_tokens, image_count, ttft_ms, total_duration_ms, \
                     error_kind, request_mode, reasoning_effort, upstream_status_code, \
                     upstream_error_message, upstream_error_detail, web_search_calls, cost_breakdown, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip, a6_cost_pending"
+                    web_search_nano_cny, service_tier, is_self_account, client_ip, a6_cost_pending, \
+                    failover_compensated, compensated_cost_nano_cny"
     };
 }
 pub(super) use request_event_columns;
@@ -186,6 +187,8 @@ pub(crate) struct LogRow {
     web_search_nano_cny: i64,
     cost_breakdown: Option<sqlx::types::Json<CostBreakdown>>,
     a6_cost_pending: bool,
+    failover_compensated: bool,
+    compensated_cost_nano_cny: i64,
     service_tier: Option<String>,
     is_self_account: bool,
     client_ip: Option<String>,
@@ -246,6 +249,8 @@ pub(crate) async fn decode_request_events(
                     total_duration_ms: r.total_duration_ms.max(0) as u64,
                 },
                 a6_cost_pending: r.a6_cost_pending,
+                failover_compensated: r.failover_compensated,
+                compensated_cost_nano_cny: r.compensated_cost_nano_cny,
                 cost: r.cost_breakdown.map(|cost| cost.0).unwrap_or_else(|| CostBreakdown {
                     total_nano_cny: r.cost_nano_cny,
                     group_multiplier_bps: r.group_multiplier_bps.max(0) as u32,
@@ -1051,7 +1056,8 @@ impl LedgerSink for PgLedgerSink {
                     output_tokens, reasoning_tokens, image_count, cache_hit_rate, ttft_ms, total_duration_ms, \
                     tps, error_kind, request_mode, reasoning_effort, upstream_status_code, \
                     upstream_error_message, upstream_error_detail, web_search_calls, \
-                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown, a6_cost_pending, created_at \
+                    web_search_nano_cny, service_tier, is_self_account, client_ip, cost_breakdown, a6_cost_pending, \
+                    failover_compensated, compensated_cost_nano_cny, created_at \
                  ) VALUES ( \
                     $1, $2, $3, $4, $5, $6, $7, \
                     $8, $9, $10, $11, \
@@ -1062,11 +1068,11 @@ impl LedgerSink for PgLedgerSink {
                     $27, $28, $29, $30, $31, \
                     $32, $33, $34, \
                     $35, $36, $37, $38, $39, \
-                    ($40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1))
+                    (($40 OR EXISTS(SELECT 1 FROM a6_request_attempts WHERE request_id=$1))
                     AND NOT ($11=400 AND $31 IS NOT DISTINCT FROM 400
                         AND $28 IS NOT DISTINCT FROM 'content_policy'
                         AND $12::bigint=0 AND $13::bigint=0 AND $17::bigint=0 AND $18::bigint=0 AND $19::bigint=0
-                        AND $20::bigint=0 AND $21::bigint=0 AND $22::bigint=0 AND $23=0 AND $34=0), $41 \
+                        AND $20::bigint=0 AND $21::bigint=0 AND $22::bigint=0 AND $23=0 AND $34=0)), $41, $42, $43 \
                  ) ON CONFLICT DO NOTHING",
             )
             .bind(ev.request_id)
@@ -1109,6 +1115,8 @@ impl LedgerSink for PgLedgerSink {
             .bind(&ev.client_ip)
             .bind(sqlx::types::Json(&ev.cost))
             .bind(ev.a6_cost_pending)
+            .bind(ev.failover_compensated)
+            .bind(ev.compensated_cost_nano_cny)
             // The partitioned primary key includes created_at. Keep it stable across retries.
             .bind(ev.request_timestamp().unwrap_or(DateTime::<Utc>::UNIX_EPOCH))
             .execute(&mut *tx)

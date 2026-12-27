@@ -533,6 +533,8 @@ mod tests {
             cost: CostBreakdown { total_nano_cny: 500_000_000, ..Default::default() },
             upstream_cost_nano_cny: 0,
             a6_cost_pending: false,
+            failover_compensated: false,
+            compensated_cost_nano_cny: 0,
             profit_nano_cny: 0,
             error_kind: None,
             request_mode: None,
