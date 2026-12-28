@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="MCII">
+  <title>MCII</title>
+  <defs>
+    <linearGradient id="mcii-square-gradient" gradientUnits="userSpaceOnUse" x1="-97" y1="-100" x2="104" y2="109" color-interpolation="sRGB">
+      <stop offset="0" stop-color="#00BDA2"/>
+      <stop offset="0.3333333333333333" stop-color="#00ACD7"/>
+      <stop offset="0.6666666666666666" stop-color="#1F80F8"/>
+      <stop offset="1" stop-color="#614BEE"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="#FFFFFF"/>
+  <g transform="translate(512 512) scale(3.7818181818181817)" fill="url(#mcii-square-gradient)">
+    <path id="mcii-square-M" d="M-110 -8 V-75 C-110 -97 -97 -110 -76 -110 H-64 Q-52 -110 -44 -100 L0 -49 L44 -100 Q52 -110 64 -110 H76 C97 -110 110 -97 110 -75 V-8 H73 V-65 L30 -17 Q22 -8 12 -8 H-12 Q-22 -8 -30 -17 L-73 -65 V-8Z"/>
+    <path id="mcii-square-C" d="M4 8 H-56 C-88 8 -110 28 -110 59 C-110 90 -88 110 -56 110 H4 V77 H-54 C-66 77 -74 70 -74 59 C-74 48 -66 41 -54 41 H4Z"/>
+    <path id="mcii-square-I1" d="M20 8 H57 V110 H20 Z"/>
+    <path id="mcii-square-I2" d="M73 8 H110 V79 Q110 110 79 110 H73 Z"/>
+  </g>
+</svg>

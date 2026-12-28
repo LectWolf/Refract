@@ -35,7 +35,7 @@ import {
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ConsoleErrorBoundary } from './components/ConsoleErrorBoundary';
 import { HoverCard } from './components/HoverCard';
-import { PrismLogo } from './components/PrismLogo';
+import { SiteLogo } from './components/SiteLogo';
 import { VersionDialog } from './components/VersionDialog';
 import { CommandPalette, type CommandAction } from './components/ui/CommandPalette';
 import { Dialog } from './components/ui/Dialog';
@@ -1106,11 +1106,7 @@ export function App() {
               className="flex size-8 shrink-0 items-center justify-center rounded-lg text-neutral-600 hover:bg-neutral-200/60 md:hidden dark:text-neutral-300 dark:hover:bg-white/8">
               <X className="size-4" />
             </button>
-            {siteSettings?.site_logo_data_url ? (
-              <img src={siteSettings.site_logo_data_url} alt="" className="size-7 shrink-0 rounded-lg object-cover" />
-            ) : (
-              <PrismLogo size={28} className="shrink-0" />
-            )}
+            <SiteLogo src={siteSettings?.site_logo_data_url} />
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="truncate text-sm font-bold tracking-tight text-neutral-900 dark:text-white">{siteBrandName}</span>

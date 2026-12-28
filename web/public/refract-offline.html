@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>Refract · 暂时无法连接</title>
+  <link rel="icon" type="image/svg+xml" href="/MCII-White-Icon.svg">
   <script src="/refract-offline-view.js" defer></script>
   <style>
     :root {
@@ -61,8 +62,8 @@
       border-bottom: 1px solid var(--border);
       padding: 16px max(16px, calc((100% - 1040px) / 2));
     }
-    .brand { font-size: 16px; font-weight: 750; overflow-wrap: anywhere }
-    .brand-mark { color: var(--accent); margin-right: 8px }
+    .brand { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 750; overflow-wrap: anywhere }
+    .brand-mark { flex: none; border-radius: 8px }
     main { width: min(100% - 32px, 630px); margin: clamp(32px, 11vh, 112px) auto 40px }
     article {
       padding: clamp(20px, 5vw, 36px);
@@ -111,7 +112,7 @@
   </style>
 </head>
 <body>
-  <header><div class="brand"><span aria-hidden="true" class="brand-mark">◇</span><span id="brand">Refract</span></div></header>
+  <header><div class="brand"><img src="/MCII-White-Icon.svg" width="28" height="28" alt="" class="brand-mark"><span id="brand">Refract</span></div></header>
   <main>
     <article aria-labelledby="offline-title">
       <div class="badge">本地页面</div>

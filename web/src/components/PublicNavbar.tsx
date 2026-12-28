@@ -1,5 +1,5 @@
 import { ArrowRight, Moon, Sun } from 'lucide-react';
-import { PrismLogo } from './PrismLogo';
+import { SiteLogo } from './SiteLogo';
 import { Tooltip } from './ui/Tooltip';
 import type { AuthUser, SiteSettings } from '../lib/types';
 
@@ -39,15 +39,7 @@ export function PublicNavbar({
             onClick={() => navigate('/')}
             className="flex items-center gap-2 text-left focus:outline-none sm:gap-2.5"
           >
-            {site?.site_logo_data_url ? (
-              <img
-                src={site.site_logo_data_url}
-                alt={brandName}
-                className="h-6 w-6 rounded-lg object-cover"
-              />
-            ) : (
-              <PrismLogo size={24} />
-            )}
+            <SiteLogo size={24} src={site?.site_logo_data_url} />
             <div className="flex items-center gap-1.5 sm:gap-2">
               <span className="text-sm font-semibold tracking-tight text-neutral-900 sm:text-base dark:text-white">
                 {brandName}
