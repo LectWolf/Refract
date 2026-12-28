@@ -50,6 +50,7 @@ import type {
   SettingsData,
   SiteSettings,
   RewardView,
+  QqRewardSettings,
   RewardReminderData,
   AdminRewardStats,
   SmtpSettings,
@@ -463,6 +464,24 @@ export function getAdminRewardStats(signal: AbortSignal): Promise<AdminRewardSta
 
 export function claimUserReward(): Promise<RewardView> {
   return apiFetch('/api/user/rewards/claim', { method: 'POST' }, 'user');
+}
+
+export function getQqRewardSettings(signal?: AbortSignal): Promise<QqRewardSettings> {
+  return apiFetch('/admin/rewards/qq', { signal, cache: 'no-store' });
+}
+
+export function saveQqRewardSettings(settings: Pick<QqRewardSettings, 'enabled' | 'app_id' | 'group_number' | 'group_openid' | 'join_url'> & { app_secret: string }): Promise<QqRewardSettings> {
+  return apiFetch('/admin/rewards/qq', {
+    method: 'PUT', body: JSON.stringify(settings),
+  });
+}
+
+export function issueQqRewardCode(): Promise<{ code: string; expires_at: number }> {
+  return apiFetch('/api/user/rewards/qq/code', { method: 'POST', cache: 'no-store' }, 'user');
+}
+
+export function verifyQqRewardMembership(): Promise<void> {
+  return apiFetch('/api/user/rewards/qq/verify', { method: 'POST', cache: 'no-store' }, 'user');
 }
 
 export async function listUserKeyActivity(concurrencyOnly = false): Promise<UserKeyActivity[]> {

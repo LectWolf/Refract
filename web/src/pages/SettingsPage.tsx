@@ -2308,7 +2308,7 @@ export function SettingsPage({
         {/* 4. Security: Panel Rate Limiter & Request Rectifier */}
         {section === 'rewards' && (
           <RewardSettingsForm settings={settings?.site?.rewards} inviteEnabled={settings?.site?.aff_enabled}
-            onSaved={onRefresh} onNotify={onNotify} />
+            publicUrl={settings?.site?.primary_api_url} onSaved={onRefresh} onNotify={onNotify} />
         )}
 
         {section === 'security' && (

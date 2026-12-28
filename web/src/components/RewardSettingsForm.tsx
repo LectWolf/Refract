@@ -3,6 +3,7 @@ import { Save } from 'lucide-react';
 import { listGroups, listRewardModels, normalizeErrorMessage, updateGeneralSettings } from '../lib/api';
 import type { GroupConfig, RewardSettings } from '../lib/types';
 import { AdminRewardStats } from './AdminRewardStats';
+import { QqRewardSettingsForm } from './QqRewardSettingsForm';
 import { DatePicker } from './ui/DatePicker';
 import { FormInput } from './ui/FormField';
 import { Select } from './ui/Select';
@@ -17,11 +18,12 @@ const defaults: RewardSettings = {
 type Props = {
   settings?: RewardSettings;
   inviteEnabled?: boolean;
+  publicUrl?: string;
   onSaved: () => void;
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 };
 
-export function RewardSettingsForm({ settings, inviteEnabled, onSaved, onNotify }: Props) {
+export function RewardSettingsForm({ settings, inviteEnabled, publicUrl, onSaved, onNotify }: Props) {
   const [draft, setDraft] = useState(settings ?? defaults);
   const [dailyMillions, setDailyMillions] = useState(String(draft.daily_tokens / tokensPerMillion));
   const [inviteMillions, setInviteMillions] = useState(String(draft.invite_tokens / tokensPerMillion));
@@ -149,6 +151,7 @@ export function RewardSettingsForm({ settings, inviteEnabled, onSaved, onNotify 
           </button>
         </div>
       </form>
+      <QqRewardSettingsForm publicUrl={publicUrl} onNotify={onNotify} />
       <AdminRewardStats />
     </div>
   );

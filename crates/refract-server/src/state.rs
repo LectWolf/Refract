@@ -1213,6 +1213,8 @@ pub struct SiteSettings {
     pub aff_max_per_user_nano_cny: i64,
     #[serde(default)]
     pub(crate) rewards: crate::rewards::RewardSettings,
+    #[serde(default)]
+    pub(crate) qq_rewards: crate::qq_rewards::Settings,
     #[serde(default = "default_true")]
     pub registration_enabled: bool,
     #[serde(default)]
@@ -1274,6 +1276,7 @@ impl Default for SiteSettings {
             aff_rate_bps: default_aff_rate_bps(),
             aff_max_per_user_nano_cny: default_aff_cap(),
             rewards: Default::default(),
+            qq_rewards: Default::default(),
             registration_enabled: true,
             email_verify_enabled: false,
             email_whitelist_enabled: false,
@@ -2259,6 +2262,7 @@ pub struct AppState {
     pub password_reset_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
     pub cancel_rate_windows: Arc<RwLock<HashMap<Uuid, VecDeque<Instant>>>>,
     pub(crate) wechat: Arc<crate::wechat_payment::Runtime>,
+    pub(crate) qq_rewards: Arc<crate::qq_rewards::Runtime>,
     pub payment_rr_counter: Arc<std::sync::atomic::AtomicUsize>,
     pub panel_rate_windows: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
     pub cyber_blocked_sessions: Arc<RwLock<HashMap<String, CyberBlockedSession>>>,
@@ -2514,6 +2518,7 @@ impl AppState {
             password_reset_codes: Arc::new(RwLock::new(HashMap::new())),
             cancel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
             wechat: Arc::new(crate::wechat_payment::Runtime::new(None)),
+            qq_rewards: Default::default(),
             payment_rr_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             panel_rate_windows: Arc::new(RwLock::new(HashMap::new())),
             cyber_blocked_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -2826,6 +2831,7 @@ impl AppState {
             shutdown: watch::channel(false).0,
             web_dir: cfg.web_dir.clone(),
             wechat: Arc::new(crate::wechat_payment::Runtime::new(site_state_path.as_deref())),
+            qq_rewards: Default::default(),
             site_state_path,
             site_persist_lock,
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),

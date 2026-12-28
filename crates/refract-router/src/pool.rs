@@ -99,23 +99,6 @@ pub fn weighted_index(weights: impl Iterator<Item = u64> + Clone, sequence: u64)
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weights_distribute_requests_and_decrease_as_concurrency_fills() {
-        let first_share = |inflight| {
-            let weights = [load_adjusted_weight(3, inflight, 5), load_adjusted_weight(1, 0, 5)];
-            (0..1000).filter(|sequence| weighted_index(weights.into_iter(), *sequence) == Some(0)).count()
-        };
-        assert!((745..=755).contains(&first_share(0)));
-        assert!((370..=380).contains(&first_share(4)));
-        assert_eq!(first_share(5), 0);
-        assert_eq!(load_adjusted_weight(u32::MAX, 0, u32::MAX), u64::from(u32::MAX) * 1000);
-    }
-}
-
 impl Default for AccountSchedulingConstraints {
     fn default() -> Self {
         Self {
@@ -270,5 +253,22 @@ impl AccountSlot {
             | AccountHealth::AuthExpired { .. }
             | AccountHealth::Disabled { .. } => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_distribute_requests_and_decrease_as_concurrency_fills() {
+        let first_share = |inflight| {
+            let weights = [load_adjusted_weight(3, inflight, 5), load_adjusted_weight(1, 0, 5)];
+            (0..1000).filter(|sequence| weighted_index(weights.into_iter(), *sequence) == Some(0)).count()
+        };
+        assert!((745..=755).contains(&first_share(0)));
+        assert!((370..=380).contains(&first_share(4)));
+        assert_eq!(first_share(5), 0);
+        assert_eq!(load_adjusted_weight(u32::MAX, 0, u32::MAX), u64::from(u32::MAX) * 1000);
     }
 }

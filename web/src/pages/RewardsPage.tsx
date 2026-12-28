@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowUpRight, CalendarCheck, Clock, Copy, Gift, KeyRound, RefreshCw, Zap } from 'lucide-react';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
+import { RewardQqBinding } from '../components/RewardQqBinding';
 import { ProgressBar } from '../components/ui/ProgressBar';
 import { claimUserReward, getUserRewards, normalizeErrorMessage } from '../lib/api';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -100,7 +101,12 @@ export function RewardsPage({ onNavigate, onNotify }: Props) {
     : data.group_status === 'disabled' ? '签到分组已停用'
     : data.group_status === 'unavailable' ? '签到分组不可用' : '';
   const available = data.active && !groupStatus;
-  const mayClaim = available && !data.claimed && data.qualified_requests >= settings.qualifying_requests;
+  const qqReady = !data.qq || data.qq.status === 'joined';
+  const qqAction = data.qq?.status === 'left' ? '请重新入群' : '请先完成入群验证';
+  const participationRule = settings.qualifying_requests > 0
+    ? `${data.qq ? '入群后，' : ''}当天完成 ${count.format(settings.qualifying_requests)} 次成功付费请求即可签到`
+    : data.qq ? '加入指定 QQ 群后即可签到' : '活动期间每天都可以签到';
+  const mayClaim = available && qqReady && !data.claimed && data.qualified_requests >= settings.qualifying_requests;
   const status = available ? '签到开放中' : data.active ? '签到暂停' : settings.enabled ? '签到未开始' : '签到已关闭';
   const tokenLimit = data.daily_tokens_total ?? settings.daily_tokens;
   const requestLimit = data.claimed ? data.daily_requests_total : settings.daily_requests;
@@ -130,9 +136,7 @@ export function RewardsPage({ onNavigate, onNotify }: Props) {
           <div className="min-w-0 flex-1 basis-52">
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <p className={`text-sm font-medium ${groupStatus && data.active ? 'text-amber-700 dark:text-amber-300' : ''}`}>
-                {groupStatus && data.active ? groupStatus : settings.qualifying_requests > 0
-                  ? `当天完成 ${count.format(settings.qualifying_requests)} 次成功付费请求即可签到`
-                  : '活动期间每天都可以签到'}
+                {groupStatus && data.active ? groupStatus : participationRule}
               </p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
                 每日 {formatRewardTokens(tokenLimit)} Token{requestLimit != null ? ` · 最多 ${count.format(requestLimit)} 次成功请求` : ''}
@@ -148,10 +152,14 @@ export function RewardsPage({ onNavigate, onNotify }: Props) {
           <button type="button" className="btn-primary h-9 px-4 text-xs disabled:opacity-55" disabled={!mayClaim || busy || refreshing}
             onClick={() => void apply(claimUserReward, '签到成功，今日额度已到账')}>
             <CalendarCheck className="h-4 w-4" />
-            {data.active && groupStatus ? '暂不可领取' : data.claimed ? '今日已签到' : busy && mayClaim ? '领取中…' : available ? '领取今日额度' : '签到未开放'}
+            {data.active && groupStatus ? '暂不可领取' : data.claimed ? '今日已签到' : available && !qqReady ? qqAction : busy && mayClaim ? '领取中…' : available ? '领取今日额度' : '签到未开放'}
           </button>
         </div>
       </section>
+
+      {data.qq && (
+        <RewardQqBinding key={data.qq.group_number} membership={data.qq} onRefresh={refresh} onNotify={onNotify} />
+      )}
 
       <section className="surface-card min-w-0 space-y-3 rounded-2xl p-3 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">

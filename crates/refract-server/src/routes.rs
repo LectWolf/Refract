@@ -189,6 +189,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/user/rewards", get(user_rewards))
         .route("/api/user/rewards/reminder", get(user_reward_reminder))
         .route("/api/user/rewards/claim", post(user_claim_reward))
+        .route("/api/user/rewards/qq/code", post(crate::qq_rewards::issue_code))
+        .route("/api/user/rewards/qq/verify", post(crate::qq_rewards::verify))
+        .route("/api/qq/rewards/callback", post(crate::qq_rewards::callback)
+            .layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/user/keys", get(user_list_keys).post(user_create_key))
         .route("/api/user/keys/activity", get(user_key_activity))
         .route(
@@ -375,6 +379,7 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/admin/settings", get(admin_get_settings))
         .route("/admin/rewards/stats", get(admin_reward_stats))
+        .route("/admin/rewards/qq", get(crate::qq_rewards::get_settings).put(crate::qq_rewards::set_settings))
         .route("/admin/system/version-check", get(admin_check_version))
         .route("/admin/settings/general", put(admin_set_general_settings))
         .route("/admin/maintenance", get(admin_maintenance_catalog).post(admin_run_maintenance))
@@ -4433,7 +4438,7 @@ async fn studio_create_job(
     Json(StudioJobView { job, elapsed_ms: 0 }).into_response()
 }
 
-async fn resolve_console_snapshot(
+pub(crate) async fn resolve_console_snapshot(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<refract_store::ApiKeySnapshot, Response> {
@@ -4742,6 +4747,7 @@ async fn user_claim_reward(State(state): State<AppState>, headers: HeaderMap) ->
     let now = Utc::now();
     let result = async {
         let qualified = crate::rewards::qualifying_requests(&state, snap.tenant_id, now).await?;
+        crate::qq_rewards::verify_before_claim(&state, snap.tenant_id, qualified, now).await?;
         let mut guard = state.records.write().await;
         crate::rewards::claim(&mut guard, snap.tenant_id, qualified, now)?;
         Ok::<_, CanonicalError>(crate::rewards::view(&guard, snap.tenant_id, qualified, now))
@@ -12495,12 +12501,12 @@ fn account_test_request(
             Protocol::OpenAiImage | Protocol::GeminiImage => {}
         }
     }
-    if model_sample && is_codex && proto == Protocol::OpenAiResponses {
-        if let Some(body) = payload.as_object_mut() {
-            refract_upstream::apply_codex_instructions(body);
-            if let Some(tier) = runtime.endpoint.codex_service_tier {
-                body.insert("service_tier".into(), json!(tier.as_str()));
-            }
+    if model_sample && is_codex && proto == Protocol::OpenAiResponses
+        && let Some(body) = payload.as_object_mut()
+    {
+        refract_upstream::apply_codex_instructions(body);
+        if let Some(tier) = runtime.endpoint.codex_service_tier {
+            body.insert("service_tier".into(), json!(tier.as_str()));
         }
     }
 

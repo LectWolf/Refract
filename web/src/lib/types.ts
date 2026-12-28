@@ -944,6 +944,7 @@ export interface AdminRewardStats {
 
 export interface RewardView {
   settings: RewardSettings;
+  qq?: QqRewardMembership | null;
   active: boolean;
   claimed: boolean;
   period: { number: number; starts_on: string; ends_on: string } | null;
@@ -963,6 +964,23 @@ export interface RewardView {
   primary_api_url: string;
   group_name: string | null;
   group_status?: GroupRoutingStatus;
+}
+
+export interface QqRewardMembership {
+  status: 'unbound' | 'joined' | 'left';
+  group_number: string;
+  join_url: string;
+}
+
+export interface QqRewardSettings {
+  enabled: boolean;
+  app_id: string;
+  secret_configured: boolean;
+  group_number: string;
+  group_openid: string;
+  join_url: string;
+  callback_path: string;
+  observed_group_openid?: string | null;
 }
 
 export interface BalanceAlertConfig {

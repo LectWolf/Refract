@@ -152,6 +152,8 @@ pub(crate) fn allows_reward_model(group: &refract_router::GroupConfig, model: &s
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct RewardWallet {
+    #[serde(default)]
+    pub(crate) qq_binding: Option<crate::qq_rewards::Binding>,
     day: Option<NaiveDate>,
     daily_remaining: u64,
     #[serde(default)]
@@ -251,8 +253,7 @@ pub(crate) fn view(
         .api_keys
         .values()
         .find(|key| key.tenant_id == tenant && key.reward_key && !key.deleted);
-    let tenant = records.tenants.get(&tenant);
-    let aff = tenant
+    let aff = records.tenants.get(&tenant)
         .filter(|_| records.site_settings.aff_enabled)
         .map(|user| {
             if user.aff_code.is_empty() {
@@ -270,6 +271,7 @@ pub(crate) fn view(
         .iter()
         .fold(0u64, |total, (_, row)| total.saturating_add(row.tokens));
     json!({
+        "qq": crate::qq_rewards::user_view(records, tenant),
         "settings": settings, "active": active, "claimed": claimed, "period": settings.period(now),
         "qualified_requests": qualified,
         "daily_remaining": daily.map_or(0, |wallet| wallet.daily_remaining),
@@ -296,7 +298,7 @@ pub(crate) fn reminder(
 ) -> Option<Value> {
     let settings = &records.site_settings.rewards;
     let day = today(now);
-    (settings.active(now) && available_group(records).is_ok()
+    (settings.active(now) && available_group(records).is_ok() && crate::qq_rewards::may_claim(records, tenant)
         && qualified >= settings.qualifying_requests && !settings.models().is_empty()
         && !records.reward_wallets.get(&tenant).is_some_and(|wallet| wallet.day == Some(day)))
         .then(|| json!({"day": day, "tokens": settings.daily_tokens, "requests": settings.daily_requests }))
@@ -425,6 +427,7 @@ pub(crate) fn claim(
     now: DateTime<Utc>,
 ) -> Result<(), CanonicalError> {
     let settings = records.site_settings.rewards.clone();
+    crate::qq_rewards::require_membership(records, tenant)?;
     if settings.active(now) {
         available_group(records)?;
     }
@@ -462,8 +465,9 @@ pub(crate) fn settle(records: &mut LocalRuntimeRecords, event: &mut RequestCharg
         return false;
     }
     let used = event.usage.total_input_tokens().saturating_add(event.usage.billable_output_tokens());
+    let daily_allowed = crate::qq_rewards::may_claim(records, event.tenant_id);
     let Some(wallet) = records.reward_wallets.get_mut(&event.tenant_id) else { return false; };
-    let daily = used.min(wallet.daily_available(Utc::now()));
+    let daily = if daily_allowed { used.min(wallet.daily_available(Utc::now())) } else { 0 };
     let invite = (used - daily).min(wallet.invite_remaining);
     if daily + invite == 0 { return false; }
     event.cost.apply_reward(daily + invite, used);
