@@ -499,14 +499,18 @@ impl Runtime {
         }
     }
 
-    async fn send_welcome(&self, settings: &Settings) -> Result<(), CanonicalError> {
-        let response = self
-            .group_request(
-                settings,
-                "messages",
-                Some(json!({ "msg_type": 0, "content": settings.welcome_message })),
-            )
-            .await?;
+    async fn send_group_text(
+        &self,
+        settings: &Settings,
+        content: &str,
+        reply_to: Option<&str>,
+    ) -> Result<(), CanonicalError> {
+        let mut body = json!({ "msg_type": 0, "content": content });
+        if let Some(message_id) = reply_to {
+            body["msg_id"] = json!(message_id);
+            body["msg_seq"] = json!(1);
+        }
+        let response = self.group_request(settings, "messages", Some(body)).await?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -516,7 +520,7 @@ impl Runtime {
             .await
             .ok()
             .and_then(|body| body["code"].as_i64());
-        tracing::warn!(%status, qq_code = ?code, "QQ rejected the group welcome message");
+        tracing::warn!(%status, qq_code = ?code, reply = reply_to.is_some(), "QQ rejected the group message");
         Err(unavailable())
     }
 }
@@ -667,7 +671,7 @@ fn application_codes(data: &Value) -> impl Iterator<Item = &str> {
         .filter(|code| six_digits(code))
 }
 
-fn command_code(content: &str) -> Option<&str> {
+fn bind_command(content: &str) -> Option<Option<&str>> {
     let content = content.trim();
     let content = content
         .strip_prefix("<@")
@@ -678,8 +682,8 @@ fn command_code(content: &str) -> Option<&str> {
     if words.next() != Some("/绑定") {
         return None;
     }
-    let code = words.next().filter(|code| six_digits(code))?;
-    words.next().is_none().then_some(code)
+    let code = words.next().filter(|code| six_digits(code));
+    Some(code.filter(|_| words.next().is_none()))
 }
 
 async fn process_event(
@@ -731,21 +735,22 @@ async fn process_event(
                 Some(request),
             )
         }
-        "GROUP_AT_MESSAGE_CREATE" if data["author"]["bot"] != true => (
-            data["author"]["member_openid"].as_str(),
-            data["content"]
-                .as_str()
-                .and_then(command_code)
-                .into_iter()
-                .collect(),
-            None,
-        ),
+        "GROUP_AT_MESSAGE_CREATE" if data["author"]["bot"] != true => {
+            let Some(code) = data["content"].as_str().and_then(bind_command) else {
+                return Ok(());
+            };
+            (
+                data["author"]["member_openid"].as_str(),
+                code.into_iter().collect(),
+                None,
+            )
+        }
         _ => return Ok(()),
     };
     let Some(member) = member.filter(|value| identifier(value)) else {
         return Ok(());
     };
-    if codes.is_empty() {
+    if codes.is_empty() && request.is_some() {
         return Ok(());
     }
     if state
@@ -765,7 +770,36 @@ async fn process_event(
     {
         return Ok(());
     }
-    bind_event(state, settings, member, &codes, request, signed_at).await
+    if request.is_some() {
+        bind_event(state, settings, member, &codes, request, signed_at).await?;
+        return Ok(());
+    }
+    let message = if codes.is_empty() {
+        "请发送 @机器人 /绑定 六位验证码。验证码可在网站签到页获取。"
+    } else {
+        match bind_event(state, settings, member, &codes, None, signed_at).await {
+            Ok(BindOutcome::Bound) => "绑定成功！回到网站签到页，点击「检查状态」即可更新。",
+            Ok(BindOutcome::AlreadyBound) => "这个 QQ 已完成绑定，可回到网站签到页查看状态。",
+            Ok(BindOutcome::InvalidCode) => "验证码无效或已过期，请到网站签到页重新获取。",
+            Ok(BindOutcome::Conflict) => "绑定未完成。请确认 QQ 和网站账号未与其他账号绑定。",
+            Ok(BindOutcome::Pending) | Err(_) => "暂时无法完成绑定，请稍后重试。",
+        }
+    };
+    if let Some(reply_to) = data["id"].as_str().filter(|id| !id.is_empty()) {
+        let runtime = state.qq_rewards.clone();
+        let settings = settings.clone();
+        let reply_to = reply_to.to_owned();
+        tokio::spawn(async move {
+            if runtime
+                .send_group_text(&settings, message, Some(&reply_to))
+                .await
+                .is_err()
+            {
+                tracing::warn!("QQ bind command reply was not sent");
+            }
+        });
+    }
+    Ok(())
 }
 
 async fn queue_welcome(state: &AppState, settings: &Settings, member: &str, observed_at: i64) {
@@ -795,7 +829,11 @@ async fn queue_welcome(state: &AppState, settings: &Settings, member: &str, obse
     let runtime = state.qq_rewards.clone();
     let settings = settings.clone();
     tokio::spawn(async move {
-        if runtime.send_welcome(&settings).await.is_err() {
+        if runtime
+            .send_group_text(&settings, &settings.welcome_message, None)
+            .await
+            .is_err()
+        {
             tracing::warn!("QQ group welcome message was not sent");
         }
     });
@@ -889,6 +927,14 @@ fn can_bind(
         && current_binding(records, tenant).is_none_or(|binding| binding.member_openid == member)
 }
 
+enum BindOutcome {
+    Bound,
+    AlreadyBound,
+    InvalidCode,
+    Conflict,
+    Pending,
+}
+
 async fn bind_event(
     state: &AppState,
     settings: &Settings,
@@ -896,7 +942,22 @@ async fn bind_event(
     candidates: &[&str],
     request: Option<&str>,
     signed_at: i64,
-) -> Result<(), CanonicalError> {
+) -> Result<BindOutcome, CanonicalError> {
+    if request.is_none()
+        && state
+            .records
+            .read()
+            .await
+            .reward_wallets
+            .values()
+            .any(|wallet| {
+                wallet.qq_binding.as_ref().is_some_and(|binding| {
+                    binding.matches(settings) && binding.member_openid == member && binding.active
+                })
+            })
+    {
+        return Ok(BindOutcome::AlreadyBound);
+    }
     let now = Utc::now().timestamp();
     let (code, tenant, approval_sent) = {
         let codes = state.qq_rewards.codes.lock().await;
@@ -909,7 +970,7 @@ async fn bind_event(
                     && pending.member.as_deref().is_none_or(|id| id == member)
             });
         let Some((code, pending)) = available.next() else {
-            return Ok(());
+            return Ok(BindOutcome::InvalidCode);
         };
         if available.any(|(other, _)| other != code)
             || codes.iter().any(|(other, pending)| {
@@ -918,19 +979,19 @@ async fn bind_event(
                     && pending.member.as_deref() == Some(member)
             })
         {
-            return Ok(());
+            return Ok(BindOutcome::InvalidCode);
         }
         (code, pending.tenant, pending.approval_sent)
     };
     {
         let records = state.records.read().await;
         if !can_bind(&records, settings, tenant, member) {
-            return Ok(());
+            return Ok(BindOutcome::Conflict);
         }
     }
     if let Some(request) = request {
         if approval_sent {
-            return Ok(());
+            return Ok(BindOutcome::Pending);
         }
         if let Some(pending) = state.qq_rewards.codes.lock().await.get_mut(code) {
             pending.member = Some(member.to_owned());
@@ -944,28 +1005,32 @@ async fn bind_event(
         {
             pending.approval_sent = true;
         }
-        return Ok(());
+        return Ok(BindOutcome::Pending);
     }
     let mut records = state.records.write().await;
     let binding = &mut records.reward_wallets.entry(tenant).or_default().qq_binding;
     if binding
         .as_ref()
-        .is_none_or(|old| !old.matches(settings) || signed_at > old.observed_at)
+        .is_some_and(|old| old.matches(settings) && signed_at <= old.observed_at)
     {
-        *binding = Some(Binding {
-            app_id: settings.app_id.clone(),
-            group_openid: settings.group_openid.clone(),
-            member_openid: member.to_owned(),
-            active: true,
-            observed_at: signed_at,
-        });
+        return Ok(BindOutcome::Pending);
     }
+    let previous = binding.replace(Binding {
+        app_id: settings.app_id.clone(),
+        group_openid: settings.group_openid.clone(),
+        member_openid: member.to_owned(),
+        active: true,
+        observed_at: signed_at,
+    });
     drop(records);
     if !state.persist_site_state_checked().await {
+        if let Some(wallet) = state.records.write().await.reward_wallets.get_mut(&tenant) {
+            wallet.qq_binding = previous;
+        }
         return Err(unavailable());
     }
     state.qq_rewards.codes.lock().await.remove(code);
-    Ok(())
+    Ok(BindOutcome::Bound)
 }
 
 #[cfg(test)]
@@ -1020,6 +1085,7 @@ mod tests {
         let welcome_attempts = Arc::new(AtomicUsize::new(0));
         let requests = approved.clone();
         let welcomes = welcome_attempts.clone();
+        let (replies, mut received_replies) = tokio::sync::mpsc::unbounded_channel();
         let mock = Router::new()
             .route(
                 "/token",
@@ -1042,7 +1108,12 @@ mod tests {
                 "/groups/group-fixture/messages",
                 post(move |Json(body): Json<Value>| {
                     let welcomes = welcomes.clone();
+                    let replies = replies.clone();
                     async move {
+                        if body["msg_id"].is_string() {
+                            replies.send(body).unwrap();
+                            return (StatusCode::OK, Json(json!({})));
+                        }
                         assert_eq!(body["content"], "欢迎加入交流群！");
                         welcomes.fetch_add(1, Ordering::Relaxed);
                         (StatusCode::FORBIDDEN, Json(json!({"code":40034105})))
@@ -1135,16 +1206,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(welcome_attempts.load(Ordering::Relaxed), 1);
-        let command = |member: &str, code: &str| {
+        let command = |id: &str, member: &str, code: &str| {
             json!({"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{
-                "group_openid":"group-fixture","author":{"member_openid":member},"content":format!("<@!12345> /绑定 {code}")
+                "id":id,"group_openid":"group-fixture","author":{"member_openid":member},"content":format!("<@!12345> /绑定 {code}")
             }})
         };
         assert_eq!(
             dispatch(
                 &state,
                 &settings,
-                command("new-member", &second_code),
+                command("already-bound", "new-member", &second_code),
                 now.timestamp(),
                 true
             )
@@ -1162,7 +1233,7 @@ mod tests {
             dispatch(
                 &state,
                 &settings,
-                command("existing-member", &second_code),
+                command("success", "existing-member", &second_code),
                 now.timestamp(),
                 true
             )
@@ -1170,6 +1241,56 @@ mod tests {
             StatusCode::OK
         );
         assert!(may_claim(&*state.records.read().await, second_tenant));
+        let expired_code = ["000000", "000001", "000002"]
+            .into_iter()
+            .find(|value| *value != code && *value != second_code)
+            .unwrap();
+        state.qq_rewards.codes.lock().await.insert(
+            expired_code.into(),
+            Code {
+                tenant: second_tenant,
+                issued_at: now.timestamp() - CODE_TTL,
+                expires_at: now.timestamp(),
+                member: None,
+                approval_sent: false,
+            },
+        );
+        for (id, code) in [("expired", expired_code), ("bad-format", "12345")] {
+            assert_eq!(
+                dispatch(
+                    &state,
+                    &settings,
+                    command(id, "unbound-member", code),
+                    now.timestamp(),
+                    true
+                )
+                .await,
+                StatusCode::OK
+            );
+        }
+        let expected = HashMap::from([
+            ("already-bound", "这个 QQ 已完成绑定"),
+            ("success", "绑定成功"),
+            ("expired", "验证码无效或已过期"),
+            ("bad-format", "请发送 @机器人 /绑定 六位验证码"),
+        ]);
+        let mut results = HashMap::new();
+        for _ in 0..expected.len() {
+            let body = tokio::time::timeout(Duration::from_secs(2), received_replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(body["msg_type"], 0);
+            assert_eq!(body["msg_seq"], 1);
+            results.insert(
+                body["msg_id"].as_str().unwrap().to_owned(),
+                body["content"].as_str().unwrap().to_owned(),
+            );
+        }
+        for (id, content) in expected {
+            assert!(results[id].starts_with(content));
+            assert!(!results[id].contains(&second_code));
+        }
         let leave = json!({"op":0,"t":"GROUP_MEMBER_REMOVE","d":{
             "group_openid":"group-fixture","member_openid":"new-member","timestamp":now.timestamp()
         }});
