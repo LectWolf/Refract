@@ -34,7 +34,7 @@ pub fn spawn_low_balance_email_loop(state: AppState) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             let mut pending = {
                 let guard = state.records.read().await;
                 if guard.site_settings.smtp.host.trim().is_empty() {
@@ -151,7 +151,7 @@ pub fn spawn_oauth_refresh_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             let eligible: std::collections::HashSet<_> = {
                 let records = state.records.read().await;
                 records.accounts.values()
@@ -218,7 +218,7 @@ pub fn spawn_model_protocol_persistence_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             state.flush_model_protocol_observations().await;
         }
     });
@@ -231,7 +231,7 @@ pub fn spawn_failback_probe_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             let now = Instant::now();
             let due_ids = state.router.due_failback_probes(now);
             for acc_id in due_ids {
@@ -291,7 +291,7 @@ pub fn spawn_log_partition_maintenance_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             if let Err(e) = pg.ensure_daily_log_partitions(7).await {
                 warn!("failed ensuring daily log partitions: {e}");
             }
@@ -316,7 +316,7 @@ pub fn spawn_upstream_rate_probe_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             let cfg = {
                 let guard = state.records.read().await;
                 guard.site_settings.upstream_rate_probe.clone()
@@ -350,7 +350,7 @@ pub fn spawn_balance_probe_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             let now = chrono::Utc::now();
             let due_ids: Vec<String> = {
                 let guard = state.records.read().await;
@@ -395,7 +395,7 @@ pub fn spawn_oauth_quota_probe_loop(state: AppState) {
         let mut last_attempted: HashMap<String, Instant> = HashMap::new();
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             let now = chrono::Utc::now();
             let now_inst = Instant::now();
             let due_ids: Vec<String> = {
@@ -617,7 +617,7 @@ pub fn spawn_codex_version_sync_loop(state: AppState) {
                 && s.openai_codex_version_synced_at
                     .is_some_and(|t| (Utc::now() - t).num_seconds() < CODEX_VERSION_SYNC_INTERVAL_SECS)
         };
-        if !synced_recently && !state.node_control.paused()
+        if !synced_recently && !state.is_shutting_down()
             && let Err(e) = sync_openai_codex_client_version_once(&state, false).await
         {
             warn!(error = %e.message, "initial openai codex client version sync failed");
@@ -628,7 +628,7 @@ pub fn spawn_codex_version_sync_loop(state: AppState) {
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             if let Err(e) = sync_openai_codex_client_version_once(&state, false).await {
                 warn!(error = %e.message, "scheduled openai codex client version sync failed");
             }
@@ -643,7 +643,7 @@ pub fn spawn_managed_clash_loop(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             if runtime.sync(&state).await.is_err() {
                 warn!("managed Mihomo configuration or startup failed");
             }

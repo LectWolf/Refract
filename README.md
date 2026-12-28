@@ -107,7 +107,7 @@ docker compose up -d
 
 Once healthy, open `http://localhost:5173` and sign in with `REFRACT_DEFAULT_ADMIN_EMAIL` and the password set before the first boot.
 
-For application-only updates, keep the existing PostgreSQL major version and data mount. Follow [the storage migration guide](docs/ha-storage-migration.md) before moving an existing database to 19.
+For application-only updates, keep the existing PostgreSQL major version and data mount. To move an existing database to PostgreSQL 19, use `pg_upgrade` or restore a logical backup into a new PostgreSQL 19 instance. See [the single-primary deployment guide](docs/single-primary-cutover.md) for using an existing 1Panel PostgreSQL and Redis installation behind an OpenResty ingress.
 
 To upgrade the application in an existing Docker Compose deployment:
 

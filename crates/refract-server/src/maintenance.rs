@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -38,21 +38,15 @@ struct SqlRequest {
     sql: String,
 }
 
-pub async fn start(state: AppState, control_dir: Option<&Path>) -> Option<JoinHandle<()>> {
-    let configured = std::env::var_os("REFRACT_MAINTENANCE_TOKEN_FILE");
-    let path = configured
-        .as_ref()
-        .map(std::path::PathBuf::from)
-        .or_else(|| control_dir.map(|dir| dir.join("maintenance.token")))?;
+pub async fn start(state: AppState) -> Option<JoinHandle<()>> {
+    let path = std::env::var_os("REFRACT_MAINTENANCE_TOKEN_FILE")
+        .filter(|path| !path.is_empty())?;
     let token = match std::fs::read_to_string(path) {
         Ok(token)
             if token.trim().len() == 64
                 && token.trim().bytes().all(|byte| byte.is_ascii_hexdigit()) =>
         {
             Arc::<str>::from(token.trim())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && configured.is_none() => {
-            return None;
         }
         _ => {
             tracing::error!("Maintenance token file must contain a 64-character hex token");
@@ -103,8 +97,8 @@ async fn execute_sql(State(state): State<AppState>, Json(request): Json<SqlReque
     let Some(pg) = &state.pg else {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "未配置 PostgreSQL");
     };
-    if !state.node_control.can_persist() || state.node_control.draining() {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "本站当前没有维护写入权限");
+    if state.is_shutting_down() {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "服务正在停止，请稍后重试");
     }
     // Use a separate session so SQL session settings stay out of the gateway's pool.
     let mut conn = match PgConnection::connect_with(&pg.pool().connect_options()).await {
@@ -116,8 +110,8 @@ async fn execute_sql(State(state): State<AppState>, Json(request): Json<SqlReque
             );
         }
     };
-    if !state.node_control.can_persist() || state.node_control.draining() {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "本站当前没有维护写入权限");
+    if state.is_shutting_down() {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "服务正在停止，请稍后重试");
     }
     let id = Uuid::now_v7();
     tracing::info!(%id, "Starting local PostgreSQL maintenance request");

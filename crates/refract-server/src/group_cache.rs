@@ -158,9 +158,7 @@ async fn refresh(
         if let Some(pg) = &state.pg {
             let value = serde_json::to_value(&snapshots)
                 .map_err(|error| CanonicalError::codec(error.to_string()))?;
-            if state.node_control.can_persist() {
-                pg.save_runtime_state_json(STATE_KEY, &value).await?;
-            }
+            pg.save_runtime_state_json(STATE_KEY, &value).await?;
         }
         *state.group_picker_cache.write().await = snapshots;
     }
@@ -175,7 +173,7 @@ pub(crate) fn spawn_refresh(state: AppState) {
         let mut last_filter = None;
         loop {
             ticker.tick().await;
-            if state.node_control.paused() || state.node_control.draining() { continue; }
+            if state.is_shutting_down() { break; }
             if !initialized && let Some(pg) = &state.pg {
                 match pg.load_runtime_state_json(STATE_KEY).await {
                     Ok(Some(value)) => match serde_json::from_value(value) {

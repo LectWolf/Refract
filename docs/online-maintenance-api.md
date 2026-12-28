@@ -1,6 +1,68 @@
 # 在线维护接口
 
-SSH 运维可通过独立本机端口执行 PostgreSQL SQL 或在线编辑补偿说明，见[线上部署和密钥配置](../deploy/ha/README.md#运行中调用-postgresql)。下文是管理后台的返利修复接口。
+## 运行中调用 PostgreSQL
+
+单主机在 /data/refract 设置独立密钥文件。现有密钥确认权限后可从原目录迁入。
+
+```sh
+cd /data/refract
+install -d -m 0750 -o root -g 10001 maintenance
+if [ ! -e maintenance/maintenance.token ]; then
+  (umask 077; set -C; openssl rand -hex 32 > maintenance/maintenance.token)
+fi
+chown root:10001 maintenance/maintenance.token
+chmod 0640 maintenance/maintenance.token
+```
+
+在 .env 中设置 `REFRACT_MAINTENANCE_TOKEN_FILE=/app/maintenance/maintenance.token`。外部数据库 Compose 将 maintenance 目录以只读方式挂载。单独运行二进制时设置实际文件路径即可。
+
+支持此功能的 Refract 在启动时读取密钥，监听容器内的 `127.0.0.1:5174`。通过 SSH 登录应用服务器后，用 `docker exec` 调用。该端口无需发布，也无需在反代中配置。
+
+`POST /v1/postgresql/sql` 接收 `{"sql":"..."}`，使用 Refract 配置的 PostgreSQL 账号在独立连接执行 SQL。支持多条语句，不按关键字或表名筛选。执行权限由 PostgreSQL 账号的授权决定。可以按操作需要自行在 SQL 中写 `BEGIN` 和 `COMMIT`。
+
+```sh
+docker exec -i refract sh -c '
+  curl -fsSN --header "Content-Type: application/json" --header @/dev/fd/3 \
+    --data-binary @- http://127.0.0.1:5174/v1/postgresql/sql 3<<EOF
+Authorization: Bearer $(cat /app/maintenance/maintenance.token)
+EOF
+' <<'JSON'
+{"sql":"SELECT current_database(), current_user; SELECT count(*) FROM request_logs WHERE created_at >= now() - interval '10 minutes';"}
+JSON
+```
+
+结果逐行返回 NDJSON。`row` 含列信息及文本形式的 PostgreSQL 值，SQL NULL 返回 JSON null。`statement` 给出受影响的行数。脚本执行成功时最后一行是 `done`，执行失败时是含 SQLSTATE 的 `error`。自动化应读取结束帧来判断执行结果。
+
+对 PostgreSQL 直接查询的表，更新提交后即可读到新数据。应用内存持有的状态需要同步更新，例如 `runtime_v1` 中的补偿账本会由运行中的应用定期写回。已有运行中操作可用于保持内存和 PostgreSQL 一致。
+
+## 运行中修改补偿说明
+
+将目标记录的公开账单 ID、存储中的原说明和新说明保存为 `notes.json`。可一次提交多条。原说明可用同一密钥通过 `GET /v1/compensation/notes/{id}` 查询，用于检查记录有没有被其他操作修改。
+
+```json
+{
+  "edits": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "expected_reason": "低倍率补偿",
+      "reason": "低缓存补偿"
+    }
+  ]
+}
+```
+
+```sh
+docker exec -i refract sh -c '
+  curl -fsS --header "Content-Type: application/json" --header @/dev/fd/3 \
+    --data-binary @- http://127.0.0.1:5174/v1/compensation/notes 3<<EOF
+Authorization: Bearer $(cat /app/maintenance/maintenance.token)
+EOF
+' < notes.json
+```
+
+接口校验整批记录后保存，并返回 `updated_ids`。重试已完成的批次会返回空列表。原说明冲突时返回 HTTP 409，服务正在排空时返回 HTTP 503。账单金额、余额和入账时间照常保留。
+
+## 返利修复
 
 管理员可从运行中的服务预览和应用返利修复。应用时在快照锁和记录写锁下重新核对，将候选快照持久化成功后再更新内存。
 

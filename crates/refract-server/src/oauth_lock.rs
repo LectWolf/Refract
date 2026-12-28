@@ -16,14 +16,11 @@ use refract_upstream::{AccountCredential, OAuthProvider, OAuthTokenState};
 use refract_upstream::auth::{CodexRefreshStore, OAuthRefreshLock, OAuthRefreshSnapshot};
 use tokio::sync::Mutex;
 
-use crate::node_control::NodeControl;
-
 const DATABASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) struct PgCodexRefreshStore {
     pub pg: PgStore,
     pub snapshot_lock: Arc<Mutex<()>>,
-    pub node_control: NodeControl,
 }
 
 fn storage_error() -> CanonicalError {
@@ -37,9 +34,6 @@ impl CodexRefreshStore for PgCodexRefreshStore {
     }
 
     async fn load(&self, account_id: &str) -> Result<OAuthTokenState, CanonicalError> {
-        if !self.node_control.can_persist() {
-            return Err(storage_error());
-        }
         let credential = tokio::time::timeout(
             DATABASE_TIMEOUT,
             self.pg.load_runtime_account_credential(account_id),
@@ -60,9 +54,6 @@ impl CodexRefreshStore for PgCodexRefreshStore {
         previous: &OAuthTokenState,
         refreshed: &OAuthTokenState,
     ) -> Result<(), CanonicalError> {
-        if !self.node_control.can_persist() {
-            return Err(storage_error());
-        }
         let credential = serde_json::to_value(AccountCredential::OAuth {
             provider: OAuthProvider::ChatGptCodex,
             state: refreshed.clone(),

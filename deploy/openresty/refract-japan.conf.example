@@ -1,0 +1,37 @@
+# In 1Panel, put the upstream and map in http context, then merge the server
+# directives into the existing Japan HTTPS site. Define the map once.
+# Reuse this template in Hong Kong with server_name sub-hk.mcii.cc and its certificate.
+upstream refract_chicago {
+    server 130.254.47.81:443;
+    keepalive 32;
+    keepalive_timeout 30s;
+    keepalive_requests 1000;
+}
+
+map $http_upgrade $refract_ws_connection {
+    default "";
+    ~*^websocket$ upgrade;
+}
+
+server {
+    listen 443 ssl;
+    server_name sub.mcii.cc sub-jp.mcii.cc;
+    ssl_certificate /path/to/japan-site/fullchain.pem;
+    ssl_certificate_key /path/to/japan-site/privkey.pem;
+    client_max_body_size 64m;
+
+    # On a Cloudflare-proxied hostname, load Cloudflare's current IP ranges
+    # and use real_ip_header CF-Connecting-IP before forwarding $remote_addr.
+
+    include /usr/local/openresty/nginx/conf/conf.d/refract-latency.inc;
+
+    location / {
+        include /usr/local/openresty/nginx/conf/conf.d/refract-proxy.inc;
+        proxy_pass https://refract_chicago;
+        proxy_ssl_server_name on;
+        proxy_ssl_name sub-us.mcii.cc;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 3;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    }
+}

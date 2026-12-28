@@ -14,6 +14,7 @@ import {
   KeyRound,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
 } from '../lib/api';
 import { cnyToNano, formatCnyShort, formatMultiplier, nanoToCnyNumber } from '../lib/format';
 import { sortResolutionTiers } from '../lib/pricing';
+import { endpointProbeUrl, useEndpointLatency } from '../lib/useEndpointLatency';
 import type {
   UserSelfAccount,
   ApiEndpointConfig,
@@ -201,7 +203,7 @@ export function ApiKeysPage({ onNotify }: Props) {
         id: 'primary',
         name: '主接入端点',
         description: '默认全协议反代入口',
-        url: formatEndpointUrl(primaryRaw, endpointWithV1),
+        url: primaryRaw,
         isDefault: true,
       },
     ];
@@ -211,11 +213,16 @@ export function ApiKeysPage({ onNotify }: Props) {
         id: ep.id || ep.name,
         name: ep.name?.trim() || '扩展端点',
         description: ep.description?.trim() || '',
-        url: formatEndpointUrl(ep.url, endpointWithV1),
+        url: ep.url.trim(),
       });
     }
     return list;
-  }, [siteEndpoints, endpointWithV1]);
+  }, [siteEndpoints]);
+  const probeUrls = useMemo(() => [...new Set(resolvedEndpoints.flatMap((endpoint) => {
+    const url = endpointProbeUrl(endpoint.url);
+    return url ? [url] : [];
+  }))], [resolvedEndpoints]);
+  const endpointLatency = useEndpointLatency(probeUrls, !loadingKeys);
 
   function findPriceRule(modelId: string, groupId: string): ModelPriceRule | undefined {
     const matches = (pattern: string) => {
@@ -622,7 +629,6 @@ export function ApiKeysPage({ onNotify }: Props) {
           </button>
         </div>
 
-        {/* Compact Text-Hugging Endpoint Pills (Figure 1 Style) */}
         <div className="flex flex-wrap items-center gap-2 border-t border-neutral-200/70 pt-3.5 dark:border-white/8">
             <SegmentedControl
               layoutId="api-endpoint-v1-toggle"
@@ -636,39 +642,62 @@ export function ApiKeysPage({ onNotify }: Props) {
               ]}
             />
 
-          {resolvedEndpoints.map((ep) => (
-            <button
-              key={ep.id}
-              type="button"
-              onClick={() => copyText(`ep-${ep.id}`, ep.url, `接口地址 (${ep.name})`)}
-              className="group inline-flex h-8 w-fit max-w-full items-center gap-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 text-xs transition hover:border-emerald-500/45 hover:bg-emerald-500/[0.04] dark:border-white/10 dark:bg-[#141417] dark:hover:border-emerald-500/45"
-            >
-              <span className="min-w-0 max-w-[40%] truncate font-medium whitespace-nowrap text-neutral-600 dark:text-neutral-300" title={ep.isDefault ? 'API 端点' : ep.name}>
-                {ep.isDefault ? 'API 端点' : ep.name}
-              </span>
-              {ep.isDefault && (
-                <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-emerald-700 dark:text-emerald-300">
-                  默认
+          {resolvedEndpoints.map((ep) => {
+            const url = formatEndpointUrl(ep.url, endpointWithV1);
+            const probeUrl = endpointProbeUrl(ep.url);
+            const latency = probeUrl ? endpointLatency.values[probeUrl] : null;
+            return (
+              <button
+                key={ep.id}
+                type="button"
+                onClick={() => copyText(`ep-${ep.id}`, url, `接口地址 (${ep.name})`)}
+                className="group inline-flex h-8 w-fit max-w-full items-center gap-2 rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 text-xs transition hover:border-emerald-500/45 hover:bg-emerald-500/[0.04] dark:border-white/10 dark:bg-[#141417] dark:hover:border-emerald-500/45"
+              >
+                <span className="min-w-0 max-w-[40%] truncate font-medium whitespace-nowrap text-neutral-600 dark:text-neutral-300" title={ep.isDefault ? 'API 端点' : ep.name}>
+                  {ep.isDefault ? 'API 端点' : ep.name}
                 </span>
-              )}
-              <span className="text-neutral-300 dark:text-neutral-600">|</span>
-              <span className="font-mono-num min-w-0 truncate font-semibold text-neutral-900 dark:text-neutral-100" title={ep.url}>
-                {ep.url}
-              </span>
-              {ep.description && (
-                <Tooltip content={ep.description}>
-                  <Info className="h-3 w-3 shrink-0 text-neutral-400" />
-                </Tooltip>
-              )}
-              <span className="shrink-0 text-neutral-400 transition group-hover:text-emerald-500">
-                {copiedId === `ep-${ep.id}` ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-500" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
+                {ep.isDefault && (
+                  <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-emerald-700 dark:text-emerald-300">
+                    默认
+                  </span>
                 )}
-              </span>
-            </button>
-          ))}
+                <span className="text-neutral-300 dark:text-neutral-600">|</span>
+                <span className="font-mono-num min-w-0 truncate font-semibold text-neutral-900 dark:text-neutral-100" title={url}>
+                  {url}
+                </span>
+                {probeUrl && !loadingKeys && (
+                  <span className={`font-mono-num shrink-0 whitespace-nowrap ${typeof latency === 'number' ? 'text-emerald-700 dark:text-emerald-300' : 'text-neutral-500 dark:text-neutral-400'}`}>
+                    {latency === undefined ? '测速中' : latency === null ? '未测得' : `${latency} ms`}
+                  </span>
+                )}
+                {ep.description && (
+                  <Tooltip content={ep.description}>
+                    <Info className="h-3 w-3 shrink-0 text-neutral-400" />
+                  </Tooltip>
+                )}
+                <span className="shrink-0 text-neutral-400 transition group-hover:text-emerald-500">
+                  {copiedId === `ep-${ep.id}` ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </span>
+              </button>
+            );
+          })}
+          {probeUrls.length > 0 && !loadingKeys && (
+            <Tooltip content="你的浏览器到该入口的 HTTPS 响应时间。测速不调用模型。">
+              <button
+                type="button"
+                onClick={endpointLatency.refresh}
+                disabled={endpointLatency.measuring}
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${endpointLatency.measuring ? 'motion-safe:animate-spin' : ''}`} />
+                测延迟
+              </button>
+            </Tooltip>
+          )}
         </div>
       </div>
 

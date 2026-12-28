@@ -37,8 +37,6 @@ async fn main() {
         .await
         .expect("failed to initialize Refract server state");
 
-    state.start_node_control();
-
     if state.pg.is_none() {
         info!("Running in local zero-dependency memory mode (no DATABASE_URL set)");
     }
@@ -63,7 +61,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr)
         .await
         .expect("failed to bind listen address");
-    let maintenance = refract_server::maintenance::start(state.clone(), cfg.node_control_dir.as_deref()).await;
+    let maintenance = refract_server::maintenance::start(state.clone()).await;
 
     info!(listen = %cfg.listen_addr, "Refract gateway listening");
 

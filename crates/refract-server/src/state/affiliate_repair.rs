@@ -16,9 +16,6 @@ impl AppState {
             let credentials = state.creds.snapshot_all().await;
             let prices = state.cache.pricing_snapshot().await.list_rules();
             let mut records = state.records.write().await;
-            if state.node_control.paused() {
-                return Err("节点暂停服务，无法执行返利修复".into());
-            }
             let (plan, mut report) = repair_plan(&records)?;
             if !plan.is_empty() {
                 let mut snapshot = Self::site_snapshot(&records, credentials, prices);

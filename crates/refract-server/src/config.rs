@@ -6,7 +6,6 @@ use refract_upstream::MihomoConfig;
 pub struct ServerConfig {
     pub listen_addr: String,
     pub node_name: Option<String>,
-    pub node_control_dir: Option<PathBuf>,
     pub database_url: Option<String>,
     pub redis_url: Option<String>,
     pub pg_max_connections: u32,
@@ -26,9 +25,6 @@ impl ServerConfig {
             .ok()
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty());
-        let node_control_dir = env::var_os("REFRACT_HA_CONTROL_DIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from);
         let database_url = env::var("DATABASE_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -86,7 +82,6 @@ impl ServerConfig {
         Self {
             listen_addr,
             node_name,
-            node_control_dir,
             database_url,
             redis_url,
             pg_max_connections,

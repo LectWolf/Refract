@@ -23,7 +23,7 @@ server {
     # real_ip_header CF-Connecting-IP;
 
     location / {
-        # 1Panel HA deployments install this snippet on both nodes before using rollout.
+        # Install this snippet on the application host to queue new requests during rollout.
         # include /usr/local/openresty/nginx/conf/conf.d/refract-rollout.inc;
         proxy_pass http://refract_backend;
         proxy_http_version 1.1;
@@ -35,6 +35,7 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header CF-Connecting-IP "";
         proxy_set_header True-Client-IP "";
+        proxy_set_header Forwarded "";
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Port $server_port;
@@ -42,6 +43,7 @@ server {
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_cache off;
+        proxy_next_upstream off;
         proxy_connect_timeout 3s;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;

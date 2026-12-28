@@ -753,11 +753,14 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut request = format!("ws://{address}/v1/responses").into_client_request().unwrap();
-    request.headers_mut().insert(
-        "Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}").parse().unwrap(),
-    );
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let request = || {
+        let mut request = format!("ws://{address}/v1/responses").into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}").parse().unwrap(),
+        );
+        request
+    };
+    let (mut socket, _) = connect_async(request()).await.unwrap();
     for turn in 1..=2 {
         let mut payload = json!({"type": "response.create", "model": "ws-fixture", "input": "hello", "store": false});
         if turn == 2 {
@@ -786,6 +789,7 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
     assert_eq!(event["type"], "error", "{event}");
     assert_eq!(event["status"], 400, "{event}");
     assert_eq!(event["error"]["code"], "previous_response_not_found", "{event}");
+    let (mut idle_socket, _) = connect_async(request()).await.unwrap();
     let hash = refract_store::hash_secret(DEFAULT_LOCAL_DEV_KEY);
     state.records.write().await.api_keys.get_mut(&hash).unwrap().active = false;
     socket.send(ClientMessage::Text(json!({
@@ -797,6 +801,12 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
     assert_eq!(event["status"], 401, "{event}");
     assert_eq!(refreshes.load(Ordering::Relaxed), 1);
     assert_eq!(connections.load(Ordering::Relaxed), 2);
+
+    state.begin_shutdown();
+    let close = tokio::time::timeout(std::time::Duration::from_secs(3), idle_socket.next())
+        .await.unwrap().unwrap().unwrap();
+    assert!(matches!(close, ClientMessage::Close(Some(frame)) if u16::from(frame.code) == 1012));
+
     gateway.abort();
     upstream.abort();
 }

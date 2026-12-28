@@ -49,7 +49,6 @@ import {
   normalizeErrorMessage,
   refundAdminPaymentOrder,
   setLogRetention,
-  setNodeServiceSettings,
   syncCodexClientVersion,
   previewEmail,
   testSmtpEmail,
@@ -66,7 +65,6 @@ import type {
   CyberBlockedSession,
   EmailTemplateConfig,
   ErrorPassthroughRule,
-  NodeServiceStatus,
   PaymentProviderInstance,
   SettingsData,
   UpstreamProbeRuntimeStatus,
@@ -175,8 +173,6 @@ function createEmptyProviderDraft(providerType = 'alipay'): PaymentProviderInsta
 
 interface Props {
   settings: SettingsData | null;
-  nodeService: NodeServiceStatus | null;
-  onNodeServiceChanged: (status: NodeServiceStatus) => void;
   operationsView?: AffAuditTab | "payment_overview" | "payment_orders";
   onRefresh: () => void;
   onSiteSettingsChanged?: () => void;
@@ -272,8 +268,6 @@ const NAV_ITEMS: { key: SettingsSection; label: string; desc: string; icon: Reac
 
 export function SettingsPage({
   settings,
-  nodeService,
-  onNodeServiceChanged,
   operationsView,
   onRefresh,
   onSiteSettingsChanged,
@@ -283,20 +277,6 @@ export function SettingsPage({
   const paymentView = operationsView === 'payment_overview' || operationsView === 'payment_orders';
   const section = operationsView ? paymentView ? 'payment' : 'aff' : settingsSection;
   const [saving, setSaving] = useState(false);
-  const [savingNodeSettings, setSavingNodeSettings] = useState(false);
-
-  async function updateNodeSettings(allowWithoutStandby: boolean) {
-    if (savingNodeSettings) return;
-    setSavingNodeSettings(true);
-    try {
-      onNodeServiceChanged(await setNodeServiceSettings(allowWithoutStandby));
-      onNotify('本站主备设置已保存', 'success');
-    } catch (error) {
-      onNotify(error instanceof Error ? error.message : '保存主备设置失败', 'error');
-    } finally {
-      setSavingNodeSettings(false);
-    }
-  }
 
   // 1. General & Site
   const [siteName, setSiteName] = useState('Refract');
@@ -1131,16 +1111,6 @@ export function SettingsPage({
                 </div>
               )}
 
-              {nodeService?.enabled && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200/80 px-3 py-2.5 text-xs dark:border-white/8">
-                  <div className="min-w-0">
-                    <p className="font-medium text-neutral-900 dark:text-neutral-100">允许无备站运行</p>
-                    <p className="mt-1 text-neutral-500 dark:text-neutral-400">主域名仍指向本站且本站持有写入权时，备站离线可继续服务。</p>
-                  </div>
-                  <Switch label="允许无备站运行" checked={nodeService.allow_without_standby} size="sm"
-                    disabled={savingNodeSettings} onChange={value => void updateNodeSettings(value)} />
-                </div>
-              )}
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="md:col-span-2">
@@ -1274,7 +1244,7 @@ export function SettingsPage({
                     扩展 API 端点列表
                   </h3>
                   <p className="mt-0.5 text-xs text-neutral-400">
-                    同步展示于 API 密钥页顶部
+                    同步展示在 API 密钥页。节点配置测速接口后，用户可查看到该入口的延迟。
                   </p>
                 </div>
                 <button

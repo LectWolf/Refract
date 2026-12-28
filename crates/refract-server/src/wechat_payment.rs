@@ -837,7 +837,7 @@ pub fn spawn(state: AppState) {
         let mut last_account = String::new();
         loop {
             timer.tick().await;
-            if state.node_control.paused() { continue; }
+            if state.is_shutting_down() { break; }
             let now = Utc::now();
             let (settings, needed, alert_enabled, expired) = {
                 let guard = state.records.read().await;

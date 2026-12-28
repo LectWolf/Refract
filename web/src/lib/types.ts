@@ -1488,14 +1488,6 @@ export interface UserAnalyticsData {
   by_protocol: OverviewProtocolStat[];
 }
 
-export interface NodeServiceStatus {
-  enabled: boolean;
-  allow_without_standby: boolean;
-  paused: boolean;
-  reason: string | null;
-  resume_pending: boolean;
-}
-
 export interface SettingsData {
   notification_admins?: { id: string; username: string; email: string }[];
   channel_cache_users?: Pick<TenantRecord, 'id' | 'username' | 'email'>[];

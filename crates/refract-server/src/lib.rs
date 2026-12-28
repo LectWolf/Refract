@@ -9,7 +9,6 @@ mod deepseek_chat;
 mod group_cache;
 mod image_form;
 pub mod maintenance;
-mod node_control;
 pub mod oauth_lock;
 pub mod payment;
 pub mod pipeline;

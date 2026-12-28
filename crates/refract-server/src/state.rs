@@ -23,7 +23,7 @@ use refract_upstream::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
@@ -2246,7 +2246,7 @@ pub struct AppState {
     pub(crate) managed_clash: Option<Arc<crate::clash::ClashRuntime>>,
     pub admin_token: String,
     pub(crate) node_name: Option<String>,
-    pub(crate) node_control: crate::node_control::NodeControl,
+    shutdown: watch::Sender<bool>,
     pub web_dir: Option<PathBuf>,
     pub site_state_path: Option<PathBuf>,
     site_persist_lock: Arc<Mutex<()>>,
@@ -2303,7 +2303,6 @@ impl AppState {
     // Upgraded WebSocket sessions and detached image jobs outlive Axum's HTTP drain.
     // The container supervisor enforces the overall 30-second deadline.
     pub async fn drain_active_generations(&self) {
-        if !self.node_control.draining() { return; }
         loop {
             let busy = !self.key_inflight.lock().expect("key inflight lock").is_empty();
             if !busy && !self.records.read().await.studio_jobs.values().any(|job| job.status == "pending") {
@@ -2314,11 +2313,15 @@ impl AppState {
     }
 
     pub fn begin_shutdown(&self) {
-        self.node_control.begin_shutdown();
+        self.shutdown.send_replace(true);
     }
 
-    pub fn start_node_control(&self) {
-        self.node_control.spawn_refresh();
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     pub(crate) async fn observe_model_protocol(
@@ -2499,7 +2502,7 @@ impl AppState {
             managed_clash: None,
             admin_token: admin_token.into(),
             node_name: None,
-            node_control: Default::default(),
+            shutdown: watch::channel(false).0,
             web_dir: None,
             site_state_path: None,
             site_persist_lock: Arc::new(Mutex::new(())),
@@ -2523,7 +2526,6 @@ impl AppState {
     }
 
     pub async fn from_config(cfg: &ServerConfig) -> Result<Self, CanonicalError> {
-        let node_control = crate::node_control::NodeControl::new(cfg.node_control_dir.as_deref());
         let clients = Arc::new(HttpClientPool::new(cfg.mihomo.clone()));
         let runtime_records = Arc::new(RwLock::new(LocalRuntimeRecords::default()));
         let site_persist_lock = Arc::new(Mutex::new(()));
@@ -2541,10 +2543,8 @@ impl AppState {
 
         let pg = if let Some(db_url) = &cfg.database_url {
             let store = PgStore::connect(db_url, cfg.pg_max_connections).await?;
-            if node_control.can_persist() {
-                store.run_migrations().await?;
-                store.ensure_daily_log_partitions(7).await?;
-            }
+            store.run_migrations().await?;
+            store.ensure_daily_log_partitions(7).await?;
             let catalog = store.load_pricing_catalog().await?;
             cache.replace_pricing(catalog).await;
             Some(store)
@@ -2559,7 +2559,6 @@ impl AppState {
             creds = creds.with_codex_refresh_store(Arc::new(crate::oauth_lock::PgCodexRefreshStore {
                 pg: pg.clone(),
                 snapshot_lock: site_persist_lock.clone(),
-                node_control: node_control.clone(),
             }));
         }
         let creds = Arc::new(creds);
@@ -2618,9 +2617,7 @@ impl AppState {
                 mem_logs.batches.lock().await.push(rows);
             }
             if let Some(val) = store.load_runtime_state_json("runtime_v1").await? {
-                if node_control.can_persist() {
-                    let _ = store.save_runtime_state_json("runtime_v1_last_boot", &val).await;
-                }
+                let _ = store.save_runtime_state_json("runtime_v1_last_boot", &val).await;
                 let blob = serde_json::from_value::<SitePersistBlob>(val).map_err(|e| {
                     tracing::error!(
                         error = %e,
@@ -2828,7 +2825,7 @@ impl AppState {
             managed_clash,
             admin_token: cfg.admin_token.clone(),
             node_name: cfg.node_name.clone(),
-            node_control,
+            shutdown: watch::channel(false).0,
             web_dir: cfg.web_dir.clone(),
             wechat: Arc::new(crate::wechat_payment::Runtime::new(site_state_path.as_deref())),
             site_state_path,
@@ -2864,9 +2861,6 @@ impl AppState {
             return true;
         }
         let _persist = self.site_persist_lock.lock().await;
-        if !self.node_control.can_persist() {
-            return false;
-        }
         let account_credentials = self.creds.snapshot_all().await;
         let pricing_rules = self.cache.pricing_snapshot().await.list_rules();
         let guard = self.records.read().await;
@@ -2890,8 +2884,8 @@ impl AppState {
             return Err((StatusCode::BAD_REQUEST, "请提交 1 到 50 条不同的记录及有效说明"));
         }
         let _persist = self.site_persist_lock.lock().await;
-        if !self.node_control.can_persist() || self.node_control.draining() {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "本站当前没有维护写入权限"));
+        if self.is_shutting_down() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "服务正在停止，请稍后重试"));
         }
         let credentials = self.creds.snapshot_all().await;
         let pricing = self.cache.pricing_snapshot().await.list_rules();
@@ -3007,9 +3001,6 @@ impl AppState {
     }
 
     async fn save_site_snapshot(&self, blob: &SitePersistBlob) -> bool {
-        if !self.node_control.can_persist() {
-            return false;
-        }
         if let Some(pg) = &self.pg {
             let Ok(value) = serde_json::to_value(blob) else { return false };
             if pg.save_runtime_state_json("runtime_v1", &value).await.is_err() {
@@ -3333,7 +3324,6 @@ impl AppState {
         let tenant = guard.tenants.get_mut(&matched.id)
             .filter(|tenant| tenant.active && tenant.password_hash == matched.password_hash)
             .ok_or_else(invalid)?;
-        let upgrade = upgrade.filter(|_| self.node_control.can_persist());
         let upgraded = upgrade.is_some();
         if let Some(hash) = upgrade { tenant.password_hash = hash; }
         let matched = tenant.clone();
