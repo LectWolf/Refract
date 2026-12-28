@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json,
@@ -7,7 +11,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use refract_ir::{CanonicalError, ErrorKind, Protocol};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -20,6 +24,9 @@ use crate::{
     routes::{check_admin, resolve_console_snapshot},
     state::{AppState, LocalRuntimeRecords},
 };
+
+mod gateway;
+pub use gateway::spawn;
 
 const TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
 const GROUP_API: &str = "https://api.sgroup.qq.com/v2/groups";
@@ -43,6 +50,8 @@ pub(crate) struct Settings {
     group_number: String,
     group_openid: String,
     join_url: String,
+    welcome_message: String,
+    use_gateway: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -64,6 +73,8 @@ impl Settings {
             "group_number": self.group_number,
             "group_openid": self.group_openid,
             "join_url": self.join_url,
+            "welcome_message": self.welcome_message,
+            "use_gateway": self.use_gateway,
             "callback_path": "/api/qq/rewards/callback",
         })
     }
@@ -103,6 +114,9 @@ impl Settings {
                 "加群链接须使用 QQ 官方 HTTPS 分享地址",
             ));
         }
+        if self.welcome_message.chars().count() > 500 {
+            return Err(CanonicalError::bad_request("入群欢迎语最多 500 字"));
+        }
         Ok(())
     }
 }
@@ -117,6 +131,10 @@ pub(crate) struct UpdateSettings {
     group_openid: String,
     #[serde(default)]
     join_url: String,
+    #[serde(default)]
+    welcome_message: Option<String>,
+    #[serde(default)]
+    use_gateway: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -140,6 +158,7 @@ struct Code {
     expires_at: i64,
     /// After the first attempt only this identity may retry an approval.
     member: Option<String>,
+    approval_sent: bool,
 }
 
 struct AccessToken {
@@ -155,6 +174,8 @@ pub(crate) struct Runtime {
     token: Mutex<Option<AccessToken>>,
     events: Mutex<()>,
     observed_group: Mutex<Option<(String, String)>>,
+    gateway_online: Mutex<Option<Settings>>,
+    welcomes: Mutex<VecDeque<(String, Instant)>>,
     #[cfg(test)]
     mock_api: Option<String>,
 }
@@ -251,6 +272,15 @@ async fn admin_view(state: &AppState, settings: &Settings) -> Value {
             .filter(|(app, _)| app == &settings.app_id)
             .map(|(_, group)| group)
     );
+    view["gateway_connected"] = json!(
+        state
+            .qq_rewards
+            .gateway_online
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|online| gateway::same_connection(online, settings))
+    );
     view
 }
 
@@ -275,6 +305,11 @@ pub(crate) async fn set_settings(
         group_number: update.group_number.trim().to_owned(),
         group_openid: update.group_openid.trim().to_owned(),
         join_url: update.join_url.trim().to_owned(),
+        welcome_message: update.welcome_message.map_or_else(
+            || previous.welcome_message.clone(),
+            |message| message.trim().to_owned(),
+        ),
+        use_gateway: update.use_gateway.unwrap_or(previous.use_gateway),
     };
     if let Err(error) = next.validate() {
         return http_error(error);
@@ -353,6 +388,7 @@ impl Runtime {
                     issued_at: now,
                     expires_at,
                     member: None,
+                    approval_sent: false,
                 });
                 return Ok((code, expires_at));
             }
@@ -442,29 +478,6 @@ impl Runtime {
         Err(unavailable())
     }
 
-    async fn is_member(&self, settings: &Settings, member: &str) -> Result<bool, CanonicalError> {
-        let response = self
-            .group_request(settings, &format!("members/{member}"), None)
-            .await?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        let value: Value = response.json().await.map_err(|_| unavailable())?;
-        if !status.is_success() {
-            return if value["code"].as_i64() == Some(40011028) {
-                Ok(false)
-            } else {
-                Err(unavailable())
-            };
-        }
-        if value["member_openid"].as_str() == Some(member) {
-            Ok(true)
-        } else {
-            Err(unavailable())
-        }
-    }
-
     async fn approve(
         &self,
         settings: &Settings,
@@ -478,82 +491,34 @@ impl Runtime {
                 Some(json!({ "op": "approve", "join_request_id": request })),
             )
             .await?;
-        if response.status().is_success() || self.is_member(settings, member).await? {
+        if response.status().is_success() {
             Ok(())
         } else {
+            tracing::warn!(status = %response.status(), "QQ rejected the group join approval");
             Err(unavailable())
         }
     }
-}
 
-async fn verify_member(state: &AppState, tenant: Uuid) -> Result<bool, CanonicalError> {
-    let (settings, binding) = {
-        let records = state.records.read().await;
-        let settings = records.site_settings.qq_rewards.clone();
-        if !settings.enabled {
-            return Ok(true);
+    async fn send_welcome(&self, settings: &Settings) -> Result<(), CanonicalError> {
+        let response = self
+            .group_request(
+                settings,
+                "messages",
+                Some(json!({ "msg_type": 0, "content": settings.welcome_message })),
+            )
+            .await?;
+        if response.status().is_success() {
+            return Ok(());
         }
-        (
-            settings,
-            current_binding(&records, tenant)
-                .cloned()
-                .ok_or_else(|| membership_required(false))?,
-        )
-    };
-    if state
-        .check_panel_rate_limit(&format!("qq-reward-member:{tenant}"), 6)
-        .await
-        .is_err()
-    {
-        return Err(CanonicalError::new(
-            ErrorKind::RateLimited,
-            429,
-            "群成员核验过于频繁，请稍后再试",
-        ));
+        let status = response.status();
+        let code = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|body| body["code"].as_i64());
+        tracing::warn!(%status, qq_code = ?code, "QQ rejected the group welcome message");
+        Err(unavailable())
     }
-    let active = state
-        .qq_rewards
-        .is_member(&settings, &binding.member_openid)
-        .await?;
-    let mut records = state.records.write().await;
-    if records.site_settings.qq_rewards != settings
-        || current_binding(&records, tenant) != Some(&binding)
-    {
-        return Err(unavailable());
-    }
-    if active != binding.active {
-        let binding = records
-            .reward_wallets
-            .get_mut(&tenant)
-            .and_then(|wallet| wallet.qq_binding.as_mut())
-            .expect("binding was checked");
-        binding.active = active;
-        binding.observed_at = Utc::now().timestamp();
-        drop(records);
-        if !state.persist_site_state_checked().await {
-            return Err(unavailable());
-        }
-    }
-    Ok(active)
-}
-
-pub(crate) async fn verify_before_claim(
-    state: &AppState,
-    tenant: Uuid,
-    qualified: u32,
-    now: DateTime<Utc>,
-) -> Result<(), CanonicalError> {
-    let require_check = {
-        let records = state.records.read().await;
-        let reward = &records.site_settings.rewards;
-        reward.active(now)
-            && qualified >= reward.qualifying_requests
-            && records.site_settings.qq_rewards.enabled
-    };
-    if require_check && !verify_member(state, tenant).await? {
-        return Err(membership_required(true));
-    }
-    Ok(())
 }
 
 pub(crate) async fn verify(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -561,9 +526,6 @@ pub(crate) async fn verify(State(state): State<AppState>, headers: HeaderMap) ->
         Ok(key) => key,
         Err(response) => return response,
     };
-    if let Err(error) = verify_member(&state, key.tenant_id).await {
-        return http_error(error);
-    }
     Json(user_view(&*state.records.read().await, key.tenant_id)).into_response()
 }
 
@@ -655,6 +617,27 @@ pub(crate) async fn callback(
     if event.op != 0 {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if !settings.use_gateway
+        && ingest_event(&state, &settings, event, signed_at)
+            .await
+            .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    Json(json!({ "op": 12, "d": 0 })).into_response()
+}
+
+async fn ingest_event(
+    state: &AppState,
+    source: &Settings,
+    event: Event,
+    received_at: i64,
+) -> Result<(), CanonicalError> {
+    let _events = state.qq_rewards.events.lock().await;
+    let settings = state.records.read().await.site_settings.qq_rewards.clone();
+    if !gateway::same_connection(source, &settings) {
+        return Ok(());
+    }
     let group = event.data["group_openid"]
         .as_str()
         .filter(|group| identifier(group));
@@ -662,17 +645,10 @@ pub(crate) async fn callback(
         *state.qq_rewards.observed_group.lock().await =
             Some((settings.app_id.clone(), group.to_owned()));
     }
-    if settings.enabled && group == Some(settings.group_openid.as_str()) {
-        let _events = state.qq_rewards.events.lock().await;
-        if state.records.read().await.site_settings.qq_rewards == settings
-            && process_event(&state, &settings, event, signed_at)
-                .await
-                .is_err()
-        {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
+    if group == Some(settings.group_openid.as_str()) {
+        process_event(state, &settings, event, received_at).await?;
     }
-    Json(json!({ "op": 12, "d": 0 })).into_response()
+    Ok(())
 }
 
 fn application_codes(data: &Value) -> impl Iterator<Item = &str> {
@@ -692,6 +668,12 @@ fn application_codes(data: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn command_code(content: &str) -> Option<&str> {
+    let content = content.trim();
+    let content = content
+        .strip_prefix("<@")
+        .and_then(|mention| mention.split_once('>'))
+        .filter(|(id, _)| identifier(id.trim_start_matches('!')))
+        .map_or(content, |(_, rest)| rest);
     let mut words = content.split_whitespace();
     if words.next() != Some("/绑定") {
         return None;
@@ -718,22 +700,25 @@ async fn process_event(
         if member.is_none() && !all {
             return Ok(());
         }
-        let observed_at = data["timestamp"]
+        let timestamp = &data["timestamp"];
+        let observed_at = timestamp
             .as_i64()
+            .or_else(|| timestamp.as_str()?.parse().ok())
             .filter(|ts| *ts > 0 && *ts <= signed_at + 60)
             .unwrap_or(signed_at);
-        return update_membership(
-            state,
-            settings,
-            member,
-            observed_at,
-            event.kind == "GROUP_MEMBER_ADD",
-        )
-        .await;
+        let joined = event.kind == "GROUP_MEMBER_ADD";
+        update_membership(state, settings, member, observed_at, joined).await?;
+        if joined && let Some(member) = member {
+            queue_welcome(state, settings, member, observed_at).await;
+        }
+        return Ok(());
     }
 
+    if !settings.enabled {
+        return Ok(());
+    }
     let (member, codes, request) = match event.kind.as_str() {
-        "GROUP_JOIN_REQUEST" if data["bot"] != true && data["auto_approved"].is_null() => {
+        "GROUP_JOIN_REQUEST" if data["bot"] != true && data["auto_approved"] != true => {
             let Some(request) = data["join_request_id"]
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 512)
@@ -783,6 +768,39 @@ async fn process_event(
     bind_event(state, settings, member, &codes, request, signed_at).await
 }
 
+async fn queue_welcome(state: &AppState, settings: &Settings, member: &str, observed_at: i64) {
+    if settings.welcome_message.is_empty() || observed_at < Utc::now().timestamp() - 120 {
+        return;
+    }
+    let key = format!(
+        "{}:{}:{member}:{observed_at}",
+        settings.app_id, settings.group_openid
+    );
+    let now = Instant::now();
+    let mut sent = state.qq_rewards.welcomes.lock().await;
+    sent.retain(|(_, time)| now.duration_since(*time) < Duration::from_secs(86_400));
+    if sent.len() >= 1_000
+        || sent
+            .iter()
+            .rev()
+            .take(20)
+            .filter(|(_, time)| now.duration_since(*time) < Duration::from_secs(60))
+            .count()
+            == 20
+        || sent.iter().any(|(previous, _)| previous == &key)
+    {
+        return;
+    }
+    sent.push_back((key, now));
+    let runtime = state.qq_rewards.clone();
+    let settings = settings.clone();
+    tokio::spawn(async move {
+        if runtime.send_welcome(&settings).await.is_err() {
+            tracing::warn!("QQ group welcome message was not sent");
+        }
+    });
+}
+
 async fn update_membership(
     state: &AppState,
     settings: &Settings,
@@ -790,8 +808,43 @@ async fn update_membership(
     observed_at: i64,
     active: bool,
 ) -> Result<(), CanonicalError> {
+    let pending = if active
+        && settings.enabled
+        && let Some(member) = member
+    {
+        state
+            .qq_rewards
+            .codes
+            .lock()
+            .await
+            .iter()
+            .find(|(_, pending)| {
+                pending.member.as_deref() == Some(member)
+                    && (pending.issued_at..pending.expires_at).contains(&observed_at)
+            })
+            .map(|(code, pending)| (code.clone(), pending.tenant, member))
+    } else {
+        None
+    };
     let mut records = state.records.write().await;
     let mut matched = false;
+    if let Some((_, tenant, member_openid)) = &pending
+        && can_bind(&records, settings, *tenant, member_openid)
+        && current_binding(&records, *tenant).is_none()
+    {
+        records
+            .reward_wallets
+            .entry(*tenant)
+            .or_default()
+            .qq_binding = Some(Binding {
+            app_id: settings.app_id.clone(),
+            group_openid: settings.group_openid.clone(),
+            member_openid: (*member_openid).to_owned(),
+            active: true,
+            observed_at,
+        });
+        matched = true;
+    }
     for binding in records
         .reward_wallets
         .values_mut()
@@ -799,7 +852,8 @@ async fn update_membership(
     {
         if binding.matches(settings)
             && member.is_none_or(|id| id == binding.member_openid)
-            && (observed_at > binding.observed_at || observed_at == binding.observed_at && !active)
+            && (observed_at > binding.observed_at
+                || observed_at == binding.observed_at && (!active || binding.active))
         {
             binding.active = active;
             binding.observed_at = observed_at;
@@ -810,7 +864,29 @@ async fn update_membership(
     if matched && !state.persist_site_state_checked().await {
         return Err(unavailable());
     }
+    if let Some((code, _, _)) = pending {
+        state.qq_rewards.codes.lock().await.remove(&code);
+    }
     Ok(())
+}
+
+fn can_bind(
+    records: &LocalRuntimeRecords,
+    settings: &Settings,
+    tenant: Uuid,
+    member: &str,
+) -> bool {
+    records
+        .tenants
+        .get(&tenant)
+        .is_some_and(|tenant| tenant.active)
+        && !records.reward_wallets.iter().any(|(other, wallet)| {
+            *other != tenant
+                && wallet.qq_binding.as_ref().is_some_and(|binding| {
+                    binding.matches(settings) && binding.member_openid == member
+                })
+        })
+        && current_binding(records, tenant).is_none_or(|binding| binding.member_openid == member)
 }
 
 async fn bind_event(
@@ -822,7 +898,7 @@ async fn bind_event(
     signed_at: i64,
 ) -> Result<(), CanonicalError> {
     let now = Utc::now().timestamp();
-    let (code, tenant) = {
+    let (code, tenant, approval_sent) = {
         let codes = state.qq_rewards.codes.lock().await;
         let mut available = candidates
             .iter()
@@ -835,34 +911,40 @@ async fn bind_event(
         let Some((code, pending)) = available.next() else {
             return Ok(());
         };
-        if available.any(|(other, _)| other != code) {
+        if available.any(|(other, _)| other != code)
+            || codes.iter().any(|(other, pending)| {
+                other != code
+                    && pending.expires_at > now
+                    && pending.member.as_deref() == Some(member)
+            })
+        {
             return Ok(());
         }
-        (code, pending.tenant)
+        (code, pending.tenant, pending.approval_sent)
     };
     {
         let records = state.records.read().await;
-        if !records
-            .tenants
-            .get(&tenant)
-            .is_some_and(|tenant| tenant.active)
-            || records.reward_wallets.iter().any(|(other, wallet)| {
-                *other != tenant
-                    && wallet.qq_binding.as_ref().is_some_and(|binding| {
-                        binding.matches(settings) && binding.member_openid == member
-                    })
-            })
-            || current_binding(&records, tenant)
-                .is_some_and(|binding| binding.member_openid != member)
-        {
+        if !can_bind(&records, settings, tenant, member) {
             return Ok(());
         }
     }
     if let Some(request) = request {
+        if approval_sent {
+            return Ok(());
+        }
         if let Some(pending) = state.qq_rewards.codes.lock().await.get_mut(code) {
             pending.member = Some(member.to_owned());
         }
-        state.qq_rewards.approve(settings, member, request).await?;
+        if state
+            .qq_rewards
+            .approve(settings, member, request)
+            .await
+            .is_ok()
+            && let Some(pending) = state.qq_rewards.codes.lock().await.get_mut(code)
+        {
+            pending.approval_sent = true;
+        }
+        return Ok(());
     }
     let mut records = state.records.write().await;
     let binding = &mut records.reward_wallets.entry(tenant).or_default().qq_binding;
@@ -889,13 +971,10 @@ async fn bind_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Router,
-        routing::{get, post},
-    };
+    use axum::{Router, routing::post};
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     fn settings() -> Settings {
@@ -906,6 +985,7 @@ mod tests {
             group_number: "123456789".into(),
             group_openid: "group-fixture".into(),
             join_url: String::new(),
+            ..Settings::default()
         }
     }
 
@@ -937,9 +1017,9 @@ mod tests {
     #[tokio::test]
     async fn signed_events_bind_and_approve_once_then_revoke_reward_eligibility() {
         let approved = Arc::new(AtomicUsize::new(0));
-        let member = Arc::new(AtomicBool::new(true));
+        let welcome_attempts = Arc::new(AtomicUsize::new(0));
         let requests = approved.clone();
-        let active = member.clone();
+        let welcomes = welcome_attempts.clone();
         let mock = Router::new()
             .route(
                 "/token",
@@ -959,15 +1039,13 @@ mod tests {
                 }),
             )
             .route(
-                "/groups/group-fixture/members/new-member",
-                get(move || {
-                    let active = active.clone();
+                "/groups/group-fixture/messages",
+                post(move |Json(body): Json<Value>| {
+                    let welcomes = welcomes.clone();
                     async move {
-                        if active.load(Ordering::Relaxed) {
-                            Json(json!({"member_openid":"new-member"})).into_response()
-                        } else {
-                            StatusCode::NOT_FOUND.into_response()
-                        }
+                        assert_eq!(body["content"], "欢迎加入交流群！");
+                        welcomes.fetch_add(1, Ordering::Relaxed);
+                        (StatusCode::FORBIDDEN, Json(json!({"code":40034105})))
                     }
                 }),
             );
@@ -981,7 +1059,10 @@ mod tests {
             mock_api: Some(format!("http://{address}")),
             ..Default::default()
         });
-        let settings = settings();
+        let settings = Settings {
+            welcome_message: "欢迎加入交流群！".into(),
+            ..settings()
+        };
         let now = Utc::now();
         let tenant = {
             let mut records = state.records.write().await;
@@ -1021,7 +1102,7 @@ mod tests {
         assert_ne!(code, second_code);
         let apply = json!({"op":0,"t":"GROUP_JOIN_REQUEST","d":{
             "group_openid":"group-fixture","member_openid":"new-member","join_request_id":"x".repeat(170),
-            "verify_info":{"method":"verify_message","verify_message":code}
+            "verify_info":{"review_qa_list":[{"answer":code}]}
         }});
         assert_eq!(
             dispatch(&state, &settings, apply.clone(), now.timestamp(), false).await,
@@ -1035,10 +1116,28 @@ mod tests {
             );
         }
         assert_eq!(approved.load(Ordering::Relaxed), 1);
-        assert!(verify_member(&state, tenant).await.unwrap());
+        assert!(!may_claim(&*state.records.read().await, tenant));
+        let join = json!({"op":0,"t":"GROUP_MEMBER_ADD","d":{
+            "group_openid":"group-fixture","member_openid":"new-member","timestamp":now.timestamp().to_string()
+        }});
+        for _ in 0..2 {
+            assert_eq!(
+                dispatch(&state, &settings, join.clone(), now.timestamp(), true).await,
+                StatusCode::OK
+            );
+        }
+        assert!(may_claim(&*state.records.read().await, tenant));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while welcome_attempts.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(welcome_attempts.load(Ordering::Relaxed), 1);
         let command = |member: &str, code: &str| {
             json!({"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{
-                "group_openid":"group-fixture","author":{"member_openid":member},"content":format!("/绑定 {code}")
+                "group_openid":"group-fixture","author":{"member_openid":member},"content":format!("<@!12345> /绑定 {code}")
             }})
         };
         assert_eq!(
@@ -1089,8 +1188,18 @@ mod tests {
             );
             assert!(crate::rewards::reminder(&records, tenant, 1, now).is_none());
         }
-        member.store(false, Ordering::Relaxed);
-        assert!(verify_before_claim(&state, tenant, 1, now).await.is_err());
+        assert_eq!(
+            dispatch(&state, &settings, join.clone(), now.timestamp(), true).await,
+            StatusCode::OK
+        );
+        assert!(!may_claim(&*state.records.read().await, tenant));
+        let mut rejoin = join;
+        rejoin["d"]["timestamp"] = json!(now.timestamp() + 1);
+        assert_eq!(
+            dispatch(&state, &settings, rejoin, now.timestamp() + 1, true).await,
+            StatusCode::OK
+        );
+        assert!(may_claim(&*state.records.read().await, tenant));
         server.abort();
     }
 }

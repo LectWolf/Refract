@@ -23,9 +23,10 @@ pub mod state;
 mod subscription_cost;
 pub mod wechat_payment;
 
-pub const APP_VERSION: &str = "0.1.3.1";
+pub const APP_VERSION: &str = "0.1.3.2";
 pub const REPO_URL: &str = "https://github.com/LectWolf/Refract";
 
 pub use config::ServerConfig;
+pub use qq_rewards::spawn as spawn_qq_rewards;
 pub use routes::build_app;
 pub use state::{AppState, DEFAULT_LOCAL_DEV_KEY};

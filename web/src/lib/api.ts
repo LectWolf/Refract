@@ -470,7 +470,7 @@ export function getQqRewardSettings(signal?: AbortSignal): Promise<QqRewardSetti
   return apiFetch('/admin/rewards/qq', { signal, cache: 'no-store' });
 }
 
-export function saveQqRewardSettings(settings: Pick<QqRewardSettings, 'enabled' | 'app_id' | 'group_number' | 'group_openid' | 'join_url'> & { app_secret: string }): Promise<QqRewardSettings> {
+export function saveQqRewardSettings(settings: Pick<QqRewardSettings, 'enabled' | 'app_id' | 'group_number' | 'group_openid' | 'join_url' | 'welcome_message' | 'use_gateway'> & { app_secret: string }): Promise<QqRewardSettings> {
   return apiFetch('/admin/rewards/qq', {
     method: 'PUT', body: JSON.stringify(settings),
   });

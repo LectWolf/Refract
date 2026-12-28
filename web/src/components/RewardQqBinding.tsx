@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowUpRight, Copy, MessageCircle, RefreshCw } from 'lucide-react';
-import { issueQqRewardCode, normalizeErrorMessage, verifyQqRewardMembership } from '../lib/api';
+import { issueQqRewardCode, normalizeErrorMessage } from '../lib/api';
 import { copyTextToClipboard } from '../lib/clipboard';
 import type { QqRewardMembership } from '../lib/types';
 
@@ -47,10 +47,7 @@ export function RewardQqBinding({ membership, onRefresh, onNotify }: Props) {
         </div>
         <div className="flex flex-wrap gap-2">
           {membership.join_url && !joined && <a href={membership.join_url} target="_blank" rel="noopener noreferrer" className="btn-secondary h-8 px-2.5 text-xs">{needsRejoin ? '重新加群' : '去加群'}<ArrowUpRight className="h-3.5 w-3.5" /></a>}
-          <button type="button" className="btn-secondary h-8 px-2.5 text-xs" disabled={busy} onClick={() => void run(async () => {
-            if (membership.status !== 'unbound') await verifyQqRewardMembership();
-            onRefresh();
-          })}><RefreshCw className="h-3.5 w-3.5" />检查状态</button>
+          <button type="button" className="btn-secondary h-8 px-2.5 text-xs" disabled={busy} onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" />检查状态</button>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-600 dark:text-neutral-300">

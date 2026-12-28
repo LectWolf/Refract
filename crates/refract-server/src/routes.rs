@@ -4747,7 +4747,6 @@ async fn user_claim_reward(State(state): State<AppState>, headers: HeaderMap) ->
     let now = Utc::now();
     let result = async {
         let qualified = crate::rewards::qualifying_requests(&state, snap.tenant_id, now).await?;
-        crate::qq_rewards::verify_before_claim(&state, snap.tenant_id, qualified, now).await?;
         let mut guard = state.records.write().await;
         crate::rewards::claim(&mut guard, snap.tenant_id, qualified, now)?;
         Ok::<_, CanonicalError>(crate::rewards::view(&guard, snap.tenant_id, qualified, now))

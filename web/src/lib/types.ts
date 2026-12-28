@@ -979,6 +979,9 @@ export interface QqRewardSettings {
   group_number: string;
   group_openid: string;
   join_url: string;
+  welcome_message: string;
+  use_gateway: boolean;
+  gateway_connected: boolean;
   callback_path: string;
   observed_group_openid?: string | null;
 }

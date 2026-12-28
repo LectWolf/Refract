@@ -3,7 +3,7 @@ import { Copy, MessageCircle, Save } from 'lucide-react';
 import { getQqRewardSettings, normalizeErrorMessage, saveQqRewardSettings } from '../lib/api';
 import { copyTextToClipboard } from '../lib/clipboard';
 import type { QqRewardSettings } from '../lib/types';
-import { FormInput } from './ui/FormField';
+import { FormInput, FormTextarea } from './ui/FormField';
 import { LoadingSkeleton } from './ui/LoadingSkeleton';
 import { Switch } from './ui/Switch';
 
@@ -44,10 +44,10 @@ export function QqRewardSettingsForm({ publicUrl, onNotify }: Props) {
   const callback = new URL(current.callback_path, callbackBase).href;
 
   async function save() {
-    const { enabled, app_id, group_number, group_openid, join_url } = current;
+    const { enabled, app_id, group_number, group_openid, join_url, welcome_message, use_gateway } = current;
     setSaving(true);
     try {
-      setDraft(await saveQqRewardSettings({ enabled, app_id, group_number, group_openid, join_url, app_secret: secret }));
+      setDraft(await saveQqRewardSettings({ enabled, app_id, group_number, group_openid, join_url, welcome_message, use_gateway, app_secret: secret }));
       setSecret('');
       onNotify('QQ 入群设置已保存', 'success');
     } catch (error) {
@@ -88,7 +88,7 @@ export function QqRewardSettingsForm({ publicUrl, onNotify }: Props) {
             placeholder={current.secret_configured ? '已保存，留空保留' : '填写 Bot Secret'}
             value={secret} onChange={(event) => setSecret(event.currentTarget.value)} />
         </label>
-        <label className="grid min-w-0 gap-1.5 text-xs font-medium">
+        {!current.use_gateway && <label className="grid min-w-0 gap-1.5 text-xs font-medium">
           <span>官方事件回调地址</span>
           <span className="flex min-w-0 gap-2">
             <FormInput className="input-field h-9.5 min-w-0 flex-1 text-xs" readOnly value={callback} />
@@ -96,8 +96,20 @@ export function QqRewardSettingsForm({ publicUrl, onNotify }: Props) {
               void copyTextToClipboard(callback).then((ok) => onNotify(ok ? '已复制回调地址' : '复制失败', ok ? 'success' : 'error'));
             }}><Copy className="h-3.5 w-3.5" /></button>
           </span>
-        </label>
+        </label>}
       </div>
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        <Switch checked={current.use_gateway} onChange={(use_gateway) => setDraft({ ...current, use_gateway })} label="通过 WebSocket 接收事件" />
+        {current.use_gateway && <span className="text-neutral-500 dark:text-neutral-400">
+          {current.gateway_connected ? '机器人已连接' : '机器人未连接'}
+        </span>}
+      </div>
+      <label className="grid gap-1.5 text-xs font-medium">
+        <span>入群欢迎语</span>
+        <FormTextarea className="input-field min-h-20 text-xs" rows={3} maxLength={500}
+          value={current.welcome_message} placeholder="留空不发送欢迎消息"
+          onChange={(event) => setDraft({ ...current, welcome_message: event.currentTarget.value })} />
+      </label>
       {current.observed_group_openid && (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="text-neutral-500">最近收到事件的群</span>
@@ -109,7 +121,8 @@ export function QqRewardSettingsForm({ publicUrl, onNotify }: Props) {
         </div>
       )}
       <div className="rounded-xl border border-neutral-200/70 bg-neutral-50/70 p-3 text-xs leading-relaxed text-neutral-600 dark:border-white/8 dark:bg-white/5 dark:text-neutral-300">
-        可先保存 AppID 和密钥，再到 QQ 开放平台配置回调并订阅申请入群、成员加入和退出、群聊 @ 机器人消息。配置后在目标群 @ 机器人，刷新设置页即可查看群 OpenID。更换群 OpenID 后，用户须在新群重新绑定。
+        {current.use_gateway ? '保存机器人设置后将自动连接 QQ。' : '保存 AppID 和密钥后，在 QQ 开放平台配置回调并订阅申请入群、成员加入和退出、群聊 @ 机器人消息。'}
+        在目标群 @ 机器人后，刷新设置页可查看群 OpenID。更换群 OpenID 后，用户须在新群重新绑定。
       </div>
       <div className="flex justify-end border-t border-neutral-200/70 pt-3 dark:border-white/8">
         <button type="submit" className="btn-primary h-9 px-4 text-xs" disabled={saving}>
