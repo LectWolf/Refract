@@ -36,19 +36,22 @@ button, .visit { border: 1px solid var(--line); border-radius: 10px; background:
 button { min-height: 34px; padding: 5px 11px; font: inherit; cursor: pointer; white-space: nowrap; }
 button:disabled { opacity: .6; cursor: wait; }
 .endpoints { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
-.endpoint { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px 8px; padding: 17px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: 0 8px 24px -14px rgba(17,17,19,.15); }
-.destination { grid-column: 1 / -1; display: grid; gap: 5px; min-width: 0; text-decoration: none; color: inherit; }
+.endpoint { min-width: 0; }
+.destination { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px 8px; height: 100%; padding: 17px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: 0 8px 24px -14px rgba(17,17,19,.15); color: inherit; text-decoration: none; transition: border-color .15s ease, box-shadow .15s ease; }
+.destination:hover { border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); box-shadow: 0 10px 27px -17px color-mix(in srgb, var(--ok) 45%, transparent); }
+.node-label { grid-column: 1 / -1; display: grid; gap: 5px; min-width: 0; }
 .destination:hover strong { color: var(--ok); }
 .destination strong { font-size: .98rem; line-height: 1.25; }
-.destination span, .latency { color: var(--muted); font-size: .8rem; }
-.destination span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.domain, .latency { color: var(--muted); font-size: .8rem; }
+.domain { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .state { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: .75rem; white-space: nowrap; }
 .state::before { content: ""; background: currentColor; width: 6px; height: 6px; border-radius: 50%; }
 .state[data-tone="ok"] { color: var(--ok); }
 .state[data-tone="warn"] { color: var(--warn); }
 .latency { text-align: right; white-space: nowrap; font-weight: 600; font-variant-numeric: tabular-nums; }
-.visit { display: inline-flex; align-items: center; justify-content: center; min-height: 33px; padding: 0 10px; font-size: .75rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
-.visit:hover, button:hover:enabled { border-color: var(--ok); }
+.visit { display: grid; place-items: center; width: 33px; height: 33px; color: var(--muted); }
+.destination:hover .visit, .destination:focus-visible .visit { border-color: var(--ok); color: var(--ok); }
+button:hover:enabled { border-color: var(--ok); }
 :focus-visible { outline: 2px solid var(--ok); outline-offset: 3px; }
 .note { color: var(--muted); font-size: .78rem; line-height: 1.6; margin: 14px 1px 0; }
 
@@ -57,11 +60,11 @@ button:disabled { opacity: .6; cursor: wait; }
 }
 
 @media (max-width: 460px) {
-  .endpoint { gap: 10px 5px; padding: 11px 10px; }
+  .destination { gap: 10px 5px; padding: 11px 10px; }
   .destination strong { font-size: .87rem; }
-  .destination span, .latency, .state { font-size: .72rem; }
+  .domain, .latency, .state { font-size: .72rem; }
   .state { gap: 4px; }
-  .visit { min-height: 30px; padding-inline: 7px; font-size: .72rem; }
+  .visit { width: 28px; height: 28px; }
 }
 
 @media (max-width: 355px) {
