@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f6f7">
+    <title>服务入口 · MCII</title>
+    <link rel="stylesheet" href="/status.css">
+    <script src="/status.js" defer></script>
+  </head>
+  <body>
+    <nav class="topbar" aria-label="站点">
+      <div class="nav-inner">
+        <a href="https://sub.mcii.cc/" class="brand"><img src="/MCII-White-Icon.svg" width="26" height="26" alt="">MCII</a>
+        <a href="https://sub.mcii.cc/" class="home">返回主站 <span aria-hidden="true">↗</span></a>
+      </div>
+    </nav>
+    <main class="shell">
+      <header class="intro">
+        <h1>服务<span>入口</span></h1>
+        <p class="lead">连接不稳定时，可以切换到下方任一入口。</p>
+      </header>
+
+      <aside class="connection" id="connection" aria-label="当前访问连接" hidden>
+        <div><span>访问 IP</span><strong id="visitor-ip">—</strong></div>
+        <div id="visitor-location" hidden><span>IP 归属地</span><strong id="visitor-region">—</strong></div>
+      </aside>
+
+      <section aria-label="备用入口">
+        <div class="toolbar">
+          <div id="summary" role="status" aria-live="polite" aria-atomic="true">等待测速</div>
+          <button id="refresh" type="button" hidden>重新测速</button>
+        </div>
+        <ul class="endpoints" id="endpoints">
+          <li class="endpoint">
+            <a href="https://sub-hk.mcii.cc/" class="destination"><strong>香港</strong><span>sub-hk.mcii.cc</span></a>
+            <span class="state">待测</span><span class="latency">—</span>
+            <a href="https://sub-hk.mcii.cc/" class="visit" aria-label="访问香港入口">↗</a>
+          </li>
+          <li class="endpoint">
+            <a href="https://sub-jp.mcii.cc/" class="destination"><strong>日本</strong><span>sub-jp.mcii.cc</span></a>
+            <span class="state">待测</span><span class="latency">—</span>
+            <a href="https://sub-jp.mcii.cc/" class="visit" aria-label="访问日本入口">↗</a>
+          </li>
+          <li class="endpoint">
+            <a href="https://sub-us.mcii.cc/" class="destination"><strong>美国</strong><span>sub-us.mcii.cc</span></a>
+            <span class="state">待测</span><span class="latency">—</span>
+            <a href="https://sub-us.mcii.cc/" class="visit" aria-label="访问美国入口">↗</a>
+          </li>
+          <li class="endpoint">
+            <a href="https://sub.mcloli.cn/" class="destination"><strong>EdgeOne 边缘节点</strong><span>sub.mcloli.cn</span></a>
+            <span class="state">待测</span><span class="latency">—</span>
+            <a href="https://sub.mcloli.cn/" class="visit" aria-label="访问 EdgeOne 边缘节点">↗</a>
+          </li>
+          <li class="endpoint">
+            <a href="https://sub2.mcii.cc/" class="destination"><strong>Cloudflare 边缘节点</strong><span>sub2.mcii.cc</span></a>
+            <span class="state">待测</span><span class="latency">—</span>
+            <a href="https://sub2.mcii.cc/" class="visit" aria-label="访问 Cloudflare 边缘节点">↗</a>
+          </li>
+        </ul>
+        <p class="note">延迟由当前浏览器实测。状态包含网关就绪检查，测速无需 API Key。</p>
+        <noscript><p class="note">启用 JavaScript 后可查看实时状态，也可直接打开任一入口。</p></noscript>
+      </section>
+    </main>
+  </body>
+</html>

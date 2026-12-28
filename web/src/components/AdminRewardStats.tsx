@@ -58,7 +58,7 @@ export function AdminRewardStats() {
       </dl>
       {error && <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">{error}</p>}
       <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-        用量和成本统计签到专用 Key 的请求，含使用长期邀请额度的请求。包月成本按账期计入数据总览。
+        统计实际使用签到或长期邀请额度的请求。包月成本按账期计入数据总览。
         {stats?.pending_a6_requests ? ` A6 另有 ${stats.pending_a6_requests.toLocaleString('zh-CN')} 次请求待对账。` : ''}
       </p>
     </section>

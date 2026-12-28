@@ -196,10 +196,15 @@ impl UsageLogFilter<'_> {
         );
     }
 
+    fn push_reward_expression(&self, query: &mut QueryBuilder<'_, Postgres>) {
+        query.push("(coalesce((cost_breakdown->>'reward_tokens')::bigint, 0) > 0 OR (group_multiplier_bps = 0 AND api_key_id = ANY(")
+            .push_bind(self.reward_keys.to_vec()).push(")))");
+    }
+
     fn push_group_filter(&self, query: &mut QueryBuilder<'_, Postgres>) {
         if let Some(reward) = self.reward_filter {
-            query.push(if reward { " AND api_key_id = ANY(" } else { " AND NOT (api_key_id = ANY(" })
-                .push_bind(self.reward_keys.to_vec()).push(if reward { ")" } else { "))" });
+            query.push(if reward { " AND " } else { " AND NOT " });
+            self.push_reward_expression(query);
         }
         if let Some(groups) = self.groups {
             query
@@ -377,10 +382,11 @@ fn usage_options_query(filter: &UsageLogFilter<'_>) -> QueryBuilder<'static, Pos
     );
     query.push(SUCCESS);
     filter.push_group_filter(&mut query);
-    query.push(" AND btrim(model) <> '' THEN model END AS model,
-                CASE WHEN is_self_account OR api_key_id = ANY(")
-        .push_bind(filter.reward_keys.to_vec()).push(") THEN NULL ELSE group_id END AS group_id,
-                is_self_account, api_key_id = ANY(").push_bind(filter.reward_keys.to_vec()).push(") AS is_reward");
+    query.push(" AND btrim(model) <> '' THEN model END AS model, CASE WHEN is_self_account OR ");
+    filter.push_reward_expression(&mut query);
+    query.push(" THEN NULL ELSE group_id END AS group_id, is_self_account, ");
+    filter.push_reward_expression(&mut query);
+    query.push(" AS is_reward");
     filter.push_range(&mut query);
     query.push(
         ") AS candidates GROUP BY GROUPING SETS ((model), (group_id, is_self_account, is_reward))
@@ -393,11 +399,11 @@ fn usage_rollup_query(
     filter: &UsageLogFilter<'_>,
     bounds: UsageBucketBounds,
 ) -> QueryBuilder<'static, Postgres> {
-    let mut query = QueryBuilder::new(
-            "WITH filtered AS (SELECT model,
-                CASE WHEN is_self_account OR api_key_id = ANY(");
-    query.push_bind(filter.reward_keys.to_vec()).push(") THEN NULL ELSE group_id END AS group_id,
-                api_key_id = ANY(").push_bind(filter.reward_keys.to_vec()).push(") AS is_reward,
+    let mut query = QueryBuilder::new("WITH filtered AS (SELECT model, CASE WHEN is_self_account OR ");
+    filter.push_reward_expression(&mut query);
+    query.push(" THEN NULL ELSE group_id END AS group_id, ");
+    filter.push_reward_expression(&mut query);
+    query.push(" AS is_reward,
                 is_self_account, ingress_protocol AS protocol, tenant_id, status_code = 499 AS client_cancelled,
                 greatest(uncached_input_tokens, 0) AS input_tokens,
                 greatest(cache_read_tokens, 0) AS cache_read_tokens,

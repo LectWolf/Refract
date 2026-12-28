@@ -1,0 +1,30 @@
+server {
+    listen 80;
+    server_name status.mcii.cc;
+    return 308 https://status.mcii.cc$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name status.mcii.cc;
+    ssl_certificate /www/sites/sub-hk.mcii.cc/ssl/fullchain.pem;
+    ssl_certificate_key /www/sites/sub-hk.mcii.cc/ssl/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    charset utf-8;
+    root /www/sites/status.mcii.cc/index;
+    access_log /www/sites/status.mcii.cc/log/access.log main;
+    error_log /www/sites/status.mcii.cc/log/error.log warn;
+
+    add_header Cache-Control "no-cache" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' https://sub-hk.mcii.cc https://sub-jp.mcii.cc https://sub-us.mcii.cc https://sub.mcloli.cn https://sub2.mcii.cc; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
+
+    include /www/sites/status.mcii.cc/connection.inc;
+    location = / { try_files /index.html =404; }
+    location = /status.css { try_files $uri =404; }
+    location = /status.js { try_files $uri =404; }
+    location = /MCII-White-Icon.svg { try_files $uri =404; }
+    location / { return 404; }
+}

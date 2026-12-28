@@ -2253,7 +2253,6 @@ pub struct AppState {
     model_protocols_dirty: Arc<AtomicBool>,
     account_inflight: Arc<std::sync::Mutex<HashMap<String, AccountConcurrency>>>,
     pub(crate) key_inflight: Arc<std::sync::Mutex<HashMap<Uuid, u32>>>,
-    pub(crate) reward_holds: crate::rewards::RewardHolds,
     pub oauth_sessions: Arc<std::sync::Mutex<HashMap<String, OAuthPkceSession>>>,
     pub(crate) open_design_sessions: Arc<std::sync::Mutex<HashMap<String, OpenDesignDeviceSession>>>,
     pub email_verify_codes: Arc<RwLock<HashMap<String, EmailVerifyCodeEntry>>>,
@@ -2446,14 +2445,14 @@ impl AppState {
         })
     }
 
-    pub(crate) async fn require_platform_group(&self, tenant: Uuid, id: Uuid, reward_key: bool) -> Result<(), CanonicalError> {
+    pub(crate) async fn require_platform_group(&self, tenant: Uuid, id: Uuid) -> Result<(), CanonicalError> {
         let records = self.records.read().await;
         let id = id.to_string();
         let group = records.groups.iter().find(|group| group.id == id);
         let message = match group {
             Some(group) if !group.enabled => "此分组已停用，请在 API 密钥中选择启用的分组",
             None if records.deleted_groups.contains_key(&id) => "此分组已删除，请在 API 密钥中选择其他分组",
-            Some(group) if reward_key || records.tenants.get(&tenant).is_some_and(|tenant| user_can_access_group(tenant, group)) => return Ok(()),
+            Some(group) if records.tenants.get(&tenant).is_some_and(|tenant| user_can_access_group(tenant, group)) => return Ok(()),
             _ => "当前密钥无法访问绑定分组",
         };
         Err(CanonicalError::new(ErrorKind::Forbidden, 403, message))
@@ -2509,7 +2508,6 @@ impl AppState {
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
-            reward_holds: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
@@ -2833,7 +2831,6 @@ impl AppState {
             model_protocols_dirty: Arc::new(AtomicBool::new(false)),
             account_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             key_inflight: Default::default(),
-            reward_holds: Default::default(),
             oauth_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_design_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             email_verify_codes: Arc::new(RwLock::new(HashMap::new())),
@@ -3114,9 +3111,7 @@ impl AppState {
         }
 
         let snap = self.authenticate_api_key_hash(&key_hash).await?;
-        if !snap.reward_key {
-            self.cache.put_api_key(key_hash, snap.clone(), now).await;
-        }
+        self.cache.put_api_key(key_hash, snap.clone(), now).await;
         Ok(snap)
     }
 
@@ -3153,7 +3148,7 @@ impl AppState {
             let eff_bps = matched_grp
                 .map(|g| resolve_user_group_multiplier_bps(tenant, g))
                 .unwrap_or(tenant.rate_multiplier_bps);
-            let mut snap = ApiKeySnapshot {
+            let snap = ApiKeySnapshot {
                 reward_key: rec.reward_key,
                 api_key_id: rec.id,
                 api_key_name: rec.name.clone(),
@@ -3174,25 +3169,6 @@ impl AppState {
                 allow_self_accounts: tenant.allow_self_accounts,
                 self_account_ids: rec.self_account_ids.clone(),
             };
-            if rec.reward_key {
-                let settings = &guard.site_settings.rewards;
-                let wallet = guard.reward_wallets.get(&tenant.id);
-                let group = crate::rewards::available_group(&guard)?;
-                let now = Utc::now();
-                let can_use = settings.active(now) || crate::rewards::has_daily_credit(wallet, now)
-                    || crate::rewards::has_invite_credit(wallet);
-                if !can_use || !snap.active || settings.models().is_empty() {
-                    return Err(CanonicalError::new(ErrorKind::Forbidden, 403, "签到专用 Key 当前没有可用活动或邀请额度"));
-                }
-                snap.group_id = settings.group_id.expect("configured group");
-                snap.group_slug = group.slug.clone();
-                snap.group_multiplier_bps = 0;
-                snap.user_multiplier_bps = 10_000;
-                snap.allowed_models = settings.models().to_vec();
-                snap.routing_mode = "fixed_group".into();
-                snap.allow_self_accounts = false;
-                return Ok(snap);
-            }
             return Ok(snap);
         }
         drop(guard);
@@ -3224,7 +3200,6 @@ impl AppState {
     }
 
     pub async fn enqueue_charge(&self, mut event: RequestChargeEvent) {
-        crate::rewards::settle(self, &event).await;
         if event.status_code == 499 {
             if !event.has_recorded_usage() { return; }
             event.error_kind = None;
@@ -3240,7 +3215,7 @@ impl AppState {
         }
     }
 
-    async fn record_charge(&self, event: RequestChargeEvent) {
+    async fn record_charge(&self, mut event: RequestChargeEvent) {
         let ledger = self.ledger.read().await;
         let Some(handle) = ledger.as_ref() else {
             tracing::error!(request_id = %event.request_id, "billing event arrived after ledger shutdown");
@@ -3250,22 +3225,26 @@ impl AppState {
             tracing::error!(request_id = %event.request_id, "billing worker stopped before accepting event");
             return;
         };
-        if !event.is_self_account && event.cost.total_nano_cny != 0 {
-            let mut guard = self.records.write().await;
-            if let Some(t) = guard.tenants.get_mut(&event.tenant_id) {
-                t.adjust_balance(-event.cost.total_nano_cny);
-            }
-            for k in guard.api_keys.values_mut() {
-                if k.id == event.api_key_id {
-                    k.spent_nano_cny += event.cost.total_nano_cny;
-                }
-            }
+        if event.is_self_account || event.cost.total_nano_cny == 0 {
             permit.send(event);
-            drop(guard);
-            self.cache.invalidate_all().await;
-        } else {
-            permit.send(event);
+            return;
         }
+        let mut guard = self.records.write().await;
+        let reward_applied = crate::rewards::settle(&mut guard, &mut event);
+        let charged = event.cost.total_nano_cny != 0;
+        if charged {
+            if let Some(tenant) = guard.tenants.get_mut(&event.tenant_id) {
+                tenant.adjust_balance(-event.cost.total_nano_cny);
+            }
+            if let Some(key) = guard.api_keys.values_mut().find(|key| key.id == event.api_key_id) {
+                key.spent_nano_cny += event.cost.total_nano_cny;
+            }
+        }
+        permit.send(event);
+        drop(guard);
+        drop(ledger);
+        if reward_applied { self.persist_site_state().await; }
+        if charged { self.cache.invalidate_all().await; }
     }
 
     pub async fn shutdown_ledger(&self) {

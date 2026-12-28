@@ -172,13 +172,11 @@ export function RewardsPage({ onNavigate, onNotify }: Props) {
         <section className="surface-card min-w-0 space-y-2.5 rounded-2xl p-4 sm:px-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-              <h3 className="flex items-center gap-2 text-sm font-semibold"><KeyRound className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />签到专用 Key</h3>
+              <h3 className="flex items-center gap-2 text-sm font-semibold"><KeyRound className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />适用分组与模型</h3>
               {data.group_name && <span className="wrap-anywhere text-xs text-neutral-500">{data.group_name}</span>}
-              {groupStatus && (data.key_id || settings.enabled) && <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">{groupStatus}</span>}
-              {data.key_prefix && <span className="font-mono-num text-[11px] text-neutral-500">{data.key_prefix}</span>}
+              {groupStatus && settings.enabled && <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">{groupStatus}</span>}
             </div>
             <div className="flex flex-wrap gap-2">
-              {data.raw_key && <button type="button" className="btn-secondary h-8 px-3 text-xs" onClick={() => void copy(data.raw_key!, '密钥')}><Copy className="h-3.5 w-3.5" />复制密钥</button>}
               <button type="button" className="btn-secondary h-8 px-3 text-xs" onClick={() => onNavigate('/portal/keys')}>API 密钥<ArrowUpRight className="h-3.5 w-3.5" /></button>
             </div>
           </div>
@@ -191,8 +189,9 @@ export function RewardsPage({ onNavigate, onNotify }: Props) {
             </div>
           )}
           <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-            {data.key_prefix ? '优先使用今日签到额度，再使用长期邀请额度。' : '首次签到后自动创建密钥。'}
-            {data.key_prefix && requestLimit != null && ' 仅使用邀请额度的请求不占签到次数。'}
+            使用任意 API 密钥调用该分组的指定模型，先抵扣今日签到额度，再抵扣长期邀请额度，超出部分按正常价格扣款。
+            {requestLimit != null && ' 仅使用邀请额度的请求不占签到次数。'}
+            {' 使用付费分组时，账户需有可用余额。'}
           </p>
         </section>
 

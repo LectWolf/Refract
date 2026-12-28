@@ -380,9 +380,34 @@ pub struct CostBreakdown {
     pub web_fetch_nano_cny: i64,
     #[serde(default)]
     pub standalone_search_nano_cny: i64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reward_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub reward_discount_nano_cny: i64,
 }
 
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+fn is_zero_i64(value: &i64) -> bool { *value == 0 }
+
 impl CostBreakdown {
+    /// Prorate the settled token charge while retaining per-call tool and image charges.
+    pub fn apply_reward(&mut self, covered_tokens: u64, total_tokens: u64) {
+        if total_tokens == 0 || covered_tokens == 0 || self.reward_tokens > 0 { return; }
+        let covered_tokens = covered_tokens.min(total_tokens);
+        let token_subtotal = i128::from(self.input_nano_cny) + i128::from(self.cache_read_nano_cny)
+            + i128::from(self.cache_write_nano_cny) + i128::from(self.output_nano_cny);
+        let scaled = |value: i128, bps: u32| (value * i128::from(bps) + 5_000) / 10_000;
+        let token_price = (scaled(scaled(token_subtotal, self.service_tier_multiplier_bps), self.time_multiplier_bps)
+            * i128::from(self.group_multiplier_bps) * i128::from(self.user_multiplier_bps)
+            + 50_000_000) / 100_000_000;
+        let token_price = token_price.clamp(0, i128::from(self.total_nano_cny.max(0)));
+        let rounded = (token_price * i128::from(covered_tokens) + i128::from(total_tokens) / 2)
+            / i128::from(total_tokens);
+        self.reward_tokens = covered_tokens;
+        self.reward_discount_nano_cny = rounded as i64;
+        self.total_nano_cny -= self.reward_discount_nano_cny;
+    }
+
     /// Estimates the settled charge for a raw pricing component after service tier,
     /// time, group and user multipliers. Search is independent of the service tier.
     pub fn settled_component_nano(&self, component: f64) -> Option<f64> {

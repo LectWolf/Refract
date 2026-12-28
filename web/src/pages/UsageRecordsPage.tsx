@@ -225,6 +225,15 @@ function FailoverCompensationLabel({ item }: { item: UsageRecordItem }) {
   );
 }
 
+function RewardDiscountLabel({ item }: { item: UsageRecordItem }) {
+  if (!item.reward_tokens) return null;
+  return (
+    <span className="mt-0.5 block whitespace-nowrap text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+      签到抵扣 {formatCny(item.reward_discount_nano_cny ?? 0, 6)}
+    </span>
+  );
+}
+
 function ErrorAvailability({ item }: { item: UsageRecordItem }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
@@ -1324,6 +1333,7 @@ export function UsageRecordsPage({
                                         {formatCny(item.cost_nano_cny, 6)}
                                       </span>
                                       <FailoverCompensationLabel item={item} />
+                          <RewardDiscountLabel item={item} />
                                       {showUpstreamCosts && item.upstream_cost_nano_cny !== undefined && (
                                         <span className="text-[10px] text-neutral-400 dark:text-neutral-500">
                                           {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}
@@ -1432,6 +1442,18 @@ export function UsageRecordsPage({
                                       <span className="font-mono-num">
                                         {item.a6_cost_pending ? '待对账' : `${formatCny(item.upstream_cost_nano_cny, 6)} / ${formatCny(item.profit_nano_cny ?? 0, 6)}`}
                                       </span>
+                                    </div>
+                                  )}
+                                  {!!item.reward_tokens && (
+                                    <div className="space-y-1 border-t border-neutral-200 pt-2 dark:border-white/10">
+                                      <div className="flex justify-between gap-3">
+                                        <span className="text-neutral-400">抵扣前金额</span>
+                                        <span className="font-mono-num">{formatCny(item.cost_nano_cny + (item.reward_discount_nano_cny ?? 0), 6)}</span>
+                                      </div>
+                                      <div className="flex justify-between gap-3 text-emerald-700 dark:text-emerald-400">
+                                        <span>签到抵扣 · {item.reward_tokens.toLocaleString('zh-CN')} Token</span>
+                                        <span className="font-mono-num">−{formatCny(item.reward_discount_nano_cny ?? 0, 6)}</span>
+                                      </div>
                                     </div>
                                   )}
                                   <div className="mt-1 flex justify-between font-semibold text-emerald-600 dark:text-emerald-400">
@@ -1557,6 +1579,7 @@ export function UsageRecordsPage({
                             {formatCny(item.cost_nano_cny, 6)}
                           </div>
                           <FailoverCompensationLabel item={item} />
+                          <RewardDiscountLabel item={item} />
                           {showUpstreamCosts && !item.is_self_account && item.upstream_cost_nano_cny !== undefined && (
                             <div className="font-mono-num mt-0.5 text-[10px] text-neutral-400">
                               {item.a6_cost_pending ? '成本待对账' : `成本 ${formatCny(item.upstream_cost_nano_cny, 6)}`}

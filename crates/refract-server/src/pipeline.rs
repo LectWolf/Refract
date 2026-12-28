@@ -3662,7 +3662,7 @@ async fn execute_chat_request_inner(
     let header_session = signal.as_deref().and_then(|value| value.strip_prefix("hdr:"));
     let cyber_keys = cyber_session_keys(key_snap.api_key_id, header_session, Some(&parsed));
     let req_img_meta = json_image_request_meta(&parsed);
-    let store = !key_snap.reward_key && parsed["store"] != false;
+    let store = parsed["store"] != false;
     let previous = parsed["previous_response_id"].as_str()
         .filter(|id| !id.trim().is_empty()).map(str::to_owned);
     let forwarded_headers = extract_forwarded_upstream_headers(client_headers, has_compaction_trigger);
@@ -3696,24 +3696,6 @@ async fn execute_chat_request_inner(
         return error_to_http_response(&e, ingress);
     }
 
-    let mut reward_hold = None;
-    let raw_body = if key_snap.reward_key {
-        if path_suffix.is_some() || has_compaction_trigger {
-            return error_to_http_response(
-                &CanonicalError::bad_request("签到专用 Key 请发送完整上下文进行对话"),
-                ingress,
-            );
-        }
-        match crate::rewards::reserve(&state, &key_snap, request_id, ingress, &mut parsed).await {
-            Ok(hold) => {
-                reward_hold = Some(hold);
-                Bytes::from(parsed.to_string())
-            }
-            Err(error) => return error_to_http_response(&error, ingress),
-        }
-    } else {
-        raw_body
-    };
     drop(parsed);
 
     // 0.5 Cyber session block pre-check (LinkSyncx-style session quarantine).
@@ -3962,7 +3944,7 @@ async fn execute_chat_request_inner(
         )
     };
 
-    if let Err(error) = state.require_platform_group(key_snap.tenant_id, eff_group_id, key_snap.reward_key).await {
+    if let Err(error) = state.require_platform_group(key_snap.tenant_id, eff_group_id).await {
         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
         return error_to_http_response(&error, ingress);
     }
@@ -4012,10 +3994,10 @@ async fn execute_chat_request_inner(
     });
     let web_group = requested_gateway_web.then(|| state.router.group(&billing_group)).flatten()
         .filter(|group| group.web_tool_channels.responses);
-    if web_group.is_some() && (previous.is_some() || key_snap.reward_key) {
+    if web_group.is_some() && previous.is_some() {
         RedisConcurrencyGuard::release(&mut redis_concurrency).await;
         return error_to_http_response(&CanonicalError::bad_request(
-            "网关联网搜索需要普通 API 密钥和完整的 Responses input",
+            "网关联网搜索需要完整的 Responses input",
         ), ingress);
     }
     let is_zero_price = native_web_unit_price.map_or_else(|| {
@@ -4280,7 +4262,7 @@ async fn execute_chat_request_inner(
             failover.skip(&decision, "模型不在渠道允许范围内");
             continue;
         }
-        if min_margin_bps > 0 && !key_snap.reward_key {
+        if min_margin_bps > 0 {
             let margin_bps = if let Some(price) = native_web_unit_price {
                 let upstream_cost = web_tool_cost_nano.unwrap_or_else(|| platform_request_upstream_cost(
                     &catalog, (mapped_model.as_deref().unwrap_or(&model), &model, true),
@@ -4411,7 +4393,7 @@ async fn execute_chat_request_inner(
         }
         let require_low_cache = decision.role == AccountRole::Primary;
         let compensate_on_success = required_account.is_none()
-            && !key_snap.reward_key && state.replaced_unavailable_primary(
+            && state.replaced_unavailable_primary(
                 &route_req, &decision, &failover.failed_primaries, previous_binding.as_deref(), path_suffix.as_deref(), stream,
                 web_group.is_some(), native_web_tool.is_none().then(|| {
                     i128::from(eff_group_bps) * i128::from(eff_user_bps) / 10_000
@@ -4461,7 +4443,7 @@ async fn execute_chat_request_inner(
                     None
                 },
             };
-            let upstream_websocket = websocket.filter(|_| web_group.is_none() && !key_snap.reward_key && !use_a6_cost && acc_responses_websocket
+            let upstream_websocket = websocket.filter(|_| web_group.is_none() && !use_a6_cost && acc_responses_websocket
                 && ingress == Protocol::OpenAiResponses && decision.upstream_protocol == ingress
                 && path_suffix.is_none() && stream);
             let mut observation = if path_suffix.is_none() && upstream_websocket.is_none() && web_group.is_none() {
@@ -4505,7 +4487,6 @@ async fn execute_chat_request_inner(
                         let audit_rx = outcome.audit_rx;
                         let taken_conc_guard = acc_conc_guard.take();
                         let observation = observation.take();
-                        let reward_hold = reward_hold.take();
                         let (billing_sender, billing_completion) = if websocket.is_some() {
                             let (sender, receiver) = tokio::sync::watch::channel(());
                             (Some(sender), Some(ResponsesBillingCompletion(receiver)))
@@ -4516,7 +4497,6 @@ async fn execute_chat_request_inner(
                         tokio::spawn(async move {
                             let _billing_sender = billing_sender;
                             let _pending = pending;
-                            let _reward_hold = reward_hold;
                             let _keep_acc_conc = taken_conc_guard;
                             if let Ok(mut report) = audit_rx.await {
                                 finish_stream_protocol_observation(observation, &state_c, &report).await;
@@ -5424,7 +5404,7 @@ async fn select_image_pricing<'a>(
         )
     };
 
-    state.require_platform_group(key_snap.tenant_id, eff_group_id, key_snap.reward_key).await?;
+    state.require_platform_group(key_snap.tenant_id, eff_group_id).await?;
     let billing_group = eff_group_id.to_string();
     let billing_model = billing_model_for_group(state, catalog, &billing_group, model).await?;
     let price_rule = catalog.resolve_user_rule(&billing_model, Some(&billing_group))?;
@@ -5445,9 +5425,6 @@ pub(crate) async fn estimate_studio_image(
     model: &str,
     billing: ImageBillingDetail,
 ) -> Result<StudioImageQuote, CanonicalError> {
-    if key.reward_key {
-        return Err(CanonicalError::bad_request("签到专用 Key 仅用于对话"));
-    }
     check_key_policies(key, model)?;
     let may_use_self_account = key.allow_self_accounts
         && matches!(key.routing_mode.as_str(), "self_only" | "self_first");
@@ -5495,9 +5472,6 @@ pub(crate) async fn execute_prepared_image_with_ip(
     request: ImageRequest,
     client_ip: Option<String>,
 ) -> Result<(Bytes, &'static str), CanonicalError> {
-    if key_snap.reward_key {
-        return Err(CanonicalError::bad_request("签到专用 Key 仅用于对话"));
-    }
     state.check_inference_rate_limit(&key_snap).await?;
     let _key_concurrency = KeyConcurrencyGuard::acquire(&state, key_snap.api_key_id);
     let model = request.model.clone();
@@ -5704,8 +5678,7 @@ pub(crate) async fn execute_prepared_image_with_ip(
         }
 
         let require_low_cache = decision.role == AccountRole::Primary;
-        let compensate_on_success = !key_snap.reward_key
-            && state.replaced_unavailable_primary(
+        let compensate_on_success = state.replaced_unavailable_primary(
                 &route_req, &decision, &failover.failed_primaries,
                 previous_binding.as_deref().or(persisted_sticky.as_deref()), None, false, false, None,
             ).await;

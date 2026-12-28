@@ -308,16 +308,19 @@ impl PgStore {
     ) -> Result<(i64, i64, i64, i64), CanonicalError> {
         sqlx::query_as(
             "SELECT count(*) FILTER (WHERE ok),
-                    coalesce(sum(uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
+                    coalesce(sum(coalesce((cost_breakdown->>'reward_tokens')::bigint,
+                        uncached_input_tokens + cache_read_tokens + cache_write_5m_tokens
                         + cache_write_1h_tokens + output_tokens
-                        + CASE WHEN upstream_protocol = 'GeminiGenAi' THEN reasoning_tokens ELSE 0 END)
+                        + CASE WHEN upstream_protocol = 'GeminiGenAi' THEN reasoning_tokens ELSE 0 END))
                         FILTER (WHERE ok), 0)::bigint,
                     coalesce(sum(upstream_cost_nano_cny), 0)::bigint,
                     count(*) FILTER (WHERE a6_cost_pending)
              FROM (
                  SELECT *, status_code >= 200 AND status_code < 300 AND error_kind IS NULL AS ok
                  FROM request_logs WHERE created_at >= $1 AND created_at < $2
-                     AND api_key_id = ANY($3) AND error_kind IS DISTINCT FROM 'RouteFailover'
+                     AND (coalesce((cost_breakdown->>'reward_tokens')::bigint,0) > 0
+                       OR (group_multiplier_bps = 0 AND api_key_id = ANY($3)))
+                     AND error_kind IS DISTINCT FROM 'RouteFailover'
              ) AS reward_logs",
         )
         .bind(from).bind(until).bind(keys).fetch_one(self.pool()).await.map_err(pg_err)

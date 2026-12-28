@@ -1709,7 +1709,7 @@ async fn authenticate_ingress(
         .await
         .map_err(|e| error_to_http_response(&e, ingress))?;
     if key.routing_mode == "fixed_group" {
-        state.require_platform_group(key.tenant_id, key.group_id, key.reward_key).await
+        state.require_platform_group(key.tenant_id, key.group_id).await
             .map_err(|error| error_to_http_response(&error, ingress))?;
     }
     Ok(key)
@@ -2037,7 +2037,7 @@ async fn handle_native_web_tool(
         Ok(key) => key,
         Err(response) => return response,
     };
-    if key.reward_key || matches!(key.routing_mode.as_str(), "self_only" | "self_first") {
+    if matches!(key.routing_mode.as_str(), "self_only" | "self_first") {
         return error_to_http_response(&CanonicalError::new(
             ErrorKind::Forbidden, 403, format!("{}需要固定分组或智能路由密钥", tool.label()),
         ), ingress);
@@ -2075,7 +2075,7 @@ async fn authenticate_ingress_with_query(
             .await
             .map_err(|e| error_to_http_response(&e, ingress))?;
         if key.routing_mode == "fixed_group" {
-            state.require_platform_group(key.tenant_id, key.group_id, key.reward_key).await
+            state.require_platform_group(key.tenant_id, key.group_id).await
                 .map_err(|error| error_to_http_response(&error, ingress))?;
         }
         Ok(key)
@@ -2095,11 +2095,8 @@ fn extract_ingress_key_with_query(headers: &HeaderMap, query: &HashMap<String, S
 
 async fn authenticate_responses_ws_key(state: &AppState, key_hash: &str) -> Result<refract_store::ApiKeySnapshot, CanonicalError> {
     let key = state.authenticate_api_key_hash(key_hash).await?;
-    if key.reward_key {
-        return Err(CanonicalError::bad_request("签到专用 Key 请使用 HTTP 对话接口"));
-    }
     if key.routing_mode == "fixed_group" {
-        state.require_platform_group(key.tenant_id, key.group_id, false).await?;
+        state.require_platform_group(key.tenant_id, key.group_id).await?;
     }
     Ok(key)
 }
@@ -2775,7 +2772,7 @@ fn select_aux_candidates(
         && (key_snap.routing_mode == "self_only" || key_snap.routing_mode == "self_first");
     let group_id = key_snap.group_id.to_string();
     let group = guard.groups.iter().find(|group| group.id == group_id && group.enabled
-        && guard.tenants.get(&key_snap.tenant_id).is_some_and(|tenant| user_can_access_group(tenant, group)));
+        && (guard.tenants.get(&key_snap.tenant_id).is_some_and(|tenant| user_can_access_group(tenant, group))));
     let mut self_cands = Vec::new();
     let mut group_cands = Vec::new();
 
@@ -2838,11 +2835,8 @@ async fn handle_anthropic_count_tokens(
         .ok()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| "claude-sonnet-4-5".to_string());
-    if key_snap.reward_key {
-        if let Err(error) = check_key_policies(&key_snap, &req_model) {
-            return error_to_http_response(&error, Protocol::AnthropicMessages);
-        }
-        return Json(json!({"input_tokens": estimate_tokens_from_json(&body)})).into_response();
+    if let Err(error) = check_key_policies(&key_snap, &req_model) {
+        return error_to_http_response(&error, Protocol::AnthropicMessages);
     }
 
     let candidates = {
@@ -2906,11 +2900,8 @@ async fn handle_responses_input_tokens(
         .ok()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| "gpt-4o".to_string());
-    if key_snap.reward_key {
-        if let Err(error) = check_key_policies(&key_snap, &req_model) {
-            return error_to_http_response(&error, Protocol::OpenAiResponses);
-        }
-        return Json(json!({"object":"response.input_tokens","input_tokens":estimate_tokens_from_json(&body)})).into_response();
+    if let Err(error) = check_key_policies(&key_snap, &req_model) {
+        return error_to_http_response(&error, Protocol::OpenAiResponses);
     }
 
     let candidates = {
@@ -2979,12 +2970,6 @@ async fn handle_get_response_by_id(
             Ok(k) => k,
             Err(resp) => return resp,
         };
-    if key_snap.reward_key {
-        return error_to_http_response(
-            &CanonicalError::bad_request("签到专用 Key 使用无状态对话"),
-            Protocol::OpenAiResponses,
-        );
-    }
     if let Err(error) = state.check_inference_rate_limit(&key_snap).await {
         return error_to_http_response(&error, Protocol::OpenAiResponses);
     }
@@ -3010,7 +2995,7 @@ async fn handle_get_response_by_id(
                     key_snap.routing_mode != "self_only"
                         && (key_snap.routing_mode == "auto_best_value" || key_snap.group_id == group_id)
                         && (account.group_id == group || account.group_ids.contains(&group))
-                        && guard.groups.iter().find(|g| g.id == group).zip(guard.tenants.get(&key_snap.tenant_id))
+                        && guard.groups.iter().find(|g| g.id == group && g.enabled).zip(guard.tenants.get(&key_snap.tenant_id))
                             .is_some_and(|(group, tenant)| crate::state::user_can_access_group(tenant, group))
                 }
         }).cloned()
@@ -3083,9 +3068,6 @@ async fn handle_openai_embeddings(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    if key_snap.reward_key {
-        return error_to_http_response(&CanonicalError::bad_request("签到专用 Key 仅用于对话"), Protocol::OpenAiChat);
-    }
     if let Err(error) = state.check_inference_rate_limit(&key_snap).await {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
@@ -3099,7 +3081,7 @@ async fn handle_openai_embeddings(
     if let Err(error) = check_key_policies(&key_snap, &model) {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
-    if let Err(error) = state.require_platform_group(key_snap.tenant_id, key_snap.group_id, key_snap.reward_key).await {
+    if let Err(error) = state.require_platform_group(key_snap.tenant_id, key_snap.group_id).await {
         return error_to_http_response(&error, Protocol::OpenAiChat);
     }
     let route_now = std::time::Instant::now();
@@ -4139,7 +4121,7 @@ async fn resolve_studio_session_tenant(
         return Ok(sess.tenant_id);
     }
     if let Ok(snap) = state.authenticate_api_key(&token).await
-        && !snap.reward_key
+
     {
         return Ok(snap.tenant_id);
     }
@@ -4225,7 +4207,7 @@ async fn resolve_studio_key(
             guard
                 .api_keys
                 .values()
-                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active && !k.reward_key)
+                .filter(|k| k.tenant_id == tenant_id && !k.deleted && k.active)
                 .max_by_key(|k| k.name == "创作工作台专用 Key")
                 .and_then(|k| k.raw_key.clone())
         };
@@ -4478,7 +4460,7 @@ async fn resolve_user_identity(
     if let Some(sess) = state.verify_session(&raw).await {
         let guard = state.records.read().await;
         if let Some(t) = guard.tenants.get(&sess.tenant_id) {
-            let matching_key = guard.api_keys.values().find(|k| k.tenant_id == t.id && !k.deleted && !k.reward_key);
+            let matching_key = guard.api_keys.values().find(|k| k.tenant_id == t.id && !k.deleted);
             let (api_key_id, api_key_name, group_id, group_slug, spent_nano_cny, quota_nano_cny) =
                 match matching_key {
                     Some(k) => (
@@ -4530,12 +4512,6 @@ async fn resolve_user_identity(
         .authenticate_api_key(&raw)
         .await
         .map_err(|e| error_to_http_response(&e, Protocol::OpenAiChat))?;
-    if snapshot.reward_key {
-        return Err(error_to_http_response(
-            &CanonicalError::new(ErrorKind::Forbidden, 403, "此操作需要控制台登录"),
-            Protocol::OpenAiChat,
-        ));
-    }
     Ok(snapshot)
 }
 
@@ -4794,7 +4770,7 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
     keys.sort_by_key(|key| std::cmp::Reverse((key.creation_time(), key.id)));
     let items: Vec<Value> = keys.into_iter()
         .map(|k| {
-            let group_id = if k.reward_key { guard.site_settings.rewards.group_id.unwrap_or(k.group_id) } else { k.group_id };
+            let group_id = k.group_id;
             let id = group_id.to_string();
             let group = guard.groups.iter().find(|group| group.id == id);
             let deleted = guard.deleted_groups.get(&id);
@@ -4810,12 +4786,12 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
                 "group_name": group.or(deleted).map(|group| &group.name),
                 "group_status": requires_group.then(|| match group {
                     Some(group) if !group.enabled => "disabled",
-                    Some(group) if k.reward_key || tenant.is_none_or(|tenant| user_can_access_group(tenant, group)) => "enabled",
+                    Some(group) if tenant.is_none_or(|tenant| user_can_access_group(tenant, group)) => "enabled",
                     None if deleted.is_some() => "deleted",
                     _ => "unavailable",
                 }),
                 "routing_mode": k.routing_mode,
-                "allowed_models": if k.reward_key { guard.site_settings.rewards.models() } else { k.allowed_models.as_slice() },
+                "allowed_models": k.allowed_models,
                 "created_at": k.creation_time(),
                 "expires_at": k.expires_at,
                 "quota_nano_cny": k.quota_nano_cny,
@@ -5215,9 +5191,6 @@ async fn user_update_key(
     let mut updated_json: Option<Value> = None;
     for rec in guard.api_keys.values_mut() {
         if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.deleted {
-            if rec.reward_key {
-                return error_to_http_response(&CanonicalError::bad_request("签到专用 Key 的配置由签到活动管理"), Protocol::OpenAiChat);
-            }
             if let Some(n) = &req.name {
                 let clean = n.trim();
                 if clean.is_empty() {
@@ -5338,7 +5311,7 @@ async fn user_delete_key(
     let mut guard = state.records.write().await;
     let mut found = false;
     for rec in guard.api_keys.values_mut() {
-        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.reward_key {
+        if rec.id == id && rec.tenant_id == snap.tenant_id {
             rec.deleted = true;
             found = true;
             break;
@@ -5347,6 +5320,7 @@ async fn user_delete_key(
     drop(guard);
     state.cache.invalidate_all().await;
     if found {
+        state.persist_site_state().await;
         Json(json!({ "deleted": id })).into_response()
     } else {
         error_to_http_response(
@@ -5368,7 +5342,7 @@ async fn user_restore_key(
     let mut guard = state.records.write().await;
     let mut found = false;
     for rec in guard.api_keys.values_mut() {
-        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.reward_key {
+        if rec.id == id && rec.tenant_id == snap.tenant_id {
             rec.deleted = false;
             found = true;
             break;
@@ -5377,6 +5351,7 @@ async fn user_restore_key(
     drop(guard);
     state.cache.invalidate_all().await;
     if found {
+        state.persist_site_state().await;
         Json(json!({ "restored": id })).into_response()
     } else {
         error_to_http_response(
@@ -5398,7 +5373,7 @@ async fn user_toggle_key(
     let mut guard = state.records.write().await;
     let mut updated_active = None;
     for rec in guard.api_keys.values_mut() {
-        if rec.id == id && rec.tenant_id == snap.tenant_id && !rec.reward_key {
+        if rec.id == id && rec.tenant_id == snap.tenant_id {
             rec.active = !rec.active;
             updated_active = Some(rec.active);
             break;
@@ -5407,7 +5382,10 @@ async fn user_toggle_key(
     drop(guard);
     state.cache.invalidate_all().await;
     match updated_active {
-        Some(active) => Json(json!({ "id": id, "active": active })).into_response(),
+        Some(active) => {
+            state.persist_site_state().await;
+            Json(json!({ "id": id, "active": active })).into_response()
+        },
         None => error_to_http_response(
             &CanonicalError::bad_request("未找到该 API 密钥"),
             Protocol::OpenAiChat,
@@ -5916,7 +5894,7 @@ fn serialize_usage_row(
     labels: &UsageLabels,
     include_all: bool,
 ) -> Value {
-    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, labels.reward_keys.contains(&ev.api_key_id), &labels.groups);
+    let (gid, gname) = usage_group(&ev.group_id, ev.is_self_account, crate::rewards::is_reward_usage(ev, &labels.reward_keys), &labels.groups);
     let (mut ep, req_type) = protocol_endpoint_and_type(ev.ingress_protocol);
     let billing_type = if ev.usage.image_count > 0 || ev.cost.image_nano_cny > 0 {
         "image"
@@ -5994,6 +5972,8 @@ fn serialize_usage_row(
         "group_multiplier_bps": ev.cost.group_multiplier_bps,
         "user_multiplier_bps": ev.cost.user_multiplier_bps,
     });
+    obj["reward_tokens"] = json!(cost.reward_tokens);
+    obj["reward_discount_nano_cny"] = json!(cost.reward_discount_nano_cny);
     obj["failover_compensated"] = json!(ev.failover_compensated);
     obj["compensated_cost_nano_cny"] = json!(ev.compensated_cost_nano_cny);
     obj["billing_service_tier"] = json!(cost.billing_service_tier);
@@ -6683,7 +6663,7 @@ async fn user_usage(
         ..
     } = &labels;
     let usage_group =
-        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, labels.reward_keys.contains(&ev.api_key_id), group_names);
+        |ev: &RequestChargeEvent| usage_group(&ev.group_id, ev.is_self_account, crate::rewards::is_reward_usage(ev, &labels.reward_keys), group_names);
 
     let _report_slot = if state.pg.is_some() {
         USAGE_REPORT_READS.acquire().await.ok()

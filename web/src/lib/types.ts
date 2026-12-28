@@ -1283,6 +1283,8 @@ export interface UsageRecordItem {
   total_duration_ms: number;
   tps: number;
   cost_nano_cny: number;
+  reward_tokens?: number;
+  reward_discount_nano_cny?: number;
   base_cost_nano_cny: number;
   input_cost_nano_cny: number;
   cache_read_cost_nano_cny: number;

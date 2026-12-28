@@ -1,16 +1,15 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
 };
 
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
-use refract_ir::{CanonicalError, EndpointKind, ErrorKind, Protocol};
-use refract_store::{ApiKeySnapshot, RequestChargeEvent};
+use refract_ir::{CanonicalError, EndpointKind, ErrorKind};
+use refract_store::RequestChargeEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::state::{ApiKeyRecord, AppState, LocalRuntimeRecords, TenantRecord};
+use crate::state::{AppState, LocalRuntimeRecords, TenantRecord};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -127,7 +126,7 @@ impl RewardSettings {
                 })
             {
                 return Err(CanonicalError::bad_request(
-                    "请选择启用的分组和分组内支持对话的模型",
+                    "请选择启用的分组和分组内可用于签到的模型",
                 ));
             }
         }
@@ -136,11 +135,16 @@ impl RewardSettings {
 }
 
 pub(crate) fn allows_reward_model(group: &refract_router::GroupConfig, model: &str) -> bool {
+    let is_image = |id: &str| EndpointKind::infer_model_kind(id.rsplit('/').next().unwrap_or(id)) == Some(EndpointKind::Image);
+    if is_image(model) || group.mapped_model(model).is_some_and(is_image) {
+        return false;
+    }
     [
         EndpointKind::Chat,
         EndpointKind::Responses,
         EndpointKind::Messages,
         EndpointKind::Gemini,
+        EndpointKind::Embeddings,
     ]
     .into_iter()
     .any(|endpoint| group.allows_endpoint(model, endpoint))
@@ -166,19 +170,25 @@ struct InviteReward {
     granted_at: DateTime<Utc>,
 }
 
-pub(crate) fn has_invite_credit(wallet: Option<&RewardWallet>) -> bool {
-    wallet.is_some_and(|wallet| wallet.invite_remaining > 0)
+impl RewardWallet {
+    fn daily_available(&self, now: DateTime<Utc>) -> u64 {
+        if self.day == Some(today(now)) && self.daily_limit.is_none_or(|limit| self.daily_used_requests < limit) {
+            self.daily_remaining
+        } else {
+            0
+        }
+    }
 }
 
-pub(crate) fn has_daily_credit(wallet: Option<&RewardWallet>, now: DateTime<Utc>) -> bool {
-    wallet.is_some_and(|wallet| {
-        wallet.day == Some(today(now))
-            && wallet.daily_remaining > 0
-            && wallet
-                .daily_limit
-                .is_none_or(|limit| wallet.daily_used_requests < limit)
-    })
+fn eligible(records: &LocalRuntimeRecords, group: Uuid, model: &str) -> bool {
+    let settings = &records.site_settings.rewards;
+    settings.group_id == Some(group) && settings.models().iter().any(|allowed| allowed == model)
 }
+
+pub(crate) fn is_reward_usage(event: &RequestChargeEvent, legacy_keys: &HashSet<Uuid>) -> bool {
+    event.cost.reward_tokens > 0 || event.cost.group_multiplier_bps == 0 && legacy_keys.contains(&event.api_key_id)
+}
+
 pub(crate) fn grant_invite(
     records: &mut LocalRuntimeRecords,
     inviter: Uuid,
@@ -314,9 +324,7 @@ pub(crate) async fn admin_stats(
     };
     let start = day_start(day);
     let (successful_requests, used_tokens, upstream_cost_nano_cny, pending_a6_requests) =
-        if keys.is_empty() {
-            (0, 0, 0, 0)
-        } else if let Some(pg) = &state.pg {
+        if let Some(pg) = &state.pg {
             pg.reward_usage_totals(&keys.into_iter().collect::<Vec<_>>(), start, now)
                 .await?
         } else {
@@ -325,7 +333,7 @@ pub(crate) async fn admin_stats(
                 .iter()
                 .flatten()
                 .filter(|event| {
-                    keys.contains(&event.api_key_id)
+                    is_reward_usage(event, &keys)
                         && event.error_kind.as_deref() != Some(crate::pipeline::ROUTE_FAILOVER_KIND)
                         && (start..now).contains(&crate::routes::event_timestamp(event))
                 })
@@ -334,7 +342,9 @@ pub(crate) async fn admin_stats(
                     |(requests, tokens, cost, pending), event| {
                         let success =
                             (200..300).contains(&event.status_code) && event.error_kind.is_none();
-                        let used = if success {
+                        let used = if success && event.cost.reward_tokens > 0 {
+                            event.cost.reward_tokens
+                        } else if success {
                             event
                                 .usage
                                 .total_input_tokens()
@@ -408,44 +418,6 @@ pub(crate) async fn qualifying_requests(
         .count() as u32)
 }
 
-fn issue_key(records: &mut LocalRuntimeRecords, tenant: Uuid) -> Result<(), CanonicalError> {
-    let settings = &records.site_settings.rewards;
-    let group = available_group(records)?;
-    let group_id = settings.group_id.expect("available group has an id");
-    let key = records
-        .api_keys
-        .values()
-        .find(|key| key.tenant_id == tenant && key.reward_key && !key.deleted);
-    if key.is_some() {
-        return Ok(());
-    }
-    let raw = refract_store::generate_api_key_hex64();
-    let key = ApiKeyRecord {
-        id: Uuid::now_v7(),
-        tenant_id: tenant,
-        group_id,
-        group_slug: group.slug.clone(),
-        name: "签到专用 Key".into(),
-        key_prefix: format!("{}...{}", &raw[..6], &raw[raw.len() - 4..]),
-        key_hash: refract_store::hash_secret(&raw),
-        reward_key: true,
-        quota_nano_cny: None,
-        spent_nano_cny: 0,
-        concurrency_limit: None,
-        rpm_limit: None,
-        active: true,
-        created_at: Some(Utc::now()),
-        routing_mode: "fixed_group".into(),
-        allowed_models: settings.models().to_vec(),
-        expires_at: None,
-        deleted: false,
-        raw_key: Some(raw),
-        self_account_ids: Vec::new(),
-    };
-    records.api_keys.insert(key.key_hash.clone(), key);
-    Ok(())
-}
-
 pub(crate) fn claim(
     records: &mut LocalRuntimeRecords,
     tenant: Uuid,
@@ -471,7 +443,6 @@ pub(crate) fn claim(
             "请先完成今日需要的有效付费请求",
         ));
     }
-    issue_key(records, tenant)?;
     let wallet = records.reward_wallets.entry(tenant).or_default();
     wallet.day = Some(today(now));
     wallet.daily_remaining = settings.daily_tokens;
@@ -481,307 +452,108 @@ pub(crate) fn claim(
     Ok(())
 }
 
-#[derive(Clone)]
-pub(crate) struct CreditHold {
-    tenant: Uuid,
-    key: Uuid,
-    day: NaiveDate,
-    daily: u64,
-    invite: u64,
-}
-
-pub(crate) type RewardHolds = Arc<Mutex<HashMap<Uuid, CreditHold>>>;
-
-pub(crate) struct Reservation {
-    holds: RewardHolds,
-    request_id: Uuid,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.holds
-            .lock()
-            .expect("reward holds")
-            .remove(&self.request_id);
-    }
-}
-
-fn unsupported_content(body: &Value) -> bool {
-    match body {
-        Value::Object(fields) => {
-            fields
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        "image"
-                            | "image_url"
-                            | "input_image"
-                            | "input_audio"
-                            | "audio"
-                            | "file"
-                            | "input_file"
-                            | "document"
-                            | "item_reference"
-                    )
-                })
-                || fields.keys().any(|name| {
-                    matches!(
-                        name.as_str(),
-                        "inlineData" | "inline_data" | "fileData" | "file_data"
-                    )
-                })
-                || fields
-                    .iter()
-                    .filter(|(name, _)| !matches!(name.as_str(), "tools" | "metadata"))
-                    .any(|(_, value)| unsupported_content(value))
-        }
-        Value::Array(values) => values.iter().any(unsupported_content),
-        _ => false,
-    }
-}
-
-fn supports_tools(ingress: Protocol, body: &Value) -> bool {
-    let Some(tools) = body.get("tools").filter(|tools| !tools.is_null()) else {
-        return true;
-    };
-    tools.as_array().is_some_and(|tools| {
-        tools.iter().all(|tool| match ingress {
-            Protocol::AnthropicMessages => {
-                tool.get("input_schema").is_some()
-                    && matches!(
-                        tool.get("type").and_then(Value::as_str),
-                        None | Some("custom")
-                    )
-            }
-            Protocol::GeminiGenAi => tool.as_object().is_some_and(|fields| {
-                fields.len() == 1
-                    && (fields.contains_key("functionDeclarations")
-                        || fields.contains_key("function_declarations"))
-            }),
-            _ => matches!(
-                tool.get("type").and_then(Value::as_str),
-                Some("function" | "custom")
-            ),
-        })
-    })
-}
-
-pub(crate) async fn reserve(
-    state: &AppState,
-    key: &ApiKeySnapshot,
-    request_id: Uuid,
-    ingress: Protocol,
-    body: &mut Value,
-) -> Result<Reservation, CanonicalError> {
-    let guard = state.records.read().await;
-    let settings = &guard.site_settings.rewards;
-    if settings.group_id != Some(key.group_id) || key.allowed_models.as_slice() != settings.models()
+pub(crate) fn settle(records: &mut LocalRuntimeRecords, event: &mut RequestChargeEvent) -> bool {
+    if event.is_self_account || event.failover_compensated || event.cost.total_nano_cny <= 0
+        || event.cost.reward_tokens > 0
+        || (!(200..300).contains(&event.status_code) && event.status_code != 499)
+        || (event.error_kind.is_some() && event.status_code != 499)
+        || !eligible(records, event.group_id, &event.model)
     {
-        return Err(CanonicalError::bad_request("签到模型配置已更新，请重试"));
+        return false;
     }
-    if body
-        .get("previous_response_id")
-        .is_some_and(|id| !id.is_null())
-        || body.get("conversation").is_some_and(|id| !id.is_null())
-        || body
-            .get("background")
-            .is_some_and(|mode| mode != &json!(false))
-        || body.get("n").is_some_and(|n| n.as_u64() != Some(1))
-    {
-        return Err(CanonicalError::bad_request(
-            "签到专用 Key 请使用单路输出并逐次发送完整上下文",
-        ));
+    let used = event.usage.total_input_tokens().saturating_add(event.usage.billable_output_tokens());
+    let Some(wallet) = records.reward_wallets.get_mut(&event.tenant_id) else { return false; };
+    let daily = used.min(wallet.daily_available(Utc::now()));
+    let invite = (used - daily).min(wallet.invite_remaining);
+    if daily + invite == 0 { return false; }
+    event.cost.apply_reward(daily + invite, used);
+    if daily > 0 {
+        wallet.daily_remaining -= daily;
+        wallet.daily_used_requests = wallet.daily_used_requests.saturating_add(1);
     }
-    if unsupported_content(body)
-        || !supports_tools(ingress, body)
-        || body
-            .get("web_search_options")
-            .is_some_and(|value| !value.is_null())
-        || ["generationConfig", "generation_config"]
-            .iter()
-            .any(|field| {
-                body.get(field).is_some_and(|config| {
-                    ["candidateCount", "candidate_count"].iter().any(|name| {
-                        config
-                            .get(name)
-                            .is_some_and(|count| count.as_u64() != Some(1))
-                    }) || ["responseModalities", "response_modalities"]
-                        .iter()
-                        .any(|name| {
-                            config
-                                .get(name)
-                                .is_some_and(|types| types != &json!(["TEXT"]))
-                        })
-                })
-            })
-        || ["cachedContent", "cached_content"]
-            .iter()
-            .any(|field| body.get(field).is_some_and(|value| !value.is_null()))
-        || body
-            .get("modalities")
-            .is_some_and(|types| types != &json!(["text"]))
-    {
-        return Err(CanonicalError::bad_request(
-            "签到专用 Key 支持文本对话和客户端函数调用",
-        ));
-    }
-    let obj = body
-        .as_object_mut()
-        .ok_or_else(|| CanonicalError::bad_request("请求正文必须为 JSON 对象"))?;
-    let limit = match ingress {
-        Protocol::OpenAiResponses => {
-            obj.insert("store".into(), json!(false));
-            obj.get("max_output_tokens")
-        }
-        Protocol::OpenAiChat => obj
-            .get("max_completion_tokens")
-            .or_else(|| obj.get("max_tokens")),
-        Protocol::AnthropicMessages => obj.get("max_tokens"),
-        Protocol::GeminiGenAi => obj
-            .get("generationConfig")
-            .or_else(|| obj.get("generation_config"))
-            .and_then(|config| {
-                config
-                    .get("maxOutputTokens")
-                    .or_else(|| config.get("max_output_tokens"))
-            }),
-        _ => return Err(CanonicalError::bad_request("签到专用 Key 仅用于模型对话")),
-    };
-    // Estimate output for concurrent reservation, leaving the upstream request's output settings intact.
-    let output_reservation = limit.and_then(Value::as_u64).unwrap_or(16_384);
-    let now = Utc::now();
-    let day = today(now);
-    let mut holds = state.reward_holds.lock().expect("reward holds");
-    let (held_daily, held_invite, held_requests) = credits_held(&holds, key.tenant_id, day);
-    let wallet = guard.reward_wallets.get(&key.tenant_id);
-    let daily = wallet
-        .filter(|wallet| {
-            wallet.day == Some(day)
-                && wallet.daily_limit.is_none_or(|limit| {
-                    wallet.daily_used_requests.saturating_add(held_requests) < limit
-                })
-        })
-        .map_or(0, |wallet| {
-            wallet.daily_remaining.saturating_sub(held_daily)
-        });
-    let invite = wallet.map_or(0, |wallet| {
-        wallet.invite_remaining.saturating_sub(held_invite)
-    });
-    // The full serialized body is a conservative input estimate for ordinary text and tool definitions.
-    let system_prompt_bytes = guard
-        .groups
-        .iter()
-        .find(|group| group.id == key.group_id.to_string() && group.system_prompt_enabled)
-        .map_or(0, |group| group.system_prompt.len());
-    let input = (body.to_string().len() as u64).saturating_add(system_prompt_bytes as u64);
-    let available = daily.saturating_add(invite);
-    if available <= input {
-        return Err(CanonicalError::new(
-            ErrorKind::RateLimited,
-            429,
-            "签到专用 Key 的可用 Token 不足，或今日签到次数已用尽",
-        ));
-    }
-    let estimate = input
-        .saturating_add(output_reservation)
-        .saturating_add(1024)
-        .min(available);
-    let daily = daily.min(estimate);
-    holds.insert(
-        request_id,
-        CreditHold {
-            tenant: key.tenant_id,
-            key: key.api_key_id,
-            day,
-            daily,
-            invite: estimate - daily,
-        },
-    );
-    Ok(Reservation {
-        holds: state.reward_holds.clone(),
-        request_id,
-    })
-}
-
-fn credits_held(
-    holds: &HashMap<Uuid, CreditHold>,
-    tenant: Uuid,
-    day: NaiveDate,
-) -> (u64, u64, u32) {
-    holds.values().filter(|hold| hold.tenant == tenant).fold(
-        (0u64, 0u64, 0u32),
-        |(daily, invite, count), hold| {
-            (
-                daily.saturating_add(if hold.day == day { hold.daily } else { 0 }),
-                invite.saturating_add(hold.invite),
-                count + u32::from(hold.day == day && hold.daily > 0),
-            )
-        },
-    )
-}
-
-pub(crate) async fn settle(state: &AppState, event: &RequestChargeEvent) {
-    let cancelled_with_usage = event.status_code == 499
-        && (event.usage.total_input_tokens() > 0 || event.usage.billable_output_tokens() > 0);
-    if !cancelled_with_usage && (!(200..300).contains(&event.status_code) || event.error_kind.is_some()) {
-        return;
-    }
-    if !state
-        .reward_holds
-        .lock()
-        .expect("reward holds")
-        .contains_key(&event.request_id)
-    {
-        return;
-    }
-    {
-        let mut records = state.records.write().await;
-        let mut holds = state.reward_holds.lock().expect("reward holds");
-        let Some(hold) = holds.remove(&event.request_id) else {
-            return;
-        };
-        if hold.key != event.api_key_id || hold.tenant != event.tenant_id {
-            return;
-        }
-        if let Some(wallet) = records.reward_wallets.get_mut(&hold.tenant) {
-            let used = event
-                .usage
-                .total_input_tokens()
-                .saturating_add(event.usage.billable_output_tokens());
-            let used = if used == 0 {
-                hold.daily + hold.invite
-            } else {
-                used
-            };
-            let (held_daily, held_invite, _) = credits_held(&holds, hold.tenant, hold.day);
-            let original_day = wallet.day == Some(hold.day);
-            let available_daily = if original_day && hold.daily > 0 {
-                wallet.daily_remaining.saturating_sub(held_daily)
-            } else {
-                hold.daily
-            };
-            let from_daily = used.min(available_daily);
-            if original_day && from_daily > 0 {
-                wallet.daily_used_requests = wallet.daily_used_requests.saturating_add(1);
-                wallet.daily_remaining -= from_daily;
-            }
-            let from_invites =
-                (used - from_daily).min(wallet.invite_remaining.saturating_sub(held_invite));
-            wallet.invite_remaining -= from_invites;
-            if used > from_daily + from_invites {
-                tracing::warn!(request_id = %event.request_id, used, deducted = from_daily + from_invites,
-                    "上游返回的签到用量超过剩余额度");
-            }
-        }
-    }
-    state.persist_site_state().await;
+    wallet.invite_remaining -= invite;
+    event.profit_nano_cny = event.cost.total_nano_cny.saturating_sub(event.upstream_cost_nano_cny);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ordinary_key_applies_reward_allowance_then_charges_overage() {
+        use axum::{Json, Router, body::{Body, to_bytes}, http::{Request, StatusCode}, routing::post};
+        use tower::ServiceExt;
+
+        let upstream = Router::new()
+            .route("/v1/responses", post(|Json(request): Json<Value>| async move {
+                if request["previous_response_id"].is_null() {
+                    assert_eq!(request["tools"], json!([{"type":"function","name":"lookup"}]));
+                } else {
+                    assert_eq!(request["previous_response_id"], "resp_first");
+                }
+                let id = if request["previous_response_id"].is_null() { "resp_first" } else { "resp_second" };
+                Json(json!({"id":id,"object":"response","status":"completed","model":"gpt-fixture","store":true,
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                    "usage":{"input_tokens":30,"output_tokens":10}}))
+            }))
+            .route("/v1/embeddings", post(|| async {
+                Json(json!({"object":"list","data":[{"index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":12}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = AppState::new_local("test-admin");
+        let normal_key = state.authenticate_api_key(crate::state::DEFAULT_LOCAL_DEV_KEY).await.unwrap();
+        let app = crate::build_app(state.clone());
+        let post_json = |path: &str, key: &str, body: Value| {
+            app.clone().oneshot(Request::post(path).header("Authorization", format!("Bearer {key}"))
+                .header("Content-Type", "application/json").body(Body::from(body.to_string())).unwrap())
+        };
+        for (path, body) in [
+            ("/admin/groups", json!({"id":normal_key.group_id,"name":"Reward fixture","slug":"reward-fixture",
+                "category":"open_ai","rate_multiplier_bps":10_000,"supported_models":["gpt-fixture","text-embedding-fixture"],
+                "fallback_protocols":["open_ai_responses","open_ai_chat"]})),
+            ("/admin/accounts", json!({"id":"reward-upstream","name":"Reward upstream","group_id":normal_key.group_id,
+                "role":"primary","priority":0,"base_url":format!("http://{address}"),
+                "enabled_protocols":["open_ai_responses","open_ai_chat"],"credential":{"kind":"api_key","key":"fixture"}})),
+            ("/admin/prices", json!({"model_id":"gpt-fixture","enabled":true,
+                "mode":{"mode":"per_token","input_per_m_nano":1_000_000_000,"output_per_m_nano":1_000_000_000}})),
+            ("/admin/prices", json!({"model_id":"text-embedding-fixture","enabled":true,
+                "mode":{"mode":"per_token","input_per_m_nano":1_000_000_000,"output_per_m_nano":0}})),
+        ] {
+            assert_eq!(post_json(path, "test-admin", body).await.unwrap().status(), StatusCode::OK, "{path}");
+        }
+        let now = Utc::now();
+        {
+            let mut records = state.records.write().await;
+            records.site_settings.rewards = RewardSettings {
+                enabled: true, starts_on: Some(today(now)), group_id: Some(normal_key.group_id),
+                qualifying_requests: 0, daily_tokens: 65, invite_tokens: 0, models: vec!["gpt-fixture".into(), "text-embedding-fixture".into()], ..Default::default()
+            };
+            claim(&mut records, normal_key.tenant_id, 0, now).unwrap();
+            assert!(!records.api_keys.values().any(|key| key.reward_key));
+        }
+        for (path, body) in [
+            ("/v1/responses", json!({"model":"gpt-fixture","input":"hi","tools":[
+                {"type":"function","name":"lookup"}]})),
+            ("/v1/responses", json!({"model":"gpt-fixture","input":"again","previous_response_id":"resp_first"})),
+            ("/v1/embeddings", json!({"model":"text-embedding-fixture","input":"fixture"})),
+        ] {
+            let response = post_json(path, crate::state::DEFAULT_LOCAL_DEV_KEY, body).await.unwrap();
+            let status = response.status();
+            let payload = to_bytes(response.into_body(), 16_384).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{path}: {}", String::from_utf8_lossy(&payload));
+        }
+        let records = state.records.read().await;
+        let wallet = &records.reward_wallets[&normal_key.tenant_id];
+        assert_eq!(wallet.daily_remaining, 0);
+        assert_eq!(wallet.daily_used_requests, 2);
+        assert_eq!(records.tenants[&normal_key.tenant_id].balance_nano_cny, normal_key.balance_nano_cny - 27_000);
+        assert_eq!(records.api_keys.values().find(|key| key.id == normal_key.api_key_id).unwrap().spent_nano_cny, 27_000);
+        task.abort();
+    }
 
     #[test]
     fn daily_allowance_uses_beijing_midnight() {
@@ -793,8 +565,8 @@ mod tests {
             daily_limit: Some(1),
             ..Default::default()
         };
-        assert!(has_daily_credit(Some(&wallet), before));
-        assert!(!has_daily_credit(Some(&wallet), after));
+        assert!(wallet.daily_available(before) > 0);
+        assert!(wallet.daily_available(after) == 0);
     }
 
     #[test]

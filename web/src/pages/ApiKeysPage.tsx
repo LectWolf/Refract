@@ -412,9 +412,7 @@ export function ApiKeysPage({ onNotify }: Props) {
           <span className="max-w-[140px] truncate" title={displayName}>
             {mode === 'self_first' ? `回退 · ${displayName}` : displayName}
           </span>
-          {!unavailable && (k.reward_key ? (
-            <span className="shrink-0 border-l border-current/20 pl-1.5 text-[10px]">奖励额度</span>
-          ) : grp && (
+          {!unavailable && grp && (
             <span className="font-mono-num inline-flex items-center gap-1 border-l border-current/20 pl-1.5 text-[10px]">
               {discounted ? (
                 <>
@@ -427,7 +425,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                 <span className="opacity-85">{effMul}x</span>
               )}
             </span>
-          ))}
+          )}
         </span>
         {unavailable && <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
           {k.group_status === 'disabled' ? '分组已停用' : k.group_status === 'deleted' ? '分组已删除' : '分组不可用'}
@@ -795,7 +793,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                           )}
                           {k.allowed_models && k.allowed_models.length > 0 && (
                             <span className="font-mono-num rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:text-indigo-300">
-                              {k.reward_key && k.allowed_models.length === 1 ? k.allowed_models[0] : `限 ${k.allowed_models.length} 模型`}
+                              {`限 ${k.allowed_models.length} 模型`}
                             </span>
                           )}
                         </div>
@@ -805,8 +803,8 @@ export function ApiKeysPage({ onNotify }: Props) {
                       <td className="px-4 py-4">{renderConcurrency(k)}</td>
                       <td className="whitespace-nowrap px-5 py-4 text-right">
                         <div className="inline-flex items-center gap-2">
-                          {!k.reward_key && <Switch size="sm" checked={k.active} onChange={() => handleToggle(k.id)} />}
-                          {!k.reward_key && <Tooltip content="查看该密钥路由下全部可用模型及实际价格">
+                          <Switch size="sm" checked={k.active} onChange={() => handleToggle(k.id)} />
+                          <Tooltip content="查看该密钥路由下全部可用模型及实际价格">
                             <button
                               type="button"
                               onClick={() => {
@@ -818,7 +816,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                               <Coins className="h-3 w-3 text-amber-500" />
                               <span>模型与价格</span>
                             </button>
-                          </Tooltip>}
+                          </Tooltip>
                           <Tooltip content="生成终端命令 / CC-Switch / Magpie 一键导入">
                             <button
                               type="button"
@@ -829,7 +827,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                               <span>使用密钥</span>
                             </button>
                           </Tooltip>
-                          {!k.reward_key && <>
+                          <>
                           <Tooltip content="编辑密钥">
                             <button
                               type="button"
@@ -853,7 +851,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                               {isPendingDel && <span>确认删除</span>}
                             </button>
                           </Tooltip>
-                          </>}
+                          </>
                         </div>
                       </td>
                     </tr>
@@ -909,7 +907,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                         )}
                       </div>
                     </div>
-                    {!k.reward_key && <Switch size="sm" checked={k.active} onChange={() => handleToggle(k.id)} />}
+                    <Switch size="sm" checked={k.active} onChange={() => handleToggle(k.id)} />
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -921,7 +919,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                     )}
                     {k.allowed_models && k.allowed_models.length > 0 && (
                       <span className="font-mono-num rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:text-indigo-300">
-                        {k.reward_key && k.allowed_models.length === 1 ? k.allowed_models[0] : `限 ${k.allowed_models.length} 模型`}
+                        {`限 ${k.allowed_models.length} 模型`}
                       </span>
                     )}
                   </div>
@@ -935,7 +933,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                   </div>
                   <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                     <div className="flex items-center gap-1.5">
-                      {!k.reward_key && <button
+                      <button
                         type="button"
                         onClick={() => {
                           setModelsSearch('');
@@ -945,7 +943,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                       >
                         <Coins className="h-3 w-3 text-amber-500" />
                         <span>价格</span>
-                      </button>}
+                      </button>
                       <button
                         type="button"
                         onClick={() => setUseKeyTarget(k)}
@@ -954,7 +952,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                         <KeyRound className="h-3 w-3 text-emerald-500" />
                         <span>使用</span>
                       </button>
-                      {!k.reward_key && <>
+                      <>
                       <button
                         type="button"
                         onClick={() => openEditModal(k)}
@@ -975,7 +973,7 @@ export function ApiKeysPage({ onNotify }: Props) {
                         <Trash2 className="h-3.5 w-3.5" />
                         {isPendingDel && <span>确认</span>}
                       </button>
-                      </>}
+                      </>
                     </div>
                   </div>
                 </div>
