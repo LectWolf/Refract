@@ -468,7 +468,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
             options={catalog!.groups.map((group) => ({
               value: group.slug,
               label: group.name,
-              desc: `${group.rate_multiplier_bps === 0 ? '免费' : `${Number((group.rate_multiplier_bps / 10000).toFixed(2))}x`} · ${group.available_models?.length ?? 0} 个模型`,
+              desc: `${formatMultiplierBadge(group.rate_multiplier_bps)} · ${group.available_models?.length ?? 0} 个模型`,
               icon: <PlatformIcon platform={group.category} size={14} />,
             }))}
           />
@@ -476,7 +476,6 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
         <div role="group" aria-label="模型分组" className="mb-5 hidden flex-wrap items-center gap-2 md:flex">
           {catalog!.groups.map((g) => {
             const active = selectedGroupSlug === g.slug;
-            const mul = g.rate_multiplier_bps / 10000;
             const availCount = g.available_models?.length ?? 0;
             return (
               <button
@@ -493,7 +492,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                 <PlatformIcon platform={g.category} size={12} />
                 <span className="min-w-0 wrap-anywhere">{g.name}</span>
                 <span className="font-mono-num shrink-0 text-[10px] opacity-80">
-                  {mul === 0 ? '免费' : `${Number(mul.toFixed(2))}x`}
+                  {formatMultiplierBadge(g.rate_multiplier_bps)}
                 </span>
                 <span
                   className={`rounded px-1 text-[10px] ${

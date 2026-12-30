@@ -23,6 +23,12 @@ export function FormInput({ type, className, ...props }: ComponentPropsWithRef<'
   );
 }
 
+export function MultiplierInput(props: ComponentPropsWithRef<'input'>) {
+  // Imported rates may already include the fourth decimal supported by the API.
+  const step = /\.\d{4}$/.test(String(props.value)) ? '0.0001' : '0.001';
+  return <FormInput type="number" inputMode="decimal" min="0" step={step} {...props} />;
+}
+
 export function FormTextarea(props: ComponentPropsWithRef<'textarea'>) {
   return <textarea {...props} {...autofillOptOut} />;
 }

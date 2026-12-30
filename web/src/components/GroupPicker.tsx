@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { ChevronDown, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { formatMultiplierBadge } from '../lib/pricing';
 import type { UserGroupOption } from '../lib/types';
 import { getPlatformSpec, PlatformIcon } from './PlatformIcon';
 import { FormInput } from './ui/FormField';
@@ -52,11 +53,6 @@ export function GroupPicker({
     if (!open) setQuery('');
   }, [open]);
 
-  const formatRate = (bps?: number) => {
-    const val = (bps ?? 10000) / 10000;
-    return `${val % 1 === 0 ? val.toFixed(0) : Number(val.toFixed(2))}x`;
-  };
-
   return (
     <>
       <button
@@ -81,15 +77,15 @@ export function GroupPicker({
               selected.rate_multiplier_bps ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/12">
                   <span className="line-through opacity-55">
-                    {formatRate(selected.rate_multiplier_bps)}
+                    {formatMultiplierBadge(selected.rate_multiplier_bps)}
                   </span>
                   <span className="font-semibold text-emerald-600 dark:text-emerald-300">
-                    {formatRate(selected.effective_multiplier_bps)}
+                    {formatMultiplierBadge(selected.effective_multiplier_bps)}
                   </span>
                 </span>
               ) : (
                 <span className="shrink-0 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/12">
-                  {formatRate(selected.rate_multiplier_bps)}
+                  {formatMultiplierBadge(selected.rate_multiplier_bps)}
                 </span>
               )}
             </span>
@@ -203,14 +199,14 @@ export function GroupPicker({
                               {effBps !== g.rate_multiplier_bps ? (
                                 <>
                                   <span className="line-through opacity-55">
-                                    {formatRate(g.rate_multiplier_bps)}
+                                    {formatMultiplierBadge(g.rate_multiplier_bps)}
                                   </span>
                                   <span className="text-emerald-600 dark:text-emerald-300">
-                                    {formatRate(effBps)}
+                                    {formatMultiplierBadge(effBps)}
                                   </span>
                                 </>
                               ) : (
-                                <span>{effBps === 0 ? '免费' : `${formatRate(effBps)} 倍率`}</span>
+                                <span>{formatMultiplierBadge(effBps)}{effBps !== 0 && ' 倍率'}</span>
                               )}
                             </span>
                           </div>

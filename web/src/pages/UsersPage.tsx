@@ -35,10 +35,10 @@ import {
   normalizeErrorMessage,
   updateTenant,
 } from '../lib/api';
-import { cnyToNano, formatCnyShort } from '../lib/format';
+import { cnyToNano, formatCnyShort, formatMultiplierValue } from '../lib/format';
 import { TenantLedgerDialog } from '../components/TenantLedgerDialog';
 import type { GroupConfig, TenantRecord } from '../lib/types';
-import { FormInput } from '../components/ui/FormField';
+import { FormInput, MultiplierInput } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -93,10 +93,6 @@ function formatDateSlash(iso: string): string {
   if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
-}
-
-function formatRateNum(bps: number): string {
-  return String(Number((bps / 10000).toFixed(4)));
 }
 
 function userGroupMultiplier(user: TenantRecord, group: GroupConfig) {
@@ -330,7 +326,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     for (const g of groups) {
       const customBps = userGroupMultiplier(u, g);
       if (customBps !== undefined) {
-        mapStr[g.id] = formatRateNum(customBps);
+        mapStr[g.id] = formatMultiplierValue(customBps);
       }
     }
     setCfgMultipliers(mapStr);
@@ -918,7 +914,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                 <div className="max-h-48 space-y-2 overflow-y-auto pr-1">
                   {exclusiveGroups.map((g) => {
                     const checked = groupAccessMatch(cfgExclusive, g);
-                    const defRate = formatRateNum(g.rate_multiplier_bps);
+                    const defRate = formatMultiplierValue(g.rate_multiplier_bps);
                     return (
                       <div
                         key={g.id}
@@ -953,10 +949,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
 
                         <div className="flex shrink-0 items-center gap-2">
                           <span className="text-[11px] text-neutral-400">专属倍率</span>
-                          <FormInput
-                            type="number"
-                            step="0.01"
-                            min="0"
+                          <MultiplierInput
                             value={cfgMultipliers[g.id] ?? ''}
                             onChange={(e) =>
                               setCfgMultipliers((prev) => ({ ...prev, [g.id]: e.target.value }))
@@ -999,7 +992,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
               <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
                 {publicGroups.map((g) => {
                   const checked = !cfgRestrictPublic || groupAccessMatch(cfgAllowedPublic, g);
-                  const defRate = formatRateNum(g.rate_multiplier_bps);
+                  const defRate = formatMultiplierValue(g.rate_multiplier_bps);
                   return (
                     <div
                       key={g.id}
@@ -1033,10 +1026,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
 
                       <div className="flex shrink-0 items-center gap-2">
                         <span className="text-[11px] text-neutral-400">专属倍率</span>
-                        <FormInput
-                          type="number"
-                          step="0.01"
-                          min="0"
+                        <MultiplierInput
                           value={cfgMultipliers[g.id] ?? ''}
                           onChange={(e) =>
                             setCfgMultipliers((prev) => ({ ...prev, [g.id]: e.target.value }))

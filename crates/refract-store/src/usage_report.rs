@@ -70,7 +70,7 @@ impl ModelTokenSamples {
     pub fn into_estimates(self) -> GroupModelTokenEstimates {
         self.0.into_iter().filter_map(|(group_id, samples)| {
             let estimates: HashMap<_, _> = samples.into_iter().filter_map(|(model, sample)| {
-                (sample.requests >= MIN_MODEL_TOKEN_SAMPLES).then(|| (
+                (sample.requests >= MIN_MODEL_TOKEN_SAMPLES).then_some((
                     model,
                     ModelTokenEstimate {
                         million_tokens_per_yuan: sample.tokens as f64 / sample.cost_nano

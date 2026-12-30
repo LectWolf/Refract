@@ -15,6 +15,7 @@ import {
   normalizeErrorMessage,
 } from '../lib/api';
 import { formatDuration, formatPercent } from '../lib/format';
+import { formatMultiplierBadge } from '../lib/pricing';
 import type { ChannelMonitorItem, ChannelMonitorScope, GroupStatusBucket, GroupStatusItem } from '../lib/types';
 
 interface Props {
@@ -177,8 +178,6 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
     }
   }
 
-  const formatRateBadge = (bps: number) => `${Number((bps / 10000).toFixed(2))}x`;
-
   return (
     <div className="space-y-6">
       {/* Header + Controls */}
@@ -326,7 +325,7 @@ export function ChannelMonitorPage({ isAdmin = false, onNotify }: Props) {
                                   ) : <span className="font-mono-num inline-flex items-center gap-1 rounded-md bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-white/8 dark:text-neutral-300">
                                     <span>倍率</span>
                                     <span className="font-semibold text-neutral-800 dark:text-neutral-100">
-                                      {formatRateBadge(grp.effective_multiplier_bps)}
+                                      {formatMultiplierBadge(grp.effective_multiplier_bps)}
                                     </span>
                                   </span>}
                                 </div>

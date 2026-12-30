@@ -1,3 +1,5 @@
+import { formatMultiplierValue } from './format';
+
 const TIER_ORDER: Record<string, number> = {
   '1k': 1,
   '1.5k': 2,
@@ -52,10 +54,8 @@ export function formatHourWindow(startHour: number, endHour: number): string {
   return `${pad(startHour)}–${pad(endHour)}`;
 }
 
-export function formatMultiplierBadge(bps: number): string {
-  if (bps === 0) return '免费';
-  const ratio = bps / 10000;
-  return `${Number(ratio.toFixed(2))}x`;
+export function formatMultiplierBadge(bps = 10_000): string {
+  return bps === 0 ? '免费' : `${formatMultiplierValue(bps)}x`;
 }
 
 export function formatContextThreshold(tokens: number): string {

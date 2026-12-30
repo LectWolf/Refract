@@ -42,7 +42,7 @@ import {
   type ProbeTarget,
   type GroupModelProtocolItem,
 } from '../lib/api';
-import { formatCnyShort, formatMultiplier } from '../lib/format';
+import { formatCnyShort, formatMultiplier, formatMultiplierValue } from '../lib/format';
 import { sortResolutionTiers } from '../lib/pricing';
 import type {
   AccountWithHealth,
@@ -52,7 +52,7 @@ import type {
   ModelPriceRule,
 } from '../lib/types';
 import { ENDPOINT_KINDS } from '../lib/types';
-import { FormInput, FormTextarea } from '../components/ui/FormField';
+import { FormInput, FormTextarea, MultiplierInput } from '../components/ui/FormField';
 
 type VerificationPlan = {
   action: string;
@@ -524,7 +524,7 @@ export function GroupsPage({
       setGCat(resolved);
       setGCustomCat(resolved === 'custom' ? grp.category.custom || '' : '');
     }
-    setGMul((grp.rate_multiplier_bps / 10000).toFixed(3));
+    setGMul(formatMultiplierValue(grp.rate_multiplier_bps));
     setGVisibility(grp.visibility === 'exclusive' ? 'exclusive' : 'public');
     setGMinMarginPct(((grp.min_profit_margin_bps ?? 0) / 100).toString());
     setGSearchPriceCny(
@@ -1167,10 +1167,7 @@ export function GroupsPage({
               <label className="mb-1.5 block text-[11px] font-medium text-neutral-500">
                 费率倍数（支持三位小数，0 = 免费）
               </label>
-              <FormInput
-                type="number"
-                step="0.001"
-                min="0"
+              <MultiplierInput
                 value={gMul}
                 onChange={(e) => setGMul(e.target.value)}
                 placeholder="1.000"

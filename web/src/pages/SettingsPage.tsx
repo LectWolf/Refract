@@ -70,7 +70,7 @@ import type {
   UpstreamProbeRuntimeStatus,
   VersionCheckResult,
 } from '../lib/types';
-import { FormInput, FormTextarea } from '../components/ui/FormField';
+import { FormInput, FormTextarea, MultiplierInput } from '../components/ui/FormField';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
 import type { ToastAction } from '../components/ui/Toast';
 import { scheduleDeletion, usePendingDeletions } from '../lib/pendingDeletion';
@@ -2970,18 +2970,23 @@ export function SettingsPage({
                   <button
                     type="button"
                     disabled={saving}
-                    onClick={() =>
+                    onClick={() => {
+                      const maxMultiplier = Number(probeMaxMul);
+                      if (!Number.isFinite(maxMultiplier) || maxMultiplier < 0.001 || maxMultiplier > 100) {
+                        onNotify('自动写入倍率安全上限需在 0.001 至 100 之间', 'error');
+                        return;
+                      }
                       void savePartialSettings(
                         {
                           upstream_rate_probe: {
                             enabled: probeEnabled,
                             interval_minutes: Math.min(1440, Math.max(5, Number(probeIntervalMins) || 30)),
-                            max_auto_multiplier: Math.min(100, Math.max(0.1, Number(probeMaxMul) || 100)),
+                            max_auto_multiplier: maxMultiplier,
                           },
                         },
                         '上游倍率探测配置已保存',
-                      )
-                    }
+                      );
+                    }}
                     className="btn-primary h-9 px-4 text-xs"
                   >
                     <Save className="h-3.5 w-3.5" />
@@ -3008,11 +3013,9 @@ export function SettingsPage({
                   <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                     自动写入倍率安全上限
                   </label>
-                  <FormInput
-                    type="number"
-                    min="1"
+                  <MultiplierInput
+                    min="0.001"
                     max="100"
-                    step="0.5"
                     value={probeMaxMul}
                     onChange={(e) => setProbeMaxMul(e.target.value)}
                     className="input-field font-mono-num h-9.5 text-xs"

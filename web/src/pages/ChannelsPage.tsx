@@ -93,7 +93,7 @@ import {
   updateAccountProxy,
   upsertAccount,
 } from '../lib/api';
-import { formatCnyShort, formatCompactTokens, formatMultiplier, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
+import { formatCnyShort, formatCompactTokens, formatMultiplier, formatMultiplierValue, formatPercent, PROTOCOL_SHORT_LABELS } from '../lib/format';
 import { SubscriptionCosts } from '../components/SubscriptionCosts';
 import type {
   AccountAdminRecord,
@@ -109,7 +109,7 @@ import type {
   SaveAccountCostSettings,
   TempUnschedulableRule,
 } from '../lib/types';
-import { FormInput, FormTextarea } from '../components/ui/FormField';
+import { FormInput, FormTextarea, MultiplierInput } from '../components/ui/FormField';
 import { OAuthBrowserAuthorization } from '../components/OAuthBrowserAuthorization';
 
 interface ToastAction {
@@ -1037,7 +1037,7 @@ export function ChannelsPage({
     setMapFromDraft('');
     setMapToDraft('');
     setADeclaredMulBps(acc.declared_multiplier_bps ?? null);
-    setACostMul(((acc.cost_multiplier_bps ?? 10000) / 10000).toFixed(3));
+    setACostMul(formatMultiplierValue(acc.cost_multiplier_bps ?? 10000));
     setAModelCostMuls(acc.model_cost_multipliers_bps ?? {});
     setAPoolMode(Boolean(acc.pool_mode));
     setAPoolRetryCount(String(acc.pool_mode_retry_count ?? 3));
@@ -1079,7 +1079,7 @@ export function ChannelsPage({
     setCostSettings(null);
     setCostLoadError('');
     setCostTarget(acc);
-    setCostMulDraft(((acc.cost_multiplier_bps ?? 10000) / 10000).toFixed(3));
+    setCostMulDraft(formatMultiplierValue(acc.cost_multiplier_bps ?? 10000));
     setCostModelMulsDraft(acc.model_cost_multipliers_bps ?? {});
     setCostModelPick(models[0] ?? '');
     setCostModelRateDraft('1.000');
@@ -3883,10 +3883,7 @@ export function ChannelsPage({
                     <label className="mb-1.5 block text-xs font-medium text-neutral-500">
                       默认上游成本倍率 (x)
                     </label>
-                    <FormInput
-                      type="number"
-                      step="0.001"
-                      min="0"
+                    <MultiplierInput
                       value={costMulDraft}
                       onChange={(e) => setCostMulDraft(e.target.value)}
                       placeholder="1.000"
@@ -3897,8 +3894,7 @@ export function ChannelsPage({
                     <button
                       type="button"
                       onClick={() => {
-                        const val = Number(((costTarget.declared_multiplier_bps ?? 10000) / 10000).toFixed(4));
-                        setCostMulDraft(String(val));
+                        setCostMulDraft(formatMultiplierValue(costTarget.declared_multiplier_bps ?? 10000));
                       }}
                       className="flex h-10 items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 text-xs text-sky-700 transition hover:bg-sky-500/20 dark:text-sky-300"
                     >
@@ -3935,10 +3931,7 @@ export function ChannelsPage({
                         }))}
                       />
                     </div>
-                    <FormInput
-                      type="number"
-                      step="0.001"
-                      min="0"
+                    <MultiplierInput
                       value={costModelRateDraft}
                       onChange={(e) => setCostModelRateDraft(e.target.value)}
                       placeholder="0.500"

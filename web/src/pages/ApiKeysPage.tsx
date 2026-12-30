@@ -42,7 +42,7 @@ import {
   updateUserKey,
 } from '../lib/api';
 import { cnyToNano, formatCnyShort, formatMultiplier, nanoToCnyNumber } from '../lib/format';
-import { sortResolutionTiers } from '../lib/pricing';
+import { formatMultiplierBadge, sortResolutionTiers } from '../lib/pricing';
 import { endpointProbeUrl, useEndpointLatency } from '../lib/useEndpointLatency';
 import type {
   UserSelfAccount,
@@ -397,8 +397,6 @@ export function ApiKeysPage({ onNotify }: Props) {
     const pillCls = getPlatformPillClass(platformHint);
     const origBps = grp?.rate_multiplier_bps ?? 10000;
     const effBps = grp?.effective_multiplier_bps ?? origBps;
-    const origMul = Number((origBps / 10000).toFixed(2));
-    const effMul = Number((effBps / 10000).toFixed(2));
     const discounted = effBps !== origBps;
     return (
       <>
@@ -416,13 +414,13 @@ export function ApiKeysPage({ onNotify }: Props) {
             <span className="font-mono-num inline-flex items-center gap-1 border-l border-current/20 pl-1.5 text-[10px]">
               {discounted ? (
                 <>
-                  <span className="opacity-60 line-through">{origMul}x</span>
+                  <span className="opacity-60 line-through">{formatMultiplierBadge(origBps)}</span>
                   <span className="font-semibold">
-                    {effMul}x
+                    {formatMultiplierBadge(effBps)}
                   </span>
                 </>
               ) : (
-                <span className="opacity-85">{effMul}x</span>
+                <span className="opacity-85">{formatMultiplierBadge(effBps)}</span>
               )}
             </span>
           )}

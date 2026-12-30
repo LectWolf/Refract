@@ -15686,7 +15686,7 @@ async fn admin_set_general_settings(
         }
         if let Some(mut probe) = req.upstream_rate_probe {
             probe.interval_minutes = probe.interval_minutes.clamp(5, 1440);
-            probe.max_auto_multiplier = probe.max_auto_multiplier.clamp(0.1, 100.0);
+            probe.max_auto_multiplier = probe.max_auto_multiplier.clamp(0.001, 100.0);
             s.upstream_rate_probe = probe;
         }
         if let Some(ver) = req.openai_codex_client_version {
@@ -16041,7 +16041,10 @@ pub async fn probe_all_upstream_rates(state: &AppState) -> UpstreamProbeRuntimeS
                                 status: "failed".to_string(),
                                 previous_bps: acc.cost_multiplier_bps,
                                 synced_bps: None,
-                                message: format!("上游声明倍率 {mul:.3}x 超出安全上限 {:.1}x，已跳过写入", probe_cfg.max_auto_multiplier),
+                                message: format!(
+                                    "上游声明倍率 {mul}x 超出安全上限 {}x，已跳过写入",
+                                    probe_cfg.max_auto_multiplier
+                                ),
                             });
                         } else {
                             let new_bps = (mul * 10_000.0).round().clamp(1.0, 1_000_000.0) as u32;

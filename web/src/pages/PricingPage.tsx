@@ -21,7 +21,7 @@ import { Checkbox } from '../components/ui/Checkbox';
 import { Pagination } from '../components/ui/Pagination';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { deletePrice, normalizeErrorMessage, updateOriginalPriceDisplay, upsertPrice } from '../lib/api';
-import { cnyToNano, formatCnyShort, formatCnySmartNumber, nanoToCnyNumber } from '../lib/format';
+import { cnyToNano, formatCnyShort, formatCnySmartNumber, formatMultiplierValue, nanoToCnyNumber } from '../lib/format';
 import {
   formatContextThreshold,
   formatHourWindow,
@@ -36,7 +36,7 @@ import type {
   OriginalPriceDisplay,
   TimeWindowMultiplier,
 } from '../lib/types';
-import { FormInput } from '../components/ui/FormField';
+import { FormInput, MultiplierInput } from '../components/ui/FormField';
 
 interface ToastAction {
   label: string;
@@ -270,7 +270,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         label: w.label || '',
         startHour: String(w.start_hour),
         endHour: String(w.end_hour),
-        multiplier: String(Number((w.multiplier_bps / 10000).toFixed(4))),
+        multiplier: formatMultiplierValue(w.multiplier_bps),
         weekdaysOnly: w.weekdays_only,
       })),
     );
@@ -289,17 +289,9 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         ? formatCnySmartNumber(nanoToCnyNumber(rule.web_search_price_per_call_nano))
         : '',
     );
-    setUltrafastMul(rule.ultrafast_tier_multiplier_bps != null ? String(rule.ultrafast_tier_multiplier_bps / 10000) : '');
-    setPriorityMul(
-      rule.priority_tier_multiplier_bps != null
-        ? String(Number((rule.priority_tier_multiplier_bps / 10000).toFixed(4)))
-        : '',
-    );
-    setFlexMul(
-      rule.flex_tier_multiplier_bps != null
-        ? String(Number((rule.flex_tier_multiplier_bps / 10000).toFixed(4)))
-        : '',
-    );
+    setUltrafastMul(formatMultiplierValue(rule.ultrafast_tier_multiplier_bps));
+    setPriorityMul(formatMultiplierValue(rule.priority_tier_multiplier_bps));
+    setFlexMul(formatMultiplierValue(rule.flex_tier_multiplier_bps));
 
     if (rule.mode.mode === 'per_image') {
       setModeKind('per_image');
@@ -349,17 +341,9 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
         ? formatCnySmartNumber(nanoToCnyNumber(rule.web_search_price_per_call_nano))
         : '',
     );
-    setUltrafastMul(rule.ultrafast_tier_multiplier_bps != null ? String(rule.ultrafast_tier_multiplier_bps / 10000) : '');
-    setPriorityMul(
-      rule.priority_tier_multiplier_bps != null
-        ? String(Number((rule.priority_tier_multiplier_bps / 10000).toFixed(4)))
-        : '',
-    );
-    setFlexMul(
-      rule.flex_tier_multiplier_bps != null
-        ? String(Number((rule.flex_tier_multiplier_bps / 10000).toFixed(4)))
-        : '',
-    );
+    setUltrafastMul(formatMultiplierValue(rule.ultrafast_tier_multiplier_bps));
+    setPriorityMul(formatMultiplierValue(rule.priority_tier_multiplier_bps));
+    setFlexMul(formatMultiplierValue(rule.flex_tier_multiplier_bps));
     setModalOpen(true);
   }
 
@@ -1347,9 +1331,9 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                 <PriceInput label="5m 缓存写 (元/1M)" value={write5mCny} onChange={setWrite5mCny} />
                 <PriceInput label="1h 缓存写 (元/1M)" value={write1hCny} onChange={setWrite1hCny} />
                 <PriceInput label="联网搜索（元/次，留空沿用分组）" value={webSearchCny} onChange={setWebSearchCny} />
-                <PriceInput label="Fast 倍率（留空按普通价）" value={priorityMul} onChange={setPriorityMul} />
-                <PriceInput label="Ultra Fast 倍率（留空按普通价）" value={ultrafastMul} onChange={setUltrafastMul} />
-                <PriceInput label="Flex 倍率（留空按普通价）" value={flexMul} onChange={setFlexMul} />
+                <PriceInput multiplier label="Fast 倍率（留空按普通价）" value={priorityMul} onChange={setPriorityMul} />
+                <PriceInput multiplier label="Ultra Fast 倍率（留空按普通价）" value={ultrafastMul} onChange={setUltrafastMul} />
+                <PriceInput multiplier label="Flex 倍率（留空按普通价）" value={flexMul} onChange={setFlexMul} />
               </div>
 
               {/* Context Length Tiers */}
@@ -1670,6 +1654,7 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
                     </div>
                     <div className="col-span-3">
                       <PriceInput
+                        multiplier
                         label="倍率 (x)"
                         value={w.multiplier}
                         onChange={(v) =>
@@ -1745,20 +1730,23 @@ export function PricingPage({ prices: allPrices, accounts = [], groups = [], onR
 }
 
 function PriceInput({
+  multiplier,
   label,
   value,
   onChange,
   placeholder,
 }: {
+  multiplier?: boolean;
   label: string;
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
 }) {
+  const Input = multiplier ? MultiplierInput : FormInput;
   return (
     <div>
       <label className="mb-1 block text-[11px] font-medium text-neutral-500">{label}</label>
-      <FormInput
+      <Input
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

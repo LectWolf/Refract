@@ -42,9 +42,15 @@ export function formatPercent(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
+export function formatMultiplierValue(bps: number | null | undefined): string {
+  return bps == null ? '' : String(bps / 10_000);
+}
+
 export function formatMultiplier(bps: number): string {
   if (bps === 0) return '0.000x (免费)';
-  return `${(bps / 10000).toFixed(3)}x`;
+  // Preserve the fourth decimal when the upstream reports individual basis points.
+  const decimals = bps % 10 === 0 ? 3 : 4;
+  return `${(bps / 10_000).toFixed(decimals)}x`;
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
