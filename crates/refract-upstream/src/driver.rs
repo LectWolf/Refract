@@ -1435,11 +1435,10 @@ fn prepare_responses_body(
             && let Some(obj) = val.as_object_mut()
         {
             let mut changed = if is_codex {
-                crate::apply_codex_instructions(obj)
-            } else if ingress != Protocol::OpenAiResponses {
-                crate::codex_instructions::move_responses_instructions(obj)
+                crate::codex_instructions::prepare_codex_instructions(obj)
             } else {
-                false
+                ingress != Protocol::OpenAiResponses
+                    && crate::codex_instructions::move_responses_instructions(obj)
             };
             if is_codex && !is_compact {
                 changed |= normalize_responses_tool_messages(obj);
@@ -1996,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_chat_conversion_keeps_caller_and_base_instructions_separate() {
+    fn codex_chat_conversion_only_sends_caller_instructions() {
         let codec = inbound_codec(Protocol::OpenAiChat).unwrap();
         let responses = outbound_codec(Protocol::OpenAiResponses).unwrap();
         for with_system in [false, true] {
@@ -2025,15 +2024,40 @@ mod tests {
                 encoded.body,
             );
             let body: Value = serde_json::from_slice(&body).unwrap();
-            assert!(body.get("instructions").is_none());
-            assert_eq!(body["input"][0]["role"], "developer");
             if with_system {
-                assert_eq!(body["input"][1]["role"], "developer");
-                assert_eq!(body["input"][1]["content"][0]["text"], "Use JSON.\n\nKeep it short.");
-                assert_eq!(body["input"][2]["role"], "user");
-            } else {
+                assert!(body.get("instructions").is_none());
+                assert_eq!(body["input"].as_array().unwrap().len(), 2);
+                assert_eq!(body["input"][0]["role"], "developer");
+                assert_eq!(body["input"][0]["content"][0]["text"], "Use JSON.\n\nKeep it short.");
                 assert_eq!(body["input"][1]["role"], "user");
+            } else {
+                assert_eq!(body["instructions"], "");
+                assert_eq!(body["input"].as_array().unwrap().len(), 1);
+                assert_eq!(body["input"][0]["role"], "user");
             }
+        }
+    }
+
+    #[test]
+    fn codex_responses_and_compact_do_not_add_prompt_text() {
+        let base_url = "https://chatgpt.com/backend-api/codex/responses";
+        for (model, url) in [
+            ("gpt-6.3-astra", base_url),
+            ("gpt-5.5", base_url),
+            ("gpt-5.3-codex-spark", base_url),
+            ("gpt-6.2-sol", "https://chatgpt.com/backend-api/codex/responses/compact"),
+        ] {
+            let (body, cache_key) = prepare_responses_body(
+                url, Protocol::OpenAiResponses, Protocol::OpenAiResponses,
+                Bytes::from(serde_json::json!({"model":model,"input":"sample","prompt_cache_key":"fixture"}).to_string()),
+            );
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(cache_key.as_deref(), Some("fixture"));
+            assert_eq!(body["instructions"], "");
+            assert_eq!(body["input"], serde_json::json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"sample"}]}
+            ]));
+            assert!(body.get("tools").is_none());
         }
     }
 

@@ -88,20 +88,13 @@ fn matches_model_alias(model: &str, base: &str) -> bool {
         })
 }
 
-/// Prepare Codex-account instructions while leaving input messages in their turn.
+/// Add the model's Codex baseline for fingerprint samples.
 pub fn apply_codex_instructions(body: &mut Map<String, Value>) -> bool {
     let mut changed = body.get("input").is_none_or(|value| !value.is_array());
     let Some(mut input) = take_input(body) else {
         return false;
     };
-    for item in &mut input {
-        if item.get("role").is_some_and(|role| role == "system")
-            && item.get("type").is_none_or(|kind| kind == "message")
-        {
-            item["role"] = json!("developer");
-            changed = true;
-        }
-    }
+    changed |= normalize_system_roles(&mut input);
 
     let model = body
         .get("model")
@@ -117,19 +110,8 @@ pub fn apply_codex_instructions(body: &mut Map<String, Value>) -> bool {
         .and_then(|metadata| metadata.get("x-codex-installation-id"))
         .and_then(Value::as_str)
         .is_some_and(|id| !id.is_empty());
-    let continuation = body
-        .get("previous_response_id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| !id.is_empty());
-    let lite = caller.is_none()
-        && (body
-            .get("reasoning")
-            .and_then(|r| r.get("context"))
-            .is_some_and(|c| c == "all_turns")
-            || input.iter().any(|item| {
-                item.get("type")
-                    .is_some_and(|kind| kind == "additional_tools")
-            }));
+    let continuation = is_continuation(body);
+    let lite = caller.is_none() && is_lite_request(body, &input);
     let baseline = default_instructions(model);
     let mut prompt = None;
     if let Some(caller) = caller {
@@ -162,6 +144,71 @@ pub fn apply_codex_instructions(body: &mut Map<String, Value>) -> bool {
     changed
 }
 
+/// Normalize live traffic without adding prompt text.
+pub(crate) fn prepare_codex_instructions(body: &mut Map<String, Value>) -> bool {
+    let mut changed = normalize_codex_input(body);
+    if move_responses_instructions(body) {
+        return true;
+    }
+    let input = body
+        .get("input")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if body.get("instructions").is_none_or(Value::is_null)
+        && !is_continuation(body)
+        && !is_lite_request(body, input)
+    {
+        // Keep the OAuth compatibility field present without adding prompt content.
+        body.insert("instructions".into(), json!(""));
+        changed = true;
+    }
+    changed
+}
+
+fn is_continuation(body: &Map<String, Value>) -> bool {
+    body.get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+}
+
+fn is_lite_request(body: &Map<String, Value>, input: &[Value]) -> bool {
+    body.get("reasoning")
+        .and_then(|reasoning| reasoning.get("context"))
+        .is_some_and(|context| context == "all_turns")
+        || input.iter().any(|item| item["type"] == "additional_tools")
+}
+
+fn normalize_codex_input(body: &mut Map<String, Value>) -> bool {
+    let Some(input) = body.get_mut("input") else {
+        return false;
+    };
+    if let Some(items) = input.as_array_mut() {
+        return normalize_system_roles(items);
+    }
+    if let Some(text) = input.as_str() {
+        *input = Value::Array(vec![user_message(text)]);
+        return true;
+    }
+    false
+}
+
+fn normalize_system_roles(input: &mut [Value]) -> bool {
+    let mut changed = false;
+    for item in input {
+        if item.get("role").is_some_and(|role| role == "system")
+            && item.get("type").is_none_or(|kind| kind == "message")
+        {
+            item["role"] = json!("developer");
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn user_message(text: &str) -> Value {
+    json!({"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]})
+}
+
 /// GPT-6.2 and later can cache instructions as the first developer input item.
 pub(crate) fn move_responses_instructions(body: &mut Map<String, Value>) -> bool {
     let model = body
@@ -191,9 +238,7 @@ pub(crate) fn move_responses_instructions(body: &mut Map<String, Value>) -> bool
 fn take_input(body: &mut Map<String, Value>) -> Option<Vec<Value>> {
     match body.remove("input") {
         Some(Value::Array(items)) => Some(items),
-        Some(Value::String(text)) => Some(vec![json!({
-            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
-        })]),
+        Some(Value::String(text)) => Some(vec![user_message(&text)]),
         None | Some(Value::Null) => Some(Vec::new()),
         Some(input) => {
             body.insert("input".into(), input);
@@ -384,5 +429,4 @@ mod tests {
             continuation.as_object_mut().unwrap()
         ));
     }
-
 }

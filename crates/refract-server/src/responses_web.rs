@@ -400,11 +400,11 @@ async fn run_tool(
                         .is_some_and(|slot| slot.is_routable(std::time::Instant::now()))
             })
             .ok_or_else(|| unavailable("分组的联网工具渠道暂不可用"))?;
-        let cost = account.web_tool_cost_nano(tool).unwrap_or_else(|| {
+        let cost = account.web_tool_cost_nano(tool).unwrap_or(
             refract_store::pricing::DEFAULT_NATIVE_WEB_CALL_PRICE_NANO
                 * i64::from(account.cost_multiplier_bps)
-                / 10_000
-        });
+                / 10_000,
+        );
         (
             account.id.clone(),
             account.upstream_runtime(),

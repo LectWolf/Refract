@@ -21,7 +21,7 @@ const COMPRESSED_LIMIT: usize = 16 * 1024 * 1024;
 const DETECTOR_LIMIT: usize = 64 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(86_400);
 const REFRESH_RETRY: Duration = Duration::from_secs(900);
-const SAMPLE_LIMIT: usize = 64 * 1024;
+pub(crate) const SAMPLE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Model {
@@ -396,12 +396,16 @@ pub(crate) async fn score(
         };
         review.valid_samples = result.used_outputs;
         review.candidates = result.results.iter().take(3).cloned().collect();
-        if result.used_outputs < 3 {
-            review.reason = "有效样本不足，请检查回复是否按题目要求输出了足够的数字".into();
+        if result.decision == lmfpd::Decision::Partial {
+            review.reason = "已根据有效样本列出候选排名。补齐 3 份样本后可计算概率并判断是否匹配。".into();
             return review;
         }
         if result.decision == lmfpd::Decision::NotModel {
             review.reason = "数字序列与指纹库中的模型回复特征差异较大，暂无法确认".into();
+            return review;
+        }
+        if result.used_outputs < 3 {
+            review.reason = "有效样本不足，请检查回复是否按题目要求输出了足够的数字".into();
             return review;
         }
         if result.decision != lmfpd::Decision::Scored
@@ -470,8 +474,12 @@ pub(crate) fn challenges() -> Result<Vec<lmfpd::Challenge>, CanonicalError> {
 pub(crate) fn valid_outputs(outputs: &[lmfpd::Output]) -> bool {
     (1..=3).contains(&outputs.len())
         && outputs.iter().all(|sample| {
-            sample.text.len() <= SAMPLE_LIMIT && (292..=332).contains(&sample.expected_count)
+            sample.text.len() <= SAMPLE_LIMIT && valid_sample_count(sample.expected_count)
         })
+}
+
+pub(crate) fn valid_sample_count(count: u64) -> bool {
+    (292..=332).contains(&count)
 }
 
 pub(crate) fn valid_settings(settings: &Settings) -> bool {

@@ -870,20 +870,18 @@ fn rewrite_body_model(raw: &Bytes, mapped_model: &str) -> Bytes {
     raw.clone()
 }
 
-fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
-    if prompt.trim().is_empty() {
-        return raw.clone();
+fn inject_system_prompt(body: &mut Value, ingress: Protocol, prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return false;
     }
-    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
-        return raw.clone();
-    };
-    let Some(obj) = val.as_object_mut() else {
-        return raw.clone();
+    let Some(obj) = body.as_object_mut() else {
+        return false;
     };
     match ingress {
         Protocol::OpenAiChat => {
             let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
-                return raw.clone();
+                return false;
             };
             let leading = messages.iter().take_while(|item| is_system_instruction(item)).count();
             if leading == 0 {
@@ -893,15 +891,15 @@ fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
                     Value::Array(parts) => parts.push(json!({ "type": "text", "text": format!("\n\n{prompt}") })),
                     Value::String(text) => append_system_paragraph(text, prompt),
                     Value::Null => *content = json!(prompt),
-                    _ => return raw.clone(),
+                    _ => return false,
                 }
             } else {
-                return raw.clone();
+                return false;
             }
         }
         Protocol::OpenAiResponses => {
             if obj.get("previous_response_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) {
-                return raw.clone();
+                return false;
             }
             let instruction = refract_codec::openai_responses::developer_message(prompt);
             match obj.get_mut("input") {
@@ -915,7 +913,7 @@ fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
                 Some(input @ Value::String(_)) => {
                     *input = json!([instruction, {"role": "user", "content": input.as_str()}]);
                 }
-                _ => return raw.clone(),
+                _ => return false,
             }
         }
         Protocol::AnthropicMessages => match obj.get_mut("system") {
@@ -926,14 +924,14 @@ fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
             None | Some(Value::Null | Value::Array(_)) => {
                 obj.insert("system".to_string(), Value::String(prompt.to_string()));
             }
-            _ => return raw.clone(),
+            _ => return false,
         },
         Protocol::GeminiGenAi => {
             let names = ["systemInstruction", "system_instruction"];
             let key = names.into_iter().find(|key| obj.get(*key).is_some_and(|value| !value.is_null()));
             if let Some(key) = key {
                 let Some(parts) = obj.get_mut(key).and_then(|value| value.get_mut("parts")).and_then(Value::as_array_mut) else {
-                    return raw.clone();
+                    return false;
                 };
                 let text = if parts.is_empty() { prompt.to_owned() } else { format!("\n\n{prompt}") };
                 parts.push(json!({ "text": text }));
@@ -942,9 +940,9 @@ fn inject_system_prompt(raw: &Bytes, ingress: Protocol, prompt: &str) -> Bytes {
                 obj.insert(key.to_owned(), json!({ "parts": [{ "text": prompt }] }));
             }
         }
-        _ => return raw.clone(),
+        _ => return false,
     }
-    serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
+    true
 }
 
 fn is_system_instruction(item: &Value) -> bool {
@@ -1963,9 +1961,7 @@ fn platform_request_upstream_cost(
     };
     calculate(upstream_model)
         .or_else(|| calculate(requested_model))
-        .unwrap_or_else(|| {
-            ((i128::from(cost.base_nano_cny) * i128::from(multiplier_bps) + 5_000) / 10_000) as i64
-        })
+        .unwrap_or(((i128::from(cost.base_nano_cny) * i128::from(multiplier_bps) + 5_000) / 10_000) as i64)
 }
 
 fn usage_for_customer_billing(
@@ -4068,6 +4064,26 @@ async fn execute_chat_request_inner(
         }
     }
 
+    let group_prompt = if native_web_tool.is_none() {
+        state.records.read().await.groups.iter()
+            .find(|group| group.id == billing_group && group.system_prompt_enabled)
+            .map(|group| group.system_prompt.trim())
+            .filter(|prompt| !prompt.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    // Match a prompt supplied by the client: affinity and protocol conversion
+    // both see the same conversation that will be sent to the group.
+    let (raw_body, signal) = if let Some(prompt) = group_prompt
+        && let Ok(mut body) = serde_json::from_slice(&raw_body)
+        && inject_system_prompt(&mut body, ingress, &prompt)
+    {
+        let signal = sticky_signal(client_headers, Some(&body), &model, sticky_key.as_deref());
+        (Bytes::from(body.to_string()), signal)
+    } else {
+        (raw_body, signal)
+    };
     let mut failover = PlatformFailover::default();
     let mut saw_model_unsupported = false;
     let deepseek_group = (ingress == Protocol::OpenAiChat && native_web_tool.is_none())
@@ -4141,7 +4157,6 @@ async fn execute_chat_request_inner(
                 return error_to_http_response(&final_err, ingress);
             }
         };
-
         let (
             runtime,
             acc_enabled,
@@ -4154,7 +4169,6 @@ async fn execute_chat_request_inner(
             min_margin_bps,
             acc_allowed_models,
             acc_conc_limit,
-            grp_sys_prompt,
             acc_platform,
             grp_web_call_price,
             web_tool_cost_nano,
@@ -4203,13 +4217,6 @@ async fn execute_chat_request_inner(
                         })
                 })
                 .unwrap_or_else(|| acc_rec.map(|a| a.cost_multiplier_bps).unwrap_or(10000));
-            let sys_prompt = grp_rec.and_then(|g| {
-                if g.system_prompt_enabled && !g.system_prompt.trim().is_empty() {
-                    Some(g.system_prompt.clone())
-                } else {
-                    None
-                }
-            });
             (
                 rt,
                 acc_rec.is_some_and(|a| a.enabled && a.owner_tenant_id.is_none()
@@ -4223,7 +4230,6 @@ async fn execute_chat_request_inner(
                 grp_rec.map(|g| g.min_profit_margin_bps).unwrap_or(0),
                 acc_rec.map(|a| a.allowed_models.clone()).unwrap_or_default(),
                 acc_rec.and_then(|a| a.concurrency_limit),
-                sys_prompt,
                 acc_rec.map(|a| a.platform.clone()).unwrap_or_default(),
                 grp_rec.and_then(|g| g.web_search_price_per_call_nano).map_or(WebCallPrice::ModelDefault, WebCallPrice::Fallback),
                 native_web_tool.and_then(|tool| acc_rec.and_then(|account| account.web_tool_cost_nano(tool))),
@@ -4368,9 +4374,6 @@ async fn execute_chat_request_inner(
             effective_body =
                 refract_codec::gemini::clean_gemini_thought_signatures(&effective_body);
         }
-        if native_web_tool.is_none() && let Some(sys_prompt) = &grp_sys_prompt {
-            effective_body = inject_system_prompt(&effective_body, ingress, sys_prompt);
-        }
         let stateless_responses = decision.upstream_protocol == Protocol::OpenAiResponses
             && (acc_platform == "deepseek"
                 || upstream_model.to_ascii_lowercase().contains("deepseek"));
@@ -4395,9 +4398,9 @@ async fn execute_chat_request_inner(
         let compensate_on_success = required_account.is_none()
             && state.replaced_unavailable_primary(
                 &route_req, &decision, &failover.failed_primaries, previous_binding.as_deref(), path_suffix.as_deref(), stream,
-                web_group.is_some(), native_web_tool.is_none().then(|| {
-                    i128::from(eff_group_bps) * i128::from(eff_user_bps) / 10_000
-                }),
+                web_group.is_some(), native_web_tool.is_none().then_some(
+                    i128::from(eff_group_bps) * i128::from(eff_user_bps) / 10_000,
+                ),
             ).await;
         if decision.role == AccountRole::Backup && required_account.is_none() && !failover.recorded {
             let blockers = state.router.primary_blockers(
@@ -6134,10 +6137,9 @@ mod tests {
 
     #[test]
     fn group_system_prompt_stays_after_the_callers_prefix() {
-        let inject = |protocol, body: Value| {
-            serde_json::from_slice::<Value>(&inject_system_prompt(
-                &Bytes::from(body.to_string()), protocol, "Group note",
-            )).unwrap()
+        let inject = |protocol, mut body: Value| {
+            assert!(inject_system_prompt(&mut body, protocol, " \n Group note \n "));
+            body
         };
         let chat = inject(Protocol::OpenAiChat, json!({"messages": [
             {"role":"system","content":"Identity"}, {"role":"developer","content":"Guide"},
@@ -6155,8 +6157,9 @@ mod tests {
         assert_eq!(responses["input"][2]["role"], "user");
         let string_input = inject(Protocol::OpenAiResponses, json!({"input":"Question"}));
         assert_eq!(string_input["input"][1], json!({"role":"user","content":"Question"}));
-        let continuation = Bytes::from_static(br#"{"previous_response_id":"resp_1","input":"Question"}"#);
-        assert_eq!(inject_system_prompt(&continuation, Protocol::OpenAiResponses, "Group note"), continuation);
+        let mut continuation = json!({"previous_response_id":"resp_1","input":"Question"});
+        assert!(!inject_system_prompt(&mut continuation, Protocol::OpenAiResponses, "Group note"));
+        assert_eq!(continuation["input"], "Question");
 
         let anthropic = inject(Protocol::AnthropicMessages, json!({"system":[
             {"type":"text","text":"Identity","cache_control":{"type":"ephemeral"}},

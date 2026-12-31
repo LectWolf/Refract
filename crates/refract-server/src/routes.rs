@@ -5932,8 +5932,10 @@ fn serialize_usage_row(
             .map(|charge| charge * 1_000_000.0 / tokens as f64)
     };
     let original_unit_price = |component: i64, tokens: u64| {
-        (!is_err && !ev.is_self_account && tokens > 0)
-            .then(|| component as f64 * 1_000_000.0 / tokens as f64)
+        if is_err || ev.is_self_account || tokens == 0 {
+            return None;
+        }
+        Some(component as f64 * 1_000_000.0 / tokens as f64)
     };
     let mut obj = json!({
         "id": ev.request_id,
@@ -11878,6 +11880,7 @@ struct TestAccountConnectionReq {
     model_sample: bool,
     #[serde(default)]
     stream_sample: bool,
+    sample_expected_count: Option<u64>,
 }
 
 async fn fingerprint_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -12017,15 +12020,15 @@ pub(crate) async fn collect_fingerprint_samples(
         if !unchanged || state.creds.get(&account.id).await != credential {
             return Err("测试期间渠道配置已更新");
         }
-        let result = tokio::time::timeout(Duration::from_secs(95), run_single_account_test(
+        let (_, builder) = account_test_request(
             &client, &runtime, &headers, proto, model,
-            AccountTestPrompt::new(&challenge.prompt, None), true,
-        )).await;
-        if let Ok(result) = result && result.ok
-            && let Some(text) = result.output_text.filter(|text| text.len() <= 64 * 1024)
-            && lmfpd::parse_numbers(&text).len() as u64 >= challenge.expected_count
-        {
-            samples.push(lmfpd::Output { text, expected_count: challenge.expected_count });
+            AccountTestPrompt::new(&challenge.prompt, None), AccountTestKind::StreamingSample,
+        );
+        let mut sample = ModelSampleOutput::new(Some(challenge.expected_count));
+        let result = tokio::time::timeout(Duration::from_secs(95),
+            read_account_model_sample(&account.id, builder, proto, &mut sample, None)).await;
+        if matches!(result, Ok(Ok(()))) && sample.has_text {
+            samples.push(lmfpd::Output { text: sample.text, expected_count: challenge.expected_count });
         }
     }
     if state.creds.get(&account.id).await != credential {
@@ -12065,6 +12068,11 @@ async fn test_account_connection_inner(
             &CanonicalError::bad_request("模型测试需要填写样本提示词并选择文本协议"),
             Protocol::OpenAiChat,
         );
+    }
+    if req.sample_expected_count.is_some_and(|count| {
+        !req.model_sample || !req.stream_sample || !crate::fingerprint::valid_sample_count(count)
+    }) {
+        return error_to_http_response(&CanonicalError::bad_request("无效的 LM 样本目标数量"), Protocol::OpenAiChat);
     }
 
     if mode == "protocol" {
@@ -12149,7 +12157,7 @@ async fn test_account_connection_inner(
             &client, &runtime, &auth_headers, proto, &effective_model,
             test_prompt, AccountTestKind::StreamingSample,
         );
-        return stream_account_model_sample(id, builder, proto, mode, effective_model, started).await;
+        return stream_account_model_sample(id, builder, proto, mode, effective_model, started, req.sample_expected_count).await;
     }
 
     let primary_attempt = run_single_account_test(
@@ -12719,6 +12727,162 @@ fn account_test_http_error(status: u16, body: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct ModelSampleOutput {
+    status: Option<u16>,
+    has_text: bool,
+    hit_output_limit: bool,
+    expected_count: Option<usize>,
+    text: String,
+}
+
+impl ModelSampleOutput {
+    fn new(expected_count: Option<u64>) -> Self {
+        Self { expected_count: expected_count.map(|count| count as usize), ..Self::default() }
+    }
+
+    async fn finish(&mut self) -> Result<(), String> {
+        if let Some(expected) = self.expected_count {
+            if self.append("", true, None).await? {
+                return Ok(());
+            }
+            if self.hit_output_limit {
+                return Err("生成达到输出上限，LM 样本未完整结束".into());
+            }
+            let minimum = 80.max((expected as f64 * 0.55).ceil() as usize);
+            let count = lmfpd::parse_numbers(&self.text).len();
+            if count < minimum && self.has_text {
+                return Err(format!("有效数字不足（{count}/{minimum}）"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn append(
+        &mut self,
+        text: &str,
+        last: bool,
+        sender: Option<&tokio::sync::mpsc::Sender<axum::response::sse::Event>>,
+    ) -> Result<bool, String> {
+        self.has_text |= !text.trim().is_empty();
+        if let Some(expected_count) = self.expected_count {
+            let remaining = crate::fingerprint::SAMPLE_LIMIT - self.text.len();
+            let mut end = text.len().min(remaining);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.push_str(&text[..end]);
+            // The final digit run may continue in the next SSE frame.
+            let complete = if last { self.text.as_str() } else { self.text.trim_end_matches(|c: char| c.is_ascii_digit()) };
+            let numbers = lmfpd::parse_numbers(complete);
+            if numbers.len() >= expected_count {
+                self.text = numbers[..expected_count].iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                return Ok(true);
+            }
+            if end < text.len() {
+                return Err("LM 样本文本超过大小限制".into());
+            }
+        }
+        if let Some(sender) = sender && !text.is_empty() {
+            let event = axum::response::sse::Event::default().event("delta").data(json!({"text": text}).to_string());
+            sender.send(event).await.map_err(|_| String::new())?;
+        }
+        Ok(false)
+    }
+}
+
+async fn read_account_model_sample(
+    account_id: &str,
+    builder: reqwest::RequestBuilder,
+    proto: Protocol,
+    output: &mut ModelSampleOutput,
+    sender: Option<&tokio::sync::mpsc::Sender<axum::response::sse::Event>>,
+) -> Result<(), String> {
+    use refract_codec::sse::{SseEvent, SseParser};
+    use refract_ir::IrStreamEvent;
+
+    let mut response = builder.send().await.map_err(|error| {
+        if error.is_timeout() { "模型测试超时".to_string() } else { "连接上游失败".to_string() }
+    })?;
+    output.status = Some(response.status().as_u16());
+    if !response.status().is_success() {
+        let code = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        if code == 401 {
+            tracing::warn!(%account_id, status = code, "model sample upstream rejected authorization");
+        }
+        return Err(account_test_http_error(code, &body));
+    }
+    let codec = refract_codec::registry::outbound_codec(proto).map_err(|error| error.message)?;
+    let is_json = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if is_json {
+        let raw = response.bytes().await.map_err(|_| "读取上游响应失败".to_string())?;
+        let reply = codec.decode_response(&raw).map_err(|error| error.message)?;
+        output.hit_output_limit = reply.stop_reason == refract_ir::StopReason::MaxTokens;
+        if let Some(text) = account_test_reply_text(reply)
+            && output.append(&text, true, sender).await?
+        {
+            return Ok(());
+        }
+        return output.finish().await;
+    }
+
+    let mut decoder = codec.new_stream_decoder();
+    let mut stopped = false;
+    let mut responses_fallback = (proto == Protocol::OpenAiResponses).then(SseParser::new);
+    while !stopped {
+        let chunk = response.chunk().await.map_err(|error| {
+            if error.is_timeout() { "模型测试超时".to_string() } else { "读取上游响应失败".to_string() }
+        })?;
+        let events = match &chunk {
+            Some(bytes) => decoder.feed(bytes),
+            None => decoder.finish(),
+        }.map_err(|error| error.message)?;
+        for event in events {
+            match event {
+                IrStreamEvent::TextDelta { delta, .. } => {
+                    if output.append(&delta, false, sender).await? {
+                        return Ok(());
+                    }
+                }
+                IrStreamEvent::Error(error) => return Err(error.message),
+                IrStreamEvent::MessageStop { stop_reason } => {
+                    output.hit_output_limit = stop_reason == refract_ir::StopReason::MaxTokens;
+                    stopped = true;
+                }
+                _ => {}
+            }
+        }
+        if output.has_text {
+            responses_fallback = None;
+        }
+        if let Some(parser) = &mut responses_fallback {
+            let frames = match &chunk {
+                Some(bytes) => parser.feed(bytes),
+                None => parser.finish(),
+            };
+            for event in frames {
+                let SseEvent::Frame(frame) = event else { continue };
+                if let Ok(event) = serde_json::from_str(&frame.data)
+                    && let Some(text) = completed_responses_test_text(&event)
+                {
+                    if output.append(&text, true, sender).await? {
+                        return Ok(());
+                    }
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if chunk.is_none() { break; }
+    }
+    if output.expected_count.is_some() && !stopped {
+        return Err("LM 样本在达到目标数量前断开".into());
+    }
+    output.finish().await
+}
+
 async fn stream_account_model_sample(
     account_id: String,
     builder: reqwest::RequestBuilder,
@@ -12726,117 +12890,34 @@ async fn stream_account_model_sample(
     mode: String,
     model: String,
     started: std::time::Instant,
+    expected_count: Option<u64>,
 ) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
-    use refract_codec::sse::{SseEvent, SseParser};
-    use refract_ir::IrStreamEvent;
 
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     tokio::spawn(async move {
-        let mut status = None;
-        let mut has_text = false;
-        let mut hit_output_limit = false;
-        let send = |event: &'static str, value: Value| {
-            sender.send(Event::default().event(event).data(value.to_string()))
-        };
-        let result: Result<(), String> = tokio::select! {
+        let mut output = ModelSampleOutput::new(expected_count);
+        let result = tokio::select! {
             _ = sender.closed() => return,
-            result = async {
-                let mut response = builder.send().await.map_err(|error| {
-                    if error.is_timeout() { "模型测试超时".to_string() } else { "连接上游失败".to_string() }
-                })?;
-                status = Some(response.status().as_u16());
-                if !response.status().is_success() {
-                    let code = response.status().as_u16();
-                    let body = response.text().await.unwrap_or_default();
-                    let message = account_test_http_error(code, &body);
-                    if code == 401 {
-                        tracing::warn!(%account_id, status = code, "model sample upstream rejected authorization");
-                    }
-                    return Err(message);
-                }
-                let codec = refract_codec::registry::outbound_codec(proto).map_err(|error| error.message)?;
-                let mut decoder = codec.new_stream_decoder();
-                let is_json = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.starts_with("application/json"));
-                if is_json {
-                    let raw = response.bytes().await.map_err(|_| "读取上游响应失败".to_string())?;
-                    let reply = codec.decode_response(&raw).map_err(|error| error.message)?;
-                    hit_output_limit = reply.stop_reason == refract_ir::StopReason::MaxTokens;
-                    if let Some(text) = account_test_reply_text(reply) {
-                        has_text = true;
-                        send("delta", json!({"text": text})).await.map_err(|_| String::new())?;
-                    }
-                    return Ok(());
-                }
-                let mut stopped = false;
-                let mut responses_fallback = (proto == Protocol::OpenAiResponses).then(SseParser::new);
-                while !stopped {
-                    let chunk = response.chunk().await.map_err(|error| {
-                        if error.is_timeout() { "模型测试超时".to_string() } else { "读取上游响应失败".to_string() }
-                    })?;
-                    let events = match &chunk {
-                        Some(bytes) => decoder.feed(bytes),
-                        None => decoder.finish(),
-                    }.map_err(|error| error.message)?;
-                    for event in events {
-                        match event {
-                            IrStreamEvent::TextDelta { delta, .. } => {
-                                has_text |= !delta.trim().is_empty();
-                                send("delta", json!({"text": delta})).await.map_err(|_| String::new())?;
-                            }
-                            IrStreamEvent::Error(error) => return Err(error.message),
-                            IrStreamEvent::MessageStop { stop_reason } => {
-                                hit_output_limit = stop_reason == refract_ir::StopReason::MaxTokens;
-                                stopped = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if has_text {
-                        responses_fallback = None;
-                    }
-                    if let Some(parser) = &mut responses_fallback {
-                        let frames = match &chunk {
-                            Some(bytes) => parser.feed(bytes),
-                            None => parser.finish(),
-                        };
-                        for event in frames {
-                            let SseEvent::Frame(frame) = event else { continue };
-                            if let Ok(event) = serde_json::from_str(&frame.data)
-                                && let Some(text) = completed_responses_test_text(&event)
-                            {
-                                has_text = true;
-                                send("delta", json!({"text": text})).await.map_err(|_| String::new())?;
-                                break;
-                            }
-                        }
-                    }
-                    if chunk.is_none() { break; }
-                }
-                Ok(())
-            } => result,
+            result = read_account_model_sample(&account_id, builder, proto, &mut output, Some(&sender)) => result,
         };
-        let error = result
-            .err()
-            .map(|msg| crate::pipeline::redact_sensitive_text(&msg))
-            .or_else(|| (!has_text).then(|| account_sample_empty_error(hit_output_limit).to_string()));
-        let _ = send("result", json!({
+        let error = result.err().map(|msg| crate::pipeline::redact_sensitive_text(&msg))
+            .or_else(|| (!output.has_text).then(|| account_sample_empty_error(output.hit_output_limit).to_string()));
+        let final_text = expected_count.filter(|_| error.is_none()).map(|_| output.text);
+        let data = json!({
             "ok": error.is_none(), "mode": mode, "model": model, "used_protocol": protocol_slug(proto),
-            "status_code": status, "latency_ms": started.elapsed().as_millis() as u64, "error": error,
-        })).await;
+            "status_code": output.status, "latency_ms": started.elapsed().as_millis() as u64,
+            "error": error, "output_text": final_text,
+        });
+        let _ = sender.send(Event::default().event("result").data(data.to_string())).await;
     });
     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver
-            .recv()
-            .await
-            .map(|event| (Ok::<_, std::convert::Infallible>(event), receiver))
+        receiver.recv().await.map(|event| (Ok::<_, std::convert::Infallible>(event), receiver))
     });
     (
         [("x-accel-buffering", "no")],
         Sse::new(stream).keep_alive(KeepAlive::default()),
-    )
-        .into_response()
+    ).into_response()
 }
 
 fn apply_probe_template_vars(
@@ -20756,6 +20837,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lm_model_sample_stops_at_target_without_waiting_for_upstream_completion() {
+        use axum::{Router, body::{Body, to_bytes}, routing::post};
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+        use serde_json::{Value, json};
+        use std::time::Duration;
+
+        let target = 300;
+        let prefix = "1, ".repeat(target - 1);
+        let frames = [format!("{prefix}3"), "55, 9, 10".into()].map(|delta| {
+            let event = json!({"choices":[{"index":0,"delta":{"content":delta}}]});
+            Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")))
+        });
+        let upstream = Router::new().route("/test", post(move || {
+            let frames = frames.clone();
+            async move {
+                let body = Body::from_stream(futures_util::stream::iter(frames)
+                    .chain(futures_util::stream::pending()));
+                ([("content-type", "text/event-stream")], body)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/test", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap(); });
+        let builder = reqwest::Client::new().post(url);
+        let response = super::stream_account_model_sample(
+            "fixture".into(), builder, refract_ir::Protocol::OpenAiChat, "chat".into(), "fixture".into(),
+            std::time::Instant::now(), Some(target as u64),
+        ).await;
+        let body = tokio::time::timeout(Duration::from_secs(2), to_bytes(response.into_body(), 8192))
+            .await.expect("must finish while upstream is still open").unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        let result = text.split("event: result\n").nth(1).unwrap();
+        let result: Value = serde_json::from_str(result.strip_prefix("data: ").unwrap().trim()).unwrap();
+        assert_eq!(result["ok"], true);
+        let output = result["output_text"].as_str().unwrap();
+        assert_eq!(output, format!("{prefix}355"));
+        assert_eq!(lmfpd::parse_numbers(output).len(), target);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn model_sample_preserves_input_and_uses_normal_protocol_limits() {
         use axum::{
             Json, Router,
@@ -20888,6 +21011,7 @@ mod tests {
                 "chat".into(),
                 "gpt-4o".into(),
                 std::time::Instant::now(),
+                None,
             )
             .await;
             assert_eq!(response.headers()["content-type"], "text/event-stream");
@@ -20935,6 +21059,7 @@ mod tests {
             "responses".into(),
             "gpt-4o".into(),
             std::time::Instant::now(),
+            None,
         )
         .await;
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -20948,7 +21073,7 @@ mod tests {
             );
             let response = super::stream_account_model_sample(
                 runtime.account_id.clone(), builder, proto, "anthropic".into(), "fixture".into(),
-                std::time::Instant::now(),
+                std::time::Instant::now(), None,
             ).await;
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let text = std::str::from_utf8(&body).unwrap();

@@ -84,7 +84,7 @@ export function ChannelTestModal({
   const [samplePrompts, setSamplePrompts] = useState(['', '', '']);
   const [sampleSystemPrompt, setSampleSystemPrompt] = useState('');
   const [sampleResults, setSampleResults] = useState<SampleResult[]>([]);
-  const [source, setSource] = useState<'manual' | 'lm'>('manual');
+  const [source, setSource] = useState<'manual' | 'lm'>('lm');
   const [fingerprintCatalog, setFingerprintCatalog] = useState<FingerprintCatalog | null>(null);
   const [fingerprintError, setFingerprintError] = useState('');
   const [expectedModel, setExpectedModel] = useState('');
@@ -117,7 +117,7 @@ export function ChannelTestModal({
   useEffect(() => {
     if (!open || !account) return;
     setResult(null);
-    setSource('manual');
+    setSource('lm');
     setFingerprintCatalog(null);
     setFingerprintResult(null);
     fingerprintScoreInput.current = null;
@@ -168,6 +168,14 @@ export function ChannelTestModal({
     return () => controller.abort();
   }, [open, tab, source, fingerprintCatalog]);
 
+  const loadMonitorTarget = () => {
+    if (!monitor) return;
+    setCustomModel(monitor.settings.model);
+    setExpectedModel(monitor.settings.reference_model);
+    setChatProto((Object.keys(FINGERPRINT_PROTOCOLS) as (keyof typeof FINGERPRINT_PROTOCOLS)[])
+      .find((mode) => FINGERPRINT_PROTOCOLS[mode] === monitor.settings.protocol) ?? 'chat');
+  };
+
   const changeSource = (next: 'manual' | 'lm') => {
     if (running || next === source) return;
     setSource(next);
@@ -176,11 +184,7 @@ export function ChannelTestModal({
     fingerprintScoreInput.current = null;
     fingerprintBatch.current = null;
     collectedSamples.current = [];
-    if (next === 'lm' && monitor) {
-      setCustomModel(monitor.settings.model);
-      setChatProto((Object.keys(FINGERPRINT_PROTOCOLS) as (keyof typeof FINGERPRINT_PROTOCOLS)[])
-        .find((mode) => FINGERPRINT_PROTOCOLS[mode] === monitor.settings.protocol) ?? 'chat');
-    }
+    if (next === 'lm') loadMonitorTarget();
   };
 
   const saveMonitor = async (action: 'enable' | 'disable' | 'recover') => {
@@ -293,6 +297,7 @@ export function ChannelTestModal({
               prompt: text,
               system_prompt: source === 'manual' && sampleSystemPrompt.trim() ? sampleSystemPrompt : undefined,
               model_sample: true,
+              sample_expected_count: source === 'lm' ? batch?.challenges[index]?.expected_count : undefined,
             }, {
               signal: controller.signal,
               onDelta: (delta) => {
@@ -418,6 +423,7 @@ export function ChannelTestModal({
               onChange={(v) => {
                 if (running) return;
                 setTab(v as TestTab);
+                if (v === 'model' && source === 'lm') loadMonitorTarget();
                 setSelectedModel('');
                 setResult(null);
               }}
@@ -536,7 +542,7 @@ export function ChannelTestModal({
             <div className="space-y-3">
               <SegmentedControl layoutId="fingerprint-source" size="sm" value={source}
                 onChange={(value) => changeSource(value as typeof source)}
-                options={[{ value: 'manual', label: '手动样本' }, { value: 'lm', label: 'LM 自动取样' }]} />
+                options={[{ value: 'lm', label: 'LM 自动取样' }, { value: 'manual', label: '手动样本' }]} />
               {source === 'lm' && (
                 <div className="space-y-3 rounded-xl border border-neutral-200 p-3 dark:border-white/10">
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -615,7 +621,8 @@ export function ChannelTestModal({
                   {fingerprintResult.status === 'complete' && (
                     <>
                       <p className={FINGERPRINT_VERDICT[fingerprintResult.review.verdict].color}>
-                        <strong>{FINGERPRINT_VERDICT[fingerprintResult.review.verdict].label}</strong>
+                        <strong>{fingerprintResult.review.valid_samples < 3 && fingerprintResult.review.candidates.length > 0
+                          ? '初步排名' : FINGERPRINT_VERDICT[fingerprintResult.review.verdict].label}</strong>
                         {' · '}有效样本 {fingerprintResult.review.valid_samples}/3
                       </p>
                       <p className="text-neutral-500">{fingerprintResult.review.reason}</p>

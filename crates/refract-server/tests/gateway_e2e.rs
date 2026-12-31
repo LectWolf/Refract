@@ -21,6 +21,123 @@ async fn read_body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn magpie_and_group_system_prompts_produce_the_same_upstream_body() {
+    use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
+    use std::{sync::{Arc, Mutex}, time::Instant};
+
+    type Captures = Arc<Mutex<Vec<Value>>>;
+    async fn responses(State(captures): State<Captures>, Json(body): Json<Value>) -> impl IntoResponse {
+        captures.lock().unwrap().push(body);
+        ([("content-type", "text/event-stream")], concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\",",
+            "\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        ))
+    }
+    async fn chat(State(captures): State<Captures>, Json(body): Json<Value>) -> impl IntoResponse {
+        captures.lock().unwrap().push(body);
+        ([("content-type", "text/event-stream")], concat!(
+            "data: {\"id\":\"chatcmpl_fixture\",\"model\":\"gpt-6.2-sol\",\"choices\":[",
+            "{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_fixture\",\"model\":\"gpt-6.2-sol\",\"choices\":[",
+            "{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+    }
+    let captures = Captures::default();
+    let mock = Router::new()
+        .route("/v1/responses", post(responses))
+        .route("/backend-api/codex/responses", post(responses))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(captures.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let prompt = "Reply using the requested format.";
+    let original = json!({
+        "model":"gpt-6.2-sol","stream":true,"store":false,"instructions":"Client base",
+        "client_metadata":{"x-codex-installation-id":"fixture"},
+        "input":[{"role":"developer","content":"Client environment"},
+                 {"role":"user","content":"First question"},{"role":"assistant","content":"Answer"},
+                 {"role":"developer","content":"Turn note"},{"role":"user","content":"Follow-up"}],
+    });
+    // Magpie addSystemResponses emits a standalone developer item after leading instructions.
+    let mut magpie = original.clone();
+    magpie["input"].as_array_mut().unwrap().insert(1, json!({
+        "type":"message","role":"developer","content":[{"type":"input_text","text":prompt}],
+    }));
+
+    for (protocol, oauth) in [("open_ai_responses", false), ("open_ai_chat", false), ("open_ai_responses", true)] {
+        let state = AppState::new_local("admin-secret");
+        let app = build_app(state.clone());
+        let key = state.authenticate_api_key(DEFAULT_LOCAL_DEV_KEY).await.unwrap();
+        let group = key.group_id;
+        let suffix = if oauth { "/backend-api/codex" } else { "" };
+        let credential = if oauth {
+            json!({"kind":"oauth","provider":"chat_gpt_codex","state":{
+                "access_token":"fixture","refresh_token":"fixture-refresh",
+                "expires_at_epoch_secs":chrono::Utc::now().timestamp()+7200,"token_url":"https://example.invalid/token",
+            }})
+        } else {
+            json!({"kind":"api_key","key":"fixture"})
+        };
+        for (path, payload) in [
+            ("/admin/groups", json!({"id":group,"slug":"gpt","name":"GPT","category":"open_ai",
+                "rate_multiplier_bps":0,"supported_models":["gpt-6.2-sol"],"fallback_protocols":[protocol]})),
+            ("/admin/accounts", json!({"id":"prompt-fixture","name":"Fixture","group_id":group,
+                "platform":"openai","base_url":format!("http://{address}{suffix}"),"role":"primary","priority":0,
+                "enabled_protocols":[protocol],"upstream_models":["gpt-6.2-sol"],"credential":credential})),
+            ("/admin/prices", json!({"model_id":"gpt-6.2-sol","enabled":true,
+                "mode":{"mode":"per_token","input_per_m_nano":0,"output_per_m_nano":0}})),
+        ] {
+            let response = app.clone().oneshot(Request::post(path)
+                .header("Authorization", "Bearer admin-secret").header("Content-Type", "application/json")
+                .body(Body::from(payload.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}: {}", read_body_string(response).await);
+        }
+        let affinity = refract_server::pipeline::extract_sticky_key_8_tier(
+            key.api_key_id, group, None, &bytes::Bytes::from(magpie.to_string()), "gpt-6.2-sol", None,
+        ).unwrap();
+        let mut observed = Vec::new();
+        for (groups_enabled, request) in [(true, &original), (false, &magpie)] {
+            {
+                let mut records = state.records.write().await;
+                let group = records.groups.iter_mut().find(|item| item.id == group.to_string()).unwrap();
+                group.system_prompt_enabled = groups_enabled;
+                group.system_prompt = format!(" \n{prompt}\n ");
+            }
+            let response = app.clone().oneshot(Request::post("/v1/responses")
+                .header("Authorization", format!("Bearer {DEFAULT_LOCAL_DEV_KEY}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(request.to_string())).unwrap()).await.unwrap();
+            let status = response.status();
+            let response_body = read_body_string(response).await;
+            assert_eq!(status, StatusCode::OK, "{protocol}/{oauth}: {response_body}");
+            observed.push(captures.lock().unwrap().pop().expect("mock upstream received request"));
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while state.router.session_account(&affinity, Instant::now()).as_deref() != Some("prompt-fixture") {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("both paths should use the same affinity key");
+        }
+
+        assert_eq!(observed[0], observed[1], "{protocol}/{oauth}");
+        if oauth {
+            assert!(observed[0].get("instructions").is_none());
+            assert_eq!(observed[0]["input"][0]["content"][0]["text"], "Client base");
+            assert_eq!(observed[0]["input"][2]["content"][0]["text"], prompt);
+        } else if protocol == "open_ai_responses" {
+            assert_eq!(observed[0], magpie);
+        } else {
+            assert_eq!(observed[0]["messages"][0]["content"], format!("Client base\n\nClient environment\n\n{prompt}"));
+            assert_eq!(observed[0]["messages"][3]["content"], "<system-reminder>\nTurn note\n</system-reminder>");
+        }
+    }
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn gemini_conversion_preserves_stream_and_checks_protocol() {
     use axum::{Json, Router, response::IntoResponse, routing::post};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -706,6 +823,10 @@ async fn responses_websocket_refreshes_oauth_and_reuses_upstream_connection_for_
                     assert_eq!(request["type"], "response.create");
                     assert_eq!(request["store"], false);
                     assert!(request.get("stream").is_none());
+                    assert_eq!(request["input"].as_array().unwrap().len(), 1);
+                    assert_eq!(request["input"][0]["role"], "user");
+                    assert_eq!(request.get("instructions").and_then(Value::as_str),
+                        (turn == 1).then_some(""));
                     assert_eq!(request["previous_response_id"], if turn == 1 {
                         Value::Null
                     } else {

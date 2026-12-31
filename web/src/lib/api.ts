@@ -212,8 +212,11 @@ export function normalizeErrorMessage(raw: string, status?: number): string {
   if (lower.includes('invalid api key')) {
     return '无效的 API 密钥';
   }
-  if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
-    return '无法连接本地网关，请确认服务运行正常';
+  if ((status === undefined || status === 0) && (
+    lower.includes('failed to fetch') || lower.includes('networkerror')
+    || lower === 'network error' || lower === 'load failed'
+  )) {
+    return '暂时无法连接站点，请检查网络连接后重试';
   }
   if (lower.includes('tenant not found') || lower.includes('user not found')) {
     return '未找到该用户账号';
@@ -255,7 +258,7 @@ async function apiFetch<T>(
   try {
     res = await fetch(path, { ...options, headers });
   } catch (e) {
-    throw new ApiError(normalizeErrorMessage(e instanceof Error ? e.message : String(e)), 0);
+    throw new ApiError(normalizeErrorMessage(e instanceof Error ? e.message : String(e), 0), 0);
   }
   if (res.ok && readSuccess) return readSuccess(res);
   const text = await res.text();
@@ -901,6 +904,7 @@ interface AccountTestRequest {
   prompt?: string;
   system_prompt?: string;
   model_sample?: boolean;
+  sample_expected_count?: number;
 }
 
 interface AccountTestStreamOptions {
@@ -944,7 +948,8 @@ function sendAccountTest(
             output += event.text;
             stream.onDelta(event.text);
           } else if (type === 'result') {
-            return { ...JSON.parse(data) as AccountTestResult, output_text: output || undefined };
+            const result = JSON.parse(data) as AccountTestResult;
+            return { ...result, output_text: result.output_text ?? (output || undefined) };
           }
         }
         if (done) throw new Error('模型测试在完成前断开');
