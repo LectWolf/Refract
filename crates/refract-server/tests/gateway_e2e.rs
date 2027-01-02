@@ -1843,7 +1843,7 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
     state.web_dir = Some(temp_dir.clone());
     let app = build_app(state);
 
-    // 1. Add a priced model so `/v1/models` and `/api/public/catalog` surface it.
+    // 1. Configure the price, then verify the catalog waits for an attached channel.
     let add_price = Request::builder()
         .method("POST")
         .uri("/admin/prices")
@@ -1867,17 +1867,30 @@ async fn e2e_single_port_models_public_catalog_register_and_spa_fallback() {
         .unwrap();
     assert_eq!(app.clone().oneshot(add_price).await.unwrap().status(), StatusCode::OK);
 
-    // 2. Public catalog is accessible without auth.
-    let cat_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/public/catalog")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let request_catalog = || Request::get("/api/public/catalog").body(Body::empty()).unwrap();
+    let disconnected = app.clone().oneshot(request_catalog()).await.unwrap();
+    assert_eq!(disconnected.status(), StatusCode::OK);
+    let disconnected: Value = serde_json::from_str(&read_body_string(disconnected).await).unwrap();
+    assert_eq!(disconnected["groups"], json!([]));
+    assert_eq!(disconnected["models"], json!([]));
+
+    let channel = Request::post("/admin/accounts")
+        .header("Authorization", "Bearer admin-secret")
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({
+            "group_id": "01930000-0000-7000-8000-000000000001",
+            "name": "Public catalog fixture",
+            "role": "primary",
+            "priority": 1,
+            "base_url": "https://example.com",
+            "credential": {"kind": "api_key", "key": "fixture"},
+            "allowed_models": ["gpt-6-luna"]
+        }).to_string()))
         .unwrap();
+    assert_eq!(app.clone().oneshot(channel).await.unwrap().status(), StatusCode::OK);
+
+    // 2. Public catalog is accessible without auth.
+    let cat_resp = app.clone().oneshot(request_catalog()).await.unwrap();
     assert_eq!(cat_resp.status(), StatusCode::OK);
     let cat_json: Value = serde_json::from_str(&read_body_string(cat_resp).await).unwrap();
     assert_eq!(cat_json["models"][0]["model_id"], "gpt-6-luna");
