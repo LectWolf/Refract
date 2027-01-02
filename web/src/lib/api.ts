@@ -483,8 +483,8 @@ export function issueQqRewardCode(): Promise<{ code: string; expires_at: number 
   return apiFetch('/api/user/rewards/qq/code', { method: 'POST', cache: 'no-store' }, 'user');
 }
 
-export function verifyQqRewardMembership(): Promise<void> {
-  return apiFetch('/api/user/rewards/qq/verify', { method: 'POST', cache: 'no-store' }, 'user');
+export function verifyQqRewardMembership(signal?: AbortSignal): Promise<import('./types').QqRewardMembership | null> {
+  return apiFetch('/api/user/rewards/qq/verify', { method: 'POST', cache: 'no-store', signal }, 'user');
 }
 
 export async function listUserKeyActivity(concurrencyOnly = false): Promise<UserKeyActivity[]> {

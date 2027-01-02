@@ -32,6 +32,7 @@ const TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
 const GROUP_API: &str = "https://api.sgroup.qq.com/v2/groups";
 const CODE_TTL: i64 = 10 * 60;
 const CLOCK_TOLERANCE: u64 = 5 * 60;
+const BINDING_CONFIRMATION: &str = "你的 QQ 已与 MCII 网站账号绑定，签到状态会自动更新。";
 static QQ_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -778,7 +779,7 @@ async fn process_event(
         "请发送 @机器人 /绑定 六位验证码。验证码可在网站签到页获取。"
     } else {
         match bind_event(state, settings, member, &codes, None, signed_at).await {
-            Ok(BindOutcome::Bound) => "绑定成功！回到网站签到页，点击「检查状态」即可更新。",
+            Ok(BindOutcome::Bound) => BINDING_CONFIRMATION,
             Ok(BindOutcome::AlreadyBound) => "这个 QQ 已完成绑定，可回到网站签到页查看状态。",
             Ok(BindOutcome::InvalidCode) => "验证码无效或已过期，请到网站签到页重新获取。",
             Ok(BindOutcome::Conflict) => "绑定未完成。请确认 QQ 和网站账号未与其他账号绑定。",
@@ -826,11 +827,23 @@ async fn queue_welcome(state: &AppState, settings: &Settings, member: &str, obse
         return;
     }
     sent.push_back((key, now));
+    drop(sent);
+    let bound = settings.enabled
+        && state.records.read().await.reward_wallets.values().any(|wallet| {
+            wallet.qq_binding.as_ref().is_some_and(|binding| {
+                binding.matches(settings) && binding.member_openid == member && binding.active
+            })
+        });
+    let mut message = settings.welcome_message.clone();
+    if bound {
+        message.push('\n');
+        message.push_str(BINDING_CONFIRMATION);
+    }
     let runtime = state.qq_rewards.clone();
     let settings = settings.clone();
     tokio::spawn(async move {
         if runtime
-            .send_group_text(&settings, &settings.welcome_message, None)
+            .send_group_text(&settings, &message, None)
             .await
             .is_err()
         {
@@ -1082,9 +1095,8 @@ mod tests {
     #[tokio::test]
     async fn signed_events_bind_and_approve_once_then_revoke_reward_eligibility() {
         let approved = Arc::new(AtomicUsize::new(0));
-        let welcome_attempts = Arc::new(AtomicUsize::new(0));
         let requests = approved.clone();
-        let welcomes = welcome_attempts.clone();
+        let (welcomes, mut received_welcomes) = tokio::sync::mpsc::unbounded_channel();
         let (replies, mut received_replies) = tokio::sync::mpsc::unbounded_channel();
         let mock = Router::new()
             .route(
@@ -1114,8 +1126,7 @@ mod tests {
                             replies.send(body).unwrap();
                             return (StatusCode::OK, Json(json!({})));
                         }
-                        assert_eq!(body["content"], "欢迎加入交流群！");
-                        welcomes.fetch_add(1, Ordering::Relaxed);
+                        welcomes.send(body["content"].as_str().unwrap().to_owned()).unwrap();
                         (StatusCode::FORBIDDEN, Json(json!({"code":40034105})))
                     }
                 }),
@@ -1198,14 +1209,26 @@ mod tests {
             );
         }
         assert!(may_claim(&*state.records.read().await, tenant));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while welcome_attempts.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(welcome_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), received_welcomes.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "欢迎加入交流群！\n你的 QQ 已与 MCII 网站账号绑定，签到状态会自动更新。"
+        );
+        let mut unbound_join = join.clone();
+        unbound_join["d"]["member_openid"] = json!("unbound-member");
+        assert_eq!(
+            dispatch(&state, &settings, unbound_join, now.timestamp(), true).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), received_welcomes.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "欢迎加入交流群！"
+        );
         let command = |id: &str, member: &str, code: &str| {
             json!({"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{
                 "id":id,"group_openid":"group-fixture","author":{"member_openid":member},"content":format!("<@!12345> /绑定 {code}")
@@ -1229,13 +1252,28 @@ mod tests {
                 .message,
             "请先完成 QQ 入群验证"
         );
+        let plain_command = json!({"op":0,"t":"GROUP_MESSAGE_CREATE","d":{
+            "id":"success","group_openid":"group-fixture","author":{"member_openid":"existing-member"},"content":format!("/绑定 {second_code}")
+        }});
+        assert_eq!(
+            dispatch(
+                &state,
+                &settings,
+                plain_command,
+                now.timestamp(),
+                true
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(!may_claim(&*state.records.read().await, second_tenant));
         assert_eq!(
             dispatch(
                 &state,
                 &settings,
                 command("success", "existing-member", &second_code),
                 now.timestamp(),
-                true
+                true,
             )
             .await,
             StatusCode::OK
@@ -1270,7 +1308,7 @@ mod tests {
         }
         let expected = HashMap::from([
             ("already-bound", "这个 QQ 已完成绑定"),
-            ("success", "绑定成功"),
+            ("success", BINDING_CONFIRMATION),
             ("expired", "验证码无效或已过期"),
             ("bad-format", "请发送 @机器人 /绑定 六位验证码"),
         ]);
@@ -1282,15 +1320,21 @@ mod tests {
                 .unwrap();
             assert_eq!(body["msg_type"], 0);
             assert_eq!(body["msg_seq"], 1);
-            results.insert(
+            let previous = results.insert(
                 body["msg_id"].as_str().unwrap().to_owned(),
                 body["content"].as_str().unwrap().to_owned(),
             );
+            assert!(previous.is_none());
         }
         for (id, content) in expected {
             assert!(results[id].starts_with(content));
             assert!(!results[id].contains(&second_code));
         }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), received_replies.recv())
+                .await
+                .is_err()
+        );
         let leave = json!({"op":0,"t":"GROUP_MEMBER_REMOVE","d":{
             "group_openid":"group-fixture","member_openid":"new-member","timestamp":now.timestamp()
         }});
