@@ -1,25 +1,20 @@
-import { copyTextToClipboard } from '../lib/clipboard';
-import { motion } from 'framer-motion';
+import { ArrowRight, Check, Copy, Gauge, Image, KeyRound, Megaphone, MessageCircle, Monitor, Wallet } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState } from 'react';
-import {
-  ArrowRight,
-  Check,
-  Copy,
-  Cpu,
-  ExternalLink,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-  Zap,
-} from 'lucide-react';
 import { PublicNavbar } from '../components/PublicNavbar';
+import { StarterBenefits } from '../components/StarterBenefits';
 import { LoadingSkeleton } from '../components/ui/LoadingSkeleton';
-import { getPublicCatalog } from '../lib/api';
-import { publicHttpUrl } from '../lib/publicSite';
+import { copyTextToClipboard } from '../lib/clipboard';
+import { formatCnyShort, formatCnySmartNumber } from '../lib/format';
+import { catalogGroupUrl, publicHttpUrl, publicImagePrice } from '../lib/publicSite';
 import type { AuthUser, PublicCatalog } from '../lib/types';
 
 const ConnectionDocs = lazy(() => import('./ConnectionDocs').then((module) => ({ default: module.ConnectionDocs })));
 const ModelMarketplaceView = lazy(() => import('../components/ModelMarketplaceView').then((module) => ({ default: module.ModelMarketplaceView })));
+
+const paymentNames: Record<string, string> = {
+  alipay: '支付宝', wechat_listener: '微信', wechat: '微信',
+  epay: '易支付', stripe: 'Stripe', airwallex: 'Airwallex',
+};
 
 interface LandingPageProps {
   path: string;
@@ -28,333 +23,144 @@ interface LandingPageProps {
   onToggleDark: () => void;
   currentUser: AuthUser | null;
   hasAdminAccess: boolean;
+  catalog: PublicCatalog | null;
+  onOpenAnnouncements: () => void;
 }
 
-export function LandingPage({
-  path,
-  navigate,
-  dark,
-  onToggleDark,
-  currentUser,
-  hasAdminAccess,
-}: LandingPageProps) {
-  const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const apiUrl = new URL(publicHttpUrl(catalog?.site?.primary_api_url) ?? window.location.origin);
+export function LandingPage({ path, navigate, dark, onToggleDark, currentUser, hasAdminAccess, catalog, onOpenAnnouncements }: LandingPageProps) {
+  const [copied, setCopied] = useState(false);
+  const site = catalog?.site;
+  const siteName = site?.site_name?.trim() || 'Refract';
+  const statusPage = publicHttpUrl(site?.status_page_url);
+  const qqGroup = publicHttpUrl(site?.qq_group_join_url);
+  const contact = site?.contact_text?.trim();
+  const apiUrl = new URL(publicHttpUrl(site?.primary_api_url) ?? window.location.origin);
   const apiPath = apiUrl.pathname.replace(/\/+$/, '').replace(/\/v1$/, '').replace(/'/g, '%27');
   const origin = `${apiUrl.origin}${apiPath}`;
-  const apiBaseV1 = `${origin}/v1`;
-  const siteBrandName = catalog?.site?.site_name?.trim() || 'Refract';
-  const siteSubtitle = catalog?.site?.site_subtitle?.trim() || '全协议 AI 中转网关';
-  const statusPage = publicHttpUrl(catalog?.site?.status_page_url);
-  const contact = catalog?.site?.contact_text?.trim();
+  const apiBase = `${origin}/v1`;
+  const imagePrice = publicImagePrice(catalog);
+  const payments = site?.payment_enabled
+    ? [...new Set(site.enabled_provider_types?.flatMap((type) => paymentNames[type] ?? []) ?? [])]
+    : [];
+  const minDeposit = site?.alipay_min_amount_cny;
+  const showHero = path !== '/models' && path !== '/docs';
+  const signedIn = Boolean(currentUser || hasAdminAccess);
 
   useEffect(() => {
-    getPublicCatalog()
-      .then(setCatalog)
-      .catch(() => setCatalog(null));
-  }, []);
+    if (!copied) return;
+    const timeout = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timeout);
+  }, [copied]);
 
-  const copyText = async (id: string, text: string) => {
-    if (!await copyTextToClipboard(text)) return;
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
-  };
-
-  const isModelsRoute = path === '/models';
-  const isDocsRoute = path === '/docs';
-  const showHero = !isModelsRoute && !isDocsRoute;
+  const linkClass = 'inline-flex items-center gap-1.5 rounded-md text-sm font-medium text-neutral-600 hover:text-emerald-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-500 dark:text-neutral-300 dark:hover:text-emerald-300';
+  const publicLinks = (
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+      {statusPage && <a className={linkClass} href={statusPage} target="_blank" rel="noopener noreferrer"><Gauge className="size-4" />节点测速</a>}
+      <button className={linkClass} type="button" onClick={onOpenAnnouncements}><Megaphone className="size-4" />站点公告</button>
+      {qqGroup && <a className={linkClass} href={qqGroup} target="_blank" rel="noopener noreferrer"><MessageCircle className="size-4" />加入 QQ 群</a>}
+      {!qqGroup && contact && <span className="flex items-center gap-1.5 text-sm text-neutral-500 dark:text-neutral-400"><MessageCircle className="size-4" />{contact}</span>}
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-[#F5F6F7] text-[#111113] dark:bg-[#09090B] dark:text-[#FAFAFA]">
-      <PublicNavbar
-        path={path}
-        navigate={navigate}
-        dark={dark}
-        onToggleDark={onToggleDark}
-        currentUser={currentUser}
-        hasAdminAccess={hasAdminAccess}
-        site={catalog?.site}
-      />
+      <PublicNavbar path={path} navigate={navigate} dark={dark} onToggleDark={onToggleDark}
+        currentUser={currentUser} hasAdminAccess={hasAdminAccess} site={site} />
 
       {showHero && (
-        <section className="prism-bg-subtle prism-grid-pattern relative overflow-hidden border-b border-neutral-200/80 dark:border-white/8">
-          <div className="mx-auto grid max-w-[1680px] grid-cols-1 items-center gap-12 px-4 py-16 sm:px-6 lg:grid-cols-12 lg:px-8 lg:py-22">
-            {/* Left Value Prop */}
-            <motion.div
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-              className="space-y-6 lg:col-span-6"
-            >
-              <div className="inline-flex items-center gap-2 rounded-full border border-neutral-200/90 bg-white/95 px-3 py-1 text-xs font-medium text-neutral-700 shadow-2xs dark:border-white/10 dark:bg-[#141417] dark:text-neutral-300">
-                <span className="status-dot-green" />
-                <span>统一 API 地址</span>
-                <span className="text-neutral-300 dark:text-neutral-600">|</span>
-                <span className="font-mono-num text-emerald-600 dark:text-emerald-400">
-                  {apiBaseV1}
-                </span>
-              </div>
-
-              <h1 className="text-4xl font-bold tracking-tight text-neutral-900 sm:text-5xl dark:text-white">
-                一处接入，
-                <span className="prism-text">全协议无损折射</span>
+        <section className="prism-bg-subtle prism-grid-pattern border-b border-neutral-200/80 dark:border-white/8">
+          <div className="mx-auto grid max-w-[1440px] items-center gap-9 px-4 py-10 sm:px-8 sm:py-14 lg:grid-cols-2 lg:gap-16 lg:px-12 lg:py-16">
+            <div className="space-y-5">
+              <h1 className="text-[2.55rem] leading-[1.12] font-bold tracking-tight text-neutral-950 sm:text-6xl dark:text-white">
+                一个账号，<br />
+                <span className="prism-text">畅用多种 AI 模型</span>
               </h1>
-
-              <p className="max-w-xl text-base leading-relaxed text-neutral-600 dark:text-neutral-300">
-                面向 AI 工具链与商业中转场景的统一 API 网关。原生支持 OpenAI Chat、Responses、Anthropic
-                Messages、Gemini 与 GPT Image 互转，内置多主多备自动回切、分账户代理及 5 维缓存精确人民币计费。
+              <p className="max-w-lg text-sm leading-relaxed text-neutral-600 sm:text-base dark:text-neutral-300">
+                国内可直连，聊天、写代码和生图都能按量使用。手机可接入 Chatbox、RikkaHub，电脑可配置 Codex、Claude Code 等工具。
               </p>
-
-              <div className="space-y-3 pt-1">
-                <div className="flex max-w-md items-center justify-between gap-3 rounded-xl border border-neutral-200/90 bg-white px-4 py-2.5 shadow-2xs dark:border-white/10 dark:bg-[#141417]">
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-medium uppercase tracking-wider text-neutral-400">
-                      API Base URL
-                    </div>
-                    <div className="font-mono-num truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-                      {apiBaseV1}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => copyText('hero-url', apiBaseV1)}
-                    className="pill-btn h-8 shrink-0 px-3 text-xs font-medium"
-                  >
-                    {copiedId === 'hero-url' ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-500" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制</span>
-                      </>
-                    )}
+              {!signedIn && <StarterBenefits catalog={catalog} />}
+              <div className="flex flex-wrap items-center gap-3">
+                {signedIn || site?.registration_enabled !== false ? (
+                  <button type="button" className="btn-primary h-10 px-4 text-sm"
+                    onClick={() => navigate(hasAdminAccess ? '/console' : currentUser ? '/portal/keys' : '/register')}>
+                    {signedIn ? '打开控制台' : '注册体验'}<ArrowRight className="size-4" />
                   </button>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      navigate(currentUser || hasAdminAccess ? '/console' : '/register')
-                    }
-                    className="btn-primary h-10 shrink-0 px-5 text-sm"
-                  >
-                    <span>{currentUser || hasAdminAccess ? '打开控制台' : '创建密钥并接入'}</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigate('/models')}
-                    className="btn-secondary h-10 shrink-0 px-4 text-sm"
-                  >
-                    浏览模型定价
-                  </button>
-                </div>
+                ) : null}
+                <button type="button" className="btn-secondary h-10 px-4 text-sm" onClick={() => navigate('/models')}>浏览模型与价格</button>
               </div>
-            </motion.div>
+              {publicLinks}
+            </div>
 
-            {/* Right Refraction Topology Card */}
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.4, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
-              className="lg:col-span-6"
-            >
-              <div className="surface-card rounded-2xl p-5 sm:p-6">
-                <div className="mb-4 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="h-4 w-4 text-emerald-500" />
-                    <span className="text-xs font-semibold tracking-wide text-neutral-800 dark:text-neutral-100">
-                      API 请求如何转发
-                    </span>
+            <div className="surface-card rounded-2xl p-5 sm:p-7">
+              <h2 className="text-lg font-semibold tracking-tight">接入与费用</h2>
+              <dl className="mt-3 divide-y divide-neutral-200/75 dark:divide-white/8">
+                <div className="flex items-start gap-3 py-3.5">
+                  <Monitor aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div className="min-w-0 flex-1">
+                    <dt className="text-sm font-semibold">手机与电脑都能用</dt>
+                    <dd className="mt-1 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">接入指南提供应用下载、配置示例及支持的一键导入方式。</dd>
                   </div>
-                  <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                    协议转换与故障切换
-                  </span>
+                  <a href="/docs?page=agent-setup" className="shrink-0 text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-300">接入指南 <ArrowRight className="inline size-3" /></a>
                 </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-medium text-neutral-400">入口协议</div>
-                    {[
-                      { label: 'OpenAI Chat', ep: '/v1/chat/completions' },
-                      { label: 'Responses', ep: '/v1/responses' },
-                      { label: 'Messages', ep: '/v1/messages' },
-                      { label: 'Gemini / Image', ep: '/v1beta · /v1/images' },
-                    ].map((p) => (
-                      <div
-                        key={p.label}
-                        className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] px-3 py-2 dark:border-white/8 dark:bg-[#16161A]"
-                      >
-                        <div className="text-xs font-medium text-neutral-800 dark:text-neutral-100">
-                          {p.label}
-                        </div>
-                        <div className="font-mono-num truncate text-[10px] text-neutral-400">
-                          {p.ep}
-                        </div>
-                      </div>
-                    ))}
+                <div className="flex items-start gap-3 py-3.5">
+                  <Image aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div className="min-w-0 flex-1">
+                    <dt className="text-sm font-semibold">GPT Image 生图</dt>
+                    <dd className="mt-1 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">按张计费，可在模型广场查看分组价格。</dd>
                   </div>
-
-                  <div className="flex flex-col justify-between rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-3.5 dark:border-emerald-500/20 dark:bg-emerald-500/8">
-                    <div>
-                      <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                        Refract 网关
-                      </div>
-                      <div className="mt-1 text-sm font-semibold text-neutral-900 dark:text-white">
-                        模型路由
-                      </div>
-                    </div>
-                    <div className="my-3 space-y-2 text-[11px]">
-                      <div className="rounded-lg border border-neutral-200/60 bg-white/95 px-2.5 py-2 dark:border-white/8 dark:bg-[#141417]">
-                        <div className="font-medium text-emerald-700 dark:text-emerald-300">
-                          同协议直连
-                        </div>
-                        <div className="text-neutral-500 dark:text-neutral-400">
-                          保留客户端的请求格式
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-neutral-200/60 bg-white/95 px-2.5 py-2 dark:border-white/8 dark:bg-[#141417]">
-                        <div className="font-medium text-indigo-600 dark:text-indigo-300">
-                          跨协议转换
-                        </div>
-                        <div className="text-neutral-500 dark:text-neutral-400">
-                          转换对话、流式响应与工具调用
-                        </div>
-                      </div>
-                    </div>
-                    <div className="font-mono-num text-[10px] text-neutral-500 dark:text-neutral-400">
-                      按模型计费
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-medium text-neutral-400">上游账户池</div>
-                    <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-2.5">
-                      <div className="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-200">
-                        <span>主用渠道</span>
-                        <span className="status-dot-green" />
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
-                        按优先级权重优先调度
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-2.5 dark:border-white/8 dark:bg-[#16161A]">
-                      <div className="text-xs font-medium text-neutral-800 dark:text-neutral-100">
-                        备用渠道
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-neutral-500 dark:text-neutral-400">
-                        主用渠道响应前失败时切换
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-neutral-200/80 bg-[#F8F9FA] p-2.5 dark:border-white/8 dark:bg-[#16161A]">
-                      <div className="text-xs font-medium text-neutral-800 dark:text-neutral-100">
-                        自动恢复
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-neutral-500 dark:text-neutral-400">
-                        主用渠道恢复后接收新请求
-                      </div>
-                    </div>
-                  </div>
+                  {imagePrice && <a href={catalogGroupUrl(imagePrice.slug)} className="shrink-0 text-xs font-semibold text-emerald-700 hover:underline dark:text-emerald-300">
+                    <span className="font-mono-num">{formatCnyShort(imagePrice.nano)}</span> / 张起
+                  </a>}
                 </div>
+                <div className="flex items-start gap-3 py-3.5">
+                  <Wallet aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div className="min-w-0 flex-1">
+                    <dt className="text-sm font-semibold">人民币按量计费</dt>
+                    <dd className="mt-1 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                      {payments.length > 0 ? `支持${payments.join('、')}充值，到账后按实际用量扣费。` : '费用按模型及实际用量计算。'}
+                    </dd>
+                  </div>
+                  {payments.length > 0 && minDeposit != null && minDeposit > 0 &&
+                    <span className="shrink-0 text-xs font-medium">单笔 <span className="font-mono-num">¥{formatCnySmartNumber(minDeposit)}</span> 起</span>}
+                </div>
+              </dl>
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-neutral-200/85 bg-neutral-50 px-3 py-2.5 dark:border-white/8 dark:bg-black/20">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400"><KeyRound className="size-3" />API 地址</div>
+                  <div className="font-mono-num mt-0.5 text-xs font-medium break-all sm:text-sm">{apiBase}</div>
+                </div>
+                <button type="button" className="btn-secondary h-8 shrink-0 px-2.5 text-xs"
+                  onClick={async () => { if (await copyTextToClipboard(apiBase)) setCopied(true); }}>
+                  {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+                  {copied ? '已复制' : '复制'}
+                </button>
               </div>
-            </motion.div>
-          </div>
-
-          <div className="mx-auto max-w-7xl px-4 pb-12 sm:px-6 lg:px-8">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {[
-                {
-                  icon: Zap,
-                  title: '同协议零拷贝，跨协议无损转译',
-                  desc: '账号开启对应协议直通开关即自动走 FastPath；未开启时由 IR 自动转译，完整保留思考签名与工具调用。',
-                },
-                {
-                  icon: ShieldCheck,
-                  title: '多主多备自动容灾回切',
-                  desc: '首字节前失败无感切换备用号，失败主号按 5m → 10m 阶梯探活，恢复后立即自动切回主力号。',
-                },
-                {
-                  icon: Cpu,
-                  title: '人民币 5 维缓存与按次计费',
-                  desc: '统一人民币计价，精准区分输入、缓存命中、5m/1h 写入、输出、思考链与图片分辨率档位。',
-                },
-              ].map((item, idx) => {
-                const Icon = item.icon;
-                return (
-                  <motion.div
-                    key={item.title}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.3, delay: 0.1 + idx * 0.05 }}
-                    className="surface-card rounded-2xl p-5"
-                  >
-                    <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-neutral-100 text-neutral-700 dark:bg-white/8 dark:text-emerald-400">
-                      <Icon className="h-4.5 w-4.5" />
-                    </div>
-                    <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">
-                      {item.title}
-                    </h3>
-                    <p className="mt-1.5 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-                      {item.desc}
-                    </p>
-                  </motion.div>
-                );
-              })}
             </div>
           </div>
         </section>
       )}
 
-      {/* Model Marketplace */}
-      {!isDocsRoute && (
-        <section className="mx-auto max-w-[1680px] px-4 py-12 sm:px-6 lg:px-8">
+      {path !== '/docs' ? (
+        <main className="mx-auto max-w-[1440px] px-4 py-8 sm:px-8 sm:py-10 lg:px-12">
           <Suspense fallback={<LoadingSkeleton layout="cards" label="正在加载模型广场" />}>
-            <ModelMarketplaceView />
+            <ModelMarketplaceView key={currentUser?.id ?? (hasAdminAccess ? 'admin' : 'public')}
+              accountId={currentUser?.id ?? (hasAdminAccess ? 'admin' : undefined)} />
           </Suspense>
-        </section>
-      )}
-
-      {isDocsRoute && (
+        </main>
+      ) : (
         <Suspense fallback={<div className="mx-auto max-w-[1320px] p-5"><LoadingSkeleton label="正在加载接入文档" /></div>}>
-          <ConnectionDocs key={currentUser?.id ?? 'guest'} origin={origin} siteName={siteBrandName} signedIn={Boolean(currentUser)} catalog={catalog} navigate={navigate} />
+          <ConnectionDocs key={currentUser?.id ?? 'guest'} origin={origin} siteName={siteName} signedIn={Boolean(currentUser)} catalog={catalog} navigate={navigate} />
         </Suspense>
       )}
 
-      {showHero && (
-        <section className="mx-auto max-w-[1680px] px-4 pb-12 sm:px-6 lg:px-8">
-          <div className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-4 sm:p-5">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold"><Terminal className="h-4 w-4 text-emerald-500" />客户端与 SDK 接入</h2>
-              <p className="mt-1 text-sm text-neutral-500 dark:text-neutral-400">配置 Codex、Claude Code 和 OpenCode，或通过 HTTP 与 SDK 调用 API。</p>
-            </div>
-            <a href="/docs" onClick={(event) => {
-              if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-              event.preventDefault();
-              navigate('/docs');
-            }} className="btn-secondary h-9 px-3 text-xs">查看接入文档<ArrowRight className="h-4 w-4" /></a>
+      <footer className="border-t border-neutral-200/80 dark:border-white/8">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-6 sm:px-8 lg:px-12">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <span className="text-sm font-semibold">{siteName}</span>
+            {site?.site_subtitle && <span className="text-xs text-neutral-500 dark:text-neutral-400">{site.site_subtitle}</span>}
           </div>
-        </section>
-      )}
-
-      <footer className="space-y-2 border-t border-neutral-200/80 px-4 py-6 text-center text-xs text-neutral-500 dark:border-white/8 dark:text-neutral-400">
-        <div><span className="font-medium">{siteBrandName}</span>{' '}
-          <span className="ml-2">{siteSubtitle}</span></div>
-        {(statusPage || contact) && (
-          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-center gap-x-5 gap-y-1.5">
-            {statusPage && (
-              <a href={statusPage} target="_blank" rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400">
-                服务公告 <ExternalLink aria-hidden="true" className="h-3 w-3" />
-              </a>
-            )}
-            {contact && <span className="whitespace-pre-line [overflow-wrap:anywhere]">{contact}</span>}
-          </div>
-        )}
+          {publicLinks}
+        </div>
       </footer>
     </div>
   );

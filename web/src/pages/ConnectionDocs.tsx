@@ -77,6 +77,12 @@ export function ConnectionDocs({ origin, siteName, signedIn, catalog, navigate }
   ] : [];
   const powershell = shell === 'powershell';
   const base = `${origin}/v1`;
+  const messagesExamples = (catalog?.groups ?? []).flatMap((group) =>
+    Object.entries(group.model_protocols ?? {})
+      .filter(([, protocols]) => protocols.some((protocol) => protocol.endpoint === 'messages'))
+      .map(([model]) => ({ model, group: group.name })),
+  );
+  const claudeExample = messagesExamples.find(({ model }) => model === 'deepseek-v4.1-flash') ?? messagesExamples[0];
   const trimmedKey = inputKey.trim();
   const secret = /^[\w.~/+=-]{8,}$/.test(trimmedKey) ? trimmedKey : '';
   const exampleKey = secret || 'sk-your-api-key';
@@ -210,6 +216,9 @@ export function ConnectionDocs({ origin, siteName, signedIn, catalog, navigate }
           <button type="button" onClick={() => navigate(keyPath)} className="btn-secondary h-8 gap-1.5 px-2.5 text-xs"><KeyRound className="h-3.5 w-3.5" />{signedIn ? 'API 密钥' : '登录获取密钥'}</button>
         </header>
         <div key={chapter} className="space-y-5 p-4 text-sm leading-relaxed text-neutral-700 sm:p-6 dark:text-neutral-300">
+          {chapter === 'claude-code' && <p className="rounded-xl border border-emerald-500/25 bg-emerald-500/8 p-3">
+            Claude Code 是客户端。你可以选用模型广场里支持 <strong>Messages</strong> 的低价模型。标注「转换」的模型由网关把 Claude Code 的请求转成该模型支持的协议，回答和计费都按你选的模型。原生 Claude 供应情况以模型广场为准。
+          </p>}
           {['agent-codex', 'claude-code', 'gemini-cli', 'opencode', 'api', 'gemini'].includes(chapter) && keySetup}
           {!referencePage && !['quickstart', 'desktop', 'images', 'troubleshooting', 'protocols'].includes(chapter) && shellSwitch}
 
@@ -227,8 +236,10 @@ export function ConnectionDocs({ origin, siteName, signedIn, catalog, navigate }
           {chapter === 'claude-code' && <>
             <p>将下面的内容合并到 Claude Code 用户设置的 <code>env</code>。Base URL 填站点根地址，Claude Code 会请求 <code>/v1/messages</code>。</p>
             <DocsCodeBlock secret={secret} label={paths.claude} code={claudeSettingsJson(origin, exampleKey)} />
-            <p>用支持 <strong>Messages</strong> 的模型启动 Claude Code。</p>
-            <DocsCodeBlock secret={secret} label="指定模型并启动" code="claude --model MODEL_ID" />
+            {claudeExample && <>
+              <p>下面使用「{claudeExample.group}」分组。请确认密钥有权使用此分组与模型。其他分组可从<a href="/models" className="mx-1 text-emerald-700 underline dark:text-emerald-300">模型广场</a>选择支持 Messages 的模型 ID。</p>
+              <DocsCodeBlock secret={secret} label="指定模型并启动" code={`claude --model ${claudeExample.model}`} />
+            </>}
           </>}
 
           {chapter === 'gemini-cli' && <>

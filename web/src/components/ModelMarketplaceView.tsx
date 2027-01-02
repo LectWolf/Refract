@@ -11,7 +11,7 @@ import {
   Search,
 } from 'lucide-react';
 import {
-  getMarketplacePerformance, getModelTokenEstimates, getPublicCatalog,
+  getMarketplacePerformance, getModelTokenEstimates, getPublicCatalog, getUserModelCatalog,
   type GroupModelTokenEstimates, type MarketplacePerformance,
 } from '../lib/api';
 import { formatCnyShort } from '../lib/format';
@@ -22,6 +22,7 @@ import {
   sortResolutionTiers,
 } from '../lib/pricing';
 import type { ModelPriceRule, PublicCatalog } from '../lib/types';
+import { availableCatalogGroups } from '../lib/publicSite';
 import { HoverCard } from './HoverCard';
 import { MarketplacePerformanceStrip, ModelPerformanceDetails } from './MarketplacePerformance';
 import { ModelIcon } from './ModelIcon';
@@ -297,13 +298,14 @@ export function ModelPriceSummary({
 }
 
 interface ModelMarketplaceViewProps {
+  accountId?: string;
   compact?: boolean;
   onNotify?: (msg: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
 const tokenEstimateFormat = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 3 });
 
-export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketplaceViewProps) {
+export function ModelMarketplaceView({ accountId, compact = false, onNotify }: ModelMarketplaceViewProps) {
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [search, setSearch] = useState('');
@@ -314,18 +316,23 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const [performanceModel, setPerformanceModel] = useState<string | null>(null);
 
   useEffect(() => {
-    getPublicCatalog()
+    const controller = new AbortController();
+    const request = accountId
+      ? getUserModelCatalog(controller.signal).catch(() => getPublicCatalog())
+      : getPublicCatalog();
+    request
       .then((res) => {
+        if (controller.signal.aborted) return;
         setCatalog(res);
-        if (res?.groups?.length) {
-          const preferred =
-            res.groups.find((g) => (g.available_models?.length ?? 0) > 0) ?? res.groups[0];
-          setSelectedGroupSlug((cur) => cur || preferred.slug);
-        }
+        const groups = availableCatalogGroups(res);
+        const requested = new URLSearchParams(window.location.search).get('group');
+        const preferred = groups.find((group) => group.slug === requested) ?? groups[0];
+        setSelectedGroupSlug(preferred?.slug ?? '');
       })
-      .catch(() => setCatalog(null))
-      .finally(() => setLoadingCatalog(false));
-  }, []);
+      .catch(() => { if (!controller.signal.aborted) setCatalog(null); })
+      .finally(() => { if (!controller.signal.aborted) setLoadingCatalog(false); });
+    return () => controller.abort();
+  }, [accountId]);
 
   useEffect(() => {
     if (!catalog) return;
@@ -340,9 +347,10 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const groups = useMemo(() => availableCatalogGroups(catalog), [catalog]);
   const activeGroup = useMemo(
-    () => (catalog?.groups ?? []).find((g) => g.slug === selectedGroupSlug) ?? null,
-    [catalog, selectedGroupSlug],
+    () => groups.find((g) => g.slug === selectedGroupSlug) ?? null,
+    [groups, selectedGroupSlug],
   );
   const activeMultiplierRatio = activeGroup ? activeGroup.rate_multiplier_bps / 10000 : 1;
   const activeTokenEstimates = activeGroup?.id ? tokenEstimates[activeGroup.id] : undefined;
@@ -350,7 +358,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
   const selectedPerformance = performanceModel ? activePerformance?.models[performanceModel] : undefined;
 
   useEffect(() => {
-    const groupId = activeGroup?.id;
+    const groupId = activeGroup?.visibility === 'exclusive' ? undefined : activeGroup?.id;
     if (!groupId) return;
     const controller = new AbortController();
     void getMarketplacePerformance(groupId, controller.signal)
@@ -359,9 +367,10 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [activeGroup?.id]);
+  }, [activeGroup?.id, activeGroup?.visibility]);
 
   const filteredModels = useMemo(() => {
+    if (!activeGroup) return [];
     const priced = (catalog?.models ?? []).filter(({ rule }) => rule.usage_scope !== 'upstream' &&
       (!rule.group_ids?.length || (activeGroup?.id != null && rule.group_ids.includes(activeGroup.id))));
     const groupModels = new Set(priced.filter(({ rule }) => rule.group_ids?.length)
@@ -455,7 +464,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
         </div>
       </div>
 
-      {(catalog?.groups?.length ?? 0) > 0 && (
+      {groups.length > 0 && (
         <>
         <div className="mb-4 md:hidden">
           <Select
@@ -465,7 +474,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
             prefix="分组"
             searchable
             searchPlaceholder="搜索分组"
-            options={catalog!.groups.map((group) => ({
+            options={groups.map((group) => ({
               value: group.slug,
               label: group.name,
               desc: `${formatMultiplierBadge(group.rate_multiplier_bps)} · ${group.available_models?.length ?? 0} 个模型`,
@@ -474,7 +483,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
           />
         </div>
         <div role="group" aria-label="模型分组" className="mb-5 hidden flex-wrap items-center gap-2 md:flex">
-          {catalog!.groups.map((g) => {
+          {groups.map((g) => {
             const active = selectedGroupSlug === g.slug;
             const availCount = g.available_models?.length ?? 0;
             return (
@@ -494,13 +503,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
                 <span className="font-mono-num shrink-0 text-[10px] opacity-80">
                   {formatMultiplierBadge(g.rate_multiplier_bps)}
                 </span>
-                <span
-                  className={`rounded px-1 text-[10px] ${
-                    availCount === 0
-                      ? 'bg-neutral-200/70 text-neutral-400 dark:bg-white/6 dark:text-neutral-500'
-                      : 'bg-black/8 dark:bg-white/10'
-                  }`}
-                >
+                <span className="rounded bg-black/8 px-1 text-[10px] dark:bg-white/10">
                   {availCount}
                 </span>
               </button>
@@ -516,9 +519,7 @@ export function ModelMarketplaceView({ compact = false, onNotify }: ModelMarketp
 
       {filteredModels.length === 0 ? (
         <div className="surface-card rounded-2xl p-10 text-center text-xs text-neutral-500 dark:text-neutral-400">
-          {activeGroup && (activeGroup.available_models?.length ?? 0) === 0
-            ? `分组「${activeGroup.name}」下暂无绑定可用模型，请先在「渠道管理」中为其配置上游渠道并同步模型。`
-            : '当前没有匹配的模型。'}
+          {!catalog ? '暂时无法加载模型广场，请稍后重试。' : groups.length === 0 ? '暂无可用模型。' : '当前没有匹配的模型。'}
         </div>
       ) : (
         <div key={selectedGroupSlug} className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">

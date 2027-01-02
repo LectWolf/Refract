@@ -66,6 +66,10 @@ impl std::fmt::Debug for Settings {
 }
 
 impl Settings {
+    pub(crate) fn group_join_url(&self) -> &str {
+        &self.join_url
+    }
+
     fn admin_view(&self) -> Value {
         json!({
             "enabled": self.enabled,
@@ -201,16 +205,20 @@ fn current_binding(records: &LocalRuntimeRecords, tenant: Uuid) -> Option<&Bindi
         .filter(|binding| binding.matches(&records.site_settings.qq_rewards))
 }
 
+pub(crate) fn membership_status(records: &LocalRuntimeRecords, tenant: Uuid) -> &'static str {
+    match current_binding(records, tenant) {
+        Some(binding) if binding.active => "joined",
+        Some(_) => "left",
+        None => "unbound",
+    }
+}
+
 pub(crate) fn user_view(records: &LocalRuntimeRecords, tenant: Uuid) -> Value {
     let settings = &records.site_settings.qq_rewards;
     if !settings.enabled {
         return Value::Null;
     }
-    let status = match current_binding(records, tenant) {
-        Some(binding) if binding.active => "joined",
-        Some(_) => "left",
-        None => "unbound",
-    };
+    let status = membership_status(records, tenant);
     json!({ "status": status, "group_number": settings.group_number, "join_url": settings.join_url })
 }
 

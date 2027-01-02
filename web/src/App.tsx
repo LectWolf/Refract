@@ -76,10 +76,10 @@ import type {
   GroupConfig,
   ModelPriceRule,
   OverviewData,
+  PublicCatalog,
   ProxyPoolState,
   RedeemCodeRecord,
   SettingsData,
-  SiteSettings,
   TenantRecord,
   VersionCheckResult,
 } from './lib/types';
@@ -297,7 +297,8 @@ export function App() {
   const [channelsInitialGroupFilter, setChannelsInitialGroupFilter] = useState<string | undefined>(
     undefined,
   );
-  const [siteSettings, setSiteSettings] = useState<SiteSettings | null>(null);
+  const [publicCatalog, setPublicCatalog] = useState<PublicCatalog | null>(null);
+  const siteSettings = publicCatalog?.site;
   useEffect(() => {
     if (!siteSettings) return;
     const brand = siteSettings.site_name?.trim() || 'Refract';
@@ -459,7 +460,7 @@ export function App() {
 
   const loadPublicSiteAndAnnouncements = useCallback(async (refreshCatalog = true) => {
     const site = getPublicCatalog(refreshCatalog).then((catalog) => {
-      if (catalog.site) setSiteSettings(catalog.site);
+      setPublicCatalog(catalog);
     }).catch(() => {});
     const announcements = listPublicAnnouncements().then((list) => {
       setPublicAnnouncements(list);
@@ -941,6 +942,39 @@ export function App() {
     ];
   }, [visibleNavGroups, navigate, dark, toggleTheme]);
 
+  const latestAnnStamp = publicAnnouncements[0]
+    ? `${publicAnnouncements[0].id}:${publicAnnouncements[0].updated_at}`
+    : '';
+  const openAnnouncementsDialog = () => {
+    setAnnouncementsOpen(true);
+    if (latestAnnStamp) {
+      setBellSeenStamp(latestAnnStamp);
+      try { localStorage.setItem(SEEN_BELL_KEY, latestAnnStamp); } catch { /* Storage is optional. */ }
+    }
+  };
+  const announcementHistory = (
+    <Dialog open={announcementsOpen} onClose={() => setAnnouncementsOpen(false)}
+      title="站点公告" maxWidthClass="max-w-2xl">
+      {publicAnnouncements.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-neutral-200 py-10 text-center text-xs text-neutral-500 dark:border-white/10">暂无公告</p>
+      ) : (
+        <div className="max-h-[65dvh] space-y-3 overflow-y-auto pr-1">
+          {publicAnnouncements.map((announcement) => (
+            <article key={announcement.id} className="rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+              <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="text-sm font-semibold">{announcement.title}</h3>
+                <time className="font-mono-num text-[11px] text-neutral-500 dark:text-neutral-400" dateTime={announcement.updated_at || announcement.created_at}>
+                  {new Date(announcement.updated_at || announcement.created_at).toLocaleString('zh-CN')}
+                </time>
+              </div>
+              <MarkdownRenderer content={announcement.content_markdown} />
+            </article>
+          ))}
+        </div>
+      )}
+    </Dialog>
+  );
+
   // Public Showcase & Docs Routes
   if (unknownPath || path === '/' || path === '/models' || path === '/docs') {
     return (
@@ -953,8 +987,11 @@ export function App() {
           onToggleDark={toggleTheme}
           currentUser={currentUser}
           hasAdminAccess={isAdmin}
+          catalog={publicCatalog}
+          onOpenAnnouncements={openAnnouncementsDialog}
         />
         </Suspense>
+        {announcementHistory}
         <ToastViewport items={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -975,6 +1012,7 @@ export function App() {
           dark={dark}
           onToggleDark={toggleTheme}
           site={siteSettings}
+          catalog={publicCatalog}
           onLoginSuccess={(user) => {
             setCurrentUser(user);
             setBalanceNano(user.balance_nano_cny);
@@ -1029,9 +1067,6 @@ export function App() {
   const siteBrandName = siteSettings?.site_name?.trim() || 'Refract';
   const siteBrandSubtitle = siteSettings?.site_subtitle?.trim() || '全协议 AI 中转网关';
   const siteContactText = siteSettings?.contact_text?.trim() || '';
-  const latestAnnStamp = publicAnnouncements[0]
-    ? `${publicAnnouncements[0].id}:${publicAnnouncements[0].updated_at}`
-    : '';
   const hasUnreadAnnouncement = Boolean(latestAnnStamp && latestAnnStamp !== bellSeenStamp);
   const versionBadge = version && (
     <span className="hidden shrink-0 font-mono-num text-[11px] text-neutral-500 lg:inline-flex dark:text-neutral-400">
@@ -1052,18 +1087,6 @@ export function App() {
       ) : <span className="inline-flex rounded-md border border-neutral-300/80 px-1.5 py-0.5 dark:border-white/15">v{version.version}</span>}
     </span>
   );
-
-  const openAnnouncementsDialog = () => {
-    setAnnouncementsOpen(true);
-    if (latestAnnStamp) {
-      setBellSeenStamp(latestAnnStamp);
-      try {
-        localStorage.setItem(SEEN_BELL_KEY, latestAnnStamp);
-      } catch {
-        // ignore storage quota errors
-      }
-    }
-  };
 
   const dismissPopupAnnouncement = () => {
     if (popupAnnouncement) {
@@ -1329,7 +1352,8 @@ export function App() {
                 {viewKey === 'keys' && <ApiKeysPage key={rewardClaimRevision} onNotify={notify} />}
                 {viewKey === 'rewards' && <RewardsPage onNotify={notify} onNavigate={navigate} />}
                 {viewKey === 'self_accounts' && <MyAccountsPage onNotify={notify} />}
-                {viewKey === 'models' && <ModelMarketplaceView compact onNotify={notify} />}
+                {viewKey === 'models' && <ModelMarketplaceView key={currentUser?.id ?? 'admin'}
+                  accountId={currentUser?.id ?? (isAdmin ? 'admin' : undefined)} compact onNotify={notify} />}
                 {viewKey === 'studio' && <StudioPage notify={notify} onNavigate={navigate} />}
                 {viewKey === 'monitor' && <ChannelMonitorPage isAdmin={isAdmin} onNotify={notify} />}
                 {viewKey === 'billing' && (
@@ -1433,43 +1457,7 @@ export function App() {
         </Suspense>
       )}
 
-      {/* Announcements History Dialog */}
-      <Dialog
-        open={announcementsOpen}
-        onClose={() => setAnnouncementsOpen(false)}
-        title="站点公告中心"
-        description={
-          publicAnnouncements.length > 0
-            ? `当前共 ${publicAnnouncements.length} 条有效公告`
-            : '暂无展示中的系统公告'
-        }
-        maxWidthClass="max-w-2xl"
-      >
-        {publicAnnouncements.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-neutral-200 py-10 text-center text-xs text-neutral-400 dark:border-white/10">
-            当前暂无公告内容
-          </div>
-        ) : (
-          <div className="max-h-[65dvh] space-y-3 overflow-y-auto pr-1">
-            {publicAnnouncements.map((ann) => (
-              <div
-                key={ann.id}
-                className="rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]"
-              >
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-sm font-semibold text-neutral-900 dark:text-white">
-                    {ann.title}
-                  </div>
-                  <div className="font-mono-num text-[11px] text-neutral-400">
-                    {new Date(ann.updated_at || ann.created_at).toLocaleString('zh-CN')}
-                  </div>
-                </div>
-                <MarkdownRenderer content={ann.content_markdown} />
-              </div>
-            ))}
-          </div>
-        )}
-      </Dialog>
+      {announcementHistory}
 
       {/* One-time Popup Announcement Dialog */}
       <Dialog

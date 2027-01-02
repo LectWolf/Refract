@@ -99,6 +99,20 @@ function userGroupMultiplier(user: TenantRecord, group: GroupConfig) {
   return user.group_multipliers_bps?.[group.id] ?? user.group_multipliers_bps?.[group.slug];
 }
 
+const qqStatusLabels = { joined: '已绑定 · 在群', left: '已绑定 · 已退群', unbound: '未绑定' };
+
+function UserQqStatus({ status }: { status?: TenantRecord['qq_membership_status'] }) {
+  if (!status) return <span className="text-neutral-400">—</span>;
+  return (
+    <span className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${status === 'joined'
+      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+      : status === 'left' ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+        : 'bg-neutral-100 text-neutral-500 dark:bg-white/6 dark:text-neutral-400'}`}>
+      {qqStatusLabels[status]}
+    </span>
+  );
+}
+
 export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: Props) {
   const pending = usePendingDeletions();
   const [query, setQuery] = useState('');
@@ -133,6 +147,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
   const [editConcurrency, setEditConcurrency] = useState('10');
   const [editNote, setEditNote] = useState('');
   const [editAllowSelfAccounts, setEditAllowSelfAccounts] = useState(false);
+  const [editAffiliateRate, setEditAffiliateRate] = useState('');
 
   // User Group Config Dialog (Figure 2)
   const [groupTarget, setGroupTarget] = useState<TenantRecord | null>(null);
@@ -286,6 +301,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
     setEditConcurrency(String(u.concurrency_limit ?? 10));
     setEditNote(u.note ?? '');
     setEditAllowSelfAccounts(Boolean(u.allow_self_accounts));
+    setEditAffiliateRate(u.aff_rate_override_bps == null ? '' : String(u.aff_rate_override_bps / 100));
   }
 
   async function handleSaveEditUser() {
@@ -294,6 +310,12 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
       onNotify('用户名不能为空', 'error');
       return;
     }
+    const affiliateRate = editAffiliateRate.trim();
+    if (affiliateRate && (!/^\d+(?:\.\d{1,2})?$/.test(affiliateRate) || Number(affiliateRate) > 100)) {
+      onNotify('返佣比例须在 0% 至 100% 之间，最多两位小数', 'error');
+      return;
+    }
+    const rateOverride = affiliateRate ? Math.round(Number(affiliateRate) * 100) : null;
     try {
       await updateTenant(editTarget.id, {
         username: editUsername.trim(),
@@ -304,6 +326,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         concurrency_limit: Math.max(1, Number(editConcurrency) || 10),
         note: editNote,
         allow_self_accounts: editAllowSelfAccounts,
+        aff_rate_override_bps: rateOverride === (editTarget.aff_rate_override_bps ?? null) ? undefined : rateOverride,
       });
       onNotify(`已保存用户「${editUsername.trim()}」基础资料`, 'success');
       setEditTarget(null);
@@ -518,6 +541,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                 <th className="whitespace-nowrap px-3 py-3 font-medium">角色</th>
                 <th className="whitespace-nowrap px-3 py-3 font-medium">余额</th>
                 <th className="whitespace-nowrap px-3 py-3 font-medium">状态</th>
+                <th className="whitespace-nowrap px-3 py-3 font-medium">QQ群</th>
                 <th className="whitespace-nowrap px-3 py-3 font-medium">最后使用时间</th>
                 <th className="whitespace-nowrap px-3 py-3 font-medium">创建时间</th>
                 <th className="whitespace-nowrap px-4 py-3 text-right font-medium">操作</th>
@@ -558,6 +582,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                           <div className="mt-0.5 truncate text-[11px] text-neutral-400">
                             {u.email ? u.username : `#${u.id.slice(-6)}`}
                             {u.note ? ` · ${u.note}` : ''}
+                            {u.aff_rate_bps != null && ` · 返佣 ${u.aff_rate_bps / 100}%${u.aff_rate_override_bps != null ? '（专属）' : ''}`}
                           </div>
                         </div>
                       </div>
@@ -599,6 +624,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                         {u.active ? '启用' : '禁用'}
                       </span>
                     </td>
+                    <td className="whitespace-nowrap px-3 py-3"><UserQqStatus status={u.qq_membership_status} /></td>
                     <td className="font-mono-num whitespace-nowrap px-3 py-3 text-neutral-500 dark:text-neutral-400">
                       {formatRelativeTime(u.last_used_at)}
                     </td>
@@ -653,7 +679,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
               })}
               {pagedUsers.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-neutral-400">
+                  <td colSpan={8} className="py-12 text-center text-neutral-400">
                     暂无匹配的用户
                   </td>
                 </tr>
@@ -691,6 +717,10 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                   >
                     {u.active ? '启用' : '禁用'}
                   </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+                  <UserQqStatus status={u.qq_membership_status} />
+                  {u.aff_rate_bps != null && <span>返佣 {u.aff_rate_bps / 100}%{u.aff_rate_override_bps != null ? '（专属）' : ''}</span>}
                 </div>
                 <div className="flex items-center justify-between text-[11px]">
                   <div className="flex items-center gap-2">
@@ -1067,7 +1097,7 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
         open={Boolean(editTarget)}
         onClose={() => setEditTarget(null)}
         title={editTarget ? `编辑用户 · ${editTarget.username}` : '编辑用户'}
-        description="修改用户名称、邮箱、密码、权限角色与并发限制"
+        description="管理账号资料、权限和专属返佣比例"
         maxWidthClass="max-w-lg"
       >
         <div className="space-y-4">
@@ -1122,6 +1152,12 @@ export function UsersPage({ users, groups, onRefresh, onViewUsage, onNotify }: P
                 onChange={(e) => setEditConcurrency(e.target.value)}
                 className="input-field font-mono-num h-10 px-3 text-sm"
               />
+            </div>
+            <div>
+              <label htmlFor="user-affiliate-rate" className="mb-1.5 block text-xs font-medium text-neutral-500">专属返佣 (%)</label>
+              <FormInput id="user-affiliate-rate" type="number" min={0} max={100} step={0.01}
+                value={editAffiliateRate} onChange={(e) => setEditAffiliateRate(e.target.value)}
+                placeholder="沿用全局比例" className="input-field h-10 px-3 text-sm" />
             </div>
             <div>
               <label className="mb-1.5 block text-xs font-medium text-neutral-500">备注</label>

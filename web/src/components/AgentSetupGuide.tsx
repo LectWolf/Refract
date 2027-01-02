@@ -166,7 +166,7 @@ export function AgentSetupGuide({ origin, siteName, secret, signedIn, isMobile, 
         <h2 className="text-xl font-bold tracking-tight">速查与常见问题</h2>
         <details className="surface-card group rounded-xl px-3.5 py-2.5 text-sm">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium">如何确认 Base URL？<ChevronDown className="h-4 w-4 group-open:rotate-180" /></summary>
-          <p className="mt-2 text-neutral-600 dark:text-neutral-400">OpenAI 兼容客户端一般填写 <code className="wrap-anywhere">{origin}/v1</code>，Claude Code 填站点根地址。</p>
+          <p className="mt-2 text-neutral-600 dark:text-neutral-400">OpenAI 兼容客户端一般填写 <code className="wrap-anywhere">{origin}/v1</code>。Claude Code 填站点根地址，可使用支持 Messages 的低价模型。标注「转换」的模型经网关适配，按所选模型计费。</p>
         </details>
         <a href="/docs?page=troubleshooting" onClick={(event) => openChapter(event, 'troubleshooting')} className="inline-flex items-center gap-1 text-sm text-emerald-700 hover:underline dark:text-emerald-300">查看错误排查<ArrowRight className="h-3.5 w-3.5" /></a>
       </section>

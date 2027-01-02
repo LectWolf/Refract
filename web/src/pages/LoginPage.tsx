@@ -2,6 +2,8 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowLeft, Lock, Mail, Send, ShieldCheck, UserPlus } from 'lucide-react';
 import { PublicNavbar } from '../components/PublicNavbar';
+import { SiteLogo } from '../components/SiteLogo';
+import { StarterBenefits } from '../components/StarterBenefits';
 import { Checkbox } from '../components/ui/Checkbox';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import {
@@ -13,7 +15,7 @@ import {
   sendEmailVerifyCode,
   sendForgotPasswordCode,
 } from '../lib/api';
-import type { AuthUser, SiteSettings } from '../lib/types';
+import type { AuthUser, PublicCatalog, SiteSettings } from '../lib/types';
 import { FormInput } from '../components/ui/FormField';
 
 interface LoginPageProps {
@@ -23,6 +25,7 @@ interface LoginPageProps {
   onToggleDark: () => void;
   initialMode?: 'login' | 'register';
   site?: SiteSettings | null;
+  catalog?: PublicCatalog | null;
   onLoginSuccess: (user: AuthUser) => void;
 }
 
@@ -33,6 +36,7 @@ export function LoginPage({
   onToggleDark,
   initialMode = 'login',
   site,
+  catalog,
   onLoginSuccess,
 }: LoginPageProps) {
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(
@@ -52,6 +56,7 @@ export function LoginPage({
   const [notice, setNotice] = useState<string | null>(null);
 
   const registrationClosed = site?.registration_enabled === false;
+  const siteName = site?.site_name?.trim() || 'Refract';
   const emailVerifyRequired = Boolean(site?.email_verify_enabled);
   const emailWhitelistRequired = Boolean(
     site?.email_whitelist_enabled && (site?.email_allowed_domains?.length ?? 0) > 0,
@@ -185,14 +190,11 @@ export function LoginPage({
           <div className="surface-card rounded-3xl p-8">
             <div className="mb-6 flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500/20 via-sky-500/15 to-indigo-500/20 ring-1 ring-emerald-500/30">
-                <svg viewBox="0 0 24 24" className="h-5 w-5 text-emerald-500" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M12 3L3 19h18L12 3z" />
-                  <path d="M12 3l4 16M12 3l-4 16" strokeOpacity="0.45" />
-                </svg>
+                <SiteLogo size={23} src={site?.site_logo_data_url} />
               </div>
               <div>
                 <div className="text-sm font-semibold tracking-tight text-neutral-900 dark:text-white">
-                  Refract
+                  {siteName}
                 </div>
                 <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
                   AI API 控制台
@@ -241,7 +243,7 @@ export function LoginPage({
                   ? '欢迎回来'
                   : mode === 'forgot'
                     ? '找回 / 重置密码'
-                    : '创建 Refract 账号'}
+                    : `创建 ${siteName} 账号`}
               </h1>
               <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                 {mode === 'login'
@@ -251,6 +253,8 @@ export function LoginPage({
                     : '填写以下信息完成注册'}
               </p>
             </div>
+
+            {mode === 'register' && !registrationClosed && <div className="mb-5"><StarterBenefits catalog={catalog} /></div>}
 
             {notice && (
               <div className="mb-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">

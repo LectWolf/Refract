@@ -826,8 +826,11 @@ pub struct ApiEndpointConfig {
 }
 
 fn default_aff_rate_bps() -> u32 {
-    1000 // 10%
+    DEFAULT_AFF_RATE_BPS
 }
+
+const DEFAULT_AFF_RATE_BPS: u32 = 500;
+const LEGACY_AFF_RATE_BPS: u32 = 1000;
 
 fn default_aff_cap() -> i64 {
     0 // 默认不设单人返利上限
@@ -1209,6 +1212,8 @@ pub struct SiteSettings {
     pub aff_enabled: bool,
     #[serde(default = "default_aff_rate_bps")]
     pub aff_rate_bps: u32,
+    #[serde(default)]
+    pub(crate) aff_rate_cutover_at: Option<DateTime<Utc>>,
     #[serde(default = "default_aff_cap")]
     pub aff_max_per_user_nano_cny: i64,
     #[serde(default)]
@@ -1274,6 +1279,7 @@ impl Default for SiteSettings {
             extra_endpoints: Vec::new(),
             aff_enabled: true,
             aff_rate_bps: default_aff_rate_bps(),
+            aff_rate_cutover_at: None,
             aff_max_per_user_nano_cny: default_aff_cap(),
             rewards: Default::default(),
             qq_rewards: Default::default(),
@@ -1331,6 +1337,7 @@ pub struct PublicSiteSettings {
     pub site_subtitle: String,
     pub site_logo_data_url: String,
     pub contact_text: String,
+    pub qq_group_join_url: String,
     pub status_page_url: String,
     pub primary_api_url: String,
     pub extra_endpoints: Vec<ApiEndpointConfig>,
@@ -1339,6 +1346,7 @@ pub struct PublicSiteSettings {
     pub aff_max_per_user_nano_cny: i64,
     pub rewards_enabled: bool,
     pub registration_enabled: bool,
+    pub default_user_balance_nano_cny: i64,
     pub email_verify_enabled: bool,
     pub email_whitelist_enabled: bool,
     pub email_allowed_domains: Vec<String>,
@@ -1353,16 +1361,22 @@ pub struct PublicSiteSettings {
 
 impl From<&SiteSettings> for PublicSiteSettings {
     fn from(s: &SiteSettings) -> Self {
-        let has_active_provider = s.payment.providers.iter().any(|p| {
-            p.enabled && s.payment.enabled_provider_types.iter().any(|t| t == &p.provider_type)
-        });
-        let payment_enabled = s.payment.enabled && (has_active_provider || !s.payment.alipay_app_id.trim().is_empty());
+        let mut provider_types = BTreeSet::new();
+        if s.payment.enabled {
+            provider_types.extend(s.payment.providers.iter().filter(|provider| {
+                provider.enabled && s.payment.enabled_provider_types.contains(&provider.provider_type)
+            }).map(|provider| provider.provider_type.clone()));
+            if s.payment.alipay_enabled && !s.payment.alipay_app_id.trim().is_empty() {
+                provider_types.insert("alipay".to_string());
+            }
+        }
         Self {
             site_name: s.site_name.clone(),
             site_title: s.site_title.clone(),
             site_subtitle: s.site_subtitle.clone(),
             site_logo_data_url: s.site_logo_data_url.clone(),
             contact_text: s.contact_text.clone(),
+            qq_group_join_url: s.qq_rewards.group_join_url().to_owned(),
             status_page_url: s.status_page_url.clone(),
             primary_api_url: s.primary_api_url.clone(),
             extra_endpoints: s.extra_endpoints.clone(),
@@ -1371,14 +1385,15 @@ impl From<&SiteSettings> for PublicSiteSettings {
             aff_max_per_user_nano_cny: s.aff_max_per_user_nano_cny,
             rewards_enabled: s.rewards.enabled,
             registration_enabled: s.registration_enabled,
+            default_user_balance_nano_cny: s.default_user_balance_nano_cny.max(0),
             email_verify_enabled: s.email_verify_enabled,
             email_whitelist_enabled: s.email_whitelist_enabled,
             email_allowed_domains: s.email_allowed_domains.clone(),
             alipay_enabled: s.payment.enabled && s.payment.alipay_enabled,
             alipay_min_amount_cny: s.payment.alipay_min_amount_cny,
             alipay_max_amount_cny: s.payment.alipay_max_amount_cny,
-            payment_enabled,
-            enabled_provider_types: s.payment.enabled_provider_types.clone(),
+            payment_enabled: !provider_types.is_empty(),
+            enabled_provider_types: provider_types.into_iter().collect(),
             payment_help_text: s.payment.help_text.clone(),
             payment_help_image_url: s.payment.help_image_data_url.clone(),
         }
@@ -1816,6 +1831,8 @@ pub struct TenantRecord {
     pub aff_balance_nano_cny: i64,
     #[serde(default)]
     pub aff_total_earned_nano_cny: i64,
+    #[serde(default)]
+    pub aff_rate_override_bps: Option<u32>,
     #[serde(default)]
     pub allow_self_accounts: bool,
 }
@@ -3685,6 +3702,7 @@ impl AppState {
             invited_by: inviter_id,
             aff_balance_nano_cny: 0,
             aff_total_earned_nano_cny: 0,
+            aff_rate_override_bps: None,
             allow_self_accounts: false,
         };
         guard.tenants.insert(tenant_id, user.clone());
@@ -4144,6 +4162,10 @@ fn commission_amount(amount: i64, rate_bps: u32) -> i64 {
     ((i128::from(amount) * i128::from(rate_bps.min(10_000))) / 10_000) as i64
 }
 
+pub(crate) fn effective_aff_rate(settings: &SiteSettings, inviter: &TenantRecord) -> u32 {
+    inviter.aff_rate_override_bps.unwrap_or(settings.aff_rate_bps)
+}
+
 pub(crate) fn credit_payment_commission(
     records: &mut LocalRuntimeRecords,
     order: &PaymentOrderRecord,
@@ -4153,7 +4175,6 @@ pub(crate) fn credit_payment_commission(
     if !order.eligible_for_commission()
         || !records.site_settings.aff_enabled
         || recharge_nano <= 0
-        || records.site_settings.aff_rate_bps == 0
     {
         return 0;
     }
@@ -4169,7 +4190,8 @@ pub(crate) fn credit_payment_commission(
     {
         return 0;
     }
-    let rate_bps = records.site_settings.aff_rate_bps;
+    let Some(inviter) = records.tenants.get(&inviter_id) else { return 0; };
+    let rate_bps = effective_aff_rate(&records.site_settings, inviter);
     let raw_comm = commission_amount(recharge_nano, rate_bps);
     if raw_comm <= 0 {
         return 0;
@@ -4379,6 +4401,7 @@ fn seed_local_dev_tenant(records: &mut LocalRuntimeRecords, dev_fixture: bool) {
             invited_by: None,
             aff_balance_nano_cny: 0,
             aff_total_earned_nano_cny: 0,
+            aff_rate_override_bps: None,
             allow_self_accounts: true,
         },
     );
@@ -4836,6 +4859,7 @@ mod tests {
             invited_by: None,
             aff_balance_nano_cny: 0,
             aff_total_earned_nano_cny: 0,
+            aff_rate_override_bps: None,
             allow_self_accounts: false,
         };
 
@@ -4887,6 +4911,7 @@ mod tests {
                 invited_by: None,
                 aff_balance_nano_cny: 0,
                 aff_total_earned_nano_cny: 0,
+                aff_rate_override_bps: None,
                 allow_self_accounts: false,
             },
         );
@@ -4914,6 +4939,7 @@ mod tests {
                 invited_by: Some(inviter_id),
                 aff_balance_nano_cny: 0,
                 aff_total_earned_nano_cny: 0,
+                aff_rate_override_bps: None,
                 allow_self_accounts: false,
             },
         );

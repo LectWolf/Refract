@@ -633,6 +633,9 @@ export interface TenantRecord {
   note?: string | null;
   concurrency_limit?: number | null;
   allow_self_accounts?: boolean;
+  qq_membership_status?: QqRewardMembership['status'];
+  aff_rate_override_bps?: number | null;
+  aff_rate_bps?: number;
   key_count?: number;
   spent_nano_cny?: number;
 }
@@ -997,6 +1000,7 @@ export interface SiteSettings {
   site_subtitle: string;
   site_logo_data_url: string;
   contact_text: string;
+  qq_group_join_url?: string;
   status_page_url?: string;
   primary_api_url: string;
   extra_endpoints: ApiEndpointConfig[];
@@ -1123,6 +1127,7 @@ export interface PublicCatalog {
     slug: string;
     name: string;
     category: GroupCategory;
+    visibility?: 'public' | 'exclusive';
     rate_multiplier_bps: number;
     sort_order?: number;
     available_models?: string[];

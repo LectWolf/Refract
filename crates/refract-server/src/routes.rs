@@ -80,6 +80,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/readyz", get(readiness))
         // Public Catalog & Landing APIs (unauthenticated)
         .route("/api/public/catalog", get(public_catalog))
+        .route("/api/user/catalog", get(user_catalog))
         .route("/api/public/model-token-estimates", get(public_model_token_estimates))
         .route("/api/public/model-performance/{group_id}", get(crate::public_performance::model_performance))
         .route("/api/public/version", get(public_version))
@@ -758,6 +759,7 @@ async fn spa_or_api_fallback(State(state): State<AppState>, req: Request<Body>) 
         || path == "/assets"
         || path.rsplit('/').next().is_some_and(|segment| segment.contains('.'));
     let is_versioned = is_versioned_asset(path);
+    let is_agent_prompt = path == "/agent-setup/prompt.md";
     if let Some(web_dir) = &state.web_dir {
         let index_file = web_dir.join("index.html");
         if index_file.is_file() {
@@ -780,6 +782,9 @@ async fn spa_or_api_fallback(State(state): State<AppState>, req: Request<Body>) 
                 _ => "no-cache",
             };
             response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+            if is_agent_prompt && matches!(response.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+                response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+            }
             return response;
         }
     }
@@ -831,7 +836,7 @@ pub(crate) fn compute_group_available_models(
 ) -> Vec<String> {
     let mut priced_all = Vec::new();
     for rule in catalog.list_rules() {
-        if rule.enabled && rule.applies_to_user() {
+        if rule.enabled && rule.applies_to_user() && (rule.group_ids.is_empty() || rule.group_ids.contains(&grp.id)) {
             for id in rule.all_model_ids() {
                 let s = id.to_string();
                 if !s.ends_with('*') && !priced_all.contains(&s) {
@@ -926,31 +931,79 @@ pub(crate) fn compute_group_available_models(
 }
 
 async fn public_catalog(State(state): State<AppState>) -> Response {
+    catalog_response(&state, None, false).await
+}
+
+async fn user_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant_id = match resolve_console_snapshot(&state, &headers).await {
+        Ok(snapshot) => snapshot.tenant_id,
+        Err(_) if check_admin(&state, &headers).await.is_ok() => {
+            return catalog_response(&state, None, true).await;
+        }
+        Err(response) => return response,
+    };
+    catalog_response(&state, Some(tenant_id), false).await
+}
+
+async fn catalog_response(state: &AppState, tenant_id: Option<Uuid>, root_admin: bool) -> Response {
     let catalog = state.cache.pricing_snapshot().await;
+    let guard = state.records.read().await;
+    let tenant = tenant_id.and_then(|id| guard.tenants.get(&id)).filter(|tenant| tenant.active);
+    let mut sorted_groups: Vec<_> = guard.groups.iter()
+        .filter(|group| group.enabled && (root_admin || tenant.map_or(
+            group.visibility == GroupVisibility::Public,
+            |tenant| user_can_access_group(tenant, group),
+        )))
+        .filter_map(|group| {
+            let accounts: Vec<_> = group_model_accounts(group, &guard.accounts).collect();
+            if accounts.is_empty() { return None; }
+            let models = compute_group_available_models(group, &guard.accounts, &catalog);
+            (!models.is_empty()).then_some((group, models, accounts))
+        })
+        .collect();
+    sorted_groups.sort_by(|(a, ..), (b, ..)| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
     let mut models: Vec<Value> = catalog
         .list_rules()
         .into_iter()
-        .filter(|r| r.enabled)
-        .map(|rule| {
+        .filter(|rule| rule.enabled && rule.applies_to_user())
+        .filter_map(|mut rule| {
+            let mut ids = BTreeSet::new();
+            let mut groups = Vec::new();
+            for (group, available, _) in &sorted_groups {
+                if !rule.group_ids.is_empty() && !rule.group_ids.contains(&group.id) {
+                    continue;
+                }
+                let mut matched = available.iter().filter(|model| rule.matches_model(model)).peekable();
+                if matched.peek().is_some() {
+                    groups.push(group.id.clone());
+                }
+                ids.extend(matched.cloned());
+            }
+            if ids.is_empty() { return None; }
+            if !rule.group_ids.is_empty() {
+                rule.group_ids = groups;
+            }
             let vendor = infer_vendor(&rule.model_id);
             let category = pricing_category(&rule.mode);
-            json!({
+            if !ids.remove(&rule.model_id) {
+                rule.model_id = ids.pop_first()?;
+                rule.id = format!("catalog-{}:{}", rule.group_ids.join(","), rule.model_id);
+                rule.name.clone_from(&rule.model_id);
+            }
+            rule.model_aliases = ids.into_iter().collect();
+            rule.account_ids.clear();
+            Some(json!({
                 "model_id": rule.model_id,
                 "vendor": vendor,
                 "category": category,
                 "rule": rule,
-            })
+            }))
         })
         .collect();
 
-    let guard = state.records.read().await;
-    let mut sorted_groups: Vec<&GroupConfig> = guard.groups.iter().filter(|g| g.enabled).collect();
-    sorted_groups.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
     let groups: Vec<Value> = sorted_groups
         .into_iter()
-        .map(|g| {
-            let accounts: Vec<_> = group_model_accounts(g, &guard.accounts).collect();
-            let available_models = compute_group_available_models(g, &guard.accounts, &catalog);
+        .map(|(g, available_models, accounts)| {
             let model_protocols: BTreeMap<_, _> = available_models.iter()
                 .filter_map(|model| {
                     let support = model_protocol_support(g, &accounts, &catalog, model);
@@ -987,7 +1040,8 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
                 "slug": g.slug,
                 "name": g.name,
                 "category": g.category,
-                "rate_multiplier_bps": g.rate_multiplier_bps,
+                "visibility": g.visibility,
+                "rate_multiplier_bps": tenant.map_or(g.rate_multiplier_bps, |tenant| resolve_user_group_multiplier_bps(tenant, g)),
                 "sort_order": g.sort_order,
                 "available_models": available_models,
                 "model_protocols": model_protocols,
@@ -996,14 +1050,25 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
         })
         .collect();
 
-    let site = PublicSiteSettings::from(&guard.site_settings);
+    let mut site = PublicSiteSettings::from(&guard.site_settings);
+    let payment = &guard.site_settings.payment;
+    let wechat_account = (payment.enabled && payment.wechat_listener.enabled)
+        .then(|| payment.wechat_listener.account_id.clone());
+    drop(guard);
+    if let Some(account) = wechat_account
+        && state.wechat.available(&account).await
+        && !site.enabled_provider_types.iter().any(|method| method == "wechat_listener")
+    {
+        site.enabled_provider_types.push("wechat_listener".to_owned());
+        site.payment_enabled = true;
+    }
     let display_name = if site.site_name.trim().is_empty() {
         "Refract".to_string()
     } else {
         site.site_name.clone()
     };
 
-    Json(json!({
+    ([(CACHE_CONTROL, "private, no-store")], Json(json!({
         "service": display_name,
         "version": env!("CARGO_PKG_VERSION"),
         "status": "operational",
@@ -1020,7 +1085,7 @@ async fn public_catalog(State(state): State<AppState>) -> Response {
         ],
         "groups": groups,
         "models": models,
-    }))
+    })))
     .into_response()
 }
 
@@ -4917,11 +4982,19 @@ async fn user_list_keys(State(state): State<AppState>, headers: HeaderMap) -> Re
     let allow_self_accounts = tenant.is_some_and(|t| t.allow_self_accounts);
     drop(guard);
 
+    let visible_group_ids: HashSet<_> = groups.iter().filter_map(|group| group["id"].as_str()).collect();
     let pricing_rules: Vec<Value> = catalog
         .list_rules()
         .into_iter()
-        .filter(|r| r.enabled)
-        .map(|r| json!(r))
+        .filter(|rule| rule.enabled && rule.applies_to_user())
+        .filter_map(|mut rule| {
+            if !rule.group_ids.is_empty() {
+                rule.group_ids.retain(|id| visible_group_ids.contains(id.as_str()));
+                if rule.group_ids.is_empty() { return None; }
+            }
+            rule.account_ids.clear();
+            Some(json!(rule))
+        })
         .collect();
     Json(json!({
         "items": items,
@@ -8298,6 +8371,7 @@ struct AdminMaintenanceRequest {
     operation: String,
     #[serde(default)]
     apply: bool,
+    existing_before: Option<DateTime<Utc>>,
 }
 
 async fn admin_maintenance_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -8306,6 +8380,11 @@ async fn admin_maintenance_catalog(State(state): State<AppState>, headers: Heade
         "operations": [{
             "name": "affiliate-repair",
             "description": "补齐历史邀请绑定并补发已核实的在线充值返利",
+            "supports_dry_run": true,
+            "requires_apply": true,
+        }, {
+            "name": "affiliate-grandfather-rates",
+            "description": "为截止时间前的用户保留 10% 专属返佣，全局比例改为 5%",
             "supports_dry_run": true,
             "requires_apply": true,
         }]
@@ -8319,6 +8398,15 @@ async fn admin_run_maintenance(
 ) -> Response {
     if let Err(response) = check_admin(&state, &headers).await { return response; }
     match request.operation.trim() {
+        "affiliate-grandfather-rates" => {
+            let Some(existing_before) = request.existing_before else {
+                return error_to_http_response(&CanonicalError::bad_request("请指定老用户截止时间 existing_before"), Protocol::OpenAiChat);
+            };
+            match state.grandfather_affiliate_rates(existing_before, request.apply).await {
+                Ok(report) => Json(json!({ "success": true, "operation": "affiliate-grandfather-rates", "report": report })).into_response(),
+                Err(message) => error_to_http_response(&CanonicalError::new(ErrorKind::BadRequest, 409, message), Protocol::OpenAiChat),
+            }
+        }
         "affiliate-repair" | "affiliate_repair" => match state.repair_affiliate_bindings(request.apply).await {
             Ok(report) => Json(json!({ "success": true, "operation": "affiliate-repair", "report": report })).into_response(),
             Err(message) => error_to_http_response(
@@ -14566,6 +14654,9 @@ async fn admin_list_tenants(State(state): State<AppState>, headers: HeaderMap) -
                 "note": t.note,
                 "concurrency_limit": t.concurrency_limit,
                 "allow_self_accounts": t.allow_self_accounts,
+                "qq_membership_status": crate::qq_rewards::membership_status(&guard, t.id),
+                "aff_rate_override_bps": t.aff_rate_override_bps,
+                "aff_rate_bps": crate::state::effective_aff_rate(&guard.site_settings, t),
                 "key_count": key_count,
                 "spent_nano_cny": spent,
             })
@@ -14646,6 +14737,7 @@ async fn admin_create_tenant(
         invited_by: None,
         aff_balance_nano_cny: 0,
         aff_total_earned_nano_cny: 0,
+        aff_rate_override_bps: None,
         allow_self_accounts: req.allow_self_accounts.unwrap_or(false),
     };
     let mut guard = state.records.write().await;
@@ -14668,6 +14760,8 @@ async fn admin_create_tenant(
 
 #[derive(Deserialize)]
 struct UpdateTenantReq {
+    #[serde(default, deserialize_with = "parse_affiliate_rate_override")]
+    aff_rate_override_bps: Option<Option<u32>>,
     username: Option<String>,
     email: Option<String>,
     password: Option<String>,
@@ -14682,6 +14776,14 @@ struct UpdateTenantReq {
     concurrency_limit: Option<u32>,
     allow_self_accounts: Option<bool>,
     created_at: Option<DateTime<Utc>>,
+}
+
+fn parse_affiliate_rate_override<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Option<u32>>, D::Error> {
+    let rate = Option::<u32>::deserialize(value)?;
+    if rate.is_some_and(|bps| bps > 10_000) {
+        return Err(serde::de::Error::custom("专属返佣比例须在 0% 至 100% 之间"));
+    }
+    Ok(Some(rate))
 }
 
 async fn admin_update_tenant(
@@ -14763,6 +14865,9 @@ async fn admin_update_tenant(
     }
     if let Some(allow_self) = req.allow_self_accounts {
         t.allow_self_accounts = allow_self;
+    }
+    if let Some(rate) = req.aff_rate_override_bps {
+        t.aff_rate_override_bps = rate;
     }
     let updated = t.clone();
     drop(guard);
@@ -16398,7 +16503,7 @@ async fn user_get_aff(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
     Json(json!({
         "aff_enabled": guard.site_settings.aff_enabled,
-        "aff_rate_bps": guard.site_settings.aff_rate_bps,
+        "aff_rate_bps": crate::state::effective_aff_rate(&guard.site_settings, t),
         "aff_max_per_user_nano_cny": guard.site_settings.aff_max_per_user_nano_cny,
         "aff_code": aff_code,
         "aff_balance_nano_cny": t.aff_balance_nano_cny,
@@ -21914,6 +22019,105 @@ mod tests {
         assert_eq!(details.available_count, 2);
         assert_eq!(details.expirations[0].to_rfc3339(), "2026-12-31T00:00:00+00:00");
         assert!(super::parse_codex_reset_credits(&serde_json::json!({"rate_limit": {}})).is_none());
+    }
+
+    #[tokio::test]
+    async fn model_catalog_keeps_exclusive_groups_and_prices_with_authorized_sessions() {
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::state::AppState::new_local("adm-secret");
+        let (unauthorized, _, _) = state.register_user("catalog-viewer", None, "test-password", None, None).await.unwrap();
+        let (authorized, tenant, _) = state.register_user("catalog-member", None, "test-password", None, None).await.unwrap();
+        let app = super::build_app(state.clone());
+        let id = state.records.read().await.groups[0].id.clone();
+        let model = "gpt-6.2-sol";
+        let response = app.clone().oneshot(
+            Request::post("/admin/accounts").header("Authorization", "Bearer adm-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::json!({
+                    "group_id": id, "name": "Catalog fixture", "role": "primary", "priority": 10,
+                    "base_url": "https://example.com", "credential": {"kind": "api_key", "key": "fixture"},
+                    "allowed_models": [model],
+                }).to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let mut prices = state.cache.pricing_snapshot().await;
+        let (exclusive, empty_group) = {
+            let mut records = state.records.write().await;
+            let group = records.groups.iter_mut().find(|group| group.id == id).unwrap();
+            group.visibility = refract_router::GroupVisibility::Exclusive;
+            let mut empty = group.clone();
+            empty.id = uuid::Uuid::now_v7().to_string();
+            empty.slug = "empty-fixture".into();
+            empty.visibility = refract_router::GroupVisibility::Public;
+            let empty_id = empty.id.clone();
+            records.groups.push(empty);
+            records.tenants.get_mut(&tenant.id).unwrap().allowed_exclusive_groups.push(id.clone());
+            (id, empty_id)
+        };
+        prices.upsert(serde_json::from_value(serde_json::json!({
+            "id": "exclusive-only-pricing", "model_id": model, "name": "exclusive-only-pricing",
+            "enabled": true, "group_ids": [exclusive], "mode": {
+                "mode": "per_token", "input_per_m_nano": 1, "output_per_m_nano": 1,
+                "cache_read_per_m_nano": 0, "cache_write_5m_per_m_nano": 0, "cache_write_1h_per_m_nano": 0,
+            },
+        })).unwrap());
+        state.cache.replace_pricing(prices).await;
+        for (path, token, permitted) in [
+            ("/api/public/catalog", None, false),
+            ("/api/public/catalog", Some(authorized.as_str()), false),
+            ("/api/user/catalog", Some(unauthorized.as_str()), false),
+            ("/api/user/catalog", Some(authorized.as_str()), true),
+            ("/api/user/catalog", Some("adm-secret"), true),
+        ] {
+            let mut request = Request::get(path);
+            if let Some(token) = token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let groups = data["groups"].as_array().unwrap();
+            assert_eq!(groups.iter().any(|group| group["id"] == exclusive), permitted);
+            assert!(!groups.iter().any(|group| group["id"] == empty_group));
+            assert_eq!(data["models"].as_array().unwrap().iter().any(|model| {
+                model["rule"]["id"] == "exclusive-only-pricing"
+            }), permitted);
+        }
+        let unauthorized = app.oneshot(
+            Request::get("/api/user/catalog").body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(unauthorized.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn agent_setup_prompt_is_served_as_utf8() {
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
+
+        let mut state = crate::state::AppState::new_local("adm-secret");
+        let web_dir = std::env::temp_dir().join(format!("refract-web-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(web_dir.join("agent-setup")).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(web_dir.join("agent-setup/prompt.md"), "# 接入指南").unwrap();
+        state.web_dir = Some(web_dir.clone());
+        let app = super::build_app(state);
+        for method in ["GET", "HEAD"] {
+            let response = app.clone().oneshot(
+                Request::builder().method(method).uri("/agent-setup/prompt.md").body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], if method == "GET" { "# 接入指南".as_bytes() } else { b"" });
+        }
+        std::fs::remove_file(web_dir.join("agent-setup/prompt.md")).unwrap();
+        std::fs::remove_file(web_dir.join("index.html")).unwrap();
+        std::fs::remove_dir(web_dir.join("agent-setup")).unwrap();
+        std::fs::remove_dir(web_dir).unwrap();
     }
 
     #[tokio::test]

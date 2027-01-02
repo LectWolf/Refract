@@ -374,6 +374,10 @@ export async function resetForgotPassword(payload: {
 let catalogRequest: Promise<PublicCatalog> | undefined;
 let catalogSnapshot: { value: PublicCatalog; loadedAt: number } | undefined;
 
+export function getUserModelCatalog(signal: AbortSignal): Promise<PublicCatalog> {
+  return apiFetch('/api/user/catalog', { cache: 'no-store', signal });
+}
+
 export function getPublicCatalog(force = false): Promise<PublicCatalog> {
   if (catalogRequest && !force) return catalogRequest;
   if (!force && catalogSnapshot && Date.now() - catalogSnapshot.loadedAt < 30_000) {
@@ -1320,6 +1324,7 @@ export async function updateTenant(
     password?: string;
     role?: 'admin' | 'user';
     active?: boolean;
+    aff_rate_override_bps?: number | null;
     rate_multiplier_bps?: number;
     allowed_exclusive_groups?: string[];
     restrict_public_groups?: boolean;

@@ -1,6 +1,51 @@
 use super::*;
 
 impl AppState {
+    pub(crate) async fn grandfather_affiliate_rates(
+        &self,
+        existing_before: DateTime<Utc>,
+        apply: bool,
+    ) -> Result<serde_json::Value, String> {
+        if existing_before > Utc::now() {
+            return Err("老用户截止时间不能晚于当前时间".into());
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _persist = state.site_persist_lock.lock().await;
+            let credentials = state.creds.snapshot_all().await;
+            let prices = state.cache.pricing_snapshot().await.list_rules();
+            let mut records = state.records.write().await;
+            if let Some(applied_at) = records.site_settings.aff_rate_cutover_at {
+                return Ok(serde_json::json!({
+                    "applied": true, "applied_at": applied_at, "users_updated": 0,
+                    "default_rate_bps": records.site_settings.aff_rate_bps,
+                }));
+            }
+            if records.site_settings.aff_rate_bps != LEGACY_AFF_RATE_BPS {
+                return Err("当前全局返佣不是 10%，请先核对现有政策".into());
+            }
+            let existing = |tenant: &TenantRecord| tenant.created_at <= existing_before;
+            let count = records.tenants.values().filter(|tenant| existing(tenant)).count();
+            if apply {
+                let mut snapshot = Self::site_snapshot(&records, credentials, prices);
+                for tenant in snapshot.tenants.values_mut().filter(|tenant| existing(tenant)) {
+                    tenant.aff_rate_override_bps = Some(LEGACY_AFF_RATE_BPS);
+                }
+                snapshot.site_settings.aff_rate_bps = DEFAULT_AFF_RATE_BPS;
+                snapshot.site_settings.aff_rate_cutover_at = Some(Utc::now());
+                if !state.save_site_snapshot(&snapshot).await {
+                    return Err("返佣比例保存失败，请核对数据库后重试".into());
+                }
+                records.tenants = snapshot.tenants;
+                records.site_settings = snapshot.site_settings;
+            }
+            Ok(serde_json::json!({
+                "applied": apply, "existing_before": existing_before, "legacy_users": count,
+                "legacy_rate_bps": LEGACY_AFF_RATE_BPS, "default_rate_bps": DEFAULT_AFF_RATE_BPS,
+            }))
+        }).await.map_err(|_| "返佣比例调整任务中断".to_string())?
+    }
+
     pub async fn repair_affiliate_bindings(
         &self,
         apply: bool,
@@ -95,8 +140,8 @@ type Plan = (Vec<Correction>, AffiliateRepairReport);
 
 fn repair_plan(records: &LocalRuntimeRecords) -> Result<Plan, String> {
     let settings = &records.site_settings;
-    if !settings.aff_enabled || settings.aff_rate_bps == 0 {
-        return Err("邀请返利未开启或比例为零".into());
+    if !settings.aff_enabled {
+        return Err("邀请返利未开启".into());
     }
     let mut report = AffiliateRepairReport {
         applied: false,
@@ -142,7 +187,7 @@ fn repair_plan(records: &LocalRuntimeRecords) -> Result<Plan, String> {
         }
         let rebind = user.invited_by != Some(inviter.id);
         let change_code = invite.aff_code != inviter.aff_code;
-        let payouts = match missing_commissions(records, user, invite) {
+        let payouts = match missing_commissions(records, user, invite, inviter) {
             Ok(payouts) => payouts,
             Err(reason) => {
                 report.review.insert(id, reason.into());
@@ -197,6 +242,7 @@ fn missing_commissions(
     records: &LocalRuntimeRecords,
     user: &TenantRecord,
     invite: &AffInviteRecord,
+    inviter: &TenantRecord,
 ) -> Result<Vec<AffCommissionRecord>, &'static str> {
     let mut orders: Vec<_> = records
         .payment_orders
@@ -276,7 +322,13 @@ fn missing_commissions(
         {
             return Err("订单重复或金额异常");
         }
-        let expected = commission_amount(amount, records.site_settings.aff_rate_bps);
+        let settings = &records.site_settings;
+        let rate = if settings.aff_rate_cutover_at.is_some_and(|cutover| order.paid_at.unwrap_or(order.created_at) < cutover) {
+            LEGACY_AFF_RATE_BPS
+        } else {
+            effective_aff_rate(settings, inviter)
+        };
+        let expected = commission_amount(amount, rate);
         let paid = credits.get(&order.id).copied().unwrap_or(0);
         let delta = expected.saturating_sub(paid).min(remaining);
         if delta <= 0 {
@@ -356,6 +408,39 @@ mod tests {
         });
         drop(records);
         (state, id, inviter)
+    }
+
+    #[tokio::test]
+    async fn grandfather_preserves_existing_inviter_rate_and_uses_default_for_new_users() {
+        let (state, recent, existing) = fixture().await;
+        let cutoff = Utc::now() - chrono::Duration::hours(1);
+        {
+            let mut records = state.records.write().await;
+            records.site_settings.aff_rate_bps = LEGACY_AFF_RATE_BPS;
+            records.tenants.get_mut(&existing).unwrap().created_at = cutoff - chrono::Duration::seconds(1);
+            records.tenants.get_mut(&recent).unwrap().created_at = cutoff + chrono::Duration::seconds(1);
+        }
+        let preview = state.grandfather_affiliate_rates(cutoff, false).await.unwrap();
+        assert_eq!(preview["legacy_users"], 1);
+        assert_eq!(state.records.read().await.site_settings.aff_rate_bps, LEGACY_AFF_RATE_BPS);
+        let applied = state.grandfather_affiliate_rates(cutoff, true).await.unwrap();
+        assert_eq!(applied["applied"], true);
+        let repeated = state.grandfather_affiliate_rates(Utc::now(), true).await.unwrap();
+        assert_eq!(repeated["users_updated"], 0);
+        let mut records = state.records.write().await;
+        assert_eq!(records.site_settings.aff_rate_bps, DEFAULT_AFF_RATE_BPS);
+        assert_eq!(records.tenants[&existing].aff_rate_override_bps, Some(LEGACY_AFF_RATE_BPS));
+        assert_eq!(records.tenants[&recent].aff_rate_override_bps, None);
+        assert!(records.aff_commissions.is_empty());
+
+        records.tenants.get_mut(&recent).unwrap().invited_by = Some(existing);
+        let mut order = records.payment_orders[0].clone();
+        assert_eq!(credit_payment_commission(&mut records, &order), 80);
+        assert_eq!(credit_payment_commission(&mut records, &order), 0);
+        records.tenants.get_mut(&existing).unwrap().invited_by = Some(recent);
+        order.tenant_id = existing;
+        order.id = Uuid::now_v7();
+        assert_eq!(credit_payment_commission(&mut records, &order), 40);
     }
 
     #[tokio::test]
